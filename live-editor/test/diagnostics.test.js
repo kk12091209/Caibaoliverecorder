@@ -70,6 +70,7 @@ test('录制线路的 HTTP 503 切换和首次有效写入留在运行日志中'
   stream.end('[WRN] [42] 录制线路切换：http_stream/flv:cdn-a.example → http_stream/flv:cdn-b.example；原因 HTTP 503；本轮尝试 2/2\n'+
     '[WRN] [42] 录制备线预连失败：http_stream/flv:cdn-a.example；原因 HTTP 503\n'+
     '[INF] [42] 录制备线已就绪：http_stream/flv:cdn-b.example；预收 320000 字节\n'+
+    '[INF] [42] 录制主线已按备线限尾：保留 38 帧画面、61 个音频包\n'+
     '[INF] [42] 录制备线接管：http_stream/flv:cdn-b.example；预收 320000 字节\n'+
     '[INF] [42] 录制线路已恢复：http_stream/flv:cdn-a.example → http_stream/flv:cdn-b.example；故障检测至写入 0.150 秒；有效写入间隔 10.200 秒\n');
   await new Promise(resolve=>stream.once('end',resolve));await f.log.pending;
@@ -77,6 +78,7 @@ test('录制线路的 HTTP 503 切换和首次有效写入留在运行日志中'
   assert.match(text,/线路切换.+HTTP 503/);
   assert.match(text,/备线预连失败.+HTTP 503/);
   assert.match(text,/\[信息\].+备线已就绪.+320000 字节/);
+  assert.match(text,/\[信息\].+主线已按备线限尾.+38 帧画面.+61 个音频包/);
   assert.match(text,/\[信息\].+备线接管.+320000 字节/);
   assert.match(text,/\[信息\].+线路已恢复.+0\.150 秒.+10\.200 秒/);
 });

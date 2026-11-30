@@ -23,6 +23,16 @@ namespace BililiveRecorder.Core.Recording
             this.preparation = Task.Run(() => prepare(this.stop.Token));
         }
 
+        internal PreparedFlvBackup? Ready
+        {
+            get
+            {
+                lock (this.sync)
+                    return !this.disposed && !this.claimed && this.preparation.Status == TaskStatus.RanToCompletion
+                        ? this.preparation.Result : null;
+            }
+        }
+
         internal async Task<PreparedFlvBackup?> ClaimAsync(CancellationToken token)
         {
             if (!this.preparation.IsCompleted)

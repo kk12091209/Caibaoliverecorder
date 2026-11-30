@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using BililiveRecorder.Flv;
 
 namespace BililiveRecorder.Core.Recording
 {
@@ -16,14 +17,16 @@ namespace BililiveRecorder.Core.Recording
         private readonly int length;
         private int position;
 
-        private FlvBackupPrefix(Stream input, byte[] prefix, int length)
+        private FlvBackupPrefix(Stream input, byte[] prefix, int length, FlvSeamTimeline timeline)
         {
             this.input = input;
             this.prefix = prefix;
             this.length = length;
+            this.Timeline = timeline;
         }
 
         internal int BufferedBytes => this.length;
+        internal FlvSeamTimeline Timeline { get; }
 
         internal static async Task<FlvBackupPrefix> ReadAsync(Stream input, CancellationToken token)
         {
@@ -32,6 +35,7 @@ namespace BililiveRecorder.Core.Recording
             var offset = 0;
             var keyframes = 0;
             var hasAvcHeader = false;
+            var timeline = new FlvSeamTimeline();
 
             while (length < MaxBytes)
             {
@@ -66,6 +70,9 @@ namespace BililiveRecorder.Core.Recording
                         throw new InvalidDataException("备线 FLV 标签长度无效");
 
                     var ready = false;
+                    var dts = (uint)data[offset + 7] << 24 | (uint)data[offset + 4] << 16 |
+                        (uint)data[offset + 5] << 8 | data[offset + 6];
+                    timeline.Observe((TagType)data[offset], data, payload, size, dts);
                     if (data[offset] == 9 && size > 5 && (data[payload] & 0x0f) == 7)
                     {
                         if (data[payload + 1] == 0) hasAvcHeader = true;
@@ -73,7 +80,7 @@ namespace BililiveRecorder.Core.Recording
                         if (hasAvcHeader && (data[payload] >> 4) == 1 && data[payload + 1] == 1)
                             ready = ++keyframes == 2;
                     }
-                    if (ready) return new FlvBackupPrefix(input, data, length);
+                    if (ready) return new FlvBackupPrefix(input, data, length, timeline);
                     offset = end + 4;
                 }
             }

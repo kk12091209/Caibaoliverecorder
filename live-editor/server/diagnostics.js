@@ -174,7 +174,7 @@ export class DailyDiagnostics{
         const context=known?`；阶段：${stages[detail[1]]}；原因：${kinds[detail[2]]}；本次耗时 ${(Number(detail[3])/1000).toFixed(1)} 秒`:'';
         this.record('B站弹幕',`房间 ${event[1]}：${lifecycle[event[2]]}${event[3]===undefined?'':`（代码 ${event[3]}）`}${context}`,{level:info.has(event[2])?'信息':'警告'});
       }
-      else if(/录制线路已恢复|录制备线(?:已就绪|接管)/.test(line)){
+      else if(/录制线路已恢复|录制备线(?:已就绪|接管)|录制主线已按备线限尾/.test(line)){
         this.record(component,line,{important:true});
       }
       else if(/\b(?:warn|error|fatal|exception|WRN|ERR|FTL)\b|失败|异常|错误/i.test(line)){

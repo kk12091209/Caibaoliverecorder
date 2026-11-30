@@ -64,6 +64,12 @@ namespace BililiveRecorder.Core.Recording
         protected readonly Stopwatch progressClock = new();
         protected readonly RecordingProgressWatchdog progressWatchdog = new();
         protected virtual bool TracksMediaProgress => false;
+        protected bool SupportsBilibiliPrewarm => this.room is Room && this.TracksMediaProgress &&
+            this.activeSource is { IsHls: false, Route.Length: > 0, CurrentQn: > 0, Requested.Codec: StreamCodec.AVC } &&
+            string.IsNullOrWhiteSpace(this.room.RoomConfig.UserScript);
+
+        protected virtual void OnUnusedBackup(PreparedFlvBackup backup) { }
+        protected virtual bool TryDrainAtBackupBoundary(PreparedFlvBackup backup) => false;
 
         protected RecordTaskBase(IRoom room, ILogger logger, IApiClient apiClient, UserScriptRunner userScriptRunner)
         {
@@ -281,6 +287,8 @@ namespace BililiveRecorder.Core.Recording
             }
             if (recovered != null)
             {
+                if (recovered.Ready is { } ready)
+                    this.OnUnusedBackup(ready);
                 recovered.Dispose();
                 this.logger.Debug("主线路恢复，释放备线预连");
             }
@@ -315,9 +323,7 @@ namespace BililiveRecorder.Core.Recording
                     Volatile.Read(ref this.timeoutTriggered) != 0) return;
 
                 var active = this.activeSource;
-                var canWarm = this.room is Room && this.TracksMediaProgress &&
-                    active is { IsHls: false, Route.Length: > 0, CurrentQn: > 0, Requested.Codec: StreamCodec.AVC } &&
-                    string.IsNullOrWhiteSpace(this.room.RoomConfig.UserScript);
+                var canWarm = this.SupportsBilibiliPrewarm;
                 var timeout = canWarm && !this.room.RoomConfig.HasExplicitWatchdogTimeout ? 8000u : this.room.RoomConfig.TimingWatchdogTimeout;
                 var now = this.progressClock.Elapsed.TotalMilliseconds;
                 var silence = this.progressWatchdog.NetworkSilence(now);
@@ -340,7 +346,9 @@ namespace BililiveRecorder.Core.Recording
 
             this.MarkStreamRouteFailed();
             this.logger.Warning("录制进度异常：{Reason}；主动断开以重新连接", stalled);
-            this.StageBackup(promote);
+            var ready = promote?.Ready;
+            if (this.StageBackup(promote) && ready != null && this.TryDrainAtBackupBoundary(ready))
+                return;
             this.RequestStop();
         }
 
@@ -356,10 +364,13 @@ namespace BililiveRecorder.Core.Recording
             this.StageBackup(backup);
         }
 
-        private void StageBackup(BilibiliBackupProbe? backup)
+        private bool StageBackup(BilibiliBackupProbe? backup)
         {
-            if (backup != null && (this.ct.IsCancellationRequested || this.room is not Room room || !room.TryStageBackup(this, backup)))
-                backup.Dispose();
+            if (backup == null) return false;
+            if (!this.ct.IsCancellationRequested && this.room is Room room && room.TryStageBackup(this, backup))
+                return true;
+            backup.Dispose();
+            return false;
         }
 
         private async Task<PreparedFlvBackup?> PrepareBackupAsync(BilibiliRecordingSource active, CancellationToken token)

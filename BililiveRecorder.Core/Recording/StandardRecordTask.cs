@@ -39,6 +39,10 @@ namespace BililiveRecorder.Core.Recording
         protected override bool TracksMediaProgress => true;
         private ITagGroupReader? reader;
         private IFlvProcessingContextWriter? writer;
+        private readonly CancellationTokenSource stopInput = new();
+        private readonly object seamLock = new();
+        private FlvTailJoin? tailJoin;
+        private PreparedFlvBackup? drainBackup;
 
         public StandardRecordTask(IRoom room,
                           ILogger logger,
@@ -99,9 +103,30 @@ namespace BililiveRecorder.Core.Recording
 
         private volatile bool sourceReachedEof;
 
+        protected override void OnUnusedBackup(PreparedFlvBackup backup)
+        {
+            lock (this.seamLock) this.tailJoin?.Remember(backup);
+        }
+
+        protected override bool TryDrainAtBackupBoundary(PreparedFlvBackup backup)
+        {
+            if (!backup.Input.Timeline.HasBoundary || this.ct.IsCancellationRequested) return false;
+            lock (this.seamLock)
+            {
+                if (this.tailJoin == null) return false;
+                this.drainBackup = backup;
+            }
+            // Bound the drain while keeping the file writer alive.
+            this.cts.CancelAfter(1500);
+            this.stopInput.Cancel();
+            return true;
+        }
+
         protected override void StartRecordingLoop(Stream stream)
         {
             var pipe = new Pipe(new PipeOptions(useSynchronizationContext: false));
+            if (this.SupportsBilibiliPrewarm)
+                this.tailJoin = new FlvTailJoin();
 
             this.reader = this.tagGroupReaderFactory.CreateTagGroupReader(this.flvTagReaderFactory.CreateFlvTagReader(pipe.Reader));
 
@@ -132,14 +157,15 @@ namespace BililiveRecorder.Core.Recording
             const int minimumBufferSize = 1024;
 
             Exception? exception = null;
+            using var input = CancellationTokenSource.CreateLinkedTokenSource(this.ct, this.stopInput.Token);
             try
             {
-                while (!this.ct.IsCancellationRequested)
+                while (!input.IsCancellationRequested)
                 {
                     var memory = writer.GetMemory(minimumBufferSize);
                     try
                     {
-                        var bytesRead = await stream.ReadAsync(memory, this.ct).ConfigureAwait(false);
+                        var bytesRead = await stream.ReadAsync(memory, input.Token).ConfigureAwait(false);
                         if (bytesRead == 0)
                         {
                             this.sourceReachedEof = true;
@@ -154,11 +180,12 @@ namespace BililiveRecorder.Core.Recording
                         break;
                     }
 
-                    var result = await writer.FlushAsync(this.ct).ConfigureAwait(false);
-                    if (result.IsCompleted)
+                    var result = await writer.FlushAsync(input.Token).ConfigureAwait(false);
+                    if (result.IsCompleted || result.IsCanceled)
                         break;
                 }
             }
+            catch (OperationCanceledException) when (input.IsCancellationRequested) { }
             finally
             {
                 // Drain already received frames after EOF without treating the
@@ -169,7 +196,7 @@ namespace BililiveRecorder.Core.Recording
 #else
                 stream.Dispose();
 #endif
-                await writer.CompleteAsync(exception).ConfigureAwait(false);
+                await writer.CompleteAsync(this.stopInput.IsCancellationRequested ? null : exception).ConfigureAwait(false);
             }
         }
 
@@ -193,6 +220,7 @@ namespace BililiveRecorder.Core.Recording
                         break;
                     }
 
+                    if (!this.KeepGroup(group)) continue;
                     this.context.Reset(group, this.session);
 
                     this.pendingStats = null;
@@ -265,6 +293,40 @@ namespace BililiveRecorder.Core.Recording
                 this.OnRecordSessionEnded(EventArgs.Empty);
 
                 this.logger.Information("录制结束");
+            }
+        }
+
+        private bool KeepGroup(PipelineAction group)
+        {
+            if (this.tailJoin == null) return true;
+            lock (this.seamLock)
+            {
+                if (group is PipelineDataAction data)
+                {
+                    var keep = this.tailJoin.Observe(data, this.drainBackup, out var tail);
+                    if (this.drainBackup != null)
+                    {
+                        if (tail.Aligned)
+                            this.logger.Information("录制主线已按备线限尾：保留 {Video} 帧画面、{Audio} 个音频包", tail.Video, tail.Audio);
+                        else
+                            this.logger.Debug("录制主线保留既有收尾：无法确认备线与主线的时间轴一致");
+                    }
+                    return keep;
+                }
+                if (this.drainBackup == null) return true;
+                switch (group)
+                {
+                    case PipelineHeaderAction header:
+                        foreach (var tag in header.AllTags) tag.BinaryData?.Dispose();
+                        break;
+                    case PipelineScriptAction script:
+                        script.Tag.BinaryData?.Dispose();
+                        break;
+                    case PipelineEndAction end:
+                        end.Tag.BinaryData?.Dispose();
+                        break;
+                }
+                return false;
             }
         }
 
