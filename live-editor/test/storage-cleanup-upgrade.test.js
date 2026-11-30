@@ -103,6 +103,36 @@ test('录制核心命令补全标记计入目录用量，陌生内容仍留在�
   assert.equal(await fs.readFile(other, 'utf8'), 'preserve this');
 });
 
+test('小红书浏览器运行目录计入暂存用量，但不会触发素材待核对', async t => {
+  const f = await fixture(t), temporary = f.manager();
+  const browser = path.join(f.temp, 'xhs-browser-VCb1mP');
+  const browserFile = path.join(browser, 'Default', 'Preferences');
+  const browserContents = '{"profile":{}}';
+  await fs.mkdir(path.dirname(browserFile), { recursive: true });
+  await fs.writeFile(browserFile, browserContents);
+
+  await temporary.cleanupStale();
+  const known = await reviewStorageCleanup(f.store, temporary);
+  assert.equal(known.usage.temporary.bytes, Buffer.byteLength(browserContents));
+  assert.deepEqual(known.workspaces, []);
+  assert.equal(known.removedBytes, 0);
+
+  const unknownFile = path.join(f.temp, '5da64631-0e55-4184-ab0f-871292931750.tmp');
+  const similarFile = path.join(f.temp, 'xhs-browser-A1b2C3');
+  const otherDirectory = path.join(f.temp, 'xhs-browser-manual-backup');
+  await fs.writeFile(unknownFile, 'unknown');
+  await fs.writeFile(similarFile, 'a file');
+  await fs.mkdir(otherDirectory);
+
+  await temporary.cleanupStale();
+  const mixed = await reviewStorageCleanup(f.store, temporary);
+  assert.deepEqual(new Map(mixed.workspaces.map(entry => [entry.path, entry.status])), new Map([
+    [unknownFile, 'unverified'], [similarFile, 'unverified'], [otherDirectory, 'unverified'],
+  ]));
+  assert.equal(await fs.readFile(browserFile, 'utf8'), browserContents);
+  assert.equal(await fs.readFile(unknownFile, 'utf8'), 'unknown');
+});
+
 test('临时文件按项重试，重启后保留同路径的替换文件和新增文件', async t => {
   const f = await fixture(t), before = f.manager();
   const directory = await before.create('bili-export-', 'old-cut');

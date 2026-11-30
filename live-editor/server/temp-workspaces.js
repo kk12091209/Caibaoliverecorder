@@ -7,6 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 const MARKER = '.bili-temp-owner.json';
 const FORMAT = 'bili-editor-temp-v1';
 const NAME = /^bili-(probe|export|full)-[A-Za-z0-9_-]+$/;
+const xhsBrowserProfile = /^xhs-browser-[A-Za-z0-9]{6}$/;
 const recorderCompletionMarker = /^dotnet-suggest-registration-BililiveRecorder\.Cli, Version=\d+\.\d+\.\d+\.\d+, Culture=neutral, PublicKeyToken=null$/;
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const jobIdValid = value => typeof value === 'string' && /^[\w-]{1,100}$/.test(value);
@@ -368,6 +369,8 @@ export class TemporaryWorkspaces {
         continue;
       }
       if (!NAME.test(name)) {
+        // launchXhsBrowser owns these mkdtemp profiles; the usage scan still counts them.
+        if (xhsBrowserProfile.test(name)) continue;
         if (name === 'system-commandline-sentinel-files') {
           try {
             checkDirectory(directory);
