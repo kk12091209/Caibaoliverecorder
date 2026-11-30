@@ -97,6 +97,8 @@ namespace BililiveRecorder.Core.Recording
 
         public override void SplitOutput() => this.splitFileRule.SetSplitBeforeFlag();
 
+        private volatile bool sourceReachedEof;
+
         protected override void StartRecordingLoop(Stream stream)
         {
             var pipe = new Pipe(new PipeOptions(useSynchronizationContext: false));
@@ -140,7 +142,10 @@ namespace BililiveRecorder.Core.Recording
                     {
                         var bytesRead = await stream.ReadAsync(memory, this.ct).ConfigureAwait(false);
                         if (bytesRead == 0)
+                        {
+                            this.sourceReachedEof = true;
                             break;
+                        }
                         writer.Advance(bytesRead);
                         _ = Interlocked.Add(ref this.ioNetworkDownloadedBytes, bytesRead);
                     }
@@ -183,7 +188,11 @@ namespace BililiveRecorder.Core.Recording
                     var group = await this.reader.ReadGroupAsync(this.ct).ConfigureAwait(false);
 
                     if (group is null)
+                    {
+                        if (this.sourceReachedEof && this.room.Streaming)
+                            this.MarkStreamRouteFailed();
                         break;
+                    }
 
                     this.context.Reset(group, this.session);
 
@@ -210,8 +219,7 @@ namespace BililiveRecorder.Core.Recording
                     var bytesWritten = await this.writer.WriteAsync(this.context).ConfigureAwait(false);
                     this.ioDiskStopwatch.Stop();
                     var stats = this.pendingStats;
-                    this.progressWatchdog.Written(this.progressClock.Elapsed.TotalMilliseconds, bytesWritten,
-                        videoTimestamp, audioTimestamp);
+                    this.MediaWritten(bytesWritten, videoTimestamp, audioTimestamp);
                     if (stats is not null) this.OnRecordingStats(stats);
 
                     lock (this.ioDiskStatsLock)

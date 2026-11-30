@@ -64,6 +64,16 @@ test('core pipes preserve split UTF-8 warning lines, ignore informational output
   await new Promise(resolve=>stream.once('end',resolve));await f.log.pending;
   const text=await f.read('2026-10-06');assert.match(text,/磁盘写入错误 ENOSPC/);assert.doesNotMatch(text,/ordinary/);assert.ok(text.length<10000);
 });
+test('录制线路的 HTTP 503 切换和首次有效写入留在运行日志中',async t=>{
+  const f=await fixture(t),stream=new PassThrough();
+  f.log.attach(stream,'B站核心输出');
+  stream.end('[WRN] [42] 录制线路切换：http_stream/flv:cdn-a.example → http_stream/flv:cdn-b.example；原因 HTTP 503；本轮尝试 2/2\n'+
+    '[INF] [42] 录制线路已恢复：http_stream/flv:cdn-a.example → http_stream/flv:cdn-b.example；故障检测至写入 0.150 秒；有效写入间隔 10.200 秒\n');
+  await new Promise(resolve=>stream.once('end',resolve));await f.log.pending;
+  const text=await f.read('2026-10-06');
+  assert.match(text,/线路切换.+HTTP 503/);
+  assert.match(text,/\[信息\].+线路已恢复.+0\.150 秒.+10\.200 秒/);
+});
 test('recording reasons distinguish user intent, core outage, live state and unresolved preparation',()=>{
   assert.match(recordingReason({recordingEnabled:false,streaming:true,error:'timeout'}),/用户未启用/);
   assert.match(recordingReason({platform:'bilibili',autoRecord:true},{biliOnline:false}),/核心未连接/);

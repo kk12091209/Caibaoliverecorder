@@ -12,16 +12,18 @@ namespace BililiveRecorder.Core.Recording
 
         internal static BilibiliRecordingSource? Select(StreamItem[] streams, IReadOnlyList<StreamCodecQn> qualities, bool allowHls,
             StreamRouteHealth health, int roomId, DateTimeOffset now)
+            => Plan(streams, qualities, allowHls, health, roomId, now).FirstOrDefault();
+
+        internal static IReadOnlyList<BilibiliRecordingSource> Plan(StreamItem[] streams, IReadOnlyList<StreamCodecQn> qualities,
+            bool allowHls, StreamRouteHealth health, int roomId, DateTimeOffset now)
         {
             var preferred = Candidates(streams, qualities.Where(q => q.Qn != AnyCurrentQuality), allowHls, health, roomId, now);
             var fallback = Candidates(streams, qualities.Where(q => q.Qn == AnyCurrentQuality), allowHls, health, roomId, now);
-            BilibiliRecordingSource? first = null;
-            foreach (var candidate in preferred.Concat(fallback))
-            {
-                if (!health.IsCoolingDown(roomId, candidate.Route, now)) return candidate;
-                first ??= candidate;
-            }
-            return first;
+            var routes = preferred.Concat(fallback).GroupBy(candidate => candidate.Route).Select(group => group.First()).ToArray();
+            var healthy = routes.Where(candidate => !health.IsCoolingDown(roomId, candidate.Route, now)).ToArray();
+            if (healthy.Length == 0) return routes.Take(1).ToArray();
+            var primary = healthy[0];
+            return healthy.OrderBy(candidate => candidate.Requested == primary.Requested ? 0 : 1).ToArray();
         }
 
         private static IEnumerable<BilibiliRecordingSource> Candidates(StreamItem[] streams, IEnumerable<StreamCodecQn> qualities,
@@ -58,8 +60,8 @@ namespace BililiveRecorder.Core.Recording
                             routes.Add(new(url, key, hls, quality with { Qn = qn }, item.CurrentQn));
                         }
                         if (routes.Count == 0) continue;
-                        var host = health.Select(roomId, routes.Select(route => route.Route), now);
-                        yield return routes.First(route => route.Route == host);
+                        foreach (var host in health.Rank(roomId, routes.Select(route => route.Route), now))
+                            yield return routes.First(route => route.Route == host);
                     }
                 }
             }

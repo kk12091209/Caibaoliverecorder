@@ -32,11 +32,12 @@ namespace BililiveRecorder.Core.Recording
         }
 
         // Call only after the write has completed, not when a frame is parsed.
-        public void Written(double now, int bytes, int videoTimestamp = -1, int audioTimestamp = -1)
+        public bool Written(double now, int bytes, int videoTimestamp = -1, int audioTimestamp = -1)
         {
-            if (bytes <= 0) return;
+            if (bytes <= 0) return false;
             lock (this.sync)
             {
+                var advanced = !this.checkMedia || videoTimestamp > this.videoTimestamp || audioTimestamp > this.audioTimestamp;
                 this.disk = now;
                 this.wrote = true;
                 if (videoTimestamp >= 0 && videoTimestamp > this.videoTimestamp)
@@ -47,6 +48,7 @@ namespace BililiveRecorder.Core.Recording
                 {
                     this.audio = now; this.sawAudio = true; this.audioTimestamp = audioTimestamp;
                 }
+                return advanced;
             }
         }
 

@@ -68,7 +68,11 @@ namespace BililiveRecorder.Core.Recording
                     var bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length, this.ct).ConfigureAwait(false);
 #endif
                     if (bytesRead == 0)
+                    {
+                        if (this.room.Streaming)
+                            this.MarkStreamRouteFailed();
                         break;
+                    }
 
                     Interlocked.Add(ref this.ioNetworkDownloadedBytes, bytesRead);
 
@@ -81,7 +85,7 @@ namespace BililiveRecorder.Core.Recording
 #endif
 
                     this.ioDiskStopwatch.Stop();
-                    this.progressWatchdog.Written(this.progressClock.Elapsed.TotalMilliseconds, bytesRead);
+                    this.MediaWritten(bytesRead);
 
                     lock (this.ioDiskStatsLock)
                     {
