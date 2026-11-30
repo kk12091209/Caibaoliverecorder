@@ -27,8 +27,13 @@ async function fixture(t) {
 
 test('r6 工作区跨更新恢复，已删除素材的已知文件可释放，未知文件可复核和单项确认', async t => {
   const f = await fixture(t);
-  const previous = process.env.CAIBO_R6_EDITOR || (process.env.CAIBO_PREVIOUS_DESKTOP &&
-    path.join(path.dirname(process.env.CAIBO_PREVIOUS_DESKTOP), '程序组件', 'live-editor'));
+  let previous = process.env.CAIBO_R6_EDITOR;
+  if (!previous && process.env.CAIBO_PREVIOUS_DESKTOP) {
+    const editor = path.join(path.dirname(process.env.CAIBO_PREVIOUS_DESKTOP), '程序组件', 'live-editor');
+    const info = JSON.parse((await fs.readFile(path.join(editor, 'package.json'), 'utf8')).replace(/^\uFEFF/, ''));
+    // Installer QA uses the latest stable package, which may already recover these files.
+    if (info.version === '0.4.8' && info.buildRevision === 6) previous = editor;
+  }
   const R6 = previous ? (await import(pathToFileURL(path.join(previous, 'server', 'temp-workspaces.js')).href)).TemporaryWorkspaces : TemporaryWorkspaces;
   const old = new R6(f.temp, { processAlive: () => false });
   const directory = await old.create('bili-export-', 'deleted-yesterday');
