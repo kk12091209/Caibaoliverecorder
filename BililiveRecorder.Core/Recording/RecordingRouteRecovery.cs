@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Threading.Tasks;
 
 namespace BililiveRecorder.Core.Recording
 {
@@ -8,6 +9,40 @@ namespace BililiveRecorder.Core.Recording
         private readonly object sync = new();
         private long? lastOutput;
         private (string Route, Guid TaskId, long ObservedAt, long? LastOutput)? incident;
+        private BilibiliBackupProbe? pendingBackup;
+
+        internal void StageBackup(BilibiliBackupProbe backup)
+        {
+            BilibiliBackupProbe? previous;
+            lock (this.sync)
+            {
+                previous = this.pendingBackup;
+                this.pendingBackup = backup;
+            }
+            previous?.Dispose();
+            _ = this.ExpireBackupAsync(backup);
+        }
+
+        internal BilibiliBackupProbe? TakeBackup()
+        {
+            lock (this.sync)
+            {
+                var backup = this.pendingBackup;
+                this.pendingBackup = null;
+                return backup;
+            }
+        }
+
+        private async Task ExpireBackupAsync(BilibiliBackupProbe backup)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            lock (this.sync)
+            {
+                if (!ReferenceEquals(this.pendingBackup, backup)) return;
+                this.pendingBackup = null;
+            }
+            backup.Dispose();
+        }
 
         internal void Failed(string route, Guid taskId)
         {
@@ -33,11 +68,15 @@ namespace BililiveRecorder.Core.Recording
 
         internal void Reset()
         {
+            BilibiliBackupProbe? backup;
             lock (this.sync)
             {
                 this.lastOutput = null;
                 this.incident = null;
+                backup = this.pendingBackup;
+                this.pendingBackup = null;
             }
+            backup?.Dispose();
         }
 
         private static double SecondsBetween(long start, long end) => (end - start) / (double)Stopwatch.Frequency;

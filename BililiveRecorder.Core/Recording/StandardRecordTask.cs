@@ -130,7 +130,6 @@ namespace BililiveRecorder.Core.Recording
         private async Task FillPipeAsync(Stream stream, PipeWriter writer)
         {
             const int minimumBufferSize = 1024;
-            this.timer.Start();
 
             Exception? exception = null;
             try
@@ -147,7 +146,7 @@ namespace BililiveRecorder.Core.Recording
                             break;
                         }
                         writer.Advance(bytesRead);
-                        _ = Interlocked.Add(ref this.ioNetworkDownloadedBytes, bytesRead);
+                        this.NetworkBytesReceived(bytesRead);
                     }
                     catch (Exception ex)
                     {
@@ -190,7 +189,7 @@ namespace BililiveRecorder.Core.Recording
                     if (group is null)
                     {
                         if (this.sourceReachedEof && this.room.Streaming)
-                            this.MarkStreamRouteFailed();
+                            this.RecordingInputFailed();
                         break;
                     }
 
@@ -248,7 +247,7 @@ namespace BililiveRecorder.Core.Recording
             }
             catch (IOException ex)
             {
-                if (stage == "读取直播流" && !this.ct.IsCancellationRequested) this.MarkStreamRouteFailed();
+                if (stage == "读取直播流" && !this.ct.IsCancellationRequested) this.RecordingInputFailed();
                 this.logger.Warning(ex, "录制时发生IO错误；阶段 {Stage}；系统错误码 {ErrorCode}；保留已写入文件", stage, ex.HResult);
             }
             catch (Exception ex)
@@ -258,7 +257,7 @@ namespace BililiveRecorder.Core.Recording
             finally
             {
                 this.RequestStop();
-                this.timer.Stop();
+                this.StopTimers();
                 this.reader?.Dispose();
                 this.reader = null;
                 this.writer?.Dispose();

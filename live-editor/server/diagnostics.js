@@ -174,14 +174,14 @@ export class DailyDiagnostics{
         const context=known?`；阶段：${stages[detail[1]]}；原因：${kinds[detail[2]]}；本次耗时 ${(Number(detail[3])/1000).toFixed(1)} 秒`:'';
         this.record('B站弹幕',`房间 ${event[1]}：${lifecycle[event[2]]}${event[3]===undefined?'':`（代码 ${event[3]}）`}${context}`,{level:info.has(event[2])?'信息':'警告'});
       }
-      else if(/录制线路已恢复/.test(line)){
+      else if(/录制线路已恢复|录制备线(?:已就绪|接管)/.test(line)){
         this.record(component,line,{important:true});
       }
       else if(/\b(?:warn|error|fatal|exception|WRN|ERR|FTL)\b|失败|异常|错误/i.test(line)){
         const offlineRoom=/\] \[(\d{1,10})\] .*连接弹幕服务器时出错/.exec(line);
         if(offlineRoom&&this.roomStates.get(offlineRoom[1])===false){line='';return;}
         // A compact identity coalesces changing elapsed times/stack traces.
-        const important=/录制进度异常|录制时发生IO错误|录制线路切换|磁盘.*(?:不足|满)|ENOSPC|有效录制.*恢复/.test(line);
+        const important=/录制进度异常|录制时发生IO错误|录制线路切换|录制备线预连失败|磁盘.*(?:不足|满)|ENOSPC|有效录制.*恢复/.test(line);
         const text=line.replace(/^\[\d{2}:\d{2}:\d{2} [^\]]+\]\s*/, '').replace(/([0-9]+(?:\.[0-9]+)?) 秒/g,'若干秒');
         this.record(component,important?line:text,{level:'警告',important});
       }

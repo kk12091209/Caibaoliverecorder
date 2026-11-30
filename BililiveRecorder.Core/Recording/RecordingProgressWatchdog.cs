@@ -62,11 +62,20 @@ namespace BililiveRecorder.Core.Recording
             lock (this.sync) this.inputEnded = true;
         }
 
-        public string? Check(double now, int receivedBytes, uint networkTimeout)
+        public void Received(double now)
+        {
+            lock (this.sync) this.network = Math.Max(this.network, now);
+        }
+
+        internal double NetworkSilence(double now)
+        {
+            lock (this.sync) return this.inputEnded ? 0 : now - this.network;
+        }
+
+        public string? Check(double now, uint networkTimeout)
         {
             lock (this.sync)
             {
-                if (receivedBytes > 0) this.network = now;
                 string? reason = null;
                 if (!this.inputEnded && now - this.network >= Math.Max(1000, networkTimeout)) reason = "未收到直播数据";
                 else if (now - this.disk >= (this.wrote ? ProgressTimeout : StartupTimeout)) reason = "录制文件停止写入";

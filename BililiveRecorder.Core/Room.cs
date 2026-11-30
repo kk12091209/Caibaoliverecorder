@@ -63,6 +63,18 @@ namespace BililiveRecorder.Core
         private string? recordingLiveTime;
         private string? lastRecordedLiveTime;
         internal RecordingRouteRecovery RouteRecovery { get; } = new();
+
+        internal bool TryStageBackup(IRecordTask recording, BilibiliBackupProbe backup)
+        {
+            lock (this.recordStartLock)
+            {
+                if (this.disposedValue || !this.Streaming || !this.AutoRecordForThisSession ||
+                    !ReferenceEquals(this.recordTask, recording) || this.recordingLiveTime != this.liveTime)
+                    return false;
+                this.RouteRecovery.StageBackup(backup);
+                return true;
+            }
+        }
         private DateTimeOffset danmakuClientConnectTime;
         private int danmakuFailures;
         private DateTimeOffset danmakuRetryAfter;
@@ -823,6 +835,7 @@ namespace BililiveRecorder.Core
                     this.cts.Cancel();
                     this.cts.Dispose();
                     this.recordTask?.RequestStop();
+                    this.RouteRecovery.Reset();
                     this.basicDanmakuWriter.Disable();
                     this.scope.Dispose();
                 }

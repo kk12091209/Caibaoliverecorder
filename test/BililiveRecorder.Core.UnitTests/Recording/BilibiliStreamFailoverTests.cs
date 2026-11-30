@@ -14,6 +14,7 @@ using BililiveRecorder.Core.Api.Model;
 using BililiveRecorder.Core.Config;
 using BililiveRecorder.Core.Config.V3;
 using BililiveRecorder.Core.Event;
+using BililiveRecorder.Core.Recording;
 using BililiveRecorder.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection;
 using Serilog;
@@ -31,7 +32,27 @@ namespace BililiveRecorder.Core.UnitTests.Recording
         public BilibiliStreamFailoverTests(ITestOutputHelper output) => this.output = output;
 
         [Fact]
-        public async Task RepeatedLiveStallsAnd503SwitchWithinTheCurrentAttemptAndCloseEveryFlvAsync()
+        public async Task PrewarmedPrefixReplaysOriginalBytesAndRejectsOversizedFlvTagsAsync()
+        {
+            var original = ReadPublicFlvFixture();
+            using var ready = await FlvBackupPrefix.ReadAsync(new MemoryStream(original), CancellationToken.None);
+            Assert.InRange(ready.BufferedBytes, 1, FlvBackupPrefix.MaxBytes);
+            using var replayed = new MemoryStream();
+            await ready.CopyToAsync(replayed);
+            Assert.Equal(original, replayed.ToArray());
+
+            // Valid FLV file header followed by a tag larger than the entire buffer.
+            var tooLarge = new byte[] { 70, 76, 86, 1, 5, 0, 0, 0, 9, 0, 0, 0, 0,
+                9, 0x40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+            using var invalid = new MemoryStream(tooLarge);
+            await Assert.ThrowsAsync<InvalidDataException>(() => FlvBackupPrefix.ReadAsync(invalid, CancellationToken.None));
+            Assert.Equal(tooLarge.Length, invalid.Position);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task RepeatedLiveStallsAnd503SwitchWithinTheCurrentAttemptAndCloseEveryFlvAsync(bool prewarm)
         {
             var fixture = ReadPublicFlvFixture();
             var directory = Path.Combine(Path.GetTempPath(), "caibo-bili-failover-" + Guid.NewGuid().ToString("N"));
@@ -47,10 +68,10 @@ namespace BililiveRecorder.Core.UnitTests.Recording
             config.Global.RecordDanmaku = false;
             config.Global.SaveStreamCover = false;
             config.Global.RecordingQuality = "avc10000,avc*";
-            // Match the released Windows defaults. The old generic retry would
-            // wait six seconds after each production-path HTTP 503.
             config.Global.TimingStreamRetry = 6000;
-            config.Global.TimingWatchdogTimeout = 10000;
+            // A short explicit timeout exercises the cold same-round path.
+            // The default leaves room for the prewarm path and tests adoption.
+            if (!prewarm) config.Global.TimingWatchdogTimeout = 5000;
             var sink = new EventLog();
             using var logger = new LoggerConfiguration().WriteTo.Sink(sink).CreateLogger();
             using var services = new ServiceCollection()
@@ -77,9 +98,10 @@ namespace BililiveRecorder.Core.UnitTests.Recording
 
                 Assert.Equal(3, api.StreamFetches);
                 Assert.All(new[] { primary, unavailable, backup, unavailableAgain, secondBackup }, origin => Assert.Equal(1, origin.Requests));
-                var switches = sink.Switches.ToArray();
+                var switches = prewarm ? sink.WarmFailures.ToArray() : sink.Switches.ToArray();
                 var recoveries = sink.Restored.ToArray();
                 Assert.Equal(2, switches.Length);
+                Assert.Equal(prewarm ? 2 : 0, sink.Adopted.Count);
                 Assert.Equal(2, sink.Events.Count(entry => entry.RenderMessage().Contains("未收到直播数据")));
                 Assert.Equal(3, opened.Select(file => file.FullPath).Distinct().Count());
                 var closedFiles = closed.ToArray();
@@ -89,7 +111,13 @@ namespace BililiveRecorder.Core.UnitTests.Recording
                     var failed = index == 0 ? unavailable : unavailableAgain;
                     var target = index == 0 ? backup : secondBackup;
                     Assert.EndsWith(new Uri(failed.Origin).Authority, Property(switches[index], "Route"));
-                    Assert.EndsWith(new Uri(target.Origin).Authority, Property(switches[index], "NextRoute"));
+                    var used = prewarm ? sink.Adopted.ToArray()[index] : switches[index];
+                    Assert.EndsWith(new Uri(target.Origin).Authority, Property(used, prewarm ? "Route" : "NextRoute"));
+                    if (prewarm)
+                    {
+                        Assert.InRange((int)((ScalarValue)used.Properties["Bytes"]).Value!, 1, FlvBackupPrefix.MaxBytes);
+                        Assert.True(used.Timestamp >= closedFiles[index].FileCloseTime);
+                    }
                     Assert.EndsWith(new Uri(target.Origin).Authority, Property(recoveries[index], "Route"));
                     Assert.True(closedFiles[index].FileCloseTime <= opened.ToArray()[index + 1].FileOpenTime);
                     var firstWriteSeconds = (recoveries[index].Timestamp - switches[index].Timestamp).TotalSeconds;
@@ -158,12 +186,16 @@ namespace BililiveRecorder.Core.UnitTests.Recording
         {
             internal ConcurrentQueue<LogEvent> Events { get; } = new();
             internal ConcurrentQueue<LogEvent> Switches { get; } = new();
+            internal ConcurrentQueue<LogEvent> WarmFailures { get; } = new();
+            internal ConcurrentQueue<LogEvent> Adopted { get; } = new();
             internal ConcurrentQueue<LogEvent> Restored { get; } = new();
 
             public void Emit(LogEvent entry)
             {
                 this.Events.Enqueue(entry);
                 if (entry.MessageTemplate.Text.StartsWith("录制线路切换", StringComparison.Ordinal)) this.Switches.Enqueue(entry);
+                if (entry.MessageTemplate.Text.StartsWith("录制备线预连失败", StringComparison.Ordinal)) this.WarmFailures.Enqueue(entry);
+                if (entry.MessageTemplate.Text.StartsWith("录制备线接管", StringComparison.Ordinal)) this.Adopted.Enqueue(entry);
                 if (entry.MessageTemplate.Text.StartsWith("录制线路已恢复", StringComparison.Ordinal)) this.Restored.Enqueue(entry);
             }
         }
