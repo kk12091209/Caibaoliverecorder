@@ -84,7 +84,15 @@ export async function reviewStorageCleanup(store, temporary) {
   for (const [kind, location] of categories) {
     usage[kind] = await directoryUsage(store.root, path.join(store.root, location), seen);
   }
-  return { usage, workspaces: await temporary.review(), removedBytes: temporary.removedBytes };
+  const reviewed = await temporary.review();
+  const retainedPaths = new Set(store.retainedCleanup().flatMap(({ retained }) => retained
+    .map(entry => entry.path).filter(file => within(temporary.root, file)).map(pathKey)));
+  const workspaces = reviewed.filter(({ path: directory, files, sessionId }) => {
+    if (retainedPaths.has(pathKey(directory)) || files.some(file => retainedPaths.has(pathKey(path.join(directory, file.name))))) return true;
+    // Old workspaces can outlive their session even if no cleanup receipt was written.
+    return files.length > 0 && sessionId && !store.get('SELECT 1 FROM sessions WHERE id=?', sessionId);
+  });
+  return { usage, workspaces, removedBytes: temporary.removedBytes };
 }
 
 export async function reconcileTemporaryReceipts(store, temporary) {

@@ -69,7 +69,8 @@ test('r6 工作区跨更新恢复，已删除素材的已知文件可释放，�
   assert.equal(snapshot.removedBytes, 8192 * 3);
   assert.ok(snapshot.usage.temporary.bytes >= 8192);
   assert.equal(snapshot.workspaces.find(item => item.path === pending).status, 'retained');
-  const noProof = snapshot.workspaces.find(item => item.path === unverified);
+  assert.ok(!snapshot.workspaces.some(item => item.path === unverified));
+  const noProof = (await current.review()).find(item => item.path === unverified);
   assert.equal(noProof.status, 'unverified');
   assert.equal(noProof.files[0].confirmation, undefined);
   const entry = snapshot.workspaces.find(item => item.path === directory).files[0];
@@ -86,7 +87,7 @@ test('r6 工作区跨更新恢复，已删除素材的已知文件可释放，�
   await fs.access(path.join(unverified,'final.mp4'));
 });
 
-test('录制核心命令补全标记计入目录用量，陌生内容仍留在待核对列表', async t => {
+test('录制核心命令补全标记计入目录用量，陌生运行文件不会触发素材清理面板', async t => {
   const f = await fixture(t), temporary = f.manager();
   const directory = path.join(f.temp, 'system-commandline-sentinel-files');
   const marker = path.join(directory, 'dotnet-suggest-registration-BililiveRecorder.Cli, Version=0.4.9.0, Culture=neutral, PublicKeyToken=null');
@@ -103,7 +104,8 @@ test('录制核心命令补全标记计入目录用量，陌生内容仍留在�
   await fs.writeFile(other, 'preserve this');
   await temporary.cleanupStale();
   const withUnknown = await reviewStorageCleanup(f.store, temporary);
-  assert.equal(withUnknown.workspaces.find(item => item.path === directory)?.status, 'unverified');
+  assert.deepEqual(withUnknown.workspaces, []);
+  assert.equal((await temporary.review()).find(item => item.path === directory)?.status, 'unverified');
   assert.equal(await fs.readFile(marker, 'utf8'), contents);
   assert.equal(await fs.readFile(other, 'utf8'), 'preserve this');
 });
@@ -131,11 +133,51 @@ test('小红书浏览器运行目录计入暂存用量，但不会触发素材�
 
   await temporary.cleanupStale();
   const mixed = await reviewStorageCleanup(f.store, temporary);
-  assert.deepEqual(new Map(mixed.workspaces.map(entry => [entry.path, entry.status])), new Map([
+  assert.deepEqual(mixed.workspaces, []);
+  assert.equal(mixed.usage.temporary.bytes, Buffer.byteLength(browserContents + 'unknowna file'));
+  assert.deepEqual(new Map((await temporary.review()).map(entry => [entry.path, entry.status])), new Map([
     [unknownFile, 'unverified'], [similarFile, 'unverified'], [otherDirectory, 'unverified'],
   ]));
   assert.equal(await fs.readFile(browserFile, 'utf8'), browserContents);
   assert.equal(await fs.readFile(unknownFile, 'utf8'), 'unknown');
+});
+
+test('完成素材删除后仅显示仍存在的已关联暂存，通用临时文件保持原样', async t => {
+  const f = await fixture(t), original = f.manager();
+  const material = f.store.createSession({ status: 'finished' });
+  const directory = await original.create('bili-export-', material.id);
+  const leftover = path.join(directory, 'keep-me.txt');
+  const generic = path.join(f.temp, '3db91fff-81ae-4a75-b237-de1efc6e0067.tmp');
+  await fs.writeFile(leftover, 'retained for review');
+  await fs.writeFile(generic, 'runtime temporary data');
+  await original.create('bili-probe-', 'old-empty-workspace');
+
+  const temporary = f.restart();
+  f.store.temporaryWorkspaces = temporary;
+  const review = () => reviewStorageCleanup(f.store, temporary);
+  assert.deepEqual((await review()).workspaces, []);
+
+  assert.equal((await f.store.deleteSession(material.id, true)).pending, true);
+  assert.equal(f.store.pendingCleanup().length, 1);
+  assert.deepEqual((await review()).workspaces, []);
+
+  assert.equal((await f.store.deleteSession(material.id, true, { keepRetained: true })).ok, true);
+  const { workspaces } = await review();
+  assert.deepEqual(workspaces.map(item => item.path), [directory]);
+  assert.equal(workspaces[0].sessionId, material.id);
+  assert.equal(workspaces[0].files[0].name, 'keep-me.txt');
+  assert.ok(workspaces[0].files[0].confirmation);
+
+  // A surviving receipt still identifies the file if the ownership marker is lost.
+  await fs.unlink(path.join(directory, markerName));
+  const withoutMarker = (await review()).workspaces;
+  assert.deepEqual(withoutMarker.map(item => item.path), [directory]);
+  assert.equal(withoutMarker[0].files[0].confirmation, undefined);
+
+  await fs.unlink(leftover);
+  await fs.writeFile(path.join(directory, 'unrelated.txt'), 'not in the cleanup receipt');
+  assert.deepEqual((await review()).workspaces, []);
+  assert.equal(await fs.readFile(generic, 'utf8'), 'runtime temporary data');
 });
 
 test('临时文件按项重试，重启后保留同路径的替换文件和新增文件', async t => {

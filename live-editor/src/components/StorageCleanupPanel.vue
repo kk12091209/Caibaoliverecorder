@@ -1,9 +1,9 @@
 <script setup>
-import { onMounted, ref } from 'vue';
+import { onMounted, ref, watch } from 'vue';
 import { ui } from '../../shared/ui-copy.js';
 import { api } from '../api.js';
 
-const props = defineProps({ formatBytes: { type: Function, required: true } });
+const props = defineProps({ formatBytes: { type: Function, required: true }, cleanupRevision: String });
 const emit = defineEmits(['changed']);
 const copy = ui.storageCleanup;
 const snapshot = ref(null), busy = ref(false), error = ref(''), status = ref(''), selected = ref(null);
@@ -49,6 +49,9 @@ function remove() {
   });
 }
 onMounted(inspect);
+watch(() => props.cleanupRevision, () => {
+  if (!busy.value) void inspect();
+});
 </script>
 
 <template>
