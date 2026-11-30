@@ -43,6 +43,7 @@ namespace BililiveRecorder.Core.Recording
         private readonly object seamLock = new();
         private FlvTailJoin? tailJoin;
         private PreparedFlvBackup? drainBackup;
+        private volatile Task? tailHandoff;
 
         public StandardRecordTask(IRoom room,
                           ILogger logger,
@@ -108,18 +109,72 @@ namespace BililiveRecorder.Core.Recording
             lock (this.seamLock) this.tailJoin?.Remember(backup);
         }
 
-        protected override bool TryDrainAtBackupBoundary(PreparedFlvBackup backup)
+        protected override bool TryFinishForBackup(BilibiliBackupProbe backup)
         {
-            if (!backup.Input.Timeline.HasBoundary || this.ct.IsCancellationRequested) return false;
+            if (this.ct.IsCancellationRequested) return false;
+            var settled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             lock (this.seamLock)
             {
                 if (this.tailJoin == null) return false;
-                this.drainBackup = backup;
+                this.tailHandoff = settled.Task;
             }
-            // Bound the drain while keeping the file writer alive.
-            this.cts.CancelAfter(1500);
-            this.stopInput.Cancel();
+            var waiting = backup.WaitForReadyAsync(this.ct);
+            try
+            {
+                // Freeze the primary input before deciding whether to release the buffered tail.
+                this.stopInput.Cancel();
+            }
+            finally
+            {
+                _ = this.FinishForBackupAsync(backup, waiting, settled);
+            }
             return true;
+        }
+
+        private async Task FinishForBackupAsync(BilibiliBackupProbe backup, Task<PreparedFlvBackup?> waiting,
+            TaskCompletionSource<bool> settled)
+        {
+            bool staged = false, drain = false;
+            try
+            {
+                var ready = await waiting.ConfigureAwait(false);
+                if (ready == null)
+                {
+                    this.logger.Debug("录制备线未就绪，按原方式收尾");
+                    return;
+                }
+
+                // Only hand a ready input to the next task. An expired probe must
+                // not start a second wait after the primary file has closed.
+                staged = this.StageBackup(backup);
+                if (!staged || !ready.Input.Timeline.HasBoundary || this.ct.IsCancellationRequested) return;
+                lock (this.seamLock) this.drainBackup = ready;
+                this.cts.CancelAfter(1500);
+                drain = true;
+            }
+            catch (OperationCanceledException) when (this.ct.IsCancellationRequested) { }
+            catch (Exception error)
+            {
+                this.logger.Warning(error, "等候录制备线时出错，按原方式收尾");
+            }
+            finally
+            {
+                try
+                {
+                    if (!drain) this.RequestStop();
+                }
+                finally
+                {
+                    try
+                    {
+                        if (!staged) backup.Dispose();
+                    }
+                    finally
+                    {
+                        settled.TrySetResult(drain);
+                    }
+                }
+            }
         }
 
         protected override void StartRecordingLoop(Stream stream)
@@ -191,12 +246,19 @@ namespace BililiveRecorder.Core.Recording
                 // Drain already received frames after EOF without treating the
                 // closed input as another network stall. Output stays guarded.
                 this.progressWatchdog.InputEnded();
+                try
+                {
 #if NET6_0_OR_GREATER
-                await stream.DisposeAsync().ConfigureAwait(false);
+                    await stream.DisposeAsync().ConfigureAwait(false);
 #else
-                stream.Dispose();
+                    stream.Dispose();
 #endif
-                await writer.CompleteAsync(this.stopInput.IsCancellationRequested ? null : exception).ConfigureAwait(false);
+                }
+                finally
+                {
+                    if (this.tailHandoff is { } handoff) await handoff.ConfigureAwait(false);
+                    await writer.CompleteAsync(this.stopInput.IsCancellationRequested ? null : exception).ConfigureAwait(false);
+                }
             }
         }
 
@@ -215,12 +277,14 @@ namespace BililiveRecorder.Core.Recording
 
                     if (group is null)
                     {
-                        if (this.sourceReachedEof && this.room.Streaming)
+                        if (this.tailHandoff is { } handoff) await handoff.ConfigureAwait(false);
+                        if (!this.ct.IsCancellationRequested && this.sourceReachedEof &&
+                            !this.stopInput.IsCancellationRequested && this.room.Streaming)
                             this.RecordingInputFailed();
                         break;
                     }
 
-                    if (!this.KeepGroup(group)) continue;
+                    if (!await this.KeepGroupAsync(group).ConfigureAwait(false)) continue;
                     this.context.Reset(group, this.session);
 
                     this.pendingStats = null;
@@ -296,37 +360,61 @@ namespace BililiveRecorder.Core.Recording
             }
         }
 
+        private async Task<bool> KeepGroupAsync(PipelineAction group)
+        {
+            while (true)
+            {
+                Task? handoff;
+                lock (this.seamLock)
+                {
+                    if (this.ct.IsCancellationRequested)
+                    {
+                        DiscardGroup(group);
+                        return false;
+                    }
+                    handoff = this.tailHandoff;
+                    if (handoff == null || handoff.IsCompleted) return this.KeepGroup(group);
+                }
+                await handoff.ConfigureAwait(false);
+            }
+        }
+
         private bool KeepGroup(PipelineAction group)
         {
             if (this.tailJoin == null) return true;
-            lock (this.seamLock)
+            if (group is PipelineDataAction data)
             {
-                if (group is PipelineDataAction data)
+                var keep = this.tailJoin.Observe(data, this.drainBackup, out var tail);
+                if (this.drainBackup != null)
                 {
-                    var keep = this.tailJoin.Observe(data, this.drainBackup, out var tail);
-                    if (this.drainBackup != null)
-                    {
-                        if (tail.Aligned)
-                            this.logger.Information("录制主线已按备线限尾：保留 {Video} 帧画面、{Audio} 个音频包", tail.Video, tail.Audio);
-                        else
-                            this.logger.Debug("录制主线保留既有收尾：无法确认备线与主线的时间轴一致");
-                    }
-                    return keep;
+                    if (tail.Aligned)
+                        this.logger.Information("录制主线已按备线限尾：保留 {Video} 帧画面、{Audio} 个音频包", tail.Video, tail.Audio);
+                    else
+                        this.logger.Debug("录制主线保留既有收尾：无法确认备线与主线的时间轴一致");
                 }
-                if (this.drainBackup == null) return true;
-                switch (group)
-                {
-                    case PipelineHeaderAction header:
-                        foreach (var tag in header.AllTags) tag.BinaryData?.Dispose();
-                        break;
-                    case PipelineScriptAction script:
-                        script.Tag.BinaryData?.Dispose();
-                        break;
-                    case PipelineEndAction end:
-                        end.Tag.BinaryData?.Dispose();
-                        break;
-                }
-                return false;
+                return keep;
+            }
+            if (this.drainBackup == null) return true;
+            DiscardGroup(group);
+            return false;
+        }
+
+        private static void DiscardGroup(PipelineAction group)
+        {
+            switch (group)
+            {
+                case PipelineDataAction data:
+                    foreach (var tag in data.Tags) tag.BinaryData?.Dispose();
+                    break;
+                case PipelineHeaderAction header:
+                    foreach (var tag in header.AllTags) tag.BinaryData?.Dispose();
+                    break;
+                case PipelineScriptAction script:
+                    script.Tag.BinaryData?.Dispose();
+                    break;
+                case PipelineEndAction end:
+                    end.Tag.BinaryData?.Dispose();
+                    break;
             }
         }
 

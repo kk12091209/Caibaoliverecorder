@@ -32,6 +32,33 @@ namespace BililiveRecorder.Core.UnitTests.Recording
         public BilibiliStreamFailoverTests(ITestOutputHelper output) => this.output = output;
 
         [Fact]
+        public async Task WaitingBeforeCloseCanBeCancelledAndDoesNotClaimTheBackupAsync()
+        {
+            var preparation = new TaskCompletionSource<PreparedFlvBackup?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var probe = new BilibiliBackupProbe(_ => preparation.Task);
+            using var input = await FlvBackupPrefix.ReadAsync(new MemoryStream(ReadPublicFlvFixture()), CancellationToken.None);
+            var source = new BilibiliRecordingSource("http://127.0.0.1/live.flv", "http_stream/flv:127.0.0.1",
+                false, new StreamCodecQn { Codec = StreamCodec.AVC, Qn = 10000 }, 10000);
+            try
+            {
+                using var stop = new CancellationTokenSource();
+                var abandoned = probe.WaitForReadyAsync(stop.Token);
+                stop.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => abandoned);
+
+                var ready = new PreparedFlvBackup(source, input);
+                preparation.SetResult(ready);
+                Assert.Same(ready, await probe.WaitForReadyAsync(CancellationToken.None));
+                Assert.Same(ready, await probe.ClaimAsync(CancellationToken.None));
+                Assert.Null(await probe.ClaimAsync(CancellationToken.None));
+            }
+            finally
+            {
+                preparation.TrySetResult(null);
+            }
+        }
+
+        [Fact]
         public async Task PrewarmedPrefixReplaysOriginalBytesAndRejectsOversizedFlvTagsAsync()
         {
             var original = ReadPublicFlvFixture();

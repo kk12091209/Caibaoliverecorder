@@ -69,7 +69,7 @@ namespace BililiveRecorder.Core.Recording
             string.IsNullOrWhiteSpace(this.room.RoomConfig.UserScript);
 
         protected virtual void OnUnusedBackup(PreparedFlvBackup backup) { }
-        protected virtual bool TryDrainAtBackupBoundary(PreparedFlvBackup backup) => false;
+        protected virtual bool TryFinishForBackup(BilibiliBackupProbe backup) => false;
 
         protected RecordTaskBase(IRoom room, ILogger logger, IApiClient apiClient, UserScriptRunner userScriptRunner)
         {
@@ -346,9 +346,9 @@ namespace BililiveRecorder.Core.Recording
 
             this.MarkStreamRouteFailed();
             this.logger.Warning("录制进度异常：{Reason}；主动断开以重新连接", stalled);
-            var ready = promote?.Ready;
-            if (this.StageBackup(promote) && ready != null && this.TryDrainAtBackupBoundary(ready))
+            if (promote != null && this.TryFinishForBackup(promote))
                 return;
+            this.StageBackup(promote);
             this.RequestStop();
         }
 
@@ -364,7 +364,7 @@ namespace BililiveRecorder.Core.Recording
             this.StageBackup(backup);
         }
 
-        private bool StageBackup(BilibiliBackupProbe? backup)
+        protected bool StageBackup(BilibiliBackupProbe? backup)
         {
             if (backup == null) return false;
             if (!this.ct.IsCancellationRequested && this.room is Room room && room.TryStageBackup(this, backup))

@@ -33,19 +33,30 @@ namespace BililiveRecorder.Core.Recording
             }
         }
 
-        internal async Task<PreparedFlvBackup?> ClaimAsync(CancellationToken token)
+        internal async Task<PreparedFlvBackup?> WaitForReadyAsync(CancellationToken token)
         {
+            token.ThrowIfCancellationRequested();
             if (!this.preparation.IsCompleted)
             {
                 using var waitCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
                 var wait = Task.Delay(HandoffWaitMs, waitCancellation.Token);
                 if (await Task.WhenAny(this.preparation, wait).ConfigureAwait(false) != this.preparation)
+                {
+                    token.ThrowIfCancellationRequested();
                     return null;
+                }
                 waitCancellation.Cancel();
             }
 
             token.ThrowIfCancellationRequested();
             var result = await this.preparation.ConfigureAwait(false);
+            lock (this.sync)
+                return this.disposed || this.claimed ? null : result;
+        }
+
+        internal async Task<PreparedFlvBackup?> ClaimAsync(CancellationToken token)
+        {
+            var result = await this.WaitForReadyAsync(token).ConfigureAwait(false);
             lock (this.sync)
             {
                 if (this.disposed || this.claimed) return null;
