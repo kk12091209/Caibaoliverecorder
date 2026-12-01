@@ -1,7 +1,7 @@
 // The app owns its tasks until readers, writers and external processes settle.
 export function closeAppWith({
   beginClosing, timers, liveHealth, lotteries, updates, ingestor, media, recorder, linkmic, autoPost, quickPublish, publisher,
-  deletionMaintenance, deletingSessions, preparation, waveform, density, clients, server,
+  deletionMaintenance, deletingSessions, preparation, waveform, density, workbenchEvents, server,
   storage, getStartupRecovery, credentials, diagnostics, store, runtime,
 }) {
   let closePromise;
@@ -11,7 +11,7 @@ export function closeAppWith({
       const deletionsClosed=Promise.allSettled([deletionMaintenance.close(),deletingSessions.close()]);
       const preparationClosed=preparation.close();
       const waveformClosed=waveform.close();density.close();
-      for(const client of clients)client.end();
+      workbenchEvents.close();
       const httpClosed=new Promise(resolve=>server.close(resolve));
       await storage.close();
       await waveformClosed;

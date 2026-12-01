@@ -18,7 +18,11 @@ export class MultiPlatformRecorder {
   }
 
   get anchors() {
-    return [...this.platforms.values()].flatMap(platform => platform.anchors);
+    return this.anchorsFor(this.douyin.followingSnapshot);
+  }
+
+  anchorsFor(following) {
+    return [...this.platforms.values()].flatMap(platform => platform === this.douyin ? platform.anchorsFor(following) : platform.anchors);
   }
 
   observeRecordings(opened, reidentified) {
@@ -131,10 +135,12 @@ export class MultiPlatformRecorder {
       list.push(row);
       bySession.set(row.session, list);
     }
+    const origins = this.store.settingsByKey(sessions.flatMap(({id}) => ['xiaohongshu-session:'+id, 'douyin-session:'+id]));
+    const biliRooms = new Map(this.bilibili.rooms.map(room => [Number(room.roomId), room]));
     return sessions.map(session => {
       const monitoring = bySession.get(session.id) || [];
-      const origin = this.store.setting('xiaohongshu-session:' + session.id) || this.store.setting('douyin-session:' + session.id);
-      const room = this.bilibili.rooms.find(room => Number(room.roomId) === session.room);
+      const origin = origins.get('xiaohongshu-session:' + session.id) || origins.get('douyin-session:' + session.id);
+      const room = biliRooms.get(session.room);
       const captureKinds = monitoring.length
         ? [...new Set(monitoring.map(item => item.kind === 'guest' ? 'guest' : 'self'))]
         : session.room > 0 || origin ? ['self'] : [];
@@ -161,10 +167,17 @@ export class MultiPlatformRecorder {
 
   async stopIdle() {
     if (this.hasEnabledFollowTargets || !await this.douyin.pauseIdle()) return false;
-    if(!await this.xiaohongshu.pauseIdle()){this.douyin.resume();return false;}
-    const stopped = await this.bilibili.stopIdle();
-    if (!stopped) {this.douyin.resume();this.xiaohongshu.resume();}
-    return stopped;
+    let xiaohongshuPaused = false, stopped = false;
+    try {
+      xiaohongshuPaused = await this.xiaohongshu.pauseIdle();
+      if (xiaohongshuPaused) stopped = await this.bilibili.stopIdle();
+      return stopped;
+    } finally {
+      if (!stopped) {
+        this.douyin.resume();
+        if (xiaohongshuPaused) this.xiaohongshu.resume();
+      }
+    }
   }
 
   async close() {

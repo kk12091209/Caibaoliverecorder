@@ -19,7 +19,7 @@
     "prestart": "npm run build:upload-sdk",
     "start": "node server/index.js",
     "test": "node --test test/*.test.js",
-    "lint": "eslint \"src/**/*.vue\" \"src/use-*.js\" \"server/*-routes.js\" server/index.js \"server/*-platform.js\" server/multi-platform-recorder.js server/room-lookup.js server/http-response.js server/app-activity.js server/workbench-snapshot.js server/app-lifecycle.js"
+    "lint": "eslint \"src/**/*.vue\" \"src/**/*.js\" \"server/**/*.js\" \"shared/**/*.js\""
   },
   "dependencies": {
     "@renmu/bili-api": "2.15.2",

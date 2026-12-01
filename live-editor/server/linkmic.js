@@ -26,18 +26,30 @@ function recordFrames(store,source,frames,progress,{table,ttl,active,signature,s
 
 export class LinkmicIndex {
   constructor(store,{resolver,ffmpeg,avatars}={}) {
-    this.store=store;this.resolver=resolver;this.requested=new Set();this.pending=new Map();this.refreshes=new Map();this.retry=new Map();this.historyCursor=0;this.closed=false;this.abort=new AbortController();
+    this.store=store;this.resolver=resolver;this.requested=new Map();this.pending=new Map();this.refreshes=new Map();this.retry=new Map();this.historyCursor=0;this.closed=false;this.abort=new AbortController();
     this.avatars=avatars||new LinkmicAvatars(store,{ffmpeg});
   }
-  request(id){this.requested.delete(id);this.requested.add(id);while(this.requested.size>16)this.requested.delete(this.requested.values().next().value);}
+  request(id){
+    const cursor=this.requested.get(id)||'';this.requested.delete(id);this.requested.set(id,cursor);
+    if(this.requested.size>16)this.requested.delete(this.requested.keys().next().value);
+  }
+  nextHistoricalSource() {
+    if (!this.requested.size) return;
+    const sessions = [...this.requested.keys()], session = sessions[this.historyCursor++ % sessions.length];
+    const after = this.requested.get(session);
+    const next = id => this.store.get(`SELECT s.* FROM sources s WHERE s.session=? AND s.closed=2 AND s.error='' AND s.id>?
+      AND EXISTS (SELECT 1 FROM sessions WHERE id=s.session AND deleted_at='') ORDER BY s.id LIMIT 1`,session,id);
+    const source = next(after) || (after && next(''));
+    this.requested.set(session, source?.id || '');
+    return source;
+  }
   async tick(sources) {
     const active=new Set(sources.filter(s=>s.closed===0).map(s=>s.id));
     for(const key of this.retry.keys())if(!active.has(key.split(':')[0]))this.retry.delete(key);
     // Keep current recordings prompt and rotate one old source per tick so
     // selecting a long archive cannot monopolize the ingestion loop.
-    const history=sources.filter(s=>s.closed===2&&this.requested.has(s.session));
-    const selected=sources.filter(s=>s.closed<2);
-    if(history.length)selected.push(history[this.historyCursor++%history.length]);
+    const history=this.nextHistoricalSource();
+    const selected=history && !sources.some(source=>source.id===history.id)?[...sources, history]:sources;
     for(const source of selected){
       if(this.closed)break;
       await this.scan(source).catch(error=>this.store.diagnostics?.record('连麦名牌索引',error,{level:'警告'}));

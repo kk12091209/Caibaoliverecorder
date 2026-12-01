@@ -1,21 +1,38 @@
 // One state transport per window. Explicit actions can refresh immediately;
 // routine REST polling is only a fallback for absent/stale event messages.
 export function stateSync({read, apply, connected, detail = () => {},
-  events = () => new EventSource('/api/events'), now = Date.now,
+  events = () => new EventSource('/api/events?view=summary'), now = Date.now,
   every = setInterval, cancel = clearInterval, pollMs = 2500, staleMs = 6000}) {
   let source, timer, pending, controller, disposed = false, started = false;
   let revision = 0, lastMessage = -Infinity, openedAt = 0, failed = true;
+  let reconcileAfterRead = false;
   function healthy() { return !failed && now() - lastMessage < staleMs; }
   function connect() {
     source?.close();
     openedAt = now();
     try { source = events(); } catch { source = null; return; }
     const current = source;
+    let baseline;
     current.onmessage = event => {
       if (disposed || source !== current) return;
       try {
         const value = JSON.parse(event.data);
-        apply(value); revision++; lastMessage = now(); failed = false; connected(true);
+        if (value.workbench === 'heartbeat') {
+          if (!baseline) throw new Error('Missing initial workbench state');
+          if (reconcileAfterRead) apply({...baseline});
+        } else {
+          if (value.workbench === 'patch') {
+            if (!baseline) throw new Error('Missing initial workbench state');
+            baseline = {...baseline, ...value.fields};
+            for (const key of value.removed) delete baseline[key];
+          } else {
+            baseline = value;
+          }
+          apply({...baseline});
+          revision++;
+        }
+        reconcileAfterRead = false;
+        lastMessage = now(); failed = false; connected(true);
       } catch { failed = true; connected(false); }
     };
     current.onerror = () => { if (!disposed && source === current) { failed = true; connected(false); } };
@@ -28,7 +45,7 @@ export function stateSync({read, apply, connected, detail = () => {},
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]);
     pending = Promise.resolve().then(() => read(signal)).then(value => {
       if (disposed || before !== revision) return;
-      apply(value); connected(true);
+      apply(value); reconcileAfterRead = true; connected(true);
     }).catch(() => { if (!disposed && before === revision && !healthy()) connected(false); })
       .finally(() => { pending = null; controller = null; });
     return pending;

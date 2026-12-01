@@ -1,10 +1,22 @@
 import fs from 'node:fs/promises';
 import {normalizedDanmakuStyle,savedDanmakuStyle} from '../shared/danmaku-style.js';
+import {normalizedHighlightStyle,savedHighlightStyle} from '../shared/highlight-style.js';
+import {normalizedRecordingStyle,originalRecordingStyle,savedRecordingStyle} from '../shared/recording-style.js';
 import {chatRate} from './chat-rules.js';
 import {exportedJobFile} from './output-names.js';
 import {messageEditsKey} from '../shared/message-edits.js';
 
-const renderingKey = edit => JSON.stringify([[...new Set(edit.excluded||[])].sort(),edit.filterLottery!==false,[...new Set(edit.highlighted||[])].sort(),edit.font?.id||null,normalizedDanmakuStyle(edit.danmakuStyle),edit.danmakuPerSecond??50,messageEditsKey(edit.messageEdits)]);
+function renderingKey(edit) {
+  const highlighted=[...new Set(edit.highlighted||[])].sort();
+  const recordingStyle=normalizedRecordingStyle(edit.recordingStyle??originalRecordingStyle());
+  const cameraEvents=recordingStyle.cameraPosition==='original'?[]:edit.cameraEvents||[];
+  return JSON.stringify([
+    [...new Set(edit.excluded||[])].sort(),edit.filterLottery!==false,highlighted,edit.font?.id||null,
+    normalizedDanmakuStyle(edit.danmakuStyle),edit.danmakuPerSecond??50,messageEditsKey(edit.messageEdits),
+    highlighted.length?normalizedHighlightStyle(edit.highlightStyle):null,
+    cameraEvents.length?[recordingStyle,cameraEvents]:null
+  ]);
+}
 
 // Connection-local change tracking also sees SQL issued by deletion/recovery.
 // It stores no extra user data on disk and is rebuilt when the service starts.
@@ -31,16 +43,25 @@ export class PreparationReconciliation {
     };
     for(const [name,definition]of Object.entries(triggers))db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS prep_reconcile_${name} ${definition}`);
     this.triggers=Object.keys(triggers);
-    this.styleKey=this.currentStyle();
+    this.styleKey=JSON.stringify(this.currentSettings());
   }
-  currentStyle(){return renderingKey({font:this.owner.media.fonts?.selected(),danmakuStyle:savedDanmakuStyle(this.store),danmakuPerSecond:chatRate(this.store)});}
+  currentSettings(){
+    const font=this.owner.media.fonts?.selected();
+    return {font:font?.id?{id:font.id}:null,danmakuStyle:savedDanmakuStyle(this.store),danmakuPerSecond:chatRate(this.store),
+      highlightStyle:savedHighlightStyle(this.store),recordingStyle:savedRecordingStyle(this.store)};
+  }
+  currentKey(id,duration){
+    const settings=this.currentSettings();
+    const cameraEvents=settings.recordingStyle.cameraPosition==='original'?[]:this.store.linkmic?.cameraEvents?.(id,0,duration);
+    return renderingKey({...this.store.edit(id),...settings,cameraEvents});
+  }
   mark(id,priority=1){this.store.run('INSERT INTO preparation_export_dirty(session,priority) VALUES(?,?) ON CONFLICT(session) DO UPDATE SET generation=generation+1,priority=MAX(priority,excluded.priority)',id,priority);}
   tick(){
     if(this.owner.closed)return Promise.resolve();
     return this.running??=(this.drain().finally(()=>{this.running=null;}));
   }
   async drain(){
-    const key=this.currentStyle();
+    const key=JSON.stringify(this.currentSettings());
     if(key!==this.styleKey){this.styleKey=key;this.store.run('INSERT OR IGNORE INTO preparation_export_dirty(session) SELECT session FROM preparation_jobs');}
     // External deletion of an exported file has no database event. Recheck a
     // bounded page per tick, with a quiet interval between complete passes.
@@ -65,19 +86,22 @@ export class PreparationReconciliation {
     if(!owner.available(id)){if(this.store.session(id))this.mark(id);return;}
     if(this.store.session(id).status!=='finished')return;
     {
-      const session=this.store.session(id),currentKey=renderingKey({...this.store.edit(id),font:this.owner.media.fonts?.selected(),danmakuStyle:savedDanmakuStyle(this.store),danmakuPerSecond:chatRate(this.store)});
+      const session=this.store.session(id);
+      let currentKey;
       let matched=false;
       for(const job of this.store.all("SELECT * FROM jobs WHERE session=? AND status='done' AND mode IN ('danmaku','dual') ORDER BY created DESC",id)) {
         let data;try{data=JSON.parse(job.data);}catch{continue;}
-        if(data.scope!=='full'||data.ranges?.length!==1||data.ranges[0].start!==0||Math.abs(data.ranges[0].end-session.duration)>.001||renderingKey(data)!==currentKey)continue;
+        if(data.scope!=='full'||data.ranges?.length!==1||data.ranges[0].start!==0||Math.abs(data.ranges[0].end-session.duration)>.001)continue;
+        currentKey??=this.currentKey(id,session.duration);
+        if(renderingKey(data)!==currentKey)continue;
         const file=exportedJobFile(job,'danmaku');if(!file)continue;
         try {const stat=await fs.stat(file);if(!stat.isFile()||stat.size<=0)continue;} catch {continue;}
         if(this.owner.closed||!this.owner.available(id))return;
         // Recheck after I/O: deletion/editing may have changed the evidence.
         const currentJob=this.store.get('SELECT status,data FROM jobs WHERE id=?',job.id);
-        if(currentJob?.status!=='done'||currentJob.data!==job.data||renderingKey({...this.store.edit(id),font:this.owner.media.fonts?.selected(),danmakuStyle:savedDanmakuStyle(this.store),danmakuPerSecond:chatRate(this.store)})!==currentKey)continue;
+        if(currentJob?.status!=='done'||currentJob.data!==job.data||this.currentKey(id,session.duration)!==currentKey)continue;
         await this.owner.interrupt('exported',id);
-        if(this.owner.closed||!this.owner.available(id)||renderingKey({...this.store.edit(id),font:this.owner.media.fonts?.selected(),danmakuStyle:savedDanmakuStyle(this.store),danmakuPerSecond:chatRate(this.store)})!==currentKey)return;
+        if(this.owner.closed||!this.owner.available(id)||this.currentKey(id,session.duration)!==currentKey)return;
         this.store.run("UPDATE preparation_jobs SET status='exported',reason='',error='',paused=0,next_retry=0,updated=? WHERE session=? AND status!='exported'",this.owner.stamp(),id);
         matched=true;break;
       }

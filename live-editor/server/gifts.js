@@ -1,6 +1,6 @@
 import {cursorFilter} from './feed-cursor.js';
 import {createHash} from 'node:crypto';
-import {giftEligible,normalizedGiftStyle,giftDescription,giftGeometry,GIFT_SECONDS} from '../shared/gifts.js';
+import {normalizedGiftStyle,giftDescription,giftGeometry,GIFT_SECONDS} from '../shared/gifts.js';
 import {isGiftEvent} from '../shared/lottery-records.js';
 import { MAX_GIFT_SECONDS } from '../shared/gift-layout.js';
 

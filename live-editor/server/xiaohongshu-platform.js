@@ -278,7 +278,7 @@ export class XiaohongshuPlatform {
   start() { this.core.start();this.wake(); }
   async stopForExit() { this.paused = true;clearTimeout(this.checkTimer);this.checkTimer = null;this.profileShutdown.abort();await this.checking;return this.core.stopForExit(); }
   pauseIdle() { return this.core.pauseIdle(); }
-  resume() { this.core.resume();this.paused = false;if(this.profileShutdown.signal.aborted)this.profileShutdown = new AbortController();this.wake(); }
+  resume() { this.core.resume(); }
   async close() {
     this.paused = true;
     clearTimeout(this.checkTimer);

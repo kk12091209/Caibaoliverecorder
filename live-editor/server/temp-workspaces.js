@@ -358,11 +358,14 @@ export class TemporaryWorkspaces {
       key(this.root), directoryIdentity(this.root), directoryIdentity(directory), marker.token, name, fingerprint(stat),
     ])).digest('hex');
   }
-  async review() {
+  async review(include) {
     if (!this.checkRoot()) return [];
     const workspaces = [];
     for (const entry of await fs.readdir(this.root, { withFileTypes: true })) {
       const { name } = entry, directory = path.join(this.root, name);
+      const managed = entry.isDirectory() && !entry.isSymbolicLink() && NAME.test(name);
+      const marker = managed ? this.reviewMarker(directory) : null;
+      if (include && !include(directory, marker)) continue;
       if (!entry.isDirectory() || entry.isSymbolicLink()) {
         const stat = await statIfPresent(directory);
         if (stat) workspaces.push({ name, path: directory, status: 'unverified', bytes: stat.isFile() ? Number(stat.size) : null, files: [] });
@@ -384,7 +387,6 @@ export class TemporaryWorkspaces {
       }
       try {
         ownedDirectory(this.root, directory);
-        const marker = this.reviewMarker(directory);
         const referenced = this.isReferenced(directory, undefined, marker?.sessionId);
         const status = marker?.retained || referenced ? 'retained' : !marker ? 'unverified' :
           !this.inactive(directory, marker) ? 'active' : marker.cleanupKept ? 'kept' : 'review';

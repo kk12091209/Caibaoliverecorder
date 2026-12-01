@@ -255,6 +255,41 @@ test('automatic recovery timer re-queries room address and starts a new source; 
  await delay(1150);await until(()=>f.state.streams===2&&room.recording);assert.ok(Date.now()-start<3000);assert.equal(f.store.sources(room.session).length,2);
  f.controls[1].enqueue(flvTag(9,0,60,{key:true}));await until(()=>!room.active);assert.equal(room.recoveryFailures,2);assert.ok(room.retryAt-Date.now()>1500);
 });
+test('stable written video clears same-broadcast route penalties without switching a running recording',async t=>{
+  let now=Date.now();
+  const inputs=[], attempted=[];
+  const f=await fixture(t,{now:()=>now,request:async(url,{signal})=>{
+    attempted.push(new URL(url).pathname);
+    return new Response(new ReadableStream({start(controller){
+      inputs.push(controller);
+      controller.enqueue(encoded());
+      signal.addEventListener('abort',()=>{try{controller.close();}catch{}},{once:true});
+    }}));
+  }});
+  f.state.metadata.streams=['/primary.flv','/backup.flv'].map(name=>({url:'https://pull-test.douyincdn.com'+name}));
+  f.recorder.start();
+  await f.recorder.add({webRid:'123'});
+  const room=f.recorder.room('123');
+  await until(()=>room.progress?.mediaMs===2000);
+  inputs[0].close();
+  await room.active;
+  now+=5000;
+  await f.recorder.poll(true);
+  await until(()=>room.progress?.mediaMs===2000);
+  for(let i=1;i<=3;i++){
+    now+=10000;
+    inputs[1].enqueue(flvTag(9,125000+10000*i,24,{key:true}));
+    await until(()=>room.progress?.mediaMs===2000+10000*i);
+  }
+  await f.recorder.poll(true);
+  assert.deepEqual(attempted,['/primary.flv','/backup.flv']);
+  inputs[1].close();
+  await room.active;
+  now+=5000;
+  await f.recorder.poll(true);
+  await until(()=>room.progress?.mediaMs===2000);
+  assert.deepEqual(attempted,['/primary.flv','/backup.flv','/primary.flv']);
+});
 test('normal AV interleave and repeated headers are continuous; a flood of frozen timestamps is bounded before index budget',()=>{
  const normalizer=new DouyinFlv();normalizer.feed(encoded());
  assert.doesNotThrow(()=>normalizer.feed(Buffer.concat([flvTag(9,0,24,{header:true}),flvTag(8,0,8,{header:true}),flvTag(8,124980,20),flvTag(9,125040,60),flvTag(9,125020,60),flvTag(9,125080,60)])));

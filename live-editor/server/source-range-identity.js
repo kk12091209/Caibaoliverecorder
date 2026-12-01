@@ -96,7 +96,10 @@ export async function stableSourceFingerprint(store,source,from,to) {
       }
       rows.push([chunk.seq,chunk.start,chunk.end,chunk.bytes,chunk.sha256,codecHeaderSignature(chunk.header),chunk.keys_hash]);
     }
-    if(recoverDirect)for await(const _ of verifiedDirectChunks(store,current,key.seq,chunks.at(-1).seq)){}
+    if(recoverDirect){
+      const verification=verifiedDirectChunks(store,current,key.seq,chunks.at(-1).seq);
+      while (!(await verification.next()).done) { /* Validate each sealed chunk. */ }
+    }
     return digest(JSON.stringify(['sealed-range-v1',current.id,current.start,key.time,key.seq,key.offset,rows]));
   } finally {reader.release();}
 }

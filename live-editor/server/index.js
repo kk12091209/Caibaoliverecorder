@@ -1,6 +1,7 @@
 import { closeAppWith, recoverAppTasks } from './app-lifecycle.js';
 import { appActivity, hasRecording, hasIndexing } from './app-activity.js';
-import { workbenchSettings, workbenchSnapshot } from './workbench-snapshot.js';
+import { workbenchSettings, workbenchSnapshot, workbenchLibrary } from './workbench-snapshot.js';
+import { WorkbenchEvents } from './workbench-events.js';
 import { json, body, sendFile } from './http-response.js';
 import { handleSystemRoutes } from './system-routes.js';
 import { handleSettingsRoutes } from './settings-routes.js';
@@ -91,7 +92,7 @@ async function createManagedApp(options,runtime) {
   const credentialSnapshot=()=>({...credentials.snapshot(),checks:Object.fromEntries(COOKIE_PLATFORMS.map(platform=>[platform,cookieValidation.status(platform)])),bilibiliCore:{...recorder.bilibili.credentialStatus}});
   media.isRecording=()=>hasRecording(store,recorder);
   const linkmic=new LinkmicIndex(store,{resolver:recorder.douyin.resolver,ffmpeg});store.linkmic=linkmic;
-  const clients=new Set(); let closing=false,app,startupRecovery;
+  let closing=false,app,startupRecovery;
   store.recovery.recovering=true;
   const deletingSessions=new SessionDeletion({store,storage,waveform,media,density,idleMs:options.deletionIdleMs??30000,retryMs:options.deletionRetryMs??1000});
   let autoUpdate,autoPost;
@@ -156,13 +157,15 @@ async function createManagedApp(options,runtime) {
   const quickPublish=new QuickPublish(store,publisher);
   jobDeletion.isPublishing=id=>autoPost.isUploadingExport(id)||quickPublish.isBusy(id);
   recorder.observeRecordings((session,key)=>autoPost.capture(session,key),(previous,key)=>autoPost.moveAnchor(previous,key));
-  const snapshot=()=>({
+  const library=workbenchLibrary(store,recorder);
+  const snapshot=(summary=false)=>({
     ...workbenchSnapshot({store,recorder,diagnostics,updates,preparation,deletingSessions,root,
-      settingsSnapshot,credentialWarnings:credentials.warnings()}),
+      settingsSnapshot,credentialWarnings:credentials.warnings(),library,summary}),
     autoPost:autoPost.snapshot(),
     bilibiliPublisher:publisher.snapshot(),
     quickPublish:quickPublish.snapshot(),
   });
+  const workbenchEvents=new WorkbenchEvents(snapshot);
   const server=http.createServer(async(req,res)=>{
     try {
       let match;
@@ -221,9 +224,13 @@ async function createManagedApp(options,runtime) {
           return json(res,{font:draft?imported:media.fonts.snapshot()});
         }finally{media.fonts.changing=false;}
       }
-      if(p==='/api/state'&&req.method==='GET')return json(res,snapshot());
-      if(p==='/api/events'&&req.method==='GET'){
-        res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache','Connection':'keep-alive'});res.write(`data: ${JSON.stringify(snapshot())}\n\n`);clients.add(res);res.on('close',()=>clients.delete(res));return;
+      if(p==='/api/state'&&req.method==='GET')return json(res,snapshot(url.searchParams.get('view')==='summary'));
+      if(p==='/api/events'&&req.method==='GET')return workbenchEvents.subscribe(res,url.searchParams.get('view')==='summary');
+      const followHistory=p.match(/^\/api\/follow-users\/(\d{1,20})\/history$/);
+      if(followHistory&&req.method==='GET') {
+        const uid=followHistory[1];
+        if(!recorder.douyin.following.targets.has(uid))return json(res,{error:'跟随用户不存在。'},404);
+        return json(res,{history:recorder.douyin.following.histories([uid]).get(uid)||[]});
       }
       if(p==='/internal/recorder-event'&&req.method==='POST'){
         if(url.searchParams.get('token')!==recorder.bilibili.webhookSecret)return json(res,{error:'无效事件来源。'},403);
@@ -366,7 +373,7 @@ async function createManagedApp(options,runtime) {
       media.maintainAutomaticExports();
       refreshUploadBudget();
     }
-    if(clients.size){const message=`data: ${JSON.stringify(snapshot())}\n\n`;for(const client of clients)if(!client.writableNeedDrain)client.write(message);}
+    workbenchEvents.broadcast();
     }catch(error){diagnostics.record('界面状态推送',error,{level:'错误'});}
   },1000);
   const diagnosticPoll=()=>{
@@ -390,7 +397,7 @@ async function createManagedApp(options,runtime) {
   const close=closeAppWith({
     beginClosing:()=>{closing=true;cookieValidation.close();}, autoPost, quickPublish, publisher, timers:[timer,maintenanceTimer,runtimeTimer,diagnosticTimer],
     liveHealth,lotteries,updates,ingestor,media,recorder,linkmic,deletionMaintenance,deletingSessions,
-    preparation,waveform,density,clients,server,storage,getStartupRecovery:()=>startupRecovery,
+    preparation,waveform,density,workbenchEvents,server,storage,getStartupRecovery:()=>startupRecovery,
     credentials,diagnostics,store,runtime,
   });
   app={credentials,cookieValidation,publisher,quickPublish,diagnostics,updates,store,ingestor,media,storage,waveform,density,preparation,deletionMaintenance,deletingSessions,recorder,lotteries,runtime,desktopExit,activity,server,port,root,snapshot,close};

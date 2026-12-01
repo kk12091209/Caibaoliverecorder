@@ -263,6 +263,12 @@ export class Recorder {
         let xml='';try{const handle=await fs.open(file.path.replace(/\.flv$/i,'.xml'),'r');try{const b=Buffer.alloc(16384);const r=await handle.read(b,0,b.length,0);xml=b.subarray(0,r.bytesRead).toString('utf8');}finally{await handle.close();}}catch{}
         if(this.closed)return;
         if(this.store.wasSourceDeleted(file.path))continue;
+        // A FileOpening webhook may have registered the file while XML was read.
+        source=this.store.get('SELECT * FROM sources WHERE path=?',file.path);
+        if(source){
+          const session=this.store.session(source.session);if(session)newest.set(session.room,source.id);
+          continue;
+        }
         const metadata=xml.match(/<BililiveRecorderRecordInfo\s+([^>]+)/)?.[1]||'',attrs={};for(const a of metadata.matchAll(/([\w_]+)="([^"]*)"/g))attrs[a[1]]=a[2];
         const room=Number(attrs.roomid);if(!room)continue;
         const wall=Number.isFinite(Date.parse(attrs.start_time))?attrs.start_time:file.stat.birthtime.toISOString();
@@ -297,9 +303,15 @@ export class Recorder {
         // release. Historical scans, imports and late openings never opt in.
         if(type==='FileOpening'&&source.closed===0&&Number.isFinite(Date.parse(d.FileOpenTime))&&Date.parse(d.FileOpenTime)>=this.storageEligibilitySince) {
           this.store.run("INSERT INTO source_storage(source,eligible) VALUES(?,1) ON CONFLICT(source) DO NOTHING",source.id);
-          try{this.onRecordingOpened?.(session);}catch(error){this.store.diagnostics?.record('自动投稿',error,{level:'警告'});}
         }
         this.store.run("UPDATE sessions SET status='recording' WHERE id=?",session.id);
+      }
+      if(type==='FileOpening'&&Number.isFinite(Date.parse(d.FileOpenTime))){
+        const session=this.store.session(source.session);
+        if(session?.room===room)this.store.transaction(()=>{
+          this.store.run('UPDATE sources SET live_opened=1 WHERE id=? AND live_opened=0',source.id);
+          this.onRecordingOpened?.(session);
+        });
       }
       if(type==='FileClosed')this.store.run('UPDATE sources SET closed=MAX(closed,1) WHERE id=?',source.id);
     }else if(type==='SessionEnded'){

@@ -76,14 +76,21 @@ export class AutoPost {
       const enabledAt = retainTime ? stored.enabledAt : Math.max(Date.now(), (stored.enabledAt || 0) + 1);
       stored = { ...next, uid, live: next.enabled, enabledAt };
       this.store.transaction(() => {
-        this.store.setting(settingsKey(key), stored);
-        if (!stored.enabled) this.cancelUnsubmitted(key);
         // Opting in during recording covers the open capture, never older material.
         const session = stored.enabled ? this.recorder.recordingForAnchor(key) : null;
+        if (stored.enabled && !session && /^bilibili:\d+$/.test(key) &&
+            this.recorder.anchors.some(anchor => anchor.key === key && anchor.recording === true)) {
+          // A scan may have observed this capture before its FileOpening arrives.
+          stored.pendingOpening = this.store.get(`SELECT s.id FROM sessions s JOIN sources src ON src.session=s.id
+            WHERE s.room=? AND s.status='recording' AND s.deleted_at='' AND src.closed=0 AND src.live_opened=0
+            ORDER BY s.created DESC,src.start DESC LIMIT 1`, Number(storedAnchor(key)))?.id;
+        }
+        this.store.setting(settingsKey(key), stored);
+        if (!stored.enabled) this.cancelUnsubmitted(key);
         if (session) this.queue(session, key, stored);
       });
     }
-    const { uid: savedUid, enabledAt, live, ...visible } = stored;
+    const { uid: savedUid, enabledAt, live, pendingOpening, ...visible } = stored;
     return { ...defaults, ...visible, enabled: stored.enabled === true && live === true && (!uid || uid === savedUid),
       account: uid ? { uid } : null, accountError: publication.accountError };
   }
@@ -92,7 +99,8 @@ export class AutoPost {
     if (!key) return;
     const config = this.store.setting(settingsKey(key));
     const start = Date.parse(session.created);
-    if (!config?.live || !config.enabled || !config.uid || !this.configured || !Number.isFinite(start) || start < config.enabledAt) return;
+    if (!config?.live || !config.enabled || !config.uid || !this.configured || !Number.isFinite(start) ||
+      (start < config.enabledAt && session.id !== config.pendingOpening)) return;
     if (this.hasAnchor(key)) this.queue(session, key, config);
   }
 

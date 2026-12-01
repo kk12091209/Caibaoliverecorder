@@ -142,6 +142,37 @@ test('小红书浏览器运行目录计入暂存用量，但不会触发素材�
   assert.equal(await fs.readFile(unknownFile, 'utf8'), 'unknown');
 });
 
+test('设置页先查素材残留，空时跳过目录用量，有残留时返回完整统计', async t => {
+  const f = await fixture(t), temporary = f.manager();
+  const material = f.store.createSession({ status: 'finished' });
+  const current = await temporary.create('bili-export-', material.id);
+  await fs.writeFile(path.join(current, 'part-0.mp4'), 'live job');
+  for (const directory of ['originals', 'chunks', 'render-cache/v1']) {
+    const target = path.join(f.data, directory);
+    await fs.mkdir(target, { recursive: true });
+    await fs.writeFile(path.join(target, 'sample'), 'data');
+  }
+  const directories = [];
+  const list = fs.readdir.bind(fs);
+  const mock = t.mock.method(fs, 'readdir', (directory, ...options) => {
+    directories.push(directory);
+    return list(directory, ...options);
+  });
+  const inspect = () => reviewStorageCleanup(f.store, temporary, { usageIfRetained: true });
+  const empty = await inspect();
+  assert.deepEqual(empty.workspaces, []);
+  assert.equal(empty.usage, null);
+  assert.deepEqual(directories, [f.temp]);
+
+  const old = await temporary.create('bili-export-', 'deleted-session');
+  await fs.writeFile(path.join(old, 'retained.txt'), 'review this');
+  const snapshot = await inspect();
+  mock.mock.restore();
+  assert.deepEqual(snapshot.workspaces.map(item => item.path), [old]);
+  assert.deepEqual(snapshot.usage, (await reviewStorageCleanup(f.store, temporary)).usage);
+  for (const kind of ['originals', 'chunks', 'cache']) assert.equal(snapshot.usage[kind].bytes, 4);
+});
+
 test('完成素材删除后仅显示仍存在的已关联暂存，通用临时文件保持原样', async t => {
   const f = await fixture(t), original = f.manager();
   const material = f.store.createSession({ status: 'finished' });

@@ -8,6 +8,7 @@ const emit = defineEmits(['changed']);
 const copy = ui.storageCleanup;
 const snapshot = ref(null), busy = ref(false), error = ref(''), status = ref(''), selected = ref(null);
 const size = bytes => bytes == null ? copy.大小待核对 : props.formatBytes(bytes, 1000);
+const panelQuery = '?usage=if-retained';
 
 async function run(action) {
   if (busy.value) return;
@@ -21,14 +22,14 @@ async function run(action) {
 function inspect(reconcile = false) {
   selected.value = null;
   return run(async () => {
-    snapshot.value = reconcile ? await api('storage/cleanup/review', {}) : await api('storage/cleanup');
+    snapshot.value = reconcile ? await api('storage/cleanup/review' + panelQuery, {}) : await api('storage/cleanup' + panelQuery);
     if (reconcile) emit('changed');
   });
 }
 function retry() {
   selected.value = null;
   return run(async () => {
-    snapshot.value = await api('storage/cleanup/retry', {});
+    snapshot.value = await api('storage/cleanup/retry' + panelQuery, {});
     emit('changed');
   });
 }
@@ -45,7 +46,7 @@ function remove() {
     });
     status.value = copy.本次已移除(size(result.freedBytes));
     emit('changed');
-    snapshot.value = await api('storage/cleanup');
+    snapshot.value = await api('storage/cleanup' + panelQuery);
   });
 }
 onMounted(inspect);

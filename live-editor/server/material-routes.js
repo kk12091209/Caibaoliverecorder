@@ -16,7 +16,7 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
   if(p==='/api/sessions'&&req.method==='GET'){
     const created=url.searchParams.get('before'),id=url.searchParams.get('id');
     if(!created||!id||created.length>64||!/^[-\w]{1,100}$/.test(id))return json(res,{error:'素材分页位置无效。'},400);
-    return json(res,{sessions:recorder.materialOrigins(store.sessions({created,id}))});
+    return json(res,{sessions:recorder.materialOrigins(store.sessions({created,id})),materialListVersion:store.materialListVersion});
   }
   if((match=/^\/api\/sessions\/([\w-]+)\/export-history$/.exec(p))&&req.method==='GET'){
     const id=match[1],cursor=Number(url.searchParams.get('before')||0);

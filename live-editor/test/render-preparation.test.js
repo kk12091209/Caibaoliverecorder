@@ -48,7 +48,7 @@ test('stable global lanes retain six-second tails and hidden messages never refl
   assert.equal(frameSpan(1.101,3.099).frames,120);
 });
 
-async function fixture(t,{duration=6.4,blockSeconds=2,comments}={}) {
+async function fixture(t,{duration=6.4,blockSeconds=2,comments,maxBytes=1024**3}={}) {
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'bili-preparation-render-'));let store,media;
   t.after(async()=>{media?.close();if(media)await media.waitForSaves();store?.close();const relative=path.relative(await fs.realpath(os.tmpdir()),await fs.realpath(root));assert.ok(relative.startsWith('bili-preparation-render-')&&!relative.includes(path.sep));await fs.rm(root,{recursive:true,force:true});});
   const file=path.join(root,'source.flv');
@@ -59,7 +59,7 @@ async function fixture(t,{duration=6.4,blockSeconds=2,comments}={}) {
   await fs.writeFile(source.xml,'<i>'+lines.map(m=>`<d p="${m.time},1,25,16777215,0,0,0,0">${m.text}</d>`).join('')+'</i>');
   const ingest=new Ingestor(store);for(let i=0;i<3;i++)await ingest.tick();
   const calls=[],createMedia=()=>{
-    media=new Media(store,{ffmpeg,ffprobe,exportAcceleration:'software',renderBlockSeconds:blockSeconds,renderCacheOptions:{minFreeBytes:0,maxBytes:1024*1024*1024}});media.work=async()=>{};
+    media=new Media(store,{ffmpeg,ffprobe,exportAcceleration:'software',renderBlockSeconds:blockSeconds,renderCacheOptions:{minFreeBytes:0,maxBytes}});media.work=async()=>{};
     const process=media.process.bind(media);media.process=async(args,options)=>{calls.push({args,background:options?.background});return process(args,options);};return media;
   };
   return {root,store,session,source,media:createMedia(),calls,restart:async()=>{media.close();await media.waitForSaves();return createMedia();}};
@@ -79,6 +79,28 @@ function frame(file,time){return run(ffmpeg,['-v','error','-ss',String(time),'-i
 function brightCenter(bytes) {let sum=0,count=0;for(let y=15;y<48;y++)for(let x=0;x<320;x++)if(bytes[y*320+x]>180){sum+=x;count++;}assert.ok(count>5);return sum/count;}
 function audio(file){return run(ffmpeg,['-v','error','-i',file,'-map','0:a:0','-ac','1','-ar','48000','-f','f32le','pipe:1']);}
 function longestQuiet(bytes,from,to) {let run=0,longest=0;for(let i=Math.round(from*48000);i<Math.min(bytes.length/4,Math.round(to*48000));i++){if(Math.abs(bytes.readFloatLE(i*4))<.001)longest=Math.max(longest,++run);else run=0;}return longest/48000;}
+
+test('unbounded closed preparation repairs an externally replaced manifest before declaring ready and reuses verified files after restart',async t=>{
+  const f=await fixture(t,{maxBytes:Infinity});
+  f.media.sequenceRendering=false;
+  const step=()=>f.media.prepareNext(f.session.id,{automatic:true});
+  assert.equal((await step()).done,false);
+  const [first]=f.media.renderCache.entries.values();
+  await fs.writeFile(path.join(first.directory,'manifest.json'),'{"changed":true}');
+  assert.equal((await step()).done,false);
+  assert.equal((await step()).done,false);
+  const audit=await step();
+  assert.equal(audit.done,false);
+  assert.ok(Math.abs(audit.totalSeconds-audit.preparedSeconds-2)<.001);
+  assert.equal(videoRenders(f.calls),4);
+  assert.equal((await step()).done,true);
+  assert.equal(videoRenders(f.calls),5);
+  f.media=await f.restart();
+  assert.equal((await step()).done,true);
+  const full=await exported(f,{scope:'full'});
+  assert.equal(full.job.preparedBlocks,4);
+  assert.equal(videoRenders(f.calls),5);
+});
 
 test('30/60 fps ordinary and cached exports preserve slow motion, clipped tails and continuous audio',async t=>{
   const f=await fixture(t,{duration:10.4,comments:[{time:.4,text:'EDGE'}]});

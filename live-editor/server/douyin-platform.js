@@ -32,7 +32,10 @@ export class DouyinPlatform {
   }
 
   get anchors() {
-    const targets = this.followingSnapshot;
+    return this.anchorsFor(this.followingSnapshot);
+  }
+
+  anchorsFor(targets) {
     const rooms = this.roomSnapshots.filter(room => !room.followOnly &&
       !targets.some(target => target.ownWebRid === room.webRid));
     return [

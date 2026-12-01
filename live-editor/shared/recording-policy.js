@@ -1,4 +1,5 @@
 import { verify } from 'node:crypto';
+import { Buffer } from 'node:buffer';
 
 export const POLICY_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAkdbI9u3qIKyNo4m8eKFlmCD8mve+XCU86fa8tF18Ag8=

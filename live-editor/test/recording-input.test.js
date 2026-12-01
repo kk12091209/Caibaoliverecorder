@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {openRecordingInput} from '../server/recording-input.js';
+import {deferRecordingRoute, openRecordingInput} from '../server/recording-input.js';
 import {FLV_HEADER} from '../server/ingest.js';
 import {flvTag} from './helpers/source-stream-fixture.js';
 
@@ -43,4 +43,21 @@ test('a user stop interrupts a pending first frame and skips all backup routes',
   await accepting.promise; stop.abort();
   await assert.rejects(opening,{name:'AbortError'});
   assert.equal(calls,1);assert.equal(cancellations,1);
+});
+
+test('a short working route remains available when all other candidates fail before video', async () => {
+  const urls = ['primary','bad-a','bad-b','bad-c','bad-d'].map(name=>({url:base+name}));
+  const attempts = [], deferred = new Set(), signal = new AbortController().signal;
+  const recorder = adapter(async url => {
+    attempts.push(url);
+    return url===urls[0].url ? new Response(good) : new Response(null,{status:503});
+  });
+  const first = await openRecordingInput({streams:urls},recorder,signal);
+  deferRecordingRoute(deferred,first.key);
+  await first.close();
+  await assert.rejects(openRecordingInput({streams:urls},recorder,signal,0,deferred),{code:'RECORDING_INPUT_UNAVAILABLE'});
+  const recovered = await openRecordingInput({streams:urls},recorder,signal,1,deferred);
+  assert.equal(recovered.candidate,urls[0]);
+  assert.deepEqual(attempts,[...urls.map(route=>route.url),urls[0].url]);
+  await recovered.close();
 });

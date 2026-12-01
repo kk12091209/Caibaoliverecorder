@@ -14,6 +14,8 @@ export const FLV_HEADER = Buffer.from([70,76,86,1,5,0,0,0,9,0,0,0,0]);
 function writeTimestamp(tag, ms) { const value = Math.max(0, Math.round(ms)) >>> 0; tag.writeUIntBE(value & 0xffffff, 4, 3); tag[7] = value >>> 24; }
 export function retime(tag, ms) { const b = Buffer.from(tag); writeTimestamp(b, ms); return b; }
 const STREAM_BATCH_BYTES = 256 * 1024;
+const ARCHIVE_XML_BATCH = 4;
+const VISIBLE_SOURCE = "EXISTS (SELECT 1 FROM sessions WHERE id=s.session AND deleted_at='')";
 export function tags(buffer) {
   const result = []; let offset = 0;
   while (offset + 15 <= buffer.length) {
@@ -32,6 +34,7 @@ export class Ingestor {
   constructor(store, { now = Date.now, xmlRetryMs = 30000, maxBufferedBytes = 64 * 1024 * 1024, maxTotalBufferedBytes = 256 * 1024 * 1024, maxBufferedTags = 100000, stalledMediaMs = 30000 } = {}) {
     for(const value of [maxBufferedBytes,maxTotalBufferedBytes,maxBufferedTags,stalledMediaMs])if(!Number.isSafeInteger(value)||value<=0)throw new Error('索引缓存预算必须是正整数。');
     this.store = store; this.states = new Map(); this.xmlStates = new Map(); this.health = new Map(); this.now = now; this.xmlRetryMs = xmlRetryMs; this.busy = false; this.timer = null;
+    this.pendingXml = new Set(); this.historyXml = new Set(); this.sleepingXml = new Map(); this.nextHistoryCheck = 0;
     this.maxBufferedBytes=maxBufferedBytes;this.maxTotalBufferedBytes=maxTotalBufferedBytes;this.maxBufferedTags=maxBufferedTags;this.stalledMediaMs=stalledMediaMs;
   }
   checkBuffer(state,tag) {
@@ -50,19 +53,72 @@ export class Ingestor {
     return value;
   }
   start() { this.timer = setInterval(() => this.tick().catch(e => { this.lastError = e.message; }), 250); }
-  stop() { clearInterval(this.timer); this.states.clear(); this.xmlStates.clear(); }
+  stop() {
+    clearInterval(this.timer); this.states.clear(); this.xmlStates.clear();
+    this.pendingXml.clear(); this.historyXml.clear(); this.sleepingXml.clear(); this.nextHistoryCheck = 0;
+  }
+  queueXml(id) {
+    const state = this.xmlStates.get(id);
+    if (!state || state.complete) return;
+    if (state.nextCheck > this.now()) this.sleepingXml.set(id, state.nextCheck);
+    else this.pendingXml.add(id);
+  }
+  archiveXmlBatch(active) {
+    const now = this.now();
+    if (now >= this.nextHistoryCheck) {
+      const history = new Set(this.store.all(`SELECT s.id FROM sources s WHERE s.closed=2 AND s.error='' AND ${VISIBLE_SOURCE}`).map(row => row.id));
+      for (const id of this.xmlStates.keys()) if (!active.has(id) && !history.has(id)) {
+        this.xmlStates.delete(id); this.pendingXml.delete(id); this.sleepingXml.delete(id);
+      }
+      for (const id of this.historyXml) if (!history.has(id)) this.historyXml.delete(id);
+      for (const id of history) if (!active.has(id) && !this.xmlStates.get(id)?.complete &&
+        !this.pendingXml.has(id) && !this.sleepingXml.has(id)) this.historyXml.add(id);
+      this.nextHistoryCheck = now + this.xmlRetryMs;
+    }
+    // Every sleeper has the same backoff, so insertion order is also due order.
+    for (const [id, due] of this.sleepingXml) {
+      if (due > now) break;
+      this.sleepingXml.delete(id); this.pendingXml.add(id);
+    }
+    const result = [];
+    const take = (queue, limit) => {
+      for (const id of queue) {
+        if (result.length >= limit) break;
+        if (active.has(id)) continue;
+        queue.delete(id); result.push(id);
+      }
+    };
+    // Reserve a slot for discovery so a continuous XML backlog cannot starve old recordings.
+    take(this.pendingXml, this.historyXml.size ? ARCHIVE_XML_BATCH - 1 : ARCHIVE_XML_BATCH);
+    take(this.historyXml, ARCHIVE_XML_BATCH);
+    return result;
+  }
+  sourceError(source, error) {
+    this.states.delete(source.id);
+    if (error.code === 'ENOENT') return;
+    this.store.run('UPDATE sources SET error=? WHERE id=?', error.message, source.id);
+    this.store.run('UPDATE sessions SET error=? WHERE id=?', error.message, source.session);
+  }
   async tick() {
     if (this.busy) return; this.busy = true;
     try {
-      const rows = this.store.all("SELECT * FROM sources WHERE error='' AND session IN (SELECT id FROM sessions WHERE deleted_at='')");
+      const rows = this.store.all(`SELECT s.* FROM sources s WHERE s.closed<2 AND s.error='' AND ${VISIBLE_SOURCE} ORDER BY s.closed`);
       const active=new Set(rows.map(source=>source.id));
       for(const id of this.states.keys())if(!active.has(id))this.states.delete(id);
-      for(const id of this.xmlStates.keys())if(!active.has(id))this.xmlStates.delete(id);
       for (const source of rows) {
-        try { await this.readSource(source); await this.readDanmaku(source); }
-        catch (e) { this.states.delete(source.id); if (e.code !== 'ENOENT') { this.store.run('UPDATE sources SET error=? WHERE id=?', e.message, source.id); this.store.run('UPDATE sessions SET error=? WHERE id=?', e.message, source.session); } }
+        this.historyXml.delete(source.id); this.pendingXml.delete(source.id); this.sleepingXml.delete(source.id);
+        try {
+          await this.readSource(source); await this.readDanmaku(source);
+          if (source.closed === 1 && !this.states.has(source.id)) this.queueXml(source.id);
+        } catch (error) { this.sourceError(source, error); }
       }
       await this.store.linkmic?.tick(rows);
+      for (const id of this.archiveXmlBatch(active)) {
+        const source = this.store.get(`SELECT s.* FROM sources s WHERE s.id=? AND s.closed=2 AND s.error='' AND ${VISIBLE_SOURCE}`, id);
+        if (!source) { this.xmlStates.delete(id); continue; }
+        try { await this.readDanmaku(source); this.queueXml(id); }
+        catch (error) { this.xmlStates.delete(id); this.sourceError(source, error); }
+      }
     } finally { this.busy = false; }
   }
   async readSource(source) {
@@ -159,6 +215,7 @@ export class Ingestor {
     const current = this.store.get('SELECT xmlpos,closed FROM sources WHERE id=?', source.id);
     if (!current) return;
     const state = previous || { complete: false, nextCheck: 0, signature: null, changedAt: this.now() };
+    if (source.closed < 2) state.complete = false;
     this.xmlStates.set(source.id, state);
     const observed = signature => {
       const now = this.now();
@@ -175,13 +232,15 @@ export class Ingestor {
       const { bytesRead } = await file.read(buffer, 0, buffer.length, current.xmlpos);
       const text = buffer.subarray(0, bytesRead).toString('utf8');
       const regex = chatEventPattern();
-      let match, consumed = 0; const messages = [], lotteryMessages = [], density = [],gifts=[],senders=[],retractions=[];
+      let match, consumed = 0, previousStart = 0, byteOffset = current.xmlpos;
+      const messages = [], lotteryMessages = [], density = [],gifts=[],senders=[],retractions=[];
       while ((match = regex.exec(text))) {
+        byteOffset += Buffer.byteLength(text.slice(previousStart, match.index)); previousStart = match.index;
         // Keep paid messages out of the ordinary chat quota and index.
         consumed = regex.lastIndex;
         const attributes = xmlAttributes(match[2]);
         if(match[1]==='gift'||match[1]==='guard'||match[1]==='sc'){
-          const offset=current.xmlpos+Buffer.byteLength(text.slice(0,match.index)),gift=giftFromXml(match[1],attributes,source,offset,match[1]==='sc'?decodeXML(match[3]||''):'');
+          const gift=giftFromXml(match[1],attributes,source,byteOffset,match[1]==='sc'?decodeXML(match[3]||''):'');
           if(gift)gifts.push(gift);continue;
         }
         if(match[1]==='sc_retract') {retractions.push(attributes.scid);continue;}
@@ -193,7 +252,6 @@ export class Ingestor {
           continue;
         }
         const time = Number((attributes.p || '').split(',')[0] || attributes.ts || 0) + source.start;
-        const byteOffset = current.xmlpos + Buffer.byteLength(text.slice(0, match.index));
         const id = createHash('sha256').update(`${source.id}:${byteOffset}`).digest('hex').slice(0, 32);
         const content = decodeXML(match[3] || '');
         if (Number.isFinite(time) && !isLongChat(content)) {
@@ -222,7 +280,7 @@ export class Ingestor {
         // New rows and their flags become visible atomically to the rowid
         // cursor. Rebuild only when a previously indexed row is reclassified.
         if(changed)this.store.density?.invalidate(source.session);
-        this.store.run('UPDATE sources SET xmlpos=? WHERE id=?', current.xmlpos + Buffer.byteLength(text.slice(0, consumed)), source.id);
+        this.store.run('UPDATE sources SET xmlpos=? WHERE id=?', byteOffset + Buffer.byteLength(text.slice(previousStart, consumed)), source.id);
       });
       // The recorder closes the <i> document when its XML writer is disposed.
       // Only seal after reading the actual EOF, never after a bounded backlog read.

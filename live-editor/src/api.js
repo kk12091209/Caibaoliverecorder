@@ -9,10 +9,15 @@ export async function api(route, data, { signal } = {}) {
       body: data === undefined ? undefined : JSON.stringify(data),
       signal,
     });
-  } catch {
+  } catch (error) {
+    if (signal?.aborted) throw signal.reason ?? error;
+    if (error?.name === 'TimeoutError' || error?.name === 'AbortError') throw error;
     throw new Error(ui.service.本地服务连接失败);
   }
-  const result = await response.json();
+  const result = await response.json().catch(error => {
+    if (signal?.aborted) throw signal.reason ?? error;
+    throw error;
+  });
   if (!response.ok) throw Object.assign(new Error(result.error || ui.service.请求失败), {status:response.status});
   return result;
 }

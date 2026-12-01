@@ -4,17 +4,44 @@ import { openHlsRecording } from './hls-recording.js';
 const maxProbeBytes = 12 * 1024 * 1024;
 const maxRoutesPerProtocol = 3;
 
+// Insertion order records how recently each candidate failed within this live.
+export function deferRecordingRoute(deferred, key) {
+  deferred.delete(key);
+  deferred.add(key);
+}
+
 // Keep both transports in each pass. On a failed pass the next poll starts at
 // the next group, even if the platform rotates signatures on every lookup.
-function routesForPass(metadata, pass) {
+function routesForPass(metadata, pass, deferred) {
   const routes = metadata.streams?.length ? metadata.streams : [metadata.stream];
+  const priorities = new Map(Array.from(deferred ?? [], (key, i) => [key, i + 1]));
+  const occurrences = new Map();
   const result = [];
   for (const protocol of ['flv', 'hls']) {
-    const group = routes.filter(route => route?.url && (route.protocol ?? 'flv') === protocol);
-    const count = Math.min(group.length, maxRoutesPerProtocol);
-    for (let i = 0; i < count; i++) result.push(group[(pass * maxRoutesPerProtocol + i) % group.length]);
+    const group = [];
+    for (const candidate of routes) {
+      if (!candidate?.url || (candidate.protocol ?? 'flv') !== protocol) continue;
+      const url = URL.parse(candidate.url);
+      if (!url) continue;
+      // Signatures expire across room lookups. Preserve the platform's candidate
+      // order for otherwise indistinguishable alternatives at the same endpoint.
+      const endpoint = JSON.stringify([protocol, url.origin, url.pathname, candidate.quality, !!candidate.cameraLayout]);
+      const ordinal = occurrences.get(endpoint) ?? 0;
+      occurrences.set(endpoint, ordinal + 1);
+      const key = endpoint + ordinal;
+      group.push({candidate, key, priority:priorities.get(key) ?? 0});
+      priorities.delete(key);
+    }
+    if (!group.length) continue;
+    const offset = (pass * maxRoutesPerProtocol) % group.length;
+    const ordered = group.slice(offset).concat(group.slice(0, offset));
+    ordered.sort((a,b) => a.priority - b.priority);
+    result.push(...ordered.slice(0, maxRoutesPerProtocol));
   }
-  return result;
+  // Keep only this broadcast's currently advertised routes. A failed FLV must
+  // also yield to a healthy HLS when they are the only two available choices.
+  for (const missing of priorities.keys()) deferred.delete(missing);
+  return result.sort((a,b) => a.priority - b.priority);
 }
 
 async function openFlv(url, {request, streamRedirect}, headers, signal) {
@@ -37,9 +64,9 @@ async function openFlv(url, {request, streamRedirect}, headers, signal) {
 
 // Validate a real video packet before creating files, starting chat or
 // announcing a recording. Keep the accepted prefix for the original writer.
-export async function openRecordingInput(metadata, recorder, parentSignal, pass = 0) {
+export async function openRecordingInput(metadata, recorder, parentSignal, pass = 0, deferred) {
   const headers = {'User-Agent':recorder.userAgent, Referer:recorder.referer};
-  for (const candidate of routesForPass(metadata, pass)) {
+  for (const {candidate, key} of routesForPass(metadata, pass, deferred)) {
     parentSignal.throwIfAborted();
     const url = recorder.streamUrl(candidate.url);
     if (!url) continue;
@@ -97,10 +124,13 @@ export async function openRecordingInput(metadata, recorder, parentSignal, pass 
         }
         normalizer.finish();
       }
-      return {candidate, normalizer, frames:frames(), close};
+      return {candidate, key, normalizer, frames:frames(), close};
     } catch {
       await close();
       parentSignal.throwIfAborted();
+      // While recovering from short recordings, three consistently unreachable
+      // alternatives must also yield their places in the next probe budget.
+      if (deferred?.size) deferRecordingRoute(deferred, key);
     } finally { clearTimeout(timer); }
   }
   throw Object.assign(new Error('已开播，当前线路未返回兼容画面，稍后重试。'), {code:'RECORDING_INPUT_UNAVAILABLE'});

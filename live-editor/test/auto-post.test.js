@@ -6,6 +6,7 @@ import test from 'node:test';
 import { AutoPost } from '../server/auto-post.js';
 import { BackgroundPreparation } from '../server/background-preparation.js';
 import { BilibiliPlatform } from '../server/bilibili-platform.js';
+import { MultiPlatformRecorder } from '../server/multi-platform-recorder.js';
 import { CompactStorage } from '../server/compact-storage.js';
 import { clipFile } from '../server/output-names.js';
 import { Store } from '../server/store.js';
@@ -17,7 +18,7 @@ const settings = { enabled: true, titleTemplate: '直播回放｜{录制日期}'
 
 async function setup(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'caibo-auto-post-'));
-  const store = new Store(root);
+  let store = new Store(root);
   t.after(async () => {
     await media.preparation?.close();
     store.close();
@@ -49,8 +50,111 @@ async function setup(t) {
   recorder.rooms = [{ roomId: 123 }];
   const service = (busy = () => false, sourceRecorder = recorder) =>
     new AutoPost(store, credentials, media, sourceRecorder, busy, publisher);
-  return { root, store, credentials, history, submitted, publisher, media, service };
+  const reopen = () => { store.close(); store = new Store(root); return store; };
+  return { root, store, credentials, history, submitted, publisher, media, service, reopen };
 }
+
+for (const order of ['扫描先到', '通知先到', '扫描期间收到通知', '扫描后开启投稿']) {
+  test(`B站 ${order}、换线及重启只登记并模拟提交一次授权投稿`, async t => {
+    const f = await setup(t);
+    f.credentials.configured = true;
+    f.credentials.cookie = 'SESSDATA=synthetic; DedeUserID=123; bili_jct=mock-csrf';
+    function monitor(store) {
+      const recorder = new MultiPlatformRecorder(store, { credentials: f.credentials });
+      recorder.bilibili.rooms = [{ roomId: 123, recording: true }];
+      const posting = f.service(() => false, recorder);
+      recorder.observeRecordings((session, key) => posting.capture(session, key));
+      return { core: recorder.bilibili, posting };
+    }
+    let store = f.store;
+    let { core, posting } = monitor(store);
+    if (order !== '扫描后开启投稿') await posting.settings(key, settings);
+    const wall = new Date(Date.now() + (order === '扫描后开启投稿' ? -1000 : 1000)).toISOString();
+    const opening = (file, eventId) => ({ EventId: eventId, EventType: 'FileOpening', EventTimestamp: wall,
+      EventData: { RoomId: 123, RelativePath: file, FileOpenTime: wall } });
+    await fs.mkdir(core.directory, { recursive: true });
+    const xml = path.join(core.directory, 'one.xml');
+    await fs.writeFile(xml, `<i><BililiveRecorderRecordInfo roomid="123" start_time="${wall}" /></i>`);
+    await fs.writeFile(path.join(core.directory, 'one.flv'), 'synthetic');
+    const first = opening('one.flv', 'open-one');
+    if (order === '扫描期间收到通知') {
+      const originalOpen = fs.open.bind(fs);
+      const hook = t.mock.method(fs, 'open', async (file, flags) => {
+        if (file === xml) await core.event(first);
+        return originalOpen(file, flags);
+      });
+      try { await core.reconcile(); } finally { hook.mock.restore(); }
+    } else {
+      if (order === '通知先到') await core.event(first);
+      await core.reconcile();
+      if (order === '扫描后开启投稿') {
+        await posting.settings(key, settings);
+        store = f.reopen();
+        ({ core, posting } = monitor(store));
+      }
+      if (order !== '通知先到') assert.deepEqual(posting.snapshot().jobs, []);
+    }
+    await core.event(first);
+    const [session] = store.sessions();
+    assert.equal(store.sessions().length, 1);
+    const [source] = store.sources(session.id);
+    assert.equal(source.live_opened, 1);
+    assert.equal(!!store.get('SELECT eligible FROM source_storage WHERE source=?', source.id),
+      ['通知先到', '扫描期间收到通知'].includes(order));
+    assert.deepEqual(posting.snapshot().jobs.map(job => job.session), [session.id]);
+    store = f.reopen();
+    ({ core, posting } = monitor(store));
+    await core.event(first);
+    await core.event(opening('one.flv', 'redelivered-opening'));
+    await core.event({ ...first, EventId: 'wait', EventType: 'SessionEnded', EventData: { RoomId: 123, Streaming: true } });
+    await core.event(opening('backup.flv', 'switch'));
+    assert.equal(store.sources(session.id).length, 2);
+    await posting.tick();
+    assert.deepEqual(f.history, []);
+    await core.event({ ...first, EventId: 'end', EventType: 'StreamEnded' });
+    store.run('UPDATE sources SET closed=2 WHERE session=?', session.id);
+    store.run('UPDATE sessions SET duration=3 WHERE id=?', session.id);
+    await posting.tick();
+    assert.deepEqual(f.history, [{ id: session.id, scope: 'full', mode: 'dual' }]);
+    const clean = path.join(f.root, 'clean.mp4'), danmaku = clipFile(clean, 'danmaku');
+    for (const file of [clean, danmaku]) await fs.writeFile(file, 'synthetic');
+    store.run("UPDATE jobs SET status='done',file=?,data=json_set(data,'$.output',json(?)) WHERE session=?",
+      clean, JSON.stringify({ danmakuFile: danmaku }), session.id);
+    await posting.tick();
+    await posting.tick();
+    assert.deepEqual(posting.snapshot().jobs.map(job => job.status), ['submitted']);
+    assert.equal(f.submitted.length, 1);
+  });
+}
+
+test('旧库升级只识别已观察到的 B站在录来源，开录本身不会授权投稿', async t => {
+  const f = await setup(t);
+  const sourceId = (room, pathName, closed) => {
+    const session = f.store.createSession({ room, status: closed ? 'finished' : 'recording' });
+    return f.store.addSource(session.id, path.join(f.root, pathName), 0, session.created, closed).id;
+  };
+  const live = sourceId(123, 'live.flv', false), imported = sourceId(123, 'import.flv', false);
+  const closed = sourceId(123, 'previous.flv', true), other = sourceId(0, 'other.flv', false);
+  for (const id of [live, closed, other]) f.store.run('INSERT INTO source_storage(source,eligible) VALUES(?,1)', id);
+  f.store.db.exec('ALTER TABLE sources DROP COLUMN live_opened');
+  const store = f.reopen();
+  const marked = id => store.get('SELECT live_opened FROM sources WHERE id=?', id).live_opened;
+  assert.deepEqual([live, imported, closed, other].map(marked), [1, 0, 0, 0]);
+  const monitor = new MultiPlatformRecorder(store, { credentials: f.credentials });
+  const core = monitor.bilibili;
+  core.rooms = [{ roomId: 123, recording: true }];
+  f.credentials.configured = true;
+  f.credentials.cookie = 'SESSDATA=synthetic; DedeUserID=123; bili_jct=mock-csrf';
+  const posting = f.service(() => false, monitor);
+  monitor.observeRecordings((session, key) => posting.capture(session, key));
+  const wall = new Date().toISOString();
+  await core.event({ EventId: 'not-authorized', EventType: 'FileOpening', EventTimestamp: wall,
+    EventData: { RoomId: 123, RelativePath: 'new.flv', FileOpenTime: wall } });
+  await posting.tick();
+  assert.deepEqual(posting.snapshot().jobs, []);
+  assert.deepEqual(f.history, []);
+  assert.deepEqual(f.submitted, []);
+});
 
 test('投稿到 B站需要其 Cookie，并且只为已有监控主播登记新素材', async t => {
   const { store, credentials, service } = await setup(t);
@@ -187,10 +291,10 @@ test('录制中开启自动投稿可登记当前场，只在手动停止并完�
   const autoPost = service();
   const current = store.createSession({ room: 123, created: '2026-11-22T16:01:00Z' });
   const source = store.addSource(current.id, path.join(root, 'live.flv'), 0, current.created, false);
-  store.run('INSERT INTO source_storage(source,eligible) VALUES(?,1)', source.id);
+  store.run('UPDATE sources SET live_opened=1 WHERE id=?', source.id);
   const old = store.createSession({ room: 123, status: 'finished', created: '2026-11-22T12:00:00Z' });
   const stale = store.addSource(old.id, path.join(root, 'old.flv'), 0, old.created, false);
-  store.run('INSERT INTO source_storage(source,eligible) VALUES(?,1)', stale.id);
+  store.run('UPDATE sources SET live_opened=1 WHERE id=?', stale.id);
   const imported = store.createSession({ room: 123, created: '2026-11-22T16:05:00Z' });
   store.addSource(imported.id, path.join(root, 'imported.flv'), 0, imported.created, false);
 
@@ -364,7 +468,7 @@ test('关闭再开启不会补投已取消的成片，显式重开可登记正�
   const previousTitle = autoPost.snapshot().jobs[0].title;
   const current = store.createSession({ room: 123, status: 'recording', created: new Date(Date.now() + 2000).toISOString() });
   const source = store.addSource(current.id, path.join(root, 'current.flv'), 0, current.created, false);
-  store.run('INSERT INTO source_storage(source,eligible) VALUES(?,1)', source.id);
+  store.run('UPDATE sources SET live_opened=1 WHERE id=?', source.id);
   autoPost.capture(current, key);
   await autoPost.settings(key, { ...settings, enabled: false });
   assert(autoPost.snapshot().jobs.every(job => job.status === 'cancelled'));

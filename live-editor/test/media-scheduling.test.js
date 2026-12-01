@@ -89,3 +89,27 @@ test('serial recovery keeps completed compatible blocks and still rejects mixed 
   renderer.inspect=async file=>({encodingSignature:file.includes('part-1')?'different':'same'});
   await assert.rejects(renderer.renderForegroundParts(plan,parts,'/private/tmp/checkpoint-fixture'),{code:'PREP_INCOMPATIBLE'});
 });
+
+test('closed material changed between background batches cannot finish with blocks from its old identity',async()=>{
+  const source={id:'source',start:0,duration:180};
+  const blocks=[0,60000,120000].map(startMs=>({source,startMs,endMs:startMs+60000}));
+  const ready=new Set(),cache={maxBytes:Infinity,revision:0,acquire:async key=>ready.has(key)?{bytes:1,release(){}}:null};
+  const pipeline=new RenderPipeline({store:{edit:()=>({})},renderCache:cache});
+  const plan={sources:[source],blocks,layout:[],snapshot:{excluded:[]},profileHash:'stable'};
+  let identity='initial';
+  pipeline.describe=async()=>plan;
+  pipeline.sourceFingerprint=async()=>identity;
+  pipeline.spec=async(_plan,block)=>identity+'-'+block.startMs;
+  pipeline.acquire=async(_plan,block)=>{
+    const spec=await pipeline.spec(plan,block);
+    ready.add(spec);cache.revision++;
+    return {spec,bytes:1,release(){}};
+  };
+  assert.equal((await pipeline.prepareNext('session')).done,false);
+  identity='updated';
+  assert.equal((await pipeline.prepareNext('session')).done,false);
+  const audit=await pipeline.prepareNext('session');
+  assert.equal(audit.done,false);assert.equal(audit.preparedSeconds,0);
+  assert.equal((await pipeline.prepareNext('session')).done,true);
+  assert.deepEqual([...ready].sort(),['initial-0','updated-0','updated-120000','updated-60000']);
+});

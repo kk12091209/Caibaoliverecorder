@@ -1,6 +1,7 @@
 <script setup>
 import { ui } from '../shared/ui-copy.js';
-import { messageEditsKey } from '../shared/message-edits.js';
+import { useMaterialPages } from './use-material-pages.js';
+import { useSessionEdits } from './use-session-edits.js';
 
 import { ref, shallowRef, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
 import DanmakuOverlay from './components/DanmakuOverlay.vue';
@@ -80,32 +81,13 @@ const coreStatus=computed(()=>{
   return core.biliOnline?ui.workbench.B站服务就绪:ui.workbench.录制服务未连接;
 });
 const selected=ref(null),detail=ref(null),edit=ref({revision:0,ranges:[],excluded:[],undo:[]});
-const olderSessions=ref([]), olderCursor=ref(null), loadingOlder=ref(false), noMoreSessions=ref(false);
-const pendingEdits=ref(new Map()), detailError=ref('');
-const unsavedEdit=computed(()=>pendingEdits.value.has(selected.value));
-const materialSessions=computed(()=>{
-  const seen=new Set(state.value.pendingCleanup?.map(item=>item.id));
-  return [...state.value.sessions,...olderSessions.value].filter(item=>{
-    if(seen.has(item.id))return false;
-    seen.add(item.id);
-    return true;
-  });
-});
-async function loadOlderSessions(){
-  if(loadingOlder.value||noMoreSessions.value)return;
-  const cursor=olderCursor.value||state.value.sessions.at(-1);
-  if(!cursor)return;
-  loadingOlder.value=true;
-  try{
-    const query=new URLSearchParams({before:cursor.created,id:cursor.id});
-    const {sessions}=await api('sessions?'+query);
-    olderSessions.value.push(...sessions);
-    olderCursor.value=sessions.at(-1)||cursor;
-    noMoreSessions.value=sessions.length<200;
-  }catch(error){tell(error.message);}
-  finally{loadingOlder.value=false;}
-}
-const roomUrl=ref(''),addingRoom=ref(false),notice=ref(''),noticeKind=ref('error'),saving=ref(false),connected=ref(false);
+const detailError=ref('');
+const pages=useMaterialPages({state,api,onError:tell,onReloaded(){
+  if(selected.value&&!materialSessions.value.some(item=>item.id===selected.value))resetSelection();
+}});
+const {materialSessions,loadingOlder,noMoreSessions,loadOlderSessions}=pages;
+onBeforeUnmount(pages.close);
+const roomUrl=ref(''),addingRoom=ref(false),notice=ref(''),noticeKind=ref('error'),connected=ref(false);
 const noticeSequence=ref(0);
 const choosingTheme=ref('');
 const workbenchTheme=computed(()=>{
@@ -186,6 +168,9 @@ const storageCleanupRevision = computed(() => JSON.stringify([
 const requestedDeletions=new Map();
 function cleanupLabel(item){const task=item.task;if(!task)return item.canKeep?ui.workbench.有文件已保留:item.purge_error?ui.workbench.等待重试:ui.workbench.等待清理;const count=task.total?`（${task.completed}/${task.total}）`:'';return ({resources:ui.workbench.正在释放占用,checking:ui.workbench.正在核对文件,files:ui.workbench.正在清理文件,cache:ui.workbench.正在清理缓存,temporary:ui.workbench.正在清理临时文件,records:ui.workbench.正在清理记录,waiting:ui.workbench.等待占用释放随后自动重试})[task.phase]+count;}
 const selectionReady=computed(()=>!!selected.value&&detail.value?.id===selected.value);
+const editor=useSessionEdits({selected,selectionReady,edit,api,tell,selectionVersion:()=>selectionGeneration});
+const {unsavedEdit,editConflict,saving,save}=editor;
+
 const confirmation=computed(()=>['remove-room','delete-session','delete-job'].includes(modal.value));
 const jobMenuTarget=computed(()=>visibleJobs.value.find(job=>job.id===jobMenu.value?.id));
 const retrySaveJob=computed(()=>state.value.jobs.find(job=>job.id===retrySaveTarget.value?.id));
@@ -336,7 +321,7 @@ const {
 const {
   query, messages, giftRows, lotteryRows, showGiftList, followMessages, messageList, feedKey,
   messagePage, messageLoading, messageFollowPaused, messageBrowseTime, messageRange,
-  searchKeyword, searching, searchChat, searchGifts, emptySearch, searchPattern, followMessageList, activeSenderFilter,
+  searching, searchChat, searchGifts, emptySearch, searchPattern, followMessageList, activeSenderFilter,
   pauseMessageFollow, manualMessageScroll, syncMessageBrowseTime, jumpMessages, resumeMessageFollow,
   startMessageNavigation, previewMessageNavigation, stopMessageDrag, shouldFollowPlayback,
   loadMessages, loadMessagePage, searchChanged, changeGiftList, clearMessageSearch,
@@ -506,7 +491,10 @@ async function notifyCleanupFinished(id, title, retained) {
   tell(message, 'success');
 }
 function applyState(value){
-  state.value=value;if(selected.value&&!materialSessions.value.some(s=>s.id===selected.value))resetSelection();
+  state.value=value;
+  const reloadingPages=pages.acceptState(value);
+  if(selected.value&&(value.pendingCleanup?.some(s=>s.id===selected.value)||
+    !reloadingPages&&!materialSessions.value.some(s=>s.id===selected.value)))resetSelection();
   for(const [id,title] of requestedDeletions){
     if(!value.sessions.some(s=>s.id===id)&&!value.pendingCleanup?.some(s=>s.id===id)&&!value.deletions?.some(s=>s.id===id)){
       requestedDeletions.delete(id);
@@ -603,6 +591,8 @@ async function saveMessageText(patch){
     if(await save()){
       invalidateMessages();await Promise.all([loadMessages(true),loadOverlay()]);
       if(selected.value===target.session&&selectionGeneration===target.version){modalBusy.value=false;closeModal();tell(patch===null?ui.workbench.已恢复这条弹幕的原文:ui.workbench.已保存这条弹幕的昵称和内容,'success');}
+    }else if(editConflict.value&&selected.value===target.session&&selectionGeneration===target.version){
+      modalBusy.value=false;closeModal();
     }
   }catch(e){tell(e.message);}finally{modalBusy.value=false;}
 }
@@ -719,15 +709,15 @@ async function requestRemove(room){
 }
 async function confirmRemoval(){if(!['remove-room','delete-session'].includes(modal.value)||!confirmTarget.value||modalBusy.value||deleteBlock.value)return;modalBusy.value=true;const kind=modal.value,target=confirmTarget.value;try{
   if(kind==='remove-room'){await api('anchors/'+target.key+'/remove',{confirmed:true});tell(ui.workbench.已移除监控主播已录制素材保留,'success');}
-  else if(kind==='delete-session'){materialDeleteError.value='';await deleteRecording(target.id);requestedDeletions.set(target.id,target.title);olderSessions.value=olderSessions.value.filter(item=>item.id!==target.id);pendingEdits.value.delete(target.id);if(selected.value===target.id)resetSelection();tell(ui.workbench.已开始后台清理可继续操作其他素材,'success');}
+  else if(kind==='delete-session'){materialDeleteError.value='';await deleteRecording(target.id);requestedDeletions.set(target.id,target.title);pages.forget(target.id);editor.forget(target.id);if(selected.value===target.id)resetSelection();tell(ui.workbench.已开始后台清理可继续操作其他素材,'success');}
   modal.value='';if(kind==='remove-room')anchorModalReturnFocus=null;void refresh();
 }catch(e){if(kind==='delete-session'){materialDeleteError.value=e.name==='TimeoutError'?ui.workbench.清理确认超时:e.message;tell(materialDeleteError.value);void refresh();}else tell(e.message);}finally{modalBusy.value=false;}}
 function statusText(s){return ({recording:ui.common.录制中,waiting:ui.common.等待重连,finishing:ui.workbench.整理中,finished:ui.workbench.已完成,importing:ui.workbench.整理中})[s]||s;}
 function tell(text,kind='error'){noticeSequence.value++;notice.value=text;noticeKind.value=kind;clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>notice.value='',8000);}
-const stateTransport=stateSync({read:signal=>api('state',undefined,{signal}),apply:applyState,connected:value=>{
+const stateTransport=stateSync({read:signal=>api('state?view=summary',undefined,{signal}),apply:applyState,connected:value=>{
   const reconnected=value&&!connected.value;
   connected.value=value;
-  if(reconnected&&unsavedEdit.value&&selectionReady.value&&!saving.value)void save();
+  if(reconnected&&unsavedEdit.value&&!editConflict.value&&selectionReady.value&&!saving.value)void save();
 },detail:()=>refreshDetail()});
 async function refreshDetail(force=false){
   if(disposing||detailBusy||!selected.value||(!force&&document.hidden))return;
@@ -739,24 +729,30 @@ async function refreshDetail(force=false){
     const result=await api(`sessions/${id}`,undefined,{signal:AbortSignal.timeout(8000)});
     if(disposing||selected.value!==id||version!==selectionGeneration)return;
     detail.value=result;detailRefreshedAt=Date.now();detailError.value='';
+    const updatedEdit=editor.accept(id,result.edit,initial);
     if(initial){
       void loadJobHistory();
-      edit.value=pendingEdits.value.get(id)||result.edit;
       if(!canUseRecordingTime.value)positionMode.value='video';
       query.value='';resetMessageKey();
       await Promise.all([loadMessages(true),loadOverlay()]);
-    }
+    }else if(updatedEdit)refreshEditMedia();
     if(previewEnded.value&&isPlaying.value)playNext();
   }catch(error){
     if(selected.value!==id||version!==selectionGeneration)return;
     if(error.status===404){
-      olderSessions.value=olderSessions.value.filter(item=>item.id!==id);
+      pages.forget(id);editor.forget(id);
       resetSelection();tell(error.message);
     }else if(initial)detailError.value=error.message;
   }finally{
     detailBusy=false;
     if(selected.value&&selectionGeneration!==version&&!selectionReady.value)void refreshDetail(true);
   }
+}
+function refreshEditMedia(){
+  invalidateMessages();void loadMessages(true);void loadOverlay();void loadSignals(true);
+}
+async function resolveConflict(useDraft){
+  if(await editor.resolveConflict(useDraft))refreshEditMedia();
 }
 async function refresh(){await stateTransport.refresh();await refreshDetail(true);}
 const syncingRecordingPolicy=ref(false);
@@ -776,35 +772,6 @@ async function choose(id){
   detail.value=null;invalidateMessages();invalidateSignals(true);resetTimelineNavigation();
   disposePreview();overlayWindow=null;closeContext();clearDraftMarks();invalidatePreview();video.value?.pause();previewUrl.value='';isPlaying.value=false;loading.value=false;selected.value=id;detail.value=null;edit.value={revision:0,ranges:[],excluded:[],undo:[]};messages.value=[];giftRows.value=[];lotteryRows.value=[];giftFeed.value=[];overlayFeed.value=[];position.value=0;previewEnded.value=false;
   await refreshDetail(true);
-}
-async function save(){
-  if(saving.value||!selectionReady.value)return false;
-  const id=selected.value,version=selectionGeneration;
-  const draft={...JSON.parse(JSON.stringify(edit.value)),filterLottery:true};
-  pendingEdits.value.set(id,draft);
-  saving.value=true;
-  try{
-    const result=await api(`sessions/${id}/edit`,draft,{signal:AbortSignal.timeout(10000)});
-    pendingEdits.value.delete(id);
-    if(selected.value!==id||version!==selectionGeneration)return false;
-    edit.value=result;
-    return true;
-  }catch(error){
-    if(error.status===409){
-      try{
-        const {edit:latest}=await api(`sessions/${id}`,undefined,{signal:AbortSignal.timeout(8000)});
-        const same=(a,b)=>JSON.stringify(a??[])===JSON.stringify(b??[]);
-        if(latest.revision===draft.revision+1&&['ranges','excluded','highlighted','undo'].every(key=>same(latest[key],draft[key]))&&
-          messageEditsKey(latest.messageEdits)===messageEditsKey(draft.messageEdits)){
-          pendingEdits.value.delete(id);
-          if(selected.value!==id||version!==selectionGeneration)return false;
-          edit.value=latest;return true;
-        }
-      }catch{/* Keep the draft until the service can confirm the save. */}
-    }
-    tell(error.message);
-    return false;
-  }finally{saving.value=false;}
 }
 async function addRoom(){
   if(addingRoom.value||modal.value||!roomUrl.value.trim())return;const entered=roomUrl.value.trim();addingRoom.value=true;
@@ -1138,7 +1105,20 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
         <div v-if="edit.excluded.length" class="danmaku-footer">{{ ui.workbench.已排除 }} {{ edit.excluded.length }} {{ ui.common.条 }}</div>
       </aside>
     </div>
-    <footer class="statusbar"><button type="button" class="statusbar-contact" aria-haspopup="dialog" @click="openAbout">{{ ui.workbench.联系我们 }}</button><span v-if="saving||selected">{{ saving?ui.workbench.正在保存剪辑:unsavedEdit?ui.workbench.有未保存剪辑:ui.workbench.剪辑自动保存 }}</span><button v-if="unsavedEdit&&!saving" type="button" class="text-button" @click="save">{{ ui.workbench.重试保存剪辑 }}</button></footer>
+    <footer class="statusbar">
+      <button type="button" class="statusbar-contact" aria-haspopup="dialog" @click="openAbout">{{ ui.workbench.联系我们 }}</button>
+      <div v-if="saving||selected" class="edit-save-status">
+        <template v-if="editConflict&&!saving">
+          <span role="status">{{ editConflict==='overlap'?ui.workbench.剪辑同项冲突:ui.workbench.其他窗口已修改剪辑 }}</span>
+          <button type="button" class="text-button" @click="resolveConflict(false)">{{ ui.workbench.采用最新剪辑 }}</button>
+          <button type="button" class="text-button" @click="resolveConflict(true)">{{ editConflict==='overlap'?ui.workbench.冲突项采用草稿:ui.workbench.合并本地草稿 }}</button>
+        </template>
+        <template v-else>
+          <span>{{ saving?ui.workbench.正在保存剪辑:unsavedEdit?ui.workbench.有未保存剪辑:ui.workbench.剪辑自动保存 }}</span>
+          <button v-if="unsavedEdit&&!saving" type="button" class="text-button" @click="save">{{ ui.workbench.重试保存剪辑 }}</button>
+        </template>
+      </div>
+    </footer>
     <DismissibleNotice v-if="notice" :key="noticeSequence" class="toast" @dismiss="notice=''" :class="noticeKind" role="status"><Check v-if="noticeKind==='success'" :size="18"/><AlertCircle v-else :size="18"/><span>{{ notice }}</span></DismissibleNotice>
     <div
       v-if="anchorMenu&&activeAnchorMenuItem"

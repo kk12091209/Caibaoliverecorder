@@ -7,6 +7,9 @@ import { spawn } from 'node:child_process';
 import { Store } from '../server/store.js';
 import { BackgroundPreparation } from '../server/background-preparation.js';
 import { DEFAULT_DANMAKU_STYLE, DANMAKU_STYLE_SETTING } from '../shared/danmaku-style.js';
+import { DEFAULT_HIGHLIGHT_STYLE, HIGHLIGHT_SETTING } from '../shared/highlight-style.js';
+import { DEFAULT_RECORDING_STYLE, RECORDING_STYLE_SETTING, originalRecordingStyle } from '../shared/recording-style.js';
+import { LinkmicIndex } from '../server/linkmic.js';
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
@@ -262,6 +265,91 @@ test('a previous full export cannot satisfy preparation after motion or display 
     assert.equal(f.scheduler.status('motion').status,'ready');
   }
   assert.deepEqual(f.state.calls,['motion','motion','motion','motion']);
+});
+
+async function saveFullExport(f, id, snapshot) {
+  const file = path.join(f.root, id + '.mp4');
+  await fs.writeFile(file, 'finished video');
+  const data = { scope: 'full', mode: 'danmaku', ranges: [{ start: 0, end: 120 }], output: { file, danmakuFile: file }, ...snapshot };
+  f.store.run('INSERT INTO jobs(id,session,status,file,mode,data) VALUES(?,?,?,?,?,?)', id, id, 'done', file, 'danmaku', JSON.stringify(data));
+  f.scheduler.enqueue(id);
+}
+
+test('historical exports compare the effective highlight style across settings changes and restart', async t => {
+  const f = await fixture(t);
+  const marked = 'marked', plain = 'plain';
+  const { source } = f.add(marked);
+  f.add(plain);
+  f.store.run('INSERT INTO danmaku VALUES(?,?,?,?,?,?,?,?)', 'one', marked, source.id, 1, 'sender', 'hello', 'd', '16777215');
+  f.store.saveEdit(marked, { ...f.store.edit(marked), highlighted: ['one'] });
+  await saveFullExport(f, marked, { highlighted: ['one'] }); // Old snapshots used the default presentation.
+  await saveFullExport(f, plain, {});
+  await f.scheduler.tick();
+  assert.equal(f.scheduler.status(marked).status, 'exported');
+  assert.equal(f.scheduler.status(plain).status, 'exported');
+  for (const change of [{ scale: 2 }, { showSender: true }, { color: '#AABBCC' }]) {
+    f.store.setting(HIGHLIGHT_SETTING, { ...DEFAULT_HIGHLIGHT_STYLE, ...change });
+    for (const id of [marked, plain]) await f.scheduler.invalidate(id);
+    await f.scheduler.tick();
+    assert.equal(f.scheduler.status(marked).status, 'ready');
+    assert.equal(f.scheduler.status(plain).status, 'exported');
+  }
+  assert.deepEqual(f.state.calls, [marked, marked, marked]);
+  const snapshot = JSON.parse(f.store.get('SELECT data FROM jobs WHERE id=?', marked).data);
+  f.store.run('UPDATE jobs SET data=? WHERE id=?', JSON.stringify({ ...snapshot, highlightStyle: { ...DEFAULT_HIGHLIGHT_STYLE, color: '#aabbcc' } }), marked);
+  const next = await f.restart();
+  await next.tick();
+  assert.equal(next.status(marked).status, 'exported');
+  assert.equal(next.status(plain).status, 'exported');
+  assert.deepEqual(f.state.calls, [marked, marked, marked]);
+  f.store.setting(HIGHLIGHT_SETTING, DEFAULT_HIGHLIGHT_STYLE);
+  await next.tick();
+  assert.equal(next.status(marked).status, 'ready');
+  assert.equal(next.status(plain).status, 'exported');
+  assert.deepEqual(f.state.calls, [marked, marked, marked, marked]);
+});
+
+test('historical exports compare camera layout, placement and size only for footage with movable cameras', async t => {
+  const f = await fixture(t);
+  f.store.linkmic = new LinkmicIndex(f.store);
+  const camera = 'with-camera', plain = 'no-camera';
+  const { source } = f.add(camera);
+  f.add(plain);
+  const layout = { main: { x: 0, y: 0, w: .75, h: 1 }, camera: { x: .75, y: 0, w: .25, h: 1 } };
+  f.store.setting('recording-camera:' + source.id, layout);
+  const events = f.store.linkmic.cameraEvents(camera);
+  assert.equal(events.length, 1);
+  await saveFullExport(f, camera, { cameraEvents: events }); // Missing style retained the original composition.
+  await saveFullExport(f, plain, {});
+  f.store.setting(RECORDING_STYLE_SETTING, originalRecordingStyle());
+  await f.scheduler.tick();
+  assert.equal(f.scheduler.status(camera).status, 'exported');
+  assert.equal(f.scheduler.status(plain).status, 'exported');
+  const refresh = async style => {
+    f.store.setting(RECORDING_STYLE_SETTING, style);
+    for (const id of [camera, plain]) await f.scheduler.invalidate(id);
+    await f.scheduler.tick();
+    assert.equal(f.scheduler.status(plain).status, 'exported');
+  };
+  await refresh({ ...originalRecordingStyle(), cameraSize: 40 });
+  assert.deepEqual(f.state.calls, []);
+  await refresh(DEFAULT_RECORDING_STYLE);
+  assert.equal(f.scheduler.status(camera).status, 'ready');
+  const snapshot = JSON.parse(f.store.get('SELECT data FROM jobs WHERE id=?', camera).data);
+  f.store.run('UPDATE jobs SET data=? WHERE id=?', JSON.stringify({ ...snapshot, recordingStyle: DEFAULT_RECORDING_STYLE }), camera);
+  await f.scheduler.tick();
+  assert.equal(f.scheduler.status(camera).status, 'exported');
+  for (const change of [{ cameraSize: 36 }, { cameraPosition: 'top-right' }]) {
+    await refresh({ ...DEFAULT_RECORDING_STYLE, ...change });
+    assert.equal(f.scheduler.status(camera).status, 'ready');
+  }
+  await refresh(DEFAULT_RECORDING_STYLE);
+  assert.equal(f.scheduler.status(camera).status, 'exported');
+  f.store.setting('recording-camera:' + source.id, { main: layout.camera, camera: layout.main });
+  f.state.now += 30000;
+  await f.scheduler.tick();
+  assert.equal(f.scheduler.status(camera).status, 'ready');
+  assert.deepEqual(f.state.calls, [camera, camera, camera, camera]);
 });
 
 test('clean, clips, failed saves and missing baked files do not satisfy full baked preparation',async t=>{

@@ -392,8 +392,16 @@ export class RenderPipeline {
       plan.preparing=true;operation.plan=plan;
       const seconds=block=>frameSpan(block.startMs/1000,block.endMs/1000,plan.profile?.fps).duration;
       const totalSeconds=(plan.allBlocks||plan.blocks).reduce((sum,b)=>sum+seconds(b),0);
-      const fingerprints=[],liveComments=live?[]:null,liveLabels=live?[]:null,liveCameras=live?[]:null;
-      for(const source of plan.sources){
+      const cache=this.media.renderCache;
+      let state=this.preparationPlans.get(id);
+      // With no eviction budget, a closed recording needs one inventory and
+      // one final proof. Each newly encoded range still verifies its own source,
+      // layout and cache lease before publication.
+      const incremental=!live&&cache.maxBytes===Infinity;
+      const sourceShape=incremental?hashRender(plan.sources.map(s=>[s.id,s.path,s.start,s.duration,s.pos,s.closed,s.header])):null;
+      const resume=incremental&&state?.missing.length&&state.sourceShape===sourceShape&&state.layout===plan.layout&&state.revision===cache.revision;
+      const fingerprints=resume?state.fingerprints:[],liveComments=live?[]:null,liveLabels=live?[]:null,liveCameras=live?[]:null;
+      if(!resume)for(const source of plan.sources){
         canceled(signal);
         const selected=live?plan.blocks.filter(block=>block.source.id===source.id):null;
         if(live&&!selected.length)continue;
@@ -402,10 +410,21 @@ export class RenderPipeline {
         if(live){liveComments.push(commentSignature(visibleComments(plan.layout,plan.snapshot,from,to)));liveLabels.push(blockLinkmicEvents(plan.linkmicEvents,source.id,from,to));liveCameras.push(blockCameraEvents(plan.cameraEvents,source.id,from,to));}
       }
       const signature=hashRender([plan.profileHash,[...plan.snapshot.excluded].sort(),plan.snapshot.filterLottery,live?liveLabels:plan.linkmicEvents,fingerprints,liveComments,this.blockSeconds,live?liveCameras:plan.cameraEvents]);
-      const cache=this.media.renderCache;
-      let state=this.preparationPlans.get(id);
-      if(!state||state.signature!==signature||(!live&&state.layout!==plan.layout)||state.revision!==cache.revision) {
-        state={signature,layout:plan.layout,preparedSeconds:0,totalSeconds,bytes:0,missing:[],ready:[]};
+      const pinReady=async entries=>{
+        const unavailable=new Set();
+        for(const ready of entries) {
+          canceled(signal);const lease=await cache.acquire(ready.spec);
+          if(lease)leases.push(lease);
+          else unavailable.add(ready);
+        }
+        if(unavailable.size){
+          state.ready=state.ready.filter(ready=>!unavailable.has(ready));
+          for(const ready of unavailable){state.missing.push(ready.block);state.preparedSeconds-=seconds(ready.block);state.bytes-=ready.bytes;}
+        }
+      };
+      let deferredReady;
+      if(!state||state.signature!==signature||state.sourceShape!==sourceShape||(!live&&state.layout!==plan.layout)||state.revision!==cache.revision) {
+        state={signature,sourceShape,fingerprints,layout:plan.layout,preparedSeconds:0,totalSeconds,bytes:0,missing:[],ready:[]};
         for(const block of plan.blocks) {
           canceled(signal);const spec=await this.spec(plan,block),lease=await cache.acquire(spec);
           if(lease){state.preparedSeconds+=seconds(block);state.bytes+=lease.bytes;leases.push(lease);state.ready.push({block,spec,bytes:lease.bytes});}
@@ -413,16 +432,8 @@ export class RenderPipeline {
         }
         state.revision=cache.revision;this.preparationPlans.delete(id);this.preparationPlans.set(id,state);
         while(this.preparationPlans.size>2)this.preparationPlans.delete(this.preparationPlans.keys().next().value);
-      } else {
-        // Revalidate and pin completed cache files without rebuilding every
-        // comment signature/source interval. Never evict this material's own
-        // completed blocks to make space for its next block.
-        for(const ready of [...state.ready]) {
-          canceled(signal);const lease=await cache.acquire(ready.spec);
-          if(lease)leases.push(lease);
-          else { state.ready.splice(state.ready.indexOf(ready),1);state.missing.push(ready.block);state.preparedSeconds-=seconds(ready.block);state.bytes-=ready.bytes; }
-        }
-      }
+      } else if(resume)deferredReady=state.ready.length;
+      else await pinReady(state.ready); // Finite budgets must pin the material across every build.
       const report=()=>({preparedSeconds:state.preparedSeconds,totalSeconds,bytes:state.bytes});
       onProgress?.(report());
       if(state.missing.length) {
@@ -431,7 +442,7 @@ export class RenderPipeline {
         let batch=state.missing.slice(0,decision.concurrency);
         const adjacent=state.missing.slice(0,2).map(b=>({...b,from:b.startMs/1000,to:b.endMs/1000}));
         const sequenceBytes=adjacent.reduce((sum,p)=>sum+Math.ceil((p.to-p.from)*2*1024**2),0);
-        const cacheUsed=[...(cache.entries?.values()||[])].reduce((sum,e)=>sum+e.bytes,0);
+        const cacheUsed=cache.maxBytes===Infinity?0:[...(cache.entries?.values()||[])].reduce((sum,e)=>sum+e.bytes,0);
         if(!automatic&&decision.concurrency===1&&!['last-block','cache-budget','disk-pressure','memory-pressure','small-device','resources-unavailable'].includes(decision.reason)&&
           this.sequenceAllowed(plan,adjacent)&&cacheUsed+(cache.reserved||0)+sequenceBytes<=cache.maxBytes)batch=state.missing.slice(0,2);
         operation.blocks=batch;
@@ -484,8 +495,19 @@ export class RenderPipeline {
           if(!live&&timing&&policy?.last)timing.policy={...policy.last};
         }
         canceled(signal);
+        if(incremental&&!state.missing.length&&state.revision===cache.revision){
+          // Files/sidecars can also change outside the process, without a cache
+          // revision. Audit the complete source and released leases before ready.
+          for(const [i,source] of plan.sources.entries()){
+            canceled(signal);
+            if(await this.sourceFingerprint(source,source.start,source.start+source.duration)!==fingerprints[i]){
+              this.preparationPlans.delete(id);return {done:false,preparedSeconds:0,totalSeconds,bytes:0};
+            }
+          }
+          if(deferredReady)await pinReady(state.ready.slice(0,deferredReady));
+        }
       }
-      return {done:!live&&!state.missing.length&&state.revision===cache.revision,...report(),...(live?{live:true,...(!state.missing.length?{waiting:plan.waiting||'tail',retryAfterMs:plan.retryAfterMs||10000,...(plan.waiting==='tail'&&plan.nextEligibleAt!==undefined?{nextEligibleAt:plan.nextEligibleAt}:{})}:{})}:{})};
+      return {done:!live&&!state.missing.length&&state.revision===cache.revision&&this.preparationPlans.get(id)===state,...report(),...(live?{live:true,...(!state.missing.length?{waiting:plan.waiting||'tail',retryAfterMs:plan.retryAfterMs||10000,...(plan.waiting==='tail'&&plan.nextEligibleAt!==undefined?{nextEligibleAt:plan.nextEligibleAt}:{})}:{})}:{})};
     }catch(error){
       if(live&&['PREP_STALE','PREP_SOURCE_STALE','PREP_PENDING'].includes(error.code)){this.preparationPlans.delete(id);return {done:false,preparedSeconds:0,totalSeconds:0,bytes:0,live:true,waiting:error.code==='PREP_SOURCE_STALE'?'codec':'metadata',retryAfterMs:10000};}
       throw error;

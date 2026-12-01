@@ -174,7 +174,7 @@ export function useMessageBrowser({
   return {
     query, messages, giftRows, lotteryRows, showGiftList, followMessages, messageList, feedKey,
     messagePage, messageLoading, messageFollowPaused, messageBrowseTime, messageRange,
-    searchKeyword, searching, searchChat, searchGifts, emptySearch, searchPattern, followMessageList, activeSenderFilter,
+    searching, searchChat, searchGifts, emptySearch, searchPattern, followMessageList, activeSenderFilter,
     pauseMessageFollow, manualMessageScroll, syncMessageBrowseTime, jumpMessages, resumeMessageFollow,
     startMessageNavigation, previewMessageNavigation, stopMessageDrag, shouldFollowPlayback,
     loadMessages, loadMessagePage, searchChanged, changeGiftList, clearMessageSearch,

@@ -13,7 +13,41 @@ export class DouyinUserFollow{
     for(const saved of Array.isArray(savedUsers)?savedUsers:[]){const uid=decimal(saved?.uid);if(!uid||this.targets.size>=64)continue;this.targets.set(uid,{uid,name:String(saved.name||'抖音用户').slice(0,100),secUid:String(saved.secUid||''),profile:String(saved.profile||''),ownWebRid:decimal(saved.ownWebRid),enabled:saved.enabled===true,generation:0,nextAt:0,state:saved.enabled?'监控中，等待开播或连麦':'已停止',failures:0});}
     recorder.followCaptured=room=>{for(const target of this.targets.values())if(target.active?.webRid===room.webRid)this.attachMaterial(target);};
   }
-  get snapshot(){return [...this.targets.values()].map(target=>({uid:target.uid,name:target.name,profile:target.profile,ownWebRid:target.ownWebRid||'',enabled:target.enabled,streaming:target.enabled && target.streaming === true,state:this.recorder.entries.get(target.active?.webRid)?.recoveryReason||target.state,kind:target.active?.kind||'',webRid:target.active?.webRid||'',host:target.active?.host||'',recording:!!target.active&&!!this.recorder.entries.get(target.active.webRid)?.recording,policyPending:!!this.recorder.policy?.blocked('douyin',target.uid)&&this.continuesBroadcast(target),error:this.recorder.entries.get(target.active?.webRid)?.error||'',chatError:this.recorder.entries.get(target.active?.webRid)?.chatError||'',history:this.store.all('SELECT * FROM douyin_follow_intervals WHERE uid=? ORDER BY discovered DESC LIMIT 10',target.uid).map(row=>({...row,materials:this.store.all('SELECT session FROM douyin_follow_materials WHERE interval=?',row.id).map(item=>item.session)}))}));}
+  get snapshot() { return this.describeTargets(true); }
+
+  describeTargets(includeHistory = false) {
+    const histories = includeHistory ? this.histories([...this.targets.keys()]) : null;
+    return [...this.targets.values()].map(target => {
+      const active = target.active, room = this.recorder.entries.get(active?.webRid);
+      return {
+        uid:target.uid, name:target.name, profile:target.profile, ownWebRid:target.ownWebRid || '',
+        enabled:target.enabled, streaming:target.enabled && target.streaming === true,
+        state:room?.recoveryReason || target.state, kind:active?.kind || '', webRid:active?.webRid || '',
+        host:active?.host || '', recording:!!active && !!room?.recording,
+        policyPending:!!this.recorder.policy?.blocked('douyin',target.uid) && this.continuesBroadcast(target),
+        error:room?.error || '', chatError:room?.chatError || '',
+        ...(histories ? {history:histories.get(target.uid) || []} : {}),
+      };
+    });
+  }
+
+  histories(uids) {
+    const histories = new Map();
+    if (!uids.length) return histories;
+    // Limit each user's recent intervals before joining their linked materials.
+    const rows = this.store.all(`SELECT i.*, m.session AS material
+      FROM json_each(?) u JOIN douyin_follow_intervals i ON i.rowid IN (
+        SELECT rowid FROM douyin_follow_intervals WHERE uid=u.value ORDER BY discovered DESC, rowid LIMIT 10
+      ) LEFT JOIN douyin_follow_materials m ON m.interval=i.id
+      ORDER BY i.uid, i.discovered DESC, i.rowid, m.session`, JSON.stringify(uids));
+    for (const {material, ...row} of rows) {
+      if (!histories.has(row.uid)) histories.set(row.uid, []);
+      const items = histories.get(row.uid);
+      if (items.at(-1)?.id !== row.id) items.push({...row, materials:[]});
+      if (material !== null) items.at(-1).materials.push(material);
+    }
+    return histories;
+  }
   save(){this.store.setting('douyin-follow-users',[...this.targets.values()].map(({uid,secUid,name,profile,ownWebRid,enabled})=>({uid,secUid,name,profile,ownWebRid,enabled})));}
   register(identity,{enabled=false}={}){
     if(this.closed)throw Error('录制服务已关闭。');if(!decimal(identity?.uid))throw Error('主播身份无效。');

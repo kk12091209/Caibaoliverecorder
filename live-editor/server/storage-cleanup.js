@@ -94,21 +94,34 @@ async function directoryUsage(root, directory, seen) {
   return { bytes, incomplete };
 }
 
-export async function reviewStorageCleanup(store, temporary) {
+export async function reviewStorageCleanup(store, temporary, { usageIfRetained = false } = {}) {
   temporary.checkRoot();
+  const retainedPaths = new Set(store.retainedCleanup().flatMap(({ retained }) => retained
+    .map(entry => entry.path).filter(file => within(temporary.root, file)).map(pathKey)));
+  const retainedParents = new Set([...retainedPaths].map(file => path.dirname(file)));
+  const missingSessions = new Map();
+  function missingSession(id) {
+    if (!id) return false;
+    if (!missingSessions.has(id)) missingSessions.set(id, !store.get(`SELECT 1 FROM sessions WHERE id=?
+      UNION ALL SELECT 1 FROM cleanup_relocated WHERE session=? LIMIT 1`, id, id));
+    return missingSessions.get(id);
+  }
+  // Known live workspaces can contain thousands of export files. Inspect their
+  // owner marker, then skip their contents unless a retained receipt names them.
+  const reviewed = await temporary.review((directory, marker) => {
+    const key = pathKey(directory);
+    return retainedPaths.has(key) || retainedParents.has(key) || missingSession(marker?.sessionId);
+  });
+  const workspaces = reviewed.filter(({ path: directory, files, sessionId }) => {
+    if (retainedPaths.has(pathKey(directory)) || files.some(file => retainedPaths.has(pathKey(path.join(directory, file.name))))) return true;
+    // Old workspaces can outlive their session even if no cleanup receipt was written.
+    return files.length > 0 && missingSession(sessionId);
+  });
+  if (usageIfRetained && !workspaces.length) return { usage: null, workspaces, removedBytes: temporary.removedBytes };
   const seen = new Set(), usage = {};
   for (const [kind, location] of categories) {
     usage[kind] = await directoryUsage(store.root, path.join(store.root, location), seen);
   }
-  const reviewed = await temporary.review();
-  const retainedPaths = new Set(store.retainedCleanup().flatMap(({ retained }) => retained
-    .map(entry => entry.path).filter(file => within(temporary.root, file)).map(pathKey)));
-  const workspaces = reviewed.filter(({ path: directory, files, sessionId }) => {
-    if (retainedPaths.has(pathKey(directory)) || files.some(file => retainedPaths.has(pathKey(path.join(directory, file.name))))) return true;
-    // Old workspaces can outlive their session even if no cleanup receipt was written.
-    return files.length > 0 && sessionId && !store.get(`SELECT 1 FROM sessions WHERE id=?
-      UNION ALL SELECT 1 FROM cleanup_relocated WHERE session=? LIMIT 1`, sessionId, sessionId);
-  });
   return { usage, workspaces, removedBytes: temporary.removedBytes };
 }
 

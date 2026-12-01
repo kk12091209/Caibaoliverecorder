@@ -18,6 +18,7 @@ const sourcePathKey = file => process.platform==='win32'?path.resolve(file).toLo
 export class Store {
   constructor(root) {
     this.root = path.resolve(root);
+    this.materialListVersion = randomUUID();
     fs.mkdirSync(this.root, { recursive: true });
     const rootStat=fs.statSync(this.root,{bigint:true});
     this.cleanupStorage=[String(rootStat.dev),String(rootStat.ino)];
@@ -78,9 +79,17 @@ export class Store {
     for (const name of ['purged_at','purge_started_at','purge_error','purge_plan','purge_retained']) if (!this.all('PRAGMA table_info(sessions)').some(c => c.name === name)) this.db.exec(`ALTER TABLE sessions ADD COLUMN ${name} TEXT NOT NULL DEFAULT ''`);
     if (!this.all('PRAGMA table_info(jobs)').some(c => c.name === 'mode')) this.db.exec("ALTER TABLE jobs ADD COLUMN mode TEXT NOT NULL DEFAULT 'clean'");
     if (!this.all('PRAGMA table_info(source_storage)').some(c => c.name === 'eligible')) this.db.exec('ALTER TABLE source_storage ADD COLUMN eligible INTEGER NOT NULL DEFAULT 0');
+    // Older Bilibili sources only acquired eligibility on an observed live opening.
+    if (!this.all('PRAGMA table_info(sources)').some(c => c.name === 'live_opened')) this.transaction(()=>{
+      this.db.exec(`ALTER TABLE sources ADD COLUMN live_opened INTEGER NOT NULL DEFAULT 0;
+        UPDATE sources SET live_opened=1 WHERE closed=0 AND session IN (SELECT id FROM sessions WHERE room>0)
+        AND id IN (SELECT source FROM source_storage WHERE eligible=1)`);
+    });
     if (!this.all('PRAGMA table_info(compact_chunks)').some(c => c.name === 'keys_hash')) this.db.exec("ALTER TABLE compact_chunks ADD COLUMN keys_hash TEXT NOT NULL DEFAULT ''");
     for(const name of ['avatar','avatar_key'])if(!this.all('PRAGMA table_info(linkmic_people)').some(c=>c.name===name))this.db.exec(`ALTER TABLE linkmic_people ADD COLUMN ${name} TEXT NOT NULL DEFAULT ''`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS jobs_session_status_created ON jobs(session,status,created);
+      CREATE INDEX IF NOT EXISTS sources_ingest_active ON sources(closed) WHERE closed<2 AND error='';
+      CREATE INDEX IF NOT EXISTS sources_ingest_history ON sources(session,id) WHERE closed=2 AND error='';
       CREATE INDEX IF NOT EXISTS sources_session_start ON sources(session,start);`);
     installLayoutTracking(this);
     installGifts(this);
@@ -123,6 +132,7 @@ export class Store {
     // before it can inventory the files. Older clients can read an empty list.
     const origin = {storageRoot:this.root, storageIdentity:this.cleanupStorage, pending:true, files:[], directories:[]};
     this.run("UPDATE sessions SET deleted_at=?,purge_started_at=?,purge_plan=?,purge_error='' WHERE id=?",now,now,JSON.stringify(origin),id);
+    this.materialListVersion = randomUUID();
   }
   async deleteSession(id, confirmed, { control, resourcesStopped = false, keepRetained = false, manualRetry = false }={}) {
     if (confirmed !== true) throw new Error('请先确认是否删除这份素材。');
@@ -194,6 +204,7 @@ export class Store {
         // deletion remains retryable but cannot restore a damaged recording.
         this.run("UPDATE sessions SET deleted_at=CASE WHEN deleted_at='' THEN ? ELSE deleted_at END,purge_started_at=CASE WHEN purge_started_at='' THEN ? ELSE purge_started_at END,purge_error='',purge_retained='',purge_plan=? WHERE id=?",now,now,serialized,id);
       });
+      if (!session.deleted_at) this.materialListVersion = randomUUID();
       started=true;
       control?.stage('files', '正在清理原片与分片');
       const completedPaths=new Set(this.all('SELECT path FROM cleanup_completed WHERE session=?',id).map(x=>x.path));
@@ -351,7 +362,14 @@ export class Store {
   setting(key, value) {
     if (value !== undefined) this.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', key, JSON.stringify(value));
     const row=this.get('SELECT value FROM settings WHERE key=?',key);
-    if(!row)return undefined;
+    return row ? this.readSettingValue(key, row) : undefined;
+  }
+  settingsByKey(keys) {
+    if (!keys.length) return new Map();
+    const rows = this.all('SELECT key,value FROM settings WHERE key IN (SELECT value FROM json_each(?))', JSON.stringify(keys));
+    return new Map(rows.map(({key,value}) => [key, this.readSettingValue(key, {value})]));
+  }
+  readSettingValue(key, row) {
     try {const value=JSON.parse(row.value);if(!validSetting(key,value))throw new SyntaxError('Invalid setting');return value;}
     catch(error){if(!(error instanceof SyntaxError))throw error;this.recoverRecord('settings',key,row,()=>this.run('DELETE FROM settings WHERE key=?',key));return undefined;}
   }

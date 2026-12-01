@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {DouyinStreamChange as StreamChange} from './douyin-flv.js';
-import {openRecordingInput} from './recording-input.js';
+import {deferRecordingRoute, openRecordingInput} from './recording-input.js';
 import {chatRate} from './chat-rules.js';
 
 export const xmlText=value=>String(value??'').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g,'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&apos;');
@@ -44,6 +44,7 @@ export class FlvRecorder {
     this.chat.setRateLimit?.(chatRate(store));
     this.credentialVersion=0;
     const savedRooms=store.setting(this.platform+'-rooms');
+    this.savedRoomsJson = JSON.stringify(savedRooms ?? []);
     for(const saved of Array.isArray(savedRooms)?savedRooms:[])if(saved&&typeof saved.webRid==='string'&&/^\d{1,20}$/.test(saved.webRid)&&this.entries.size<64)this.entries.set(saved.webRid,this.entry(saved));
   }
   entry(saved){return {webRid:saved.webRid,name:String(saved.name||this.label+'直播间').slice(0,100),title:String(saved.title||'').slice(0,300),autoRecord:saved.autoRecord!==false,enabled:saved.enabled!==false,followers:new Map(),streaming:false,recording:false,error:'',chatError:'',nextPoll:0,retryAt:0,recoveryFailures:0,recoveryReason:''};}
@@ -85,7 +86,14 @@ export class FlvRecorder {
     }
   }
 
-  save(){this.store.setting(this.platform+'-rooms',[...this.entries.values()].filter(room=>!room.followOnly).map(room=>({webRid:room.webRid,name:room.name,title:room.title,autoRecord:room.autoRecord,enabled:room.enabled})));}
+  save() {
+    const rooms = [...this.entries.values()].filter(room => !room.followOnly)
+      .map(({webRid,name,title,autoRecord,enabled}) => ({webRid,name,title,autoRecord,enabled}));
+    const serialized = JSON.stringify(rooms);
+    if (serialized === this.savedRoomsJson) return;
+    this.store.setting(this.platform+'-rooms', rooms);
+    this.savedRoomsJson = serialized;
+  }
   async acquireFollow(uid,metadata,isCurrent=()=>true){
     this.assertOpen();let room=this.entries.get(metadata.webRid);
     this.policy?.assertAllowed(this.platform,uid);
@@ -165,9 +173,9 @@ export class FlvRecorder {
     let input,flv,xml,source,session,normalizer;
     let chatWriteBlocked=false;
     let lastData=this.now(),lastMedia=lastData,lastVideo=lastData,mediaValue=-1,videoValue=null,recordError,recoverable;
-    const healthySince=this.now();
+    let openedAt, stable=false, endedByInput=false;
     const watchdog=setInterval(()=>{
-      if(abort.signal.aborted||!input)return;
+      if(abort.signal.aborted||!input||room.progress?.inFlightWriteSince!=null)return;
       const at=this.now();
       const reason=at-lastData>=this.idleMs?'直播连接长时间未收到数据。'
         :at-lastMedia>=this.mediaIdleMs||normalizer?.videoTime!==null&&normalizer?.videoTime!==undefined&&at-lastVideo>=this.mediaIdleMs?'直播仍收到数据，但有效画面时间未推进。':'';
@@ -175,7 +183,7 @@ export class FlvRecorder {
     },this.watchdogMs);
     const signal=AbortSignal.any([this.shutdown.signal,abort.signal]);
     try{
-      input=await openRecordingInput(metadata,this,signal,room.routePass);
+      input=await openRecordingInput(metadata,this,signal,room.routePass,room.deferredRoutes);
       signal.throwIfAborted();
       if(!this.continuesBroadcast(room,metadata)){
         try{this.policy?.assertAllowed(this.platform,metadata.ownerId);}
@@ -183,7 +191,7 @@ export class FlvRecorder {
         if(!this.wanted(room))return;
       }
       room.routePass=0;room.error='';
-      normalizer=input.normalizer;lastData=lastMedia=lastVideo=this.now();
+      normalizer=input.normalizer;openedAt=lastData=lastMedia=lastVideo=this.now();
       const wall=new Date(this.now()).toISOString(),directory=path.join(this.store.root,'originals',this.platform,room.webRid);
       await fs.mkdir(directory,{recursive:true});const file=path.join(directory,wall.replace(/[^\d]/g,'')+'-'+randomUUID()+'.flv');
       flv=await fs.open(file,'wx');
@@ -225,19 +233,22 @@ export class FlvRecorder {
         room.chatError='弹幕暂时无法连接。';this.store.diagnostics?.record(this.label+'弹幕',`房间 ${room.webRid}：弹幕采集未能启动。`,{level:'警告'});
       });
       for await(const frames of input.frames){
-        lastData=this.now();if(signal.aborted)break;
+        if(signal.aborted)break;
         const started=this.now();let written=0;
         room.progress.inFlightWriteSince=started;
         for(const bytes of frames){await writeAll(flv,bytes);written+=bytes.length;}
         room.progress.bytes+=written;room.progress.mediaMs=normalizer.duration*1000;
-        room.progress.writeLatencyMs=Math.max(0,this.now()-started);room.progress.inFlightWriteSince=null;room.progress.observedAt=this.now();
+        lastData=this.now();room.progress.writeLatencyMs=Math.max(0,lastData-started);room.progress.inFlightWriteSince=null;room.progress.observedAt=lastData;
         if(room.progress.mediaMs>mediaValue){mediaValue=room.progress.mediaMs;lastMedia=this.now();}
         if(normalizer.videoTime!==null&&(videoValue===null||normalizer.videoTime>videoValue)){
           const advanced=videoValue!==null;videoValue=normalizer.videoTime;lastVideo=this.now();
           if(advanced&&room.recoveryReason){room.recoveryReason='';room.error='';this.store.diagnostics?.record(this.label+'录制恢复',`房间 ${room.webRid}：已重新收到有效画面，继续录制。`);}
         }
-        if(this.now()-healthySince>=30000&&this.now()-lastVideo<this.mediaIdleMs&&normalizer.duration>=20)room.recoveryFailures=0;
+        if(!stable&&this.now()-openedAt>=30000&&this.now()-lastVideo<this.mediaIdleMs&&normalizer.videoTime>=20000){
+          stable=true;room.recoveryFailures=0;room.deferredRoutes?.clear();
+        }
       }
+      endedByInput=!signal.aborted;
       if(signal.aborted&&signal.reason?.code==='DOUYIN_STREAM_CHANGE')throw signal.reason;
     }catch(error){
       recoverable=signal.aborted?(signal.reason?.code==='DOUYIN_STREAM_CHANGE'?signal.reason:null):error.code==='DOUYIN_STREAM_CHANGE'?error:null;
@@ -263,6 +274,13 @@ export class FlvRecorder {
         this.store.run('UPDATE sources SET closed=MAX(closed,?),error=? WHERE id=?',recordError?2:1,recordError?.message||'',source.id);
         this.store.run("UPDATE sessions SET status=?,error=? WHERE id=?",recordError?'finishing':this.wanted(room)&&!this.closed?'waiting':'finishing',recordError?.message||'',session.id);
       }
+      if(source&&!recordError&&!stable&&(recoverable||endedByInput)&&!this.closed&&room.streaming&&this.wanted(room)){
+        // A valid first frame followed by a short EOF or stall is not a healthy
+        // recording. Prefer other current routes next time, but retain this one
+        // as a fallback. Repeated failures move to the back of that group.
+        room.deferredRoutes??=new Set();
+        deferRecordingRoute(room.deferredRoutes,input.key);
+      }
       room.recording=false;room.abort=null;room.openingRoomId=null;room.sourceId=null;room.progress=null;room.retryAt=this.now()+3000;
       if(recoverable&&!recordError&&!this.closed&&this.wanted(room)){
         const delay=Math.min(30000,1000*2**Math.min(room.recoveryFailures++,5));
@@ -281,14 +299,26 @@ export class FlvRecorder {
     room.routePass=0;
     clearTimeout(room.recoveryTimer);room.recoveryTimer=null;room.recoveryReason='';room.recoveryFailures=0;
     room.abort?.abort();await room.active;
+    room.deferredRoutes?.clear();
     if(room.session){this.store.run("UPDATE sessions SET status='finishing' WHERE id=? AND status IN ('recording','waiting')",room.session);room.session=null;room.actualRoom=null;}
     room.recordingAnchorKey = null;
     if(!room.autoRecord)room.enabled=false;
   }
   async stopRoom(key){this.assertOpen();const room=this.room(key);room.enabled=false;this.save();if(!this.wanted(room))await this.finish(room);}
   async removeRoom(key,confirmed){if(confirmed!==true)throw new Error('请先确认是否移除这个监控房间。');await this.stopRoom(key);this.entries.delete(this.room(key).webRid);this.save();}
-  async stopForExit(){this.paused=true;clearTimeout(this.timer);await Promise.all([...this.entries.values()].map(room=>this.finish(room)));}
-  async pauseIdle(){if([...this.entries.values()].some(room=>room.active||room.recording))return false;this.paused=true;clearTimeout(this.timer);await this.polling;return ![...this.entries.values()].some(room=>room.active||room.recording);}
-  resume(){if(this.closed)return;this.paused=false;this.schedule();}
+  async stopForExit(){this.stoppingForExit=true;this.paused=true;clearTimeout(this.timer);this.timer=null;await Promise.all([...this.entries.values()].map(room=>this.finish(room)));}
+  async pauseIdle(){
+    const busy=()=>[...this.entries.values()].some(room=>room.active||room.recording);
+    if(busy())return false;
+    this.paused=true;clearTimeout(this.timer);this.timer=null;
+    try {
+      await this.polling;
+      if(!busy())return true;
+    } catch(error) {
+      this.resume();throw error;
+    }
+    this.resume();return false;
+  }
+  resume(){if(this.closed||this.stoppingForExit)return;this.paused=false;this.schedule();}
   close(){return this.closing??=(async()=>{this.closed=true;this.paused=true;clearTimeout(this.timer);this.shutdown.abort();await this.polling;await Promise.all([...this.entries.values()].map(room=>this.finish(room)));await this.chat.close();})();}
 }

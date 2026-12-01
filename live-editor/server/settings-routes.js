@@ -11,7 +11,7 @@ import { validateTimestampStyle, TIMESTAMP_STYLE_SETTING, validateTimestampPosit
 
 // A matched route returns true after sending its response. Unmatched requests
 // continue through the existing authenticated request pipeline.
-export async function handleSettingsRoutes({req,res,p},{store,media,stylePreview,settingsSnapshot,validateCloseAction,recorder,preparation}) {
+export async function handleSettingsRoutes({req,res,p,url},{store,media,stylePreview,settingsSnapshot,validateCloseAction,recorder,preparation}) {
   if(p==='/api/danmaku-style/preview'&&req.method==='POST'){
     const input=await body(req),controller=new AbortController();res.once('close',()=>controller.abort());
     const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(input.motion===true?30000:15000)]);
@@ -66,15 +66,16 @@ export async function handleSettingsRoutes({req,res,p},{store,media,stylePreview
       return json(res,{ok:true,...settingsSnapshot()});
     }finally{media.fonts.changing=false;}
   }
-  if(p==='/api/storage/cleanup'&&req.method==='GET')return json(res,await reviewStorageCleanup(store,media.temporaryWorkspaces));
+  const cleanupSnapshot=()=>reviewStorageCleanup(store,media.temporaryWorkspaces,{usageIfRetained:url.searchParams.get('usage')==='if-retained'});
+  if(p==='/api/storage/cleanup'&&req.method==='GET')return json(res,await cleanupSnapshot());
   if(p==='/api/storage/cleanup/review'&&req.method==='POST'){
     await reconcileTemporaryReceipts(store,media.temporaryWorkspaces);
-    return json(res,await reviewStorageCleanup(store,media.temporaryWorkspaces));
+    return json(res,await cleanupSnapshot());
   }
   if(p==='/api/storage/cleanup/retry'&&req.method==='POST'){
     await media.cleanupStaleTemporary();
     await reconcileTemporaryReceipts(store,media.temporaryWorkspaces);
-    return json(res,await reviewStorageCleanup(store,media.temporaryWorkspaces));
+    return json(res,await cleanupSnapshot());
   }
   if(p==='/api/storage/cleanup/remove'&&req.method==='POST'){
     const temporary=media.temporaryWorkspaces,result=await temporary.removeReviewed(await body(req,4096));

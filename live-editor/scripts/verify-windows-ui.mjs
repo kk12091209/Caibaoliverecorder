@@ -35,8 +35,8 @@ async function verifyAutoPostMenu(page){
  ];
  const snapshot=()=>({...base,anchors,recorder:{...base.recorder,biliOnline:true,douyinOnline:true,xiaohongshuOnline:true},
   autoPost:{...base.autoPost,cookieConfigured},bilibiliPublisher:{...base.bilibiliPublisher,configured:cookieConfigured,cookieConfigured,accountUid:cookieConfigured?account.uid:''}});
- await page.route('**/api/state',route=>route.fulfill({json:snapshot()}));
- await page.route('**/api/events',route=>route.fulfill({contentType:'text/event-stream',body:`data: ${JSON.stringify(snapshot())}\n\n`}));
+ await page.route('**/api/state?view=summary',route=>route.fulfill({json:snapshot()}));
+ await page.route('**/api/events?view=summary',route=>route.fulfill({contentType:'text/event-stream',body:`data: ${JSON.stringify(snapshot())}\n\n`}));
  await page.route('**/api/bilibili-publication-categories',route=>route.fulfill({json:{categories:[
   {id:'1',name:'动画',children:[{id:'171',name:'综合'}]},
   {id:'4',name:'游戏',children:[{id:'17',name:'单机游戏'}]}

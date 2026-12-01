@@ -13,9 +13,7 @@ export function chatRate(store) {
 }
 export function isLongChat(text) {
   if (typeof text !== 'string') return true;
-  let length = 0;
-  for (const character of text) if (++length >= 30) return true;
-  return false;
+  return /^[\s\S]{30}/u.test(text);
 }
 
 // A bounded rolling window, separate for every material. A fifth occurrence

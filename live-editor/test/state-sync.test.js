@@ -41,3 +41,29 @@ test('initial API failure still opens push and retries without overlapping reque
   state.read=async()=>({version:2});await state.advance(2500);assert.equal(state.values.at(-1).version,2);
   state.message({version:3});await state.advance(2500);assert.equal(state.reads,2);
 });
+
+test('heartbeats keep a quiet stream healthy, patches merge and reconnect replaces its baseline', async t => {
+  const {state,sync} = fixture(t);
+  sync.start();
+  await turn();
+  state.message({sessions:[{id:'one'}], recording:false, old:'gone'});
+  const applications = state.values.length;
+  for (let i=0; i<5; i++) {
+    state.message({workbench:'heartbeat'});
+    await state.advance(2000);
+  }
+  assert.equal(state.values.length,applications);
+  assert.equal(state.reads,1);
+  state.message({workbench:'patch',fields:{recording:true},removed:['old']});
+  assert.deepEqual(state.values.at(-1),{sessions:[{id:'one'}],recording:true});
+  // REST can observe a transient value between pushes. The following quiet
+  // heartbeat confirms the SSE baseline if the server has already reverted.
+  state.read=async()=>({recording:'transient'});
+  await sync.refresh();
+  state.message({workbench:'heartbeat'});
+  assert.deepEqual(state.values.at(-1),{sessions:[{id:'one'}],recording:true});
+  state.sources.at(-1).onerror();
+  await state.advance(7000);
+  state.message({sessions:[],recording:false});
+  assert.deepEqual(state.values.at(-1),{sessions:[],recording:false});
+});

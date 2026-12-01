@@ -17,16 +17,12 @@ export default [
     rules: { 'no-undef': 'error', 'vue/no-undef-properties': 'error' },
   },
   {
-    files: ['src/use-*.js'],
+    files: ['src/**/*.js', 'shared/**/*.js'],
     languageOptions: { globals: globals.browser },
     rules,
   },
   {
-    files: [
-      'server/index.js', 'server/*-routes.js', 'server/http-response.js',
-      'server/*-platform.js', 'server/multi-platform-recorder.js', 'server/room-lookup.js',
-      'server/app-activity.js', 'server/workbench-snapshot.js', 'server/app-lifecycle.js',
-    ],
+    files: ['server/**/*.js'],
     languageOptions: { globals: globals.node },
     rules,
   },
