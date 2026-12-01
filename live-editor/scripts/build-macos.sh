@@ -44,7 +44,7 @@ python3 - "$PUBLISH" "$RESOURCES/runtime/recorder" <<'PY'
 import shutil,sys
 # Local CLI runs can create logs beside cached binaries. Never publish those
 # files or debug symbols; the installed Mac app writes logs under user data.
-shutil.copytree(sys.argv[1],sys.argv[2],ignore=shutil.ignore_patterns('logs','*.pdb'))
+shutil.copytree(sys.argv[1],sys.argv[2],ignore=shutil.ignore_patterns('logs','*.pdb','System.Reactive.xml'))
 PY
 cp LICENSE THIRD_PARTY_NOTICES.md "$RESOURCES/licenses/"
 cp "$CAIBO_MAC_NODE_ROOT/LICENSE" "$RESOURCES/licenses/Node-LICENSE.txt"

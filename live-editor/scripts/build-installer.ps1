@@ -29,9 +29,17 @@ foreach ($item in Get-ChildItem -LiteralPath $Stage -Recurse -Force) {
 }
 if ((Get-FileHash -LiteralPath $compiler -Algorithm SHA256).Hash -ne '0A8757031B33777E4C9CBFFEE40F11A5062B36D25CBE144C1DB73B6102B80AD7') { throw 'Expected pinned Inno Setup 6.7.3 compiler.' }
 New-Item -ItemType Directory -Force -Path $OutputRoot | Out-Null
+$assetHelper = Join-Path ([IO.Path]::GetTempPath()) ('caibo-upgrade-assets-' + [Guid]::NewGuid().ToString('N') + '.exe')
+if (Test-Path -LiteralPath $assetHelper) { throw 'Installer helper output already exists.' }
+$csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$assetSource = Join-Path (Split-Path $PSScriptRoot -Parent) 'installer\UpgradeAssets.cs'
+& $csc /nologo /target:exe /optimize+ /codepage:65001 /nowarn:0649 /reference:System.Runtime.Serialization.dll ("/out:$assetHelper") $assetSource | Out-Host
+if ($LASTEXITCODE -ne 0) { throw 'Could not compile the installer asset verifier.' }
 $numericVersion = ($Version -split '-beta\.', 2)[0]
-$compilerArguments = @('/Qp',("/DStageDir=$Stage"),("/DAppVersion=$Version"),("/DAppNumericVersion=$numericVersion"),("/DSetupOutputDir=$OutputRoot"),("/DSetupAppId=$AppId"),("/DSetupBaseName=$BaseName"),("/DInnoLicense=" + (Join-Path $compilerRoot 'LICENSE.TXT')))
+$compilerArguments = @('/Qp',("/DStageDir=$Stage"),("/DAssetHelper=$assetHelper"),("/DAppVersion=$Version"),("/DAppNumericVersion=$numericVersion"),("/DSetupOutputDir=$OutputRoot"),("/DSetupAppId=$AppId"),("/DSetupBaseName=$BaseName"),("/DInnoLicense=" + (Join-Path $compilerRoot 'LICENSE.TXT')))
 if ($QaFastCompile) { $compilerArguments += '/DQaFastCompile=1' }
-& $compiler @compilerArguments (Join-Path (Split-Path $PSScriptRoot -Parent) 'installer\setup.iss') | Out-Host
-if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $installer)) { throw 'Installer compilation failed.' }
+try {
+    & $compiler @compilerArguments (Join-Path (Split-Path $PSScriptRoot -Parent) 'installer\setup.iss') | Out-Host
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $installer)) { throw 'Installer compilation failed.' }
+} finally { Remove-Item -LiteralPath $assetHelper -ErrorAction SilentlyContinue }
 Write-Output $installer

@@ -4,12 +4,13 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { delay, alive } from './update-helper.js';
+import { beginApplication, cancelApplication, recordApplicationFile, saveApplication } from './update-application-cleanup.js';
 export class AutoUpdate{
   constructor({updates,runtime,appRoot,projectRoot,activity,quit}){Object.assign(this,{updates,runtime,appRoot,projectRoot,activity,quit});this.applying=false;}
-  async cancel(){if(this.applicationRoot)await fs.writeFile(path.join(this.applicationRoot,'cancel'),'cancelled').catch(()=>{});this.applying=false;this.updates.applying=false;this.updates.store.setting('update-auto-install',null);}
+  async cancel(){await cancelApplication(this.updates.root,this.applicationRecord).catch(()=>{});this.applying=false;this.updates.applying=false;this.updates.store.setting('update-auto-install',null);}
   async apply({target,guiPid}){
     if(this.applying)throw new Error('更新正在安装。');
-    this.applying=true;this.updates.applying=true;let root,child;
+    this.applying=true;this.updates.applying=true;let root,child,record;
     try{
     if(!Number.isInteger(guiPid)||guiPid<=0||!alive(guiPid)||![...this.runtime.clients.values()].some(client=>client.pid===guiPid))throw new Error('桌面连接已变化。');
     const samePath=(a,b)=>process.platform==='win32'?path.resolve(a).toLowerCase()===path.resolve(b).toLowerCase():path.resolve(a)===path.resolve(b);
@@ -23,15 +24,26 @@ export class AutoUpdate{
     target=actualTarget;
     const file=await this.updates.installPath();
       if(this.activity().updateBusy)throw new Error('已有任务开始，请等待任务结束后更新。');
-      const ticket=randomUUID();root=path.join(this.updates.root,'apply-'+ticket);this.applicationRoot=root;await fs.mkdir(root,{mode:0o700});
+      const ticket=randomUUID();root=path.join(this.updates.root,'apply-'+ticket);await fs.mkdir(root,{mode:0o700});
+      const {store,candidate}=this.updates;
+      record=await beginApplication(store,this.updates.root,ticket,candidate.version,process.platform,candidate.key);
+      this.applicationRecord=record;
       const node=path.join(root,process.platform==='win32'?'node.exe':'node');
-      await fs.copyFile(process.execPath,node);await fs.chmod(node,0o700);
-      await fs.copyFile(fileURLToPath(new URL('./update-helper.js',import.meta.url)),path.join(root,'helper.mjs'));
-      const packageFile=path.join(root,path.basename(file));await fs.copyFile(file,packageFile);
-      await fs.writeFile(path.join(root,'request.json'),JSON.stringify({schema:1,platform:process.platform,package:packageFile,target,guiPid,backendPid:process.pid,sha256:this.updates.ready.sha256,version:this.updates.candidate.version,revision:this.updates.candidate.revision}),{mode:0o600});
+      await fs.copyFile(process.execPath,node,fs.constants.COPYFILE_EXCL);await fs.chmod(node,0o700);
+      await recordApplicationFile(store,record,root,path.basename(node));
+      await fs.copyFile(fileURLToPath(new URL('./update-helper.js',import.meta.url)),path.join(root,'helper.mjs'),fs.constants.COPYFILE_EXCL);
+      await recordApplicationFile(store,record,root,'helper.mjs');
+      const packageFile=path.join(root,path.basename(file));await fs.copyFile(file,packageFile,fs.constants.COPYFILE_EXCL);
+      await recordApplicationFile(store,record,root,path.basename(file));
+      await fs.writeFile(path.join(root,'request.json'),JSON.stringify({schema:1,cleanupTicket:ticket,platform:process.platform,package:packageFile,target,guiPid,backendPid:process.pid,sha256:this.updates.ready.sha256,version:candidate.version,revision:candidate.revision}),{mode:0o600,flag:'wx'});
+      await recordApplicationFile(store,record,root,'request.json');
+      record.phase='launching';saveApplication(store,record);
       this.updates.store.setting('update-application',{ticket});
-      child=spawn(node,[path.join(root,'helper.mjs'),path.join(root,'request.json')],{detached:true,stdio:'ignore',windowsHide:true});
+      child=spawn(node,[path.join(root,'helper.mjs'),path.join(root,'request.json')],{detached:true,stdio:['pipe','ignore','ignore'],windowsHide:true});
+      child.stdin.on('error',()=>{}); // A helper which exits early may close the pipe.
       const launch=new Promise((resolve,reject)=>{child.once('error',reject);child.once('spawn',resolve);});await launch;child.unref();
+      record.phase='running';record.helperPid=child.pid;saveApplication(store,record);
+      child.stdin.end(ticket+'\n');
       const deadline=Date.now()+90000;
       for(;;){
         let result;try{result=JSON.parse(await fs.readFile(path.join(root,'status.json'),'utf8'));}catch(error){if(error.code!=='ENOENT')throw error;}
@@ -43,6 +55,13 @@ export class AutoUpdate{
       const decision=await this.quit();if(!decision.quitAccepted)throw new Error('当前有录制任务，请结束后更新。');
       this.updates.store.setting('update-auto-install',null);
       return decision;
-    }catch(error){if(root)await fs.writeFile(path.join(root,'cancel'),'cancelled').catch(()=>{});this.applying=false;this.updates.applying=false;this.updates.store.setting('update-auto-install',null);throw error;}
+    }catch(error){
+      child?.stdin?.destroy();
+      if(record && !child?.pid){record.phase='abandoned';saveApplication(this.updates.store,record);}
+      if(record)await cancelApplication(this.updates.root,record).catch(()=>{});
+      this.applying=false;this.updates.applying=false;this.updates.store.setting('update-auto-install',null);
+      if(record)void this.updates.recoverApplication().catch(()=>{});
+      throw error;
+    }
   }
 }

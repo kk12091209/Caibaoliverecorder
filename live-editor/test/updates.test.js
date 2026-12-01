@@ -250,7 +250,7 @@ test('安装路径仅通过授权桌面通道提供；Web 更新接口不接受�
   assert.equal((await post('/api/updates/download',{key:'wrong',url:'http://localhost/test'})).status,400);
   assert.equal((await post('/api/updates/download',{key:state.updates.candidate.key})).status,202);await app.updates.downloadTask;
   const response=await post('/internal/desktop',{action:'prepareUpdate'},{'X-Caibo-Instance':app.runtime.token});assert.equal(response.status,200);
-  const result=await response.json();assert.equal(path.dirname(result.updatePath),path.join(root,'updates'));
+  const result=await response.json();assert.equal(await fs.realpath(path.dirname(result.updatePath)),await fs.realpath(path.join(root,'updates')));
 });
 
 test('下载无进展会结束并清理临时文件；启动恢复只清理已登记的临时文件',async t=>{
@@ -260,8 +260,12 @@ test('下载无进展会结束并清理临时文件；启动恢复只清理已�
   assert.match(f.updates.error,/超时/);assert.deepEqual(await fs.readdir(f.updates.root),[]);
   const owned='12345678-1234-1234-1234-123456789012.part';
   await fs.writeFile(path.join(f.updates.root,owned),'partial');await fs.writeFile(path.join(f.updates.root,'unrelated.part'),'keep');
-  f.store.setting('update-partial',owned);await f.updates.recover();
+  const stat=await fs.stat(path.join(f.updates.root,owned),{bigint:true});
+  f.store.setting('update-partial',{name:owned,identity:[stat.dev,stat.ino,stat.birthtimeNs].join('/')});await f.updates.recover();
   assert.deepEqual(await fs.readdir(f.updates.root),['unrelated.part']);assert.equal(f.store.setting('update-partial'),null);
+  await fs.writeFile(path.join(f.updates.root,owned),'legacy path only');
+  f.store.setting('update-partial',owned);await f.updates.recover();
+  assert.equal(await fs.readFile(path.join(f.updates.root,owned),'utf8'),'legacy path only');
 });
 
 test('发布清单要求两端版本、修订、源码和真实验证结果一致',async()=>{
@@ -406,4 +410,113 @@ test('disabling during a beta check discards a response that arrives after the c
   await enable;
   assert.equal((await disable).candidate,null);
   assert.equal(u.snapshot().betaEnabled,false);
+});
+
+test('idle update collection preserves installed, rollback, active and unknown downloads across restart',async t=>{
+  let busy=true;
+  const f=await fixture(t,{current:{version:'0.4.10',revision:3,buildId:'0.4.10-r3'},activity:()=>({updateBusy:busy})});
+  await fs.mkdir(f.updates.root);
+  async function legacy(version,fill,size){
+    const data=Buffer.alloc(size,fill),name=packageName(version,'win32-x64');
+    await fs.writeFile(path.join(f.updates.root,name),data);
+    return {key:version,version,revision:1,name,sha256:sha(data)};
+  }
+  const obsolete=await legacy('0.3.0',1,4*1024*1024),rollback=await legacy('0.4.8',2,4096);
+  const missing=await legacy('0.4.9',3,100),currentPkg=await legacy('0.4.10',4,146),future=await legacy('0.4.11',5,150);
+  Object.assign(currentPkg,{revision:3,buildId:'0.4.10-r3'});
+  await fs.unlink(path.join(f.updates.root,missing.name));
+  const replaced=await legacy('0.2.0',6,100);await fs.writeFile(path.join(f.updates.root,replaced.name),Buffer.alloc(100,7));
+  const linked=await legacy('0.2.1',8,100);await fs.link(path.join(f.updates.root,linked.name),path.join(f.root,'external-link'));
+  const unknown=await legacy('0.1.2',9,201);
+  f.store.setting('update-retired-downloads',[obsolete,linked,replaced,rollback,missing,currentPkg]);
+  f.store.setting('update-download',future);
+  const exists=async row=>!!await fs.stat(path.join(f.updates.root,row.name)).catch(()=>null);
+  await f.updates.cleanupRetiredDownloads();assert.ok(await exists(obsolete));
+  busy=false;f.store.setting('update-application',{ticket:'active'});
+  await f.updates.cleanupRetiredDownloads();assert.ok(await exists(obsolete));f.store.setting('update-application',null);
+  const other=new Updates(f.store,{current:f.updates.current,platform:'win32-x64'});t.after(()=>other.close());
+  await other.cleanupRetiredDownloads();assert.equal(await exists(obsolete),false);
+  for(const protectedFile of [replaced,linked,rollback,currentPkg,future,unknown])assert.ok(await exists(protectedFile),protectedFile.name);
+  const history=f.store.setting('update-retired-downloads');
+  assert.equal(history.some(row=>row.version===obsolete.version||row.version===missing.version),false);
+  assert.ok(history.some(row=>row.version===replaced.version));
+});
+
+test('same-name revisions and same-name unowned files survive a verified download; changed cached files survive manual clear',async t=>{
+  const f=await fixture(t);
+  await fs.mkdir(f.updates.root);
+  const collision=path.join(f.updates.root,f.published.name);
+  await fs.writeFile(collision,'unowned file');
+  await downloaded(f);
+  const first=f.store.setting('update-download'),firstFile=f.updates.ready.file;
+  assert.ok(first.folder&&first.identity);assert.equal(await fs.readFile(collision,'utf8'),'unowned file');
+  assert.equal(await f.updates.installPath(),firstFile);
+  f.published=Object.assign(f.published,publication('win32-x64',4));
+  f.updates.lastAttempt=undefined;await downloaded(f);
+  const second=f.store.setting('update-download');
+  assert.notEqual(second.folder,first.folder);assert.deepEqual(await fs.readFile(firstFile),f.published.bytes);
+  assert.deepEqual(f.store.setting('update-retired-downloads'),[first]);
+  await fs.rename(f.updates.ready.file,f.updates.ready.file+'.saved');
+  await fs.writeFile(f.updates.ready.file,f.published.bytes);
+  await assert.rejects(f.updates.clearCache(),/已变化/);
+  assert.deepEqual(await fs.readFile(f.updates.ready.file),f.published.bytes);
+  assert.ok(f.store.setting('update-download'));
+});
+
+test('a crash after verified download publication restores its registration; rejected same-path replacement remains untouched',async t=>{
+  const f=await fixture(t);
+  const original=f.updates.registerDownload;
+  f.updates.registerDownload=()=>{throw new Error('simulated interrupted DB publication');};
+  await downloaded(f);assert.equal(f.updates.ready,null);const pending=f.store.setting('update-publishing');assert.ok(pending);
+  f.updates.registerDownload=original;await f.updates.recover();assert.equal(f.store.setting('update-publishing'),null);
+  assert.equal(f.store.setting('update-download').sha256,f.published.release.assets[1].digest.slice(7));
+  const file=path.join(f.updates.root,f.published.name);
+  await fs.rename(file,file+'.old');await fs.writeFile(file,f.published.bytes);
+  f.store.setting('update-publishing',pending);f.store.setting('update-download',null);await f.updates.recover();
+  assert.equal(f.store.setting('update-download'),null);assert.deepEqual(await fs.readFile(file),f.published.bytes);
+});
+
+test('a replacement partial during a download cannot become the published package or be deleted',async t=>{
+  const f=await fixture(t);let moved;
+  f.updates.fetcher=async(url,init)=>{
+    if(!url.endsWith('.exe'))return f.fetcher(url,init);
+    const data=f.published.bytes;
+    return {ok:true,status:200,headers:new Headers(),body:(async function*(){
+      yield data.subarray(0,4);
+      const partial=f.store.setting('update-partial');
+      moved=path.join(f.updates.root,partial.name);
+      await fs.rename(moved,moved+'.other');
+      await fs.writeFile(moved,'replaced file');
+      yield data.subarray(4);
+    })()};
+  };
+  await downloaded(f);
+  assert.equal(f.updates.ready,null);assert.match(f.updates.error,/临时文件已变化/);
+  assert.equal(await fs.readFile(moved,'utf8'),'replaced file');
+  await f.updates.recover();assert.equal(await fs.readFile(moved,'utf8'),'replaced file');
+});
+
+test('a locked failed download retains its own receipt through the next download and idle retry',async t=>{
+  const f=await fixture(t),unlink=fs.unlink.bind(fs);
+  let lockedFile,locked=true;
+  const wrapped=t.mock.method(fs,'unlink',async file=>{
+    if(locked&&file===lockedFile)throw Object.assign(new Error('sharing violation'),{code:'EPERM'});
+    return unlink(file);
+  });
+  f.updates.fetcher=async(url,init)=>{
+    if(!url.endsWith('.exe'))return f.fetcher(url,init);
+    return {ok:true,status:200,headers:new Headers(),body:(async function*(){
+      const partial=f.store.setting('update-partial');
+      lockedFile=path.join(f.updates.root,partial.name);
+      yield Buffer.alloc(2);
+    })()};
+  };
+  await downloaded(f);assert.match(f.updates.error,/校验失败/);
+  assert.equal(await fs.readFile(lockedFile).then(b=>b.length),2);
+  f.updates.fetcher=f.fetcher;await downloaded(f);assert.ok(f.updates.ready);
+  assert.equal(f.store.setting('update-retired-partials').length,1);
+  await f.updates.cleanupRetiredDownloads();assert.equal(await fs.readFile(lockedFile).then(b=>b.length),2);
+  locked=false;wrapped.mock.restore();await f.updates.cleanupRetiredDownloads();
+  await assert.rejects(fs.stat(lockedFile),{code:'ENOENT'});assert.deepEqual(f.store.setting('update-retired-partials'),[]);
+  assert.deepEqual(await fs.readFile(f.updates.ready.file),f.published.bytes);
 });

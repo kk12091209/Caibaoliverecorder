@@ -15,6 +15,8 @@
   #define SetupBaseName "BiliLiveEditor-" + AppVersion + "-win-x64-setup"
 #endif
 
+#define InstalledManifestSHA GetSHA256OfFile(StageDir + "\程序组件\release-manifest.json")
+
 [Setup]
 AppId={#SetupAppId}
 AppName=菜播·录包机
@@ -75,6 +77,7 @@ Name: "{app}\导出视频默认路径\完整素材"
 Name: "{app}\导出视频默认路径\导出片段"
 
 [Files]
+Source: "{#AssetHelper}"; DestName: "upgrade-assets.exe"; Flags: dontcopy
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\录播机.exe"; DestName: "maintenance.exe"; Flags: dontcopy
 Source: "translation-LICENSE.txt"; DestDir: "{app}\程序组件\licenses"; DestName: "installer-translation-LICENSE.txt"; Flags: ignoreversion
@@ -94,6 +97,9 @@ Filename: "{app}\录播机.exe"; Description: "打开菜播·录包机"; Flags: 
 Type: filesandordirs; Name: "{app}"
 
 [Code]
+var
+  AssetPlanHash: String;
+
 function NormalizedPath(const Value: String): String;
 begin
   Result := RemoveBackslashUnlessRoot(ExpandFileName(Value));
@@ -156,14 +162,44 @@ begin
   end;
 end;
 
+function AssetPlan: String;
+begin
+  Result := ExpandConstant('{tmp}\upgrade-assets.json');
+end;
+
+function VerifyUpgradeAssets(const Action, Hashes: String): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := ExecAndLogOutput(ExpandConstant('{tmp}\upgrade-assets.exe'),
+    Action + ' ' + AddQuotes(ExpandConstant('{app}')) + ' ' + AddQuotes(AssetPlan) + ' ' + Hashes,
+    ExpandConstant('{tmp}'), SW_SHOWNORMAL, ewWaitUntilTerminated, ResultCode, nil) and (ResultCode = 0);
+  if not Result then Log('Skipped optional old UI asset verification at ' + Action);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Lines: TArrayOfString;
 begin
+  if (CurStep = ssInstall) and InstallationOwned then begin
+    try
+      ExtractTemporaryFile('upgrade-assets.exe');
+      if VerifyUpgradeAssets('capture', '') then AssetPlanHash := GetSHA256OfFile(AssetPlan);
+    except
+      Log('Old UI inventory unavailable. ' + GetExceptionMessage);
+    end;
+  end;
   if CurStep = ssPostInstall then begin
     Lines := ['{#SetupAppId}', NormalizedPath(ExpandConstant('{app}'))];
     if not SaveStringsToUTF8File(InstallationMarker, Lines, False) then
       RaiseException('无法保存安装信息，请重新安装。');
+  end;
+  if (CurStep = ssDone) and (AssetPlanHash <> '') and InstallationOwned then begin
+    try
+      VerifyUpgradeAssets('apply', AssetPlanHash + ' {#InstalledManifestSHA}');
+    except
+      Log('Old UI assets retained. ' + GetExceptionMessage);
+    end;
   end;
 end;
 

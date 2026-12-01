@@ -94,16 +94,13 @@ db.close();
     & $node $fixture (Join-Path $data 'editor.sqlite') busy
     if ($LASTEXITCODE -ne 0) { throw 'Fixture creation failed.' }
     $uninstallArgs = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="{0}"' -f (Join-Path $qaRoot 'uninstall.log')
-    Assert-Installer ((Invoke-Setup $installer $arguments) -ne 0) 'Upgrade interrupted simulated recording.'
-    Assert-Installer ((Invoke-Setup $uninstaller $uninstallArgs) -ne 0) 'Uninstall interrupted simulated recording.'
-    $backend.Refresh(); Assert-Installer (!$backend.HasExited) 'Busy backend was terminated.'
-    $endpoint=Read-Endpoint
-    $status=Invoke-RestMethod -Uri ($endpoint.origin+'/internal/desktop') -Headers @{'X-Caibo-Instance'=$endpoint.token}
-    Assert-Installer ($status.busy -and !$status.pending) 'Blocked maintenance requested a pending exit.'
-    & $node $fixture (Join-Path $data 'editor.sqlite') idle
     $expectedDesktopHash=(Get-FileHash -LiteralPath (Join-Path $Stage '录播机.exe')).Hash
     $previousDesktopVersion=$null
     $previousPayloadFiles=@()
+    $oldOnlyAssets=@()
+    $currentFiles=@{}
+    foreach ($file in $manifest.files) { $currentFiles[$file.path]=$file.sha256 }
+    $oldManifest=Get-Content (Join-Path $target '程序组件/release-manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($env:CAIBO_PREVIOUS_DESKTOP) {
         $previousDesktopVersion=(Get-Item -LiteralPath $env:CAIBO_PREVIOUS_DESKTOP).VersionInfo.FileVersion
         # Shared editor fixes can leave the native launcher byte-for-byte unchanged.
@@ -111,22 +108,63 @@ db.close();
         # upgrade must replace the actual old application payload as well.
         $previousRoot=Split-Path $env:CAIBO_PREVIOUS_DESKTOP -Parent
         $previousManifest=Get-Content (Join-Path $previousRoot '程序组件/release-manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-        $expectedFiles=@{}
-        foreach ($file in $manifest.files) { $expectedFiles[$file.path]=$file.sha256 }
+        $oldManifest=$previousManifest
         foreach ($file in $previousManifest.files) {
-            if ($expectedFiles.ContainsKey($file.path) -and $expectedFiles[$file.path] -ne $file.sha256) {
+            $changed=$currentFiles.ContainsKey($file.path) -and $currentFiles[$file.path] -ne $file.sha256
+            $oldAsset=!$currentFiles.ContainsKey($file.path) -and $file.path -cmatch '^程序组件/live-editor/dist/assets/[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8}\.(js|css|png|webp|svg|jpg|woff2?)$'
+            if ($changed -or $oldAsset) {
                 $previousFile=Join-Path $previousRoot $file.path
                 Assert-Installer ((Get-FileHash -LiteralPath $previousFile).Hash.ToLowerInvariant() -eq $file.sha256) ('Previous payload differs from its manifest: '+$file.path)
                 Copy-Item -LiteralPath $previousFile -Destination (Join-Path $target $file.path) -Force
-                $previousPayloadFiles+=@($file.path)
+                if ($oldAsset) { $oldOnlyAssets+=@($file.path) } else { $previousPayloadFiles+=@($file.path) }
             }
         }
         Assert-Installer ($previousPayloadFiles.Count -gt 0) 'Previous application payload must differ from the replacement.'
     }
-    Assert-Installer ((Invoke-Setup $installer $arguments) -eq 0) 'Idle upgrade failed.'
+    $assetsRoot=Join-Path $app 'dist/assets'
+    $vitePath=Join-Path $app 'dist/asset-manifest.json'
+    $vite=Get-Content $vitePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    foreach ($kind in @('good','modified','linked','locked')) {
+        $name="qa-$kind-AbCd1234.js"
+        $path=Join-Path $assetsRoot $name
+        if ($kind -eq 'linked') { New-Item -ItemType HardLink -Path $path -Target $outside | Out-Null }
+        else { [IO.File]::WriteAllText($path,'old UI fixture',$utf8) }
+        $row=@{path="程序组件/live-editor/dist/assets/$name";bytes=(Get-Item $path).Length;sha256=(Get-FileHash $path).Hash.ToLowerInvariant()}
+        $oldManifest.files+=@($row)
+        $vite | Add-Member -NotePropertyName "qa/$kind.js" -NotePropertyValue @{file="assets/$name"}
+        if ($kind -eq 'modified') { [IO.File]::WriteAllText($path,'replacement user file',$utf8) }
+    }
+    [IO.File]::WriteAllText($vitePath,($vite | ConvertTo-Json -Depth 10),$utf8)
+    $viteRow=$oldManifest.files | Where-Object path -eq '程序组件/live-editor/dist/asset-manifest.json'
+    $viteRow.sha256=(Get-FileHash $vitePath).Hash.ToLowerInvariant()
+    $viteRow.bytes=(Get-Item $vitePath).Length
+    [IO.File]::WriteAllText((Join-Path $target '程序组件/release-manifest.json'),($oldManifest | ConvertTo-Json -Depth 10),$utf8)
+    Assert-Installer ((Invoke-Setup $installer $arguments) -ne 0) 'Upgrade interrupted simulated recording.'
+    Assert-Installer ((Invoke-Setup $uninstaller $uninstallArgs) -ne 0) 'Uninstall interrupted simulated recording.'
+    $backend.Refresh(); Assert-Installer (!$backend.HasExited) 'Busy backend was terminated.'
+    $endpoint=Read-Endpoint
+    $status=Invoke-RestMethod -Uri ($endpoint.origin+'/internal/desktop') -Headers @{'X-Caibo-Instance'=$endpoint.token}
+    Assert-Installer ($status.busy -and !$status.pending) 'Blocked maintenance requested a pending exit.'
+    Assert-Installer (Test-Path -LiteralPath (Join-Path $assetsRoot 'qa-good-AbCd1234.js')) 'A refused upgrade removed an old UI asset.'
+    & $node $fixture (Join-Path $data 'editor.sqlite') idle
+    $lockedAsset=Join-Path $assetsRoot 'qa-locked-AbCd1234.js'
+    $assetReader=[IO.File]::Open($lockedAsset,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    try { Assert-Installer ((Invoke-Setup $installer $arguments) -eq 0) 'Idle upgrade failed.' }
+    finally { $assetReader.Dispose() }
+    Assert-Installer ([IO.File]::ReadAllText($lockedAsset) -eq 'old UI fixture') 'Locked old UI asset was removed.'
     Assert-Installer ((Get-FileHash (Join-Path $target '录播机.exe')).Hash -eq $expectedDesktopHash) 'Upgrade retained the old desktop executable.'
     foreach ($file in $manifest.files) { Assert-Installer ((Get-FileHash -LiteralPath (Join-Path $target $file.path)).Hash.ToLowerInvariant() -eq $file.sha256) ('Upgrade retained an old application file: '+$file.path) }
 
+    foreach ($old in $oldOnlyAssets) {
+        # Source enumeration is deliberately narrower than every hashed filename in the old release.
+        $relative=$old.Substring('程序组件/live-editor/dist/'.Length)
+        $viteFiles=@($vite.PSObject.Properties | ForEach-Object { $_.Value.file; $_.Value.css; $_.Value.assets })
+        if ($viteFiles -contains $relative) { Assert-Installer (!(Test-Path -LiteralPath (Join-Path $target $old))) ('Old release asset remains: '+$old) }
+    }
+    Assert-Installer (!(Test-Path (Join-Path $assetsRoot 'qa-good-AbCd1234.js'))) 'Verified obsolete UI asset remained after upgrade.'
+    Assert-Installer ([IO.File]::ReadAllText((Join-Path $assetsRoot 'qa-modified-AbCd1234.js')) -eq 'replacement user file') 'Modified old UI asset was removed.'
+    Assert-Installer ([IO.File]::ReadAllText((Join-Path $assetsRoot 'qa-linked-AbCd1234.js')) -eq 'outside installation') 'Hard-linked asset was removed.'
+    Assert-Installer ([IO.File]::ReadAllText((Join-Path $assetsRoot 'danmaku-style-preview-CA9CuaY9.png')) -eq 'legacy preview fixture') 'Unregistered lookalike asset was removed.'
     Wait-BackendExit
     foreach ($file in $preserved) { Assert-Installer ([IO.File]::ReadAllText((Join-Path $target $file)) -eq 'private synthetic fixture') ('Upgrade changed user data: '+$file) }
     & $node (Join-Path $PSScriptRoot 'verify-packaged-style-preview.js') (Join-Path $target '程序组件')
@@ -207,7 +245,7 @@ db.close();
     Assert-Installer (!(Test-Path -LiteralPath $registry)) 'Uninstall registration remained.'
     Assert-Installer (!(Test-Path -LiteralPath $target)) 'Uninstall left the installation directory behind.'
     Assert-Installer ([IO.File]::ReadAllText($outside) -eq 'outside installation') 'Uninstall followed a junction into unrelated files.'
-    [ordered]@{result='passed';qaRoot=$qaRoot;filesVerified=$manifest.files.Count;previousDesktopVersion=$previousDesktopVersion;previousPayloadFiles=$previousPayloadFiles;replacementDesktopVersion=(Get-Item -LiteralPath (Join-Path $Stage '录播机.exe')).VersionInfo.FileVersion;installedBytes=$installedBytes;checks=@('shared-folder-install-refused','install','root-uninstall-shortcut','Windows-uninstall-registration','installed-hashes','busy-upgrade-refused','busy-uninstall-refused','idle-safe-upgrade','previous-application-payload-replaced','installed-native-ui','installed-ui-reopened','automatic-update-waits-for-gui','automatic-silent-upgrade-and-relaunch','user-data-survives-automatic-update','user-data-survives-upgrade','ownership-mismatch-refused','all-installation-files-removed','outside-junction-target-preserved','program-directory-and-registration-removed')} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $qaRoot 'verification.json') -Encoding UTF8
+    [ordered]@{result='passed';qaRoot=$qaRoot;filesVerified=$manifest.files.Count;previousDesktopVersion=$previousDesktopVersion;previousPayloadFiles=$previousPayloadFiles;replacementDesktopVersion=(Get-Item -LiteralPath (Join-Path $Stage '录播机.exe')).VersionInfo.FileVersion;installedBytes=$installedBytes;checks=@('shared-folder-install-refused','install','root-uninstall-shortcut','Windows-uninstall-registration','installed-hashes','busy-upgrade-refused','busy-uninstall-refused','idle-safe-upgrade','previous-application-payload-replaced','obsolete-listed-ui-removed','modified-linked-locked-unlisted-ui-preserved','installed-native-ui','installed-ui-reopened','automatic-update-waits-for-gui','automatic-silent-upgrade-and-relaunch','user-data-survives-automatic-update','user-data-survives-upgrade','ownership-mismatch-refused','all-installation-files-removed','outside-junction-target-preserved','program-directory-and-registration-removed')} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $qaRoot 'verification.json') -Encoding UTF8
     Get-Content (Join-Path $qaRoot 'verification.json') -Raw -Encoding UTF8
 } finally {
     if ($backend) {

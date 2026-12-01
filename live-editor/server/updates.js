@@ -1,8 +1,12 @@
-import { alive, UPDATE_VERSION_PATTERN } from './update-helper.js';
+import { UPDATE_VERSION_PATTERN } from './update-helper.js';
+import { recoverApplications } from './update-application-cleanup.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { fingerprint } from './storage-files.js';
+import { checkedDownloadFile, directoryIdentity, downloadPath, removeDownload, verifyDownload } from './update-download-cache.js';
 import { readSignedManifest, UPDATE_PUBLIC_KEY } from './update-trust.js';
+import { findHistoricalDownloadReceipts, readHistoricalDownloads } from './update-history.js';
 
 export const UPDATE_REPOSITORY = 'kk12091209/Caibaoliverecorder';
 const RELEASES_API = `https://api.github.com/repos/${UPDATE_REPOSITORY}/releases`;
@@ -155,11 +159,13 @@ async function boundedBytes(response,limit) {
 }
 
 export class Updates {
-  constructor(store,{current,platform=`${process.platform}-${process.arch}`,fetcher=fetch,now=Date.now,activity=()=>({}),checkTimeoutMs=15000,downloadTimeoutMs=1800000,idleMs=45000,mirror=true,mirrorTimeoutMs=5000,mirrorPublicKey=UPDATE_PUBLIC_KEY}={}) {
+  constructor(store,{current,platform=`${process.platform}-${process.arch}`,fetcher=fetch,now=Date.now,activity=()=>({}),checkTimeoutMs=15000,downloadTimeoutMs=1800000,idleMs=45000,mirror=true,mirrorTimeoutMs=5000,mirrorPublicKey=UPDATE_PUBLIC_KEY,historicalSignatures}={}) {
     releaseIdentity(current);
     Object.assign(this,{store,current,platform,fetcher,now,activity,checkTimeoutMs,downloadTimeoutMs,idleMs,mirror,mirrorTimeoutMs,mirrorPublicKey});
     this.root=path.join(store.root,'updates');this.status='idle';this.error='';this.candidate=null;this.ready=null;this.received=0;this.closed=false;
     this.checkedAt=store.setting('update-checked-at')||0;
+    this.historicalSignatures=historicalSignatures;
+    this.observedHistoricalFiles=new Map();
     const retryAt=store.setting('update-retry-at');
     this.retryAt=Number.isSafeInteger(retryAt)&&retryAt>this.now()?retryAt:0;
     this.checkNotice='';this.lastCheckSucceeded=false;
@@ -187,12 +193,12 @@ export class Updates {
     if(installed?.channel!==candidate.channel||this.store.setting('update-installed-build')?.buildId!==candidate.buildId)
       this.store.setting('update-installed-build',{buildId:candidate.buildId,platform:this.platform,channel:candidate.channel,sha256:candidate.sha256});
   }
-  start(){if(this.started||this.closed)return;this.started=true;this.startTimer=setTimeout(()=>this.autoCheck({startup:true}),5000);this.startTimer.unref?.();this.timer=setInterval(()=>this.autoCheck(),3600000);this.timer.unref?.();}
+  start(){if(this.started||this.closed)return;this.started=true;this.startTimer=setTimeout(()=>{this.autoCheck({startup:true});void this.cleanupRetiredDownloads();},5000);this.startTimer.unref?.();this.timer=setInterval(()=>{this.autoCheck();void this.cleanupRetiredDownloads();},3600000);this.timer.unref?.();}
   autoCheck({startup=false}={}){if(!this.closed&&this.snapshot().enabled&&(startup||this.now()-this.checkedAt>=DAY))return this.check().catch(()=>{});}
   setEnabled(enabled){if(typeof enabled!=='boolean')fail('更新检查设置无效。');const previous=this.snapshot().enabled;this.store.setting('update-enabled',enabled);if(enabled&&!previous&&this.started)void this.autoCheck({startup:true});return this.snapshot();}
   async setBetaEnabled(enabled){
     if(typeof enabled!=='boolean')fail('测试版本设置无效。');
-    if(this.closed||this.changingChannel||this.applying||this.installTask)fail('更新任务正在进行，请稍后切换。');
+    if(this.closed||this.changingChannel||this.applying||this.installTask||this.clearingCache)fail('更新任务正在进行，请稍后切换。');
     if(enabled===this.betaEnabled)return this.snapshot();
     if(this.downloadTask&&!this.candidate?.prerelease)fail('请等待正式版下载完成后切换。');
     this.changingChannel=true;
@@ -223,7 +229,7 @@ export class Updates {
   }
   check(){
     if(this.closed)fail('软件正在退出。');
-    if(this.downloadTask||this.changingChannel||this.applying||this.installTask)return Promise.resolve(this.snapshot());
+    if(this.downloadTask||this.changingChannel||this.applying||this.installTask||this.clearingCache)return Promise.resolve(this.snapshot());
     if(this.checkTask)return this.checkTask;
     if(!this.mirror&&this.retryAt>this.now())return Promise.resolve(this.snapshot());
     const interval=this.lastCheckSucceeded?CHECK_CACHE_MS:FAILED_CHECK_RETRY_MS;
@@ -255,11 +261,11 @@ export class Updates {
     this.acceptCandidate(next);
     const saved=this.store.setting('update-download');
     if(next&&saved?.key===next.key&&saved.sha256===next.sha256&&saved.name===next.name){
-      const file=path.join(this.root,next.name);
       try{
+        const file=downloadPath(this.root,saved,packageName(next.version,this.platform));
         await this.directory();
-        const stat=await fs.lstat(file);
-        if(!signal.aborted&&stat.isFile()&&!stat.isSymbolicLink()&&stat.size===next.size)this.ready={...next,file};
+        const stat=await checkedDownloadFile(this.root,file);
+        if(!signal.aborted&&stat.nlink===1n&&Number(stat.size)===next.size&&(!saved.identity||saved.identity===fingerprint(stat)))this.ready={...next,file};
       }catch{}
     }
     signal.throwIfAborted();
@@ -330,7 +336,7 @@ export class Updates {
   }
   download(key,autoInstall=false){
     if(this.closed)fail('软件正在退出。');
-    if(this.checkTask||this.changingChannel)fail('正在检查更新，请稍候。');
+    if(this.checkTask||this.changingChannel||this.clearingCache||this.installTask||this.applying)fail('更新任务正在进行，请稍候。');
     if(!this.candidate||key!==this.candidate.key)fail('更新信息已变化，请重新检查。');
     if(autoInstall)this.store.setting('update-auto-install',key);
     if(this.downloadTask)return this.snapshot();
@@ -338,7 +344,7 @@ export class Updates {
     this.downloadController=new AbortController();
     this.downloadTask=this.downloadFile(candidate,this.downloadController.signal).catch(error=>{
       if(!this.closed){this.status='available';this.error=this.downloadController.signal.aborted?'下载已取消，可重新下载。':error.message||'下载失败，请重试。';}
-    }).finally(()=>{this.downloadTask=null;});
+    }).finally(()=>{this.downloadTask=null;if(!this.closed)void this.cleanupRetiredDownloads();});
     return this.snapshot();
   }
   async downloadFile(candidate,cancelSignal){
@@ -349,17 +355,30 @@ export class Updates {
     }
   }
   async downloadAttempt(candidate,url,cancelSignal){
-    const directory=await this.directory(),temporary=path.join(directory,randomUUID()+'.part'),file=path.join(directory,candidate.name);
+    if(this.store.setting('update-publishing')){
+      await this.recoverDownload();
+      if(this.store.setting('update-publishing'))fail('上次更新暂存正在核对，请稍后重试。');
+    }
+    const directory=await this.directory(),temporary=path.join(directory,randomUUID()+'.part');
     const idle=new AbortController();let idleTimer;
     this.received = 0;
     const primary = new URL(url).origin === DOWNLOAD_ORIGIN;
     const pulse=()=>{clearTimeout(idleTimer);idleTimer=setTimeout(()=>idle.abort(),primary?Math.min(this.idleMs,15000):this.idleMs);idleTimer.unref?.();};
     const signal=AbortSignal.any([cancelSignal,idle.signal,AbortSignal.timeout(this.downloadTimeoutMs)]);
-    let handle;
+    let handle,partial;
     try{
       pulse();const response=await (primary?caibaoFetch:githubFetch)(url,{fetcher:this.fetcher,signal});
-      this.store.setting('update-partial',path.basename(temporary));
-      handle=await fs.open(temporary,'wx',0o600);const hash=createHash('sha256');
+      handle=await fs.open(temporary,'wx',0o600);
+      partial={name:path.basename(temporary),identity:directoryIdentity(await handle.stat({bigint:true}))};
+      this.store.transaction(()=>{
+        const previous=this.store.setting('update-partial');
+        if(previous?.identity){
+          const pending=this.store.setting('update-retired-partials')??[];
+          this.store.setting('update-retired-partials',[...(Array.isArray(pending)?pending:[pending]),previous]);
+        }
+        this.store.setting('update-partial',partial);
+      });
+      const hash=createHash('sha256');
       for await(const bytes of response.body){
         signal.throwIfAborted();this.received+=bytes.length;
         if(this.received>candidate.size)fail('更新包大小不符，已停止下载。');
@@ -367,68 +386,257 @@ export class Updates {
       }
       signal.throwIfAborted();
       if(this.received!==candidate.size||hash.digest('hex')!==candidate.sha256)fail('更新包校验失败，请重新下载。');
-      await handle.sync();await handle.close();handle=null;
-      // Refuse unusual cache entries instead of replacing an external target.
-      try{const stat=await fs.lstat(file);if(!stat.isFile()||stat.isSymbolicLink())fail('更新缓存文件异常。');await fs.unlink(file);}catch(e){if(e.code!=='ENOENT')throw e;}
-      await fs.rename(temporary,file);
+      await handle.sync();const written=await handle.stat({bigint:true});await handle.close();handle=null;
+      const existing=this.store.setting('update-download');
+      if(existing?.identity&&existing.sha256===candidate.sha256&&existing.name===candidate.name&&existing.key===candidate.key){
+        const file=downloadPath(directory,existing,packageName(candidate.version,this.platform));
+        const stat=await checkedDownloadFile(directory,file,{missing:true}).catch(()=>null);
+        if(stat?.nlink===1n&&fingerprint(stat)===existing.identity){
+          this.ready={...candidate,file};this.status='ready';this.error='';return;
+        }
+      }
+      // Publish without overwriting the installed/rollback revision or any
+      // unregistered file that happens to share its public package name.
+      const saved={key:candidate.key,version:candidate.version,revision:candidate.revision,name:candidate.name,
+        sha256:candidate.sha256,platform:this.platform};
+      if(candidate.buildId)Object.assign(saved,{buildId:candidate.buildId,channel:candidate.channel});
+      const original=await checkedDownloadFile(directory,temporary),payloadIdentity=this.payloadIdentity(written);
+      if(original.nlink!==1n||fingerprint(original)!==fingerprint(written))fail('更新下载临时文件已变化，已保留。');
+      let file=downloadPath(directory,saved,packageName(saved.version,this.platform));
+      this.store.setting('update-publishing',{saved,payloadIdentity});
+      let linked=false;
+      try{
+        await fs.link(temporary,file);linked=true;
+      }catch(error){
+        if(!['EEXIST','ENOSYS','ENOTSUP','EOPNOTSUPP','EPERM','EACCES','EXDEV'].includes(error.code))throw error;
+        // Some portable Windows filesystems do not implement hardlinks.
+        // A fresh private directory also keeps same-name revisions independent.
+        saved.folder='download-'+randomUUID();
+        const folder=path.join(directory,saved.folder);
+        await fs.mkdir(folder,{mode:0o700});
+        saved.directoryIdentity=directoryIdentity(await checkedDownloadFile(directory,folder,{directory:true}));
+        this.store.setting('update-publishing',{saved,payloadIdentity});
+        file=downloadPath(directory,saved,packageName(saved.version,this.platform));
+        await fs.rename(temporary,file);
+      }
+      if(linked&&!await this.releasePartial(partial))fail('更新下载临时文件已变化，已保留。');
+      const published=await checkedDownloadFile(directory,file);
+      if(published.nlink!==1n||this.payloadIdentity(published)!==payloadIdentity)fail('下载的更新文件已变化。');
+      this.registerDownload({...saved,identity:fingerprint(published)});
       this.ready={...candidate,file};
-      const saved={key:candidate.key,version:candidate.version,revision:candidate.revision,name:candidate.name,sha256:candidate.sha256};
-      if(candidate.buildId)Object.assign(saved,{buildId:candidate.buildId,channel:candidate.channel,platform:this.platform});
-      this.store.setting('update-download',saved);
       this.status='ready';this.error='';
     }catch(error){if(signal.aborted&&!cancelSignal.aborted)fail('下载连接中断或超时，请重试。');throw error;}
-    finally{clearTimeout(idleTimer);await handle?.close();await fs.rm(temporary,{force:true});this.store.setting('update-partial',null);}
+    finally{
+      clearTimeout(idleTimer);await handle?.close();
+      if(partial)try{
+        if(await this.releasePartial(partial))this.store.setting('update-partial',null);
+      }catch{ /* Keep the registered partial for recovery after a transient lock. */ }
+    }
   }
   requestInstall(key=this.candidate?.key){if(this.changingChannel||!this.ready)fail('请先完成下载。');if(key!==this.candidate?.key)fail('更新信息已变化，请重新检查。');this.store.setting('update-auto-install',this.candidate.key);return this.snapshot();}
   cancel(){this.store.setting('update-auto-install',null);this.downloadController?.abort();return this.snapshot();}
   installPath(){return this.installTask??=this.verifyInstallPath().finally(()=>{this.installTask=null;});}
   async verifyInstallPath(){
     if(this.closed)fail('软件正在退出。');
-    if(this.changingChannel||!this.ready||this.status!=='ready')fail('请先下载并校验更新包。');
+    if(this.changingChannel||this.clearingCache||!this.ready||this.status!=='ready')fail('请先下载并校验更新包。');
     if(this.activity().updateBusy??this.activity().requiresExitConfirmation)fail('等待当前录制、导出或素材处理完成后自动更新。');
-    await this.directory();const file=this.ready.file,stat=await fs.lstat(file);
-    if(!stat.isFile()||stat.isSymbolicLink()||stat.size!==this.ready.size)fail('更新包发生变化，请重新下载。');
-    const hash=createHash('sha256'),handle=await fs.open(file,'r');
-    try{for await(const chunk of handle.createReadStream())hash.update(chunk);}finally{await handle.close();}
-    if(hash.digest('hex')!==this.ready.sha256)fail('更新包校验失败，请重新下载。');
+    await this.directory();const file=this.ready.file,stat=await checkedDownloadFile(this.root,file);
+    if(stat.nlink!==1n||Number(stat.size)!==this.ready.size)fail('更新包发生变化，请重新下载。');
+    const saved=this.store.setting('update-download');
+    const receipt=saved?.sha256===this.ready.sha256?saved:this.ready;
+    const verified=await verifyDownload(this.root,file,receipt,()=>!this.closed);
+    if(!verified||verified==='missing')fail('更新包校验失败，请重新下载。');
     if(this.activity().updateBusy??this.activity().requiresExitConfirmation)fail('已有任务开始，请在任务结束后安装。');
     return file;
   }
   async recover(){
     await this.recoverApplication();
-    const name=this.store.setting('update-partial');
-    if(typeof name==='string'&&/^[a-f0-9-]{36}\.part$/.test(name)){
-      try{await this.directory();await fs.unlink(path.join(this.root,name));}catch(e){if(e.code!=='ENOENT')this.error='有未完成的更新缓存，请检查缓存目录。';}
-      this.store.setting('update-partial',null);
+    await this.recoverDownload();
+  }
+  async recoverDownload(){
+    const partial=this.store.setting('update-partial');
+    if(partial){
+      try{
+        // Legacy string registrations have no file identity. Do not unlink a
+        // file that another writer may since have placed at that path.
+        if(typeof partial==='string'||await this.releasePartial(partial))this.store.setting('update-partial',null);
+      }catch{this.error='有未完成的更新缓存，请检查缓存目录。';}
     }
+    await this.cleanupRetiredPartials();
+    await this.recoverPublishing();
   }
   async recoverApplication(){
-    const applying=this.store.setting('update-application');
-    if(!applying?.ticket||!/^[a-f0-9-]{36}$/.test(applying.ticket))return;
-    const directory=path.join(this.root,'apply-'+applying.ticket);
-    try{
-      const result=JSON.parse(await fs.readFile(path.join(directory,'status.json'),'utf8'));
-      if(result.status==='error')this.error='自动更新未完成：'+String(result.error).slice(0,400);
-      if(['done','error'].includes(result.status)&&Number.isInteger(result.helperPid)&&!alive(result.helperPid)){
-        this.store.setting('update-auto-install',null);
-        // Keep failure diagnostics; delete only the registered successful cache.
-        if(result.status==='done'){const stat=await fs.lstat(directory);if(stat.isDirectory()&&!stat.isSymbolicLink())await fs.rm(directory,{recursive:true});}
-        this.store.setting('update-application',null);return;
-      }
-    }catch{}
-    if(!this.closed&&!this.applicationTimer){this.applicationTimer=setTimeout(()=>{this.applicationTimer=null;if(!this.closed)void this.recoverApplication();},3000);this.applicationTimer.unref?.();}
+    if(this.closed)return;
+    if(!this.applicationRecovery)this.applicationRecovery=recoverApplications(this).then(retry=>{
+      if(!retry){this.applicationPolls=0;return;}
+      // Intermittent locks get a bounded retry window. The per-ticket receipt
+      // remains durable after the last poll and is checked on the next launch.
+      if(this.closed||this.applicationTimer||retry===true&&(this.applicationPolls??0)>=40)return;
+      this.applicationPolls=(this.applicationPolls??0)+1;
+      this.applicationTimer=setTimeout(()=>{
+        this.applicationTimer=null;
+        void this.recoverApplication().catch(()=>{});
+      },retry==='deferred'?60000:retry==='active'&&this.applicationPolls>40?30000:3000);
+      this.applicationTimer.unref?.();
+    }).finally(()=>{this.applicationRecovery=null;});
+    return this.applicationRecovery;
   }
-  async clearCache(){
-    this.store.setting('update-auto-install',null);
-    if(this.downloadTask||this.installTask||this.checkTask)fail('更新任务正在进行，请稍后清理。');
+  async releasePartial(partial){
+    if(!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.part$/.test(partial?.name)||typeof partial.identity!=='string')return false;
+    const file=path.join(this.root,partial.name),stat=await checkedDownloadFile(this.root,file,{missing:true});
+    if(!stat)return true;
+    if(directoryIdentity(stat)!==partial.identity)return false;
+    if(stat.nlink!==1n){
+      // A crash can leave both names between the non-overwriting publication
+      // link and removal of the writer's name. Check the exact registered pair.
+      const pending=this.store.setting('update-publishing');
+      if(stat.nlink!==2n||!pending||this.payloadIdentity(stat)!==pending.payloadIdentity)return false;
+      releaseIdentity(pending.saved);
+      const dest=downloadPath(this.root,pending.saved,packageName(pending.saved.version,this.platform));
+      const published=await checkedDownloadFile(this.root,dest,{missing:true});
+      if(!published||directoryIdentity(published)!==partial.identity)return false;
+    }
+    const current=await checkedDownloadFile(this.root,file,{missing:true});
+    if(!current||fingerprint(current)!==fingerprint(stat))return false;
+    await fs.unlink(file);return true;
+  }
+  payloadIdentity(stat){return [stat.dev,stat.ino,stat.birthtimeNs,stat.size,stat.mtimeNs].join('/');}
+  registerDownload(saved){
+    this.store.transaction(()=>{
+      const previous=this.store.setting('update-download');
+      if(previous){
+        const retired=this.store.setting('update-retired-downloads')??[];
+        this.store.setting('update-retired-downloads',[...(Array.isArray(retired)?retired:[retired]),previous]);
+      }
+      this.store.setting('update-download',saved);
+      this.store.setting('update-publishing',null);
+    });
+  }
+  async recoverPublishing(){
+    const pending=this.store.setting('update-publishing');
+    if(!pending)return;
+    const {saved,payloadIdentity}=pending;
+    let file;
+    try{
+      releaseIdentity(saved);
+      file=downloadPath(this.root,saved,packageName(saved.version,this.platform));
+    }catch{
+      // An invalid intent proves no ownership of a file.
+      this.store.setting('update-publishing',null);return;
+    }
+    try{
+      const stat=await checkedDownloadFile(this.root,file,{missing:true});
+      if(stat?.nlink===1n&&this.payloadIdentity(stat)===payloadIdentity){
+        const verified=await verifyDownload(this.root,file,saved,()=>!this.closed);
+        if(verified===fingerprint(stat)){
+          this.registerDownload({...saved,identity:verified});
+          return;
+        }
+      }
+      this.store.setting('update-publishing',null);
+    }catch{ /* Leave unverified files and retry transient filesystem errors. */ }
+  }
+  downloadCleanupAllowed(){
+    const activity=this.activity();
+    return !this.closed&&!this.clearingCache&&!this.applying&&!this.downloadTask&&!this.installTask
+      &&!this.store.setting('update-application')&&!(activity.updateBusy??activity.requiresExitConfirmation);
+  }
+  cleanupRetiredDownloads(){
+    if(!this.cleanupTask)this.cleanupTask=this.removeRetiredDownloads().catch(()=>{}).finally(()=>{this.cleanupTask=null;});
+    return this.cleanupTask;
+  }
+  async cleanupRetiredPartials(){
+    const pending=this.store.setting('update-retired-partials');
+    if(!Array.isArray(pending))return;
+    for(const partial of pending){
+      if(!this.downloadCleanupAllowed())return;
+      try{
+        if(!await this.releasePartial(partial))continue;
+        const latest=this.store.setting('update-retired-partials')??[];
+        this.store.setting('update-retired-partials',latest.filter(item=>item.name!==partial.name||item.identity!==partial.identity));
+      }catch{ /* A Windows file lock can outlive cancellation or a second download. */ }
+    }
+  }
+  async registerHistoricalDownloads(){
+    const idle=()=>this.downloadCleanupAllowed()&&!this.changingChannel;
+    if(!idle())return;
+    this.historicalCandidates??=readHistoricalDownloads(
+      (envelope,beta)=>validateMirrorUpdate(envelope,{version:'0.0.0'},this.platform,this.mirrorPublicKey,{beta}),
+      this.historicalSignatures
+    ).filter(record=>newerRelease(this.current,record));
+    const protectedNames=new Set([
+      packageName(this.current.version,this.platform),this.store.setting('update-download')?.name,
+      this.store.setting('update-publishing')?.saved?.name,this.ready?.name,this.candidate?.name,
+    ]);
+    const readRetired=()=>[].concat(this.store.setting('update-retired-downloads')??[]);
+    const receipts=await findHistoricalDownloadReceipts({
+      root:this.root, platform:this.platform, candidates:this.historicalCandidates, existing:readRetired(),
+      protectedNames, idle, observed:this.observedHistoricalFiles, checkFile:checkedDownloadFile,
+    });
+    if(receipts.length&&idle())this.store.setting('update-retired-downloads',[...readRetired(),...receipts]);
+  }
+  async removeRetiredDownloads(){
+    await this.cleanupRetiredPartials();
+    await this.registerHistoricalDownloads();
+    const history=this.store.setting('update-retired-downloads');
+    if(!Array.isArray(history)||!history.length||!this.downloadCleanupAllowed())return;
+    const retired=[];
+    for(const record of history){
+      try{
+        releaseIdentity(record);
+        const file=downloadPath(this.root,record,packageName(record.version,this.platform));
+        if((!record.platform||record.platform===this.platform)&&newerRelease(this.current,record))
+          retired.push({record,file});
+      }catch{ /* Retain records we cannot identify. */ }
+    }
+    // A missing or replaced file cannot serve as the one rollback copy.
+    const stable=retired.filter(({record})=>!isPrerelease(record.version)&&record.channel!=='beta')
+      .sort((a,b)=>newerRelease(a.record,b.record)?-1:newerRelease(b.record,a.record)?1:0);
+    if(retired.length===1&&stable.length===1)return;
+    let rollback=null;
+    for(const item of stable){
+      if(!this.downloadCleanupAllowed())return;
+      try{
+        const stat=await checkedDownloadFile(this.root,item.file,{missing:true});
+        if(!stat||stat.nlink!==1n)continue;
+        const identity=fingerprint(stat);
+        if(item.record.identity===identity||(!item.record.identity&&await verifyDownload(this.root,item.file,item.record,()=>this.downloadCleanupAllowed())===identity)){
+          rollback=item;break;
+        }
+      }catch{item.preserve=true;}
+    }
+    for(const item of retired){
+      if(!this.downloadCleanupAllowed())return;
+      const stillUnreferenced=()=>{
+        const saved=this.store.setting('update-download');
+        return this.downloadCleanupAllowed()&&(!saved||item.file!==downloadPath(this.root,saved,packageName(saved.version,this.platform)));
+      };
+      if(item===rollback||item.preserve)continue;
+      try{
+        if(!await removeDownload(this.root,item.file,item.record,stillUnreferenced))continue;
+        const latest=this.store.setting('update-retired-downloads')??[];
+        this.store.setting('update-retired-downloads',latest.filter(record=>JSON.stringify(record)!==JSON.stringify(item.record)));
+      }catch{ /* A busy, changed or inaccessible package may be checked next time. */ }
+    }
+  }
+  clearCache(){
+    if(this.clearingCache||this.applying||this.downloadTask||this.installTask||this.checkTask||this.store.setting('update-application'))return Promise.reject(new Error('更新任务正在进行，请稍后清理。'));
+    this.clearingCache=true;
+    this.clearTask=this.clearRegisteredDownload().finally(()=>{this.clearingCache=false;this.clearTask=null;});
+    return this.clearTask;
+  }
+  async clearRegisteredDownload(){
+    await this.cleanupTask;
     const saved=this.store.setting('update-download');
     if(saved){
-      releaseIdentity(saved);if(saved.name!==packageName(saved.version,this.platform))fail('更新缓存记录无效。');
-      await this.directory();const file=path.join(this.root,saved.name);
-      try{const stat=await fs.lstat(file);if(!stat.isFile()||stat.isSymbolicLink())fail('更新缓存文件异常。');await fs.unlink(file);}catch(e){if(e.code!=='ENOENT')throw e;}
+      releaseIdentity(saved);
+      const file=downloadPath(this.root,saved,packageName(saved.version,this.platform));
+      if(!await removeDownload(this.root,file,saved,()=>!this.applying&&!this.store.setting('update-application')))
+        fail('更新缓存文件已变化，已保留原文件。');
       this.store.setting('update-download',null);
     }
+    this.store.setting('update-auto-install',null);
     this.ready=null;if(this.status==='ready')this.status='available';return this.snapshot();
   }
-  async close(){this.closed=true;clearTimeout(this.startTimer);clearTimeout(this.applicationTimer);clearInterval(this.timer);this.checkController?.abort();this.downloadController?.abort();await Promise.allSettled([this.checkTask,this.downloadTask,this.installTask]);}
+  async close(){this.closed=true;clearTimeout(this.startTimer);clearTimeout(this.applicationTimer);clearInterval(this.timer);this.checkController?.abort();this.downloadController?.abort();await Promise.allSettled([this.checkTask,this.downloadTask,this.installTask,this.cleanupTask,this.applicationRecovery,this.clearTask]);}
 }
