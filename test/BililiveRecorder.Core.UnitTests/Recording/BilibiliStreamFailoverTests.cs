@@ -63,12 +63,13 @@ namespace BililiveRecorder.Core.UnitTests.Recording
             var c = BackupCandidate("c.example");
             var bytes = ReadPublicFlvFixture();
             var stopped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var cStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cStarted = new TaskCompletionSource<TimeSpan>(TaskCreationOptions.RunContinuationsAsynchronously);
             var bResult = new TaskCompletionSource<PreparedFlvBackup?>(TaskCreationOptions.RunContinuationsAsynchronously);
             using var slowStream = new ObservedMemoryStream(bytes);
             using var slowPrefix = await FlvBackupPrefix.ReadAsync(slowStream, CancellationToken.None);
             using var fastPrefix = await FlvBackupPrefix.ReadAsync(new MemoryStream(bytes), CancellationToken.None);
             using var deadline = new CancellationTokenSource(10000);
+            var elapsed = Stopwatch.StartNew();
             async Task<PreparedFlvBackup?> OpenAsync(BilibiliRecordingSource source, CancellationToken attempt)
             {
                 if (source == b)
@@ -76,7 +77,7 @@ namespace BililiveRecorder.Core.UnitTests.Recording
                     using var registration = attempt.Register(() => stopped.TrySetResult(true));
                     return await bResult.Task;
                 }
-                cStarted.TrySetResult(true);
+                cStarted.TrySetResult(elapsed.Elapsed);
                 return cSucceeds ? new(c, fastPrefix) : null;
             }
 
@@ -86,6 +87,7 @@ namespace BililiveRecorder.Core.UnitTests.Recording
             {
                 Assert.False(cStarted.Task.IsCompleted);
                 Assert.Same(cStarted.Task, await Task.WhenAny(cStarted.Task, timeout));
+                Assert.True((await cStarted.Task).TotalMilliseconds >= FlvBackupRace.StaggerMs - 50);
                 if (!cSucceeds)
                 {
                     Assert.False(stopped.Task.IsCompleted);
