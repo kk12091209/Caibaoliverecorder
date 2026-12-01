@@ -39,10 +39,11 @@ namespace BililiveRecorder.Core.UnitTests.Recording
             var pipe = new Pipe();
             using var deadline = new CancellationTokenSource(5000);
             using var input = pipe.Reader.AsStream();
-            await pipe.Writer.WriteAsync(VideoPrefix().Concat(AudioPacket()).ToArray(), deadline.Token);
+            await pipe.Writer.WriteAsync(VideoPrefix(includeSecondKeyframe: false).Concat(AudioPacket()).ToArray(), deadline.Token);
             var pending = FlvBackupPrefix.ReadAsync(input, deadline.Token, true, _ => FlvBackupFit.Unconfirmed);
             await Task.Delay(110, deadline.Token);
             using var next = new MemoryStream();
+            WriteSecondKeyframe(next, 2150);
             WriteTag(next, 18, 2300, 2, 0, 1);
             WriteTag(next, 9, 2300, 0x27, 1, 0, 0, 0, 6);
             await pipe.Writer.WriteAsync(next.ToArray(), deadline.Token);
@@ -63,10 +64,12 @@ namespace BililiveRecorder.Core.UnitTests.Recording
             async Task<FlvBackupPrefix> LivePrefixAsync()
             {
                 var pipe = new Pipe();
-                await pipe.Writer.WriteAsync(VideoPrefix().Concat(AudioPacket()).ToArray(), deadline.Token);
+                // Establish both media clocks first. Deliver the second keyframe with the
+                // advancing packets so a slow test scheduler cannot expire the lookahead first.
+                await pipe.Writer.WriteAsync(VideoPrefix(includeSecondKeyframe: false).Concat(AudioPacket()).ToArray(), deadline.Token);
                 var reading = FlvBackupPrefix.ReadAsync(pipe.Reader.AsStream(), deadline.Token, true, _ => FlvBackupFit.Unconfirmed);
                 await Task.Delay(110, deadline.Token);
-                await pipe.Writer.WriteAsync(AdvancingPackets(), deadline.Token);
+                await pipe.Writer.WriteAsync(AdvancingPackets(includeSecondKeyframe: true), deadline.Token);
                 await pipe.Writer.CompleteAsync();
                 return await reading;
             }
@@ -142,9 +145,10 @@ namespace BililiveRecorder.Core.UnitTests.Recording
             Assert.Equal(bytes, copy.ToArray());
         }
 
-        private static byte[] AdvancingPackets()
+        private static byte[] AdvancingPackets(bool includeSecondKeyframe = false)
         {
             using var stream = new MemoryStream();
+            if (includeSecondKeyframe) WriteSecondKeyframe(stream, 2150);
             WriteTag(stream, 9, 2200, 0x27, 1, 0, 0, 0, 5);
             WriteTag(stream, 8, 2200, 0xaf, 1, 6);
             return stream.ToArray();
@@ -212,7 +216,7 @@ namespace BililiveRecorder.Core.UnitTests.Recording
             await pipe.Writer.CompleteAsync();
         }
 
-        private static byte[] VideoPrefix()
+        private static byte[] VideoPrefix(bool includeSecondKeyframe = true)
         {
             using var stream = new MemoryStream();
             var header = new byte[] { 70, 76, 86, 1, 5, 0, 0, 0, 9, 0, 0, 0, 0 };
@@ -220,9 +224,12 @@ namespace BililiveRecorder.Core.UnitTests.Recording
             WriteTag(stream, 9, 0, 0x17, 0, 0, 0, 0, 1);
             WriteTag(stream, 8, 0, 0xaf, 0, 0x12, 0x10); // AAC configuration only
             WriteTag(stream, 9, 1000, 0x17, 1, 0, 0, 0, 2);
-            WriteTag(stream, 9, 2000, 0x17, 1, 0, 0, 0, 3);
+            if (includeSecondKeyframe) WriteSecondKeyframe(stream, 2000);
             return stream.ToArray();
         }
+
+        private static void WriteSecondKeyframe(Stream stream, int timestamp) =>
+            WriteTag(stream, 9, timestamp, 0x17, 1, 0, 0, 0, 3);
 
         private static byte[] AudioPacket()
         {
