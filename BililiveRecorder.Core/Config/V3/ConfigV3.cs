@@ -31,6 +31,7 @@ namespace BililiveRecorder.Core.Config.V3
         internal void SetParent(GlobalConfig? config) => this.Parent = config;
 
         internal bool HasExplicitWatchdogTimeout => this.Parent?.HasTimingWatchdogTimeout == true;
+        internal bool HasExplicitStreamRetry => this.Parent?.HasTimingStreamRetry == true;
 
         public string? WorkDirectory => this.GetPropertyValue<string>();
     }

@@ -8,6 +8,8 @@ namespace BililiveRecorder.Core.Recording
     {
         private readonly object sync = new();
         private long? lastOutput;
+        private int retrySlot;
+        private long retryStarted;
         private (string Route, Guid TaskId, long ObservedAt, long? LastOutput)? incident;
         private BilibiliBackupProbe? pendingBackup;
         private (FlvPacketMark[] Marks, long SavedAt)? writtenTail;
@@ -70,6 +72,35 @@ namespace BililiveRecorder.Core.Recording
                 this.incident ??= (route, taskId, observedAt ?? Stopwatch.GetTimestamp(), this.lastOutput);
         }
 
+        // Give an interrupted recording two earlier chances to rejoin. Stagger rooms
+        // even during a prolonged outage, keeping the normal retry interval as a cap.
+        internal uint NextRetryDelay(uint configuredMs, int roomId, long? timestamp = null)
+        {
+            lock (this.sync)
+            {
+                if (this.incident == null || this.lastOutput == null || configuredMs < 1000) return configuredMs;
+                var spread = Math.Min(500u, configuredMs / 8);
+                var jitter = unchecked((uint)roomId * 2654435761u) % (spread + 1);
+                var now = timestamp ?? Stopwatch.GetTimestamp();
+                if (this.retrySlot == 0) this.retryStarted = now;
+                var elapsed = (long)(SecondsBetween(this.retryStarted, now) * 1000);
+                // Insert one early attempt in each of the first two regular intervals.
+                // A faster attempt must not shift the next regular opportunity later.
+                while (this.retrySlot < 4)
+                {
+                    var due = ++this.retrySlot switch
+                    {
+                        1 => (long)configuredMs / 3 + jitter,
+                        2 => configuredMs,
+                        3 => configuredMs * 3L / 2 + jitter,
+                        _ => configuredMs * 2L,
+                    };
+                    if (due - elapsed >= 500) return (uint)(due - elapsed);
+                }
+                return configuredMs - spread + jitter;
+            }
+        }
+
         internal (string Route, double RecoverySeconds, double? WriteGapSeconds)? Written(string? route, Guid taskId)
         {
             lock (this.sync)
@@ -81,6 +112,7 @@ namespace BililiveRecorder.Core.Recording
                 this.lastOutput = now;
                 if (this.incident is not { } interrupted) return null;
                 this.incident = null;
+                this.retrySlot = 0;
                 this.writtenTail = null;
                 return (interrupted.Route, SecondsBetween(interrupted.ObservedAt, now),
                     interrupted.LastOutput is long last ? SecondsBetween(last, now) : null);
@@ -94,6 +126,7 @@ namespace BililiveRecorder.Core.Recording
             {
                 this.lastOutput = null;
                 this.incident = null;
+                this.retrySlot = 0;
                 this.writtenTail = null;
                 backup = this.pendingBackup;
                 this.pendingBackup = null;

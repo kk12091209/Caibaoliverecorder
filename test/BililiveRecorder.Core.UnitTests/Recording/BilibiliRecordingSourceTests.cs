@@ -66,6 +66,21 @@ namespace BililiveRecorder.Core.UnitTests.Recording
         [Theory]
         [InlineData("http_stream", "flv")]
         [InlineData("http_hls", "fmp4")]
+        public void RepeatedShortRouteCannotWinAllCoolingJustByBeingInAnEarlierApiItem(string protocol, string format)
+        {
+            var streams = new[] { Stream(protocol, format, "avc", "https://short.example"), Stream(protocol, format, "avc", "https://other.example") };
+            var health = new StreamRouteHealth();
+            var now = DateTimeOffset.UtcNow;
+            var routes = BilibiliRecordingSource.Plan(streams, Allowed, true, health, 71, now);
+            health.Failed(71, routes[0].Route, now, true);
+            health.Failed(71, routes[0].Route, now.AddSeconds(1), true);
+            health.Failed(71, routes[1].Route, now.AddSeconds(2));
+            Assert.Equal(new[] { routes[1], routes[0] }, BilibiliRecordingSource.Plan(streams, Allowed, true, health, 71, now.AddSeconds(3), true));
+        }
+
+        [Theory]
+        [InlineData("http_stream", "flv")]
+        [InlineData("http_hls", "fmp4")]
         public void UnlistedCurrentAvcQualityRequiresExplicitFallback(string protocol, string format)
         {
             var health = new StreamRouteHealth();

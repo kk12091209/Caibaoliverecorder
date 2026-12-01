@@ -13,6 +13,7 @@ namespace BililiveRecorder.Core.Recording
         private const int CalibrationLifetimeSeconds = 30;
         private const int MaxBoundaryDistanceMs = 10000;
         private readonly Queue<FlvPacketMark> primaryMarks = new();
+        private readonly BilibiliEncoderClock encoderClock = new();
         private (BilibiliRecordingSource Source, FlvSeamTimeline Timeline, long SavedAt)? previous;
         private long? submittedVideo, submittedAudio, lastInputDts;
         private bool continuous = true;
@@ -25,24 +26,26 @@ namespace BililiveRecorder.Core.Recording
                 this.previous = (backup.Source, timeline, Stopwatch.GetTimestamp());
         }
 
-        internal bool BackupCoversWrittenTail(PreparedFlvBackup backup, IReadOnlyList<FlvPacketMark> written)
+        internal FlvBackupFit EvaluateBackup(BilibiliRecordingSource source, FlvSeamTimeline timeline, IReadOnlyList<FlvPacketMark> written)
         {
             if (!this.continuous || this.submittedVideo is not long video || this.submittedAudio is not long audio ||
-                !this.TryGetBoundary(backup, out var nextVideo, out var nextAudio))
-                return false;
+                !this.TryGetBoundary(source, timeline, out var nextVideo, out var nextAudio, out _))
+                return FlvBackupFit.Unconfirmed;
 
             var writtenVideo = written.Where(mark => mark.IsVideo).Max(mark => (long?)mark.Pts);
             var writtenAudio = written.Where(mark => !mark.IsVideo).Max(mark => (long?)mark.Pts);
-            var timeline = backup.Input.Timeline;
             // A prefix that starts earlier may also end earlier. It must reach
             // both written tails and cover any group already submitted to disk.
-            return writtenVideo is long lastWrittenVideo && writtenAudio is long lastWrittenAudio &&
-                nextVideo <= lastWrittenVideo + 1 && nextAudio <= lastWrittenAudio + 1 &&
-                nextVideo + (timeline.LastVideo!.Value - timeline.FirstVideo!.Value) >= video &&
-                nextAudio + (timeline.LastAudio!.Value - timeline.FirstAudio!.Value) >= audio;
+            if (writtenVideo is not long lastWrittenVideo || writtenAudio is not long lastWrittenAudio)
+                return FlvBackupFit.Unconfirmed;
+            var endVideo = nextVideo + (timeline.LastVideo!.Value - timeline.FirstVideo!.Value);
+            var endAudio = nextAudio + (timeline.LastAudio!.Value - timeline.FirstAudio!.Value);
+            if (endVideo < lastWrittenVideo && endAudio < lastWrittenAudio) return FlvBackupFit.Stale;
+            return nextVideo <= lastWrittenVideo + 1 && nextAudio <= lastWrittenAudio + 1 &&
+                endVideo >= video && endAudio >= audio ? FlvBackupFit.CoversWrittenTail : FlvBackupFit.Unconfirmed;
         }
 
-        internal bool Observe(PipelineDataAction data, PreparedFlvBackup? backup, out (int Video, int Audio, bool Aligned) kept)
+        internal bool Observe(PipelineDataAction data, PreparedFlvBackup? backup, out (int Video, int Audio, bool Aligned, bool Earlier) kept)
         {
             kept = default;
             if (backup != null && this.drainBoundaryReached) return Drop(data);
@@ -55,6 +58,8 @@ namespace BililiveRecorder.Core.Recording
                     continue;
 
                 stamps[i] = stamp;
+                if (stamp.IsVideo && stamp.IsKeyframe)
+                    this.encoderClock.ObserveKeyframe(buffer.Array!, buffer.Offset, buffer.Count, stamp.Dts);
                 if (this.lastInputDts is long last && (stamp.Dts + 2000 < last || stamp.Dts > last + 20000))
                     this.continuous = false;
                 this.lastInputDts = Math.Max(this.lastInputDts ?? stamp.Dts, stamp.Dts);
@@ -64,27 +69,24 @@ namespace BililiveRecorder.Core.Recording
                     this.primaryMarks.Dequeue();
             }
 
-            if (backup is null)
+            if (backup is null) { this.RememberSubmitted(stamps); return true; }
+
+            var aligned = this.TryGetBoundary(backup.Source, backup.Input.Timeline, out var nextVideo, out var nextAudio, out var noCommonPackets);
+            if (this.continuous && !aligned && noCommonPackets && this.EntireGroupPrecedesBackup(stamps, backup.Input.Timeline))
             {
-                foreach (var stamp in stamps)
-                    if (stamp is { } media)
-                    {
-                        if (media.IsVideo) this.submittedVideo = Math.Max(this.submittedVideo ?? media.Pts, media.Pts);
-                        else this.submittedAudio = Math.Max(this.submittedAudio ?? media.Pts, media.Pts);
-                    }
+                this.RememberSubmitted(stamps);
+                kept = (stamps.Count(x => x!.Value.IsVideo), stamps.Count(x => !x!.Value.IsVideo), false, true);
                 return true;
             }
-
             if (!this.continuous || this.submittedVideo is not long savedVideo || this.submittedAudio is not long savedAudio ||
-                !this.TryGetBoundary(backup, out var nextVideo, out var nextAudio) ||
-                nextVideo <= savedVideo || nextAudio <= savedAudio ||
+                !aligned || nextVideo <= savedVideo || nextAudio <= savedAudio ||
                 nextVideo - savedVideo > MaxBoundaryDistanceMs || nextAudio - savedAudio > MaxBoundaryDistanceMs)
             {
                 this.drainBoundaryReached = true;
                 return Drop(data);
             }
 
-            kept = (0, 0, true);
+            kept = (0, 0, true, false);
             var videoStep = EstimateStep(stamps, true);
             var audioStep = EstimateStep(stamps, false);
             if (videoStep == 0 || audioStep == 0)
@@ -149,21 +151,51 @@ namespace BililiveRecorder.Core.Recording
             return tags.Count > 0;
         }
 
-        private bool TryGetBoundary(PreparedFlvBackup backup, out long video, out long audio)
+        private void RememberSubmitted(FlvMediaStamp?[] stamps)
+        {
+            foreach (var stamp in stamps)
+                if (stamp is { } media)
+                {
+                    if (media.IsVideo) this.submittedVideo = Math.Max(this.submittedVideo ?? media.Pts, media.Pts);
+                    else this.submittedAudio = Math.Max(this.submittedAudio ?? media.Pts, media.Pts);
+                }
+        }
+
+        private bool EntireGroupPrecedesBackup(FlvMediaStamp?[] stamps, FlvSeamTimeline backup)
+        {
+            if (!backup.HasBoundary || stamps.Any(s => !s.HasValue) ||
+                this.submittedVideo is not long savedVideo || this.submittedAudio is not long savedAudio)
+                return false;
+            var video = stamps.OfType<FlvMediaStamp>().Where(s => s.IsVideo).ToArray();
+            var audio = stamps.OfType<FlvMediaStamp>().Where(s => !s.IsVideo).ToArray();
+            if (video.Length < 3 || audio.Length < 3 || !video[0].IsKeyframe ||
+                video.Min(s => s.Pts) - savedVideo is <= 0 or > 200 || audio.Min(s => s.Pts) - savedAudio is <= 0 or > 200)
+                return false;
+            var lastVideo = video.Max(s => s.Pts);
+            var lastAudio = audio.Max(s => s.Pts);
+            var videoStep = EstimateStep(stamps, true);
+            var audioStep = EstimateStep(stamps, false);
+            if (videoStep == 0 || audioStep == 0 || Math.Abs(lastVideo - lastAudio) > 200) return false;
+            return this.encoderClock.EndsBefore(video[0].Dts, Math.Max(lastVideo + videoStep, lastAudio + audioStep),
+                backup.EncoderClock, Math.Min(backup.FirstVideo!.Value, backup.FirstAudio!.Value));
+        }
+
+        private bool TryGetBoundary(BilibiliRecordingSource source, FlvSeamTimeline current, out long video, out long audio, out bool noCommonPackets)
         {
             video = audio = 0;
-            var current = backup.Input.Timeline;
+            noCommonPackets = false;
             if (!current.HasBoundary) return false;
 
             var match = MatchClock(this.primaryMarks, current.Marks, out var offset);
             if (match == ClockMatch.Conflict) return false;
+            noCommonPackets = match == ClockMatch.Insufficient && offset is null;
             if (match == ClockMatch.Insufficient)
             {
                 // Only reuse a recent proof from the same delivery path whose two clocks
                 // continue forward. A raw timestamp alone is never an alignment proof.
-                if (this.previous is not { } old || old.Source.Route != backup.Source.Route ||
-                    old.Source.CurrentQn != backup.Source.CurrentQn ||
-                    !string.Equals(new Uri(old.Source.Url).AbsolutePath, new Uri(backup.Source.Url).AbsolutePath, StringComparison.Ordinal) ||
+                if (this.previous is not { } old || old.Source.Route != source.Route ||
+                    old.Source.CurrentQn != source.CurrentQn ||
+                    !string.Equals(new Uri(old.Source.Url).AbsolutePath, new Uri(source.Url).AbsolutePath, StringComparison.Ordinal) ||
                     Stopwatch.GetTimestamp() - old.SavedAt > Stopwatch.Frequency * CalibrationLifetimeSeconds ||
                     current.FirstVideo <= old.Timeline.LastVideo || current.FirstAudio <= old.Timeline.LastAudio ||
                     MatchClock(this.primaryMarks, old.Timeline.Marks, out var priorOffset) != ClockMatch.Confirmed ||

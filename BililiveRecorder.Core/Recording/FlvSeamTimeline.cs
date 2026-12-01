@@ -48,12 +48,14 @@ namespace BililiveRecorder.Core.Recording
         internal long? LastAudio { get; private set; }
         internal bool StartsAtKeyframe { get; private set; }
         internal bool HasBoundary => this.StartsAtKeyframe && this.FirstAudio.HasValue && this.FirstVideo.HasValue;
+        internal BilibiliEncoderClock EncoderClock { get; } = new(trackOpening: true);
 
         internal void Observe(TagType type, byte[] bytes, int start, int length, long dts)
         {
             if (!FlvMediaStamp.TryRead(type, bytes, start, length, dts, out var stamp)) return;
             if (stamp.IsVideo)
             {
+                if (stamp.IsKeyframe) this.EncoderClock.ObserveKeyframe(bytes, start, length, stamp.Dts);
                 if (!this.FirstVideo.HasValue) this.StartsAtKeyframe = stamp.IsKeyframe;
                 this.FirstVideo = Math.Min(this.FirstVideo ?? stamp.Pts, stamp.Pts);
                 this.LastVideo = Math.Max(this.LastVideo ?? stamp.Pts, stamp.Pts);

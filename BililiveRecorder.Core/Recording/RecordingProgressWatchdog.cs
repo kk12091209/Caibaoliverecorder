@@ -171,7 +171,7 @@ namespace BililiveRecorder.Core.Recording
             {
                 string? reason = null;
                 if (!this.inputEnded && now - this.network >= Math.Max(1000, networkTimeout)) reason = "未收到直播数据";
-                else if (now - this.disk >= (this.wrote ? ProgressTimeout : StartupTimeout)) reason = "录制文件停止写入";
+                else if (this.WritesStalled(now)) reason = "录制文件停止写入";
                 else if (this.checkMedia)
                 {
                     if (!this.sawVideo && !this.sawAudio && now - this.started >= StartupTimeout) reason = "尚未写入有效音视频";
@@ -180,6 +180,11 @@ namespace BililiveRecorder.Core.Recording
                 }
                 return reason is null ? null : $"{reason}；距收包 {(now - this.network) / 1000:F1} 秒，距写入 {(now - this.disk) / 1000:F1} 秒，距视频推进 {(now - this.video) / 1000:F1} 秒，距音频推进 {(now - this.audio) / 1000:F1} 秒";
             }
+        }
+
+        internal bool WritesStalled(double now)
+        {
+            lock (this.sync) return now - this.disk >= (this.wrote ? ProgressTimeout : StartupTimeout);
         }
     }
 }

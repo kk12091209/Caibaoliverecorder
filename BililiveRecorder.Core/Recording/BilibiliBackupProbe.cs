@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -19,11 +20,14 @@ namespace BililiveRecorder.Core.Recording
         private bool claimed;
         private bool disposed;
 
-        internal BilibiliBackupProbe(Func<CancellationToken, Task<PreparedFlvBackup?>> prepare)
+        internal BilibiliBackupProbe(Func<CancellationToken, Task<PreparedFlvBackup?>> prepare) : this((token, _) => prepare(token)) { }
+
+        internal BilibiliBackupProbe(Func<CancellationToken, long, Task<PreparedFlvBackup?>> prepare)
         {
             // All claimants share the original preparation budget, even if an HTTP read ignores cancellation.
             this.deadline = Task.Delay(PreparationTimeoutMs, this.stop.Token);
-            this.preparation = Task.Run(() => prepare(this.stop.Token));
+            var cutoff = Stopwatch.GetTimestamp() + PreparationTimeoutMs * Stopwatch.Frequency / 1000;
+            this.preparation = Task.Run(() => prepare(this.stop.Token, cutoff));
         }
 
         internal Task<PreparedFlvBackup?> Completion => this.preparation;
@@ -66,8 +70,9 @@ namespace BililiveRecorder.Core.Recording
             {
                 if (this.disposed || this.claimed) return null;
                 this.claimed = result != null;
-                return result;
             }
+            result?.Input.ReleaseBudget();
+            return result;
         }
 
         public void Dispose()

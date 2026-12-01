@@ -32,6 +32,59 @@ namespace BililiveRecorder.Core.UnitTests.Recording
 
         public BilibiliStreamFailoverTests(ITestOutputHelper output) => this.output = output;
 
+        [Fact]
+        public async Task RemovingRoomsReleasesTheirTimersAndClosesAnActiveRecordingAsync()
+        {
+            var directory = Path.Combine(Path.GetTempPath(), "caibo-remove-room-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(directory);
+            await using var upstream = new LocalStream(ReadPublicFlvFixture());
+            using var api = new FixtureApi(upstream);
+            var config = new ConfigV3 { DisableConfigSave = true };
+            config.Global.WorkDirectory = directory;
+            config.Global.RecordDanmaku = false;
+            config.Global.SaveStreamCover = false;
+            using var logger = new LoggerConfiguration().CreateLogger();
+            using var services = new ServiceCollection().AddSingleton<ILogger>(logger)
+                .AddRecorderConfig(config).AddRecorder().AddFlv().AddSingleton<IApiClient>(api)
+                .AddScoped<IDanmakuClient>(_ => new IdleDanmaku()).BuildServiceProvider();
+            using var recorder = services.GetRequiredService<IRecorder>();
+            var early = recorder.AddRoom(12301, false);
+            var live = recorder.AddRoom(12302, true);
+            // Observing the actual timer catches orphan callbacks even when the disposed room ignores them.
+            var timerField = typeof(Room).GetField("timer", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+            var earlyTimer = (System.Timers.Timer)timerField.GetValue(early)!;
+            var liveTimer = (System.Timers.Timer)timerField.GetValue(live)!;
+            earlyTimer.Interval = liveTimer.Interval = 25;
+            int earlyTicks = 0, liveTicks = 0;
+            earlyTimer.Elapsed += (_, __) => Interlocked.Increment(ref earlyTicks);
+            liveTimer.Elapsed += (_, __) => Interlocked.Increment(ref liveTicks);
+            var closed = new ConcurrentQueue<RecordFileClosedEventArgs>();
+            live.RecordFileClosed += (_, e) => closed.Enqueue(e);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            try
+            {
+                recorder.RemoveRoom(early);
+                await UntilAsync(() => live.RecordingHasOutput && Volatile.Read(ref liveTicks) > 0, timeout.Token);
+                Assert.Equal(0, Volatile.Read(ref earlyTicks));
+                Assert.False(earlyTimer.Enabled);
+                recorder.RemoveRoom(live);
+                await UntilAsync(() => !live.Recording && !closed.IsEmpty, timeout.Token);
+                var ticks = Volatile.Read(ref liveTicks);
+                await Task.Delay(125, timeout.Token);
+                Assert.False(liveTimer.Enabled);
+                Assert.Equal(ticks, Volatile.Read(ref liveTicks));
+                Assert.Equal(0, Volatile.Read(ref earlyTicks));
+                var recording = Assert.Single(closed);
+                using var file = new FileStream(recording.FullPath, FileMode.Open, FileAccess.Read, FileShare.None);
+                Assert.True(file.Length > 13);
+            }
+            finally
+            {
+                recorder.RemoveRoom(live);
+                Directory.Delete(directory, recursive: true);
+            }
+        }
+
         private static BilibiliRecordingSource BackupCandidate(string route) => new("http://" + route + "/live.flv", route,
             false, new StreamCodecQn { Codec = StreamCodec.AVC, Qn = 10000 }, 10000);
 

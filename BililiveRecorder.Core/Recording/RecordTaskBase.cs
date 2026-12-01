@@ -77,6 +77,7 @@ namespace BililiveRecorder.Core.Recording
         protected void RememberWrittenTail(FlvOverlap overlap) => this.recovery.RememberWrittenTail(this.SessionId, overlap);
 
         protected virtual void OnUnusedBackup(PreparedFlvBackup backup) { }
+        protected virtual FlvBackupFit EvaluateBackup(BilibiliRecordingSource source, FlvSeamTimeline timeline) => FlvBackupFit.Unconfirmed;
         protected virtual bool TryFinishForBackup(BilibiliBackupProbe? backup, long observedAt, RecordingProgressWatchdog.MediaPosition origin) => false;
 
         protected RecordTaskBase(IRoom room, ILogger logger, IApiClient apiClient, UserScriptRunner userScriptRunner)
@@ -189,11 +190,23 @@ namespace BililiveRecorder.Core.Recording
         {
             if (!this.ct.IsCancellationRequested && this.selectedRouteHost is { Length: > 0 } host)
             {
-                StreamRouteHealth.Shared.Failed(this.room.RoomConfig.RoomId, host, DateTimeOffset.UtcNow);
+                if (this.SupportsBilibiliPrewarm && this.activeSource?.Route == host)
+                {
+                    lock (this.routeStateLock)
+                    {
+                        if (this.activeRouteState == 2) return;
+                        StreamRouteHealth.Shared.Failed(this.room.RoomConfig.RoomId, host, DateTimeOffset.UtcNow, this.activeRouteState == 0);
+                        Volatile.Write(ref this.activeRouteState, 2);
+                    }
+                }
+                else StreamRouteHealth.Shared.Failed(this.room.RoomConfig.RoomId, host, DateTimeOffset.UtcNow);
                 this.recovery.Failed(host, this.SessionId, observedAt);
             }
         }
         private string? selectedRouteHost;
+        private readonly object routeStateLock = new();
+        private int activeRouteState; // 0 opening, 1 sustained recording, 2 failed
+        private long stableSinceMs, lastEffectiveOutputMs = -1;
 
         private async Task<(BilibiliRecordingSource Source, Stream Input)> OpenRecordingInputAsync(string? relay, string? token)
         {
@@ -215,10 +228,21 @@ namespace BililiveRecorder.Core.Recording
 
         protected void MediaWritten(int bytes, int videoTimestamp = -1, int audioTimestamp = -1)
         {
-            if (!this.progressWatchdog.Written(this.progressClock.Elapsed.TotalMilliseconds, bytes, videoTimestamp, audioTimestamp) ||
-                this.ct.IsCancellationRequested ||
-                this.recovery.Written(this.selectedRouteHost, this.SessionId) is not { } restored)
-                return;
+            var now = this.progressClock.ElapsedMilliseconds;
+            if (!this.progressWatchdog.Written(now, bytes, videoTimestamp, audioTimestamp) || this.ct.IsCancellationRequested) return;
+            if (Volatile.Read(ref this.activeRouteState) == 0 && this.SupportsBilibiliPrewarm)
+            {
+                if (this.lastEffectiveOutputMs < 0 || now - this.lastEffectiveOutputMs > 8000) this.stableSinceMs = now;
+                this.lastEffectiveOutputMs = now;
+                if (now - this.stableSinceMs >= 12000)
+                    lock (this.routeStateLock)
+                        if (this.activeRouteState == 0)
+                        {
+                            StreamRouteHealth.Shared.Sustained(this.room.RoomConfig.RoomId, this.activeSource!.Route);
+                            Volatile.Write(ref this.activeRouteState, 1);
+                        }
+            }
+            if (this.recovery.Written(this.selectedRouteHost, this.SessionId) is not { } restored) return;
 
             var gap = restored.WriteGapSeconds?.ToString("F3", System.Globalization.CultureInfo.InvariantCulture) ?? "未知";
             this.logger.Information("录制线路已恢复：{PreviousRoute} → {Route}；实际画质 {Quality}；故障检测至写入 {Seconds:F3} 秒；有效写入间隔 {Gap} 秒",
@@ -346,6 +370,7 @@ namespace BililiveRecorder.Core.Recording
         {
             BilibiliBackupProbe? promote = null;
             var checkHandoff = false;
+            var outputOnlyStall = false;
             RecordingProgressWatchdog.MediaPosition origin = default;
             string? stalled;
             long observedAt;
@@ -372,11 +397,12 @@ namespace BililiveRecorder.Core.Recording
                     var startAfter = defaultWarmup ? warmupMs : Math.Max(warmupMs, (double)timeout - 3000);
                     if (canWarm && (silence >= startAfter || mediaStalled) &&
                         this.HasRecordedOutput && this.room.Streaming && this.room.AutoRecordForThisSession)
-                        this.backupProbe ??= new BilibiliBackupProbe(ct => this.PrepareBackupAsync(active!, ct));
+                        this.backupProbe ??= new BilibiliBackupProbe((ct, cutoff) => this.PrepareBackupAsync(active!, ct, cutoff));
                     return;
                 }
 
                 observedAt = Stopwatch.GetTimestamp();
+                outputOnlyStall = canWarm && !mediaStalled && silence < warmupMs && this.progressWatchdog.WritesStalled(now);
                 Volatile.Write(ref this.timeoutTriggered, 1);
                 if (silence >= Math.Max(1000, timeout) || mediaStalled)
                 {
@@ -392,7 +418,7 @@ namespace BililiveRecorder.Core.Recording
             this.logger.Warning("录制进度异常：{Reason}；{Action}", stalled, checkHandoff ? "核对主线恢复及可用备线" : "主动断开以重新连接");
             if (checkHandoff && this.TryFinishForBackup(promote, observedAt, origin))
                 return;
-            this.MarkStreamRouteFailed(observedAt);
+            if (!outputOnlyStall) this.MarkStreamRouteFailed(observedAt);
             this.StageBackup(promote);
             this.RequestStop();
         }
@@ -418,13 +444,16 @@ namespace BililiveRecorder.Core.Recording
             return false;
         }
 
-        private async Task<PreparedFlvBackup?> PrepareBackupAsync(BilibiliRecordingSource active, CancellationToken token)
+        private async Task<PreparedFlvBackup?> PrepareBackupAsync(BilibiliRecordingSource active, CancellationToken token, long cutoff)
         {
             var roomId = this.room.RoomConfig.RoomId;
             try
             {
                 token.ThrowIfCancellationRequested();
-                this.logger.Information("录制备线预连：主线路 {Route}", active.Route);
+                var elapsed = Stopwatch.StartNew();
+                var now = this.progressClock.Elapsed.TotalMilliseconds;
+                this.logger.Information("录制备线预连：主线路 {Route}；距收包 {NetworkMs:F0} 毫秒；音视频轨道最长未推进 {MediaMs:F0} 毫秒",
+                    active.Route, this.progressWatchdog.NetworkSilence(now), this.progressWatchdog.MediaSilence(now));
                 var response = await this.apiClient.GetStreamUrlAsync(roomId, active.CurrentQn, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 if (response.Data?.LiveStatus != 1) return null;
@@ -435,18 +464,41 @@ namespace BililiveRecorder.Core.Recording
                 var candidates = sources.Where(x => x.Route != active.Route && x.CurrentQn == active.CurrentQn).Take(2).ToArray();
                 var requireAudio = this.CaptureInputProgress().Audio.Timestamp.HasValue;
 
-                async Task<PreparedFlvBackup?> OpenBackupAsync(BilibiliRecordingSource source, CancellationToken attempt)
+                async Task<PreparedFlvBackup?> OpenBackupAsync(BilibiliRecordingSource source, bool concurrent, CancellationToken attempt)
                 {
+                    var lease = RecordingProbeBudget.Shared.TryAcquire(concurrent);
+                    if (lease == null)
+                    {
+                        this.logger.Information("录制备线候选因探测已满暂缓：{Route}", source.Route);
+                        return null;
+                    }
+                    var receivedBytes = 0;
                     Stream? input = null;
                     try
                     {
                         attempt.ThrowIfCancellationRequested();
-                        this.logger.Debug("开始预收录制备线：{Route}", source.Route);
+                        this.logger.Information("开始预收录制备线：{Route}；距开始探测 {ElapsedMs} 毫秒；附加并连 {Concurrent}",
+                            source.Route, elapsed.ElapsedMilliseconds, concurrent);
                         var stream = input = await this.OpenDirectInputAsync(source.Url, attempt, logRecording: false).ConfigureAwait(false);
+                        var reportedStale = false;
+                        FlvBackupFit Evaluate(FlvSeamTimeline timeline)
+                        {
+                            var fit = this.EvaluateBackup(source, timeline);
+                            if (fit == FlvBackupFit.Stale && !reportedStale)
+                            {
+                                reportedStale = true;
+                                this.logger.Information("录制备线开头仍早于已写音视频：{Route}；继续等候新媒体", source.Route);
+                            }
+                            return fit;
+                        }
                         FlvBackupPrefix prefix;
                         using (attempt.Register(stream.Dispose))
-                            prefix = await FlvBackupPrefix.ReadAsync(stream, attempt, requireAudio).ConfigureAwait(false);
+                            prefix = await FlvBackupPrefix.ReadAsync(stream, attempt, requireAudio, Evaluate, bytes => receivedBytes += bytes).ConfigureAwait(false);
                         attempt.ThrowIfCancellationRequested();
+                        this.logger.Information("录制备线候选取得开头：{Route}；首视频 {VideoPts}，首音频 {AudioPts}；已持续推进 {Continued}；距开始探测 {ElapsedMs} 毫秒，预收 {Bytes} 字节",
+                            source.Route, prefix.Timeline.FirstVideo, prefix.Timeline.FirstAudio, prefix.HasContinuedMedia, elapsed.ElapsedMilliseconds, prefix.BufferedBytes);
+                        prefix.HoldBudget(lease);
+                        lease = null;
                         input = null;
                         return new(source, prefix);
                     }
@@ -455,16 +507,20 @@ namespace BililiveRecorder.Core.Recording
                         if (CanSwitchRoute(error) || error is InvalidDataException)
                             StreamRouteHealth.Shared.Failed(roomId, source.Route, DateTimeOffset.UtcNow);
                         var reason = error is StreamHttpException http ? $"HTTP {(int)http.StatusCode}" : error.GetType().Name;
-                        this.logger.Warning("录制备线预连失败：{Route}；原因 {Reason}", source.Route, reason);
+                        this.logger.Warning("录制备线预连失败：{Route}；原因 {Reason}；已完成读取 {Bytes} 字节，距开始探测 {ElapsedMs} 毫秒",
+                            source.Route, reason, receivedBytes, elapsed.ElapsedMilliseconds);
                         return null;
                     }
                     finally
                     {
-                        input?.Dispose();
+                        try { input?.Dispose(); }
+                        finally { lease?.Dispose(); }
+                        if (attempt.IsCancellationRequested)
+                            this.logger.Information("录制备线候选取消：{Route}；已完成读取 {Bytes} 字节", source.Route, receivedBytes);
                     }
                 }
 
-                var ready = await FlvBackupRace.PrepareAsync(candidates, OpenBackupAsync, token).ConfigureAwait(false);
+                var ready = await FlvBackupRace.PrepareAsync(candidates, OpenBackupAsync, token, this.EvaluateBackup, cutoff).ConfigureAwait(false);
                 if (ready != null)
                     this.logger.Information("录制备线已就绪：{Route}；预收 {Bytes} 字节", ready.Source.Route, ready.Input.BufferedBytes);
                 return ready;
@@ -678,7 +734,7 @@ namespace BililiveRecorder.Core.Recording
                 {
                     var (scriptUrl, scriptIp) = scriptResult;
 
-                    this.logger.Debug("用户脚本重定向了直播流地址 {NewUrl}, 旧地址 {OldUrl}", scriptUrl, fullUrl);
+                    this.logger.Debug("用户脚本重定向了直播流地址");
 
                     fullUrl = scriptUrl;
                     originalUri = new Uri(fullUrl);
@@ -796,7 +852,7 @@ namespace BililiveRecorder.Core.Recording
                             using (resp)
                             {
                                 fullUrl = new Uri(originalUri, resp.Headers.Location!).ToString();
-                                this.logger.Debug("跳转到 {Url}, 原文本 {Location}", fullUrl, resp.Headers.Location!.OriginalString);
+                                this.logger.Debug("直播流重定向到 {Host}", new Uri(fullUrl).Authority);
                             }
                             streamHostInfoBuilder.Append('\n');
                             break;

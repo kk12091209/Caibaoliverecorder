@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.IO.Pipelines;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using BililiveRecorder.Core.Api;
@@ -11,6 +12,144 @@ namespace BililiveRecorder.Core.UnitTests.Recording
 {
     public class FlvBackupAudioPrefixTests
     {
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task PendingObservationReplaysEveryByteOnFormalReadAsync(bool synchronousRead)
+        {
+            var pipe = new Pipe();
+            using var input = pipe.Reader.AsStream();
+            using var deadline = new CancellationTokenSource(5000);
+            var initial = VideoPrefix().Concat(AudioPacket()).ToArray();
+            await pipe.Writer.WriteAsync(initial, deadline.Token);
+            using var prefix = await FlvBackupPrefix.ReadAsync(input, deadline.Token, true, _ => FlvBackupFit.Unconfirmed);
+            Assert.False(prefix.HasContinuedMedia);
+            var next = AdvancingPackets();
+            await pipe.Writer.WriteAsync(next, deadline.Token);
+            await pipe.Writer.CompleteAsync();
+            using var output = new MemoryStream();
+            if (synchronousRead) prefix.CopyTo(output);
+            else await prefix.CopyToAsync(output);
+            Assert.Equal(initial.Concat(next), output.ToArray());
+        }
+
+        [Fact]
+        public async Task MetadataAndASingleAdvancingTrackDoNotProveAContinuingAudioVideoBackupAsync()
+        {
+            var pipe = new Pipe();
+            using var deadline = new CancellationTokenSource(5000);
+            using var input = pipe.Reader.AsStream();
+            await pipe.Writer.WriteAsync(VideoPrefix().Concat(AudioPacket()).ToArray(), deadline.Token);
+            var pending = FlvBackupPrefix.ReadAsync(input, deadline.Token, true, _ => FlvBackupFit.Unconfirmed);
+            await Task.Delay(110, deadline.Token);
+            using var next = new MemoryStream();
+            WriteTag(next, 18, 2300, 2, 0, 1);
+            WriteTag(next, 9, 2300, 0x27, 1, 0, 0, 0, 6);
+            await pipe.Writer.WriteAsync(next.ToArray(), deadline.Token);
+            await pipe.Writer.CompleteAsync();
+            using var prefix = await pending;
+            Assert.False(prefix.HasContinuedMedia);
+            Assert.Equal(2300L, prefix.Timeline.LastVideo);
+            Assert.Equal(2100L, prefix.Timeline.LastAudio);
+        }
+
+        [Fact]
+        public async Task BothReadyRoutesPreferTheOneThatCoversTheWrittenTailAsync()
+        {
+            using var deadline = new CancellationTokenSource(5000);
+            var b = new BilibiliRecordingSource("http://b.example/live.flv", "b.example", false,
+                new StreamCodecQn { Codec = StreamCodec.AVC, Qn = 10000 }, 10000);
+            var c = b with { Route = "c.example", Url = "http://c.example/live.flv" };
+            async Task<FlvBackupPrefix> LivePrefixAsync()
+            {
+                var pipe = new Pipe();
+                await pipe.Writer.WriteAsync(VideoPrefix().Concat(AudioPacket()).ToArray(), deadline.Token);
+                var reading = FlvBackupPrefix.ReadAsync(pipe.Reader.AsStream(), deadline.Token, true, _ => FlvBackupFit.Unconfirmed);
+                await Task.Delay(110, deadline.Token);
+                await pipe.Writer.WriteAsync(AdvancingPackets(), deadline.Token);
+                await pipe.Writer.CompleteAsync();
+                return await reading;
+            }
+            var prefixes = await Task.WhenAll(LivePrefixAsync(), LivePrefixAsync());
+            using var bInput = prefixes[0];
+            using var cInput = prefixes[1];
+            Assert.True(bInput.HasContinuedMedia && cInput.HasContinuedMedia);
+            var bReady = new TaskCompletionSource<PreparedFlvBackup?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task<PreparedFlvBackup?> OpenAsync(BilibiliRecordingSource route, bool concurrent, CancellationToken token)
+            {
+                if (route == b) return bReady.Task;
+                Assert.True(concurrent);
+                bReady.SetResult(new(b, bInput));
+                return Task.FromResult<PreparedFlvBackup?>(new(c, cInput));
+            }
+            var chosen = await FlvBackupRace.PrepareAsync(new[] { b, c }, OpenAsync, deadline.Token,
+                (route, _) => route == c ? FlvBackupFit.CoversWrittenTail : FlvBackupFit.Unconfirmed);
+            Assert.Same(cInput, chosen!.Input);
+        }
+
+        [Fact]
+        public async Task PreparedSocketHoldsItsBudgetUntilClaimOrDisposalAsync()
+        {
+            var budget = new RecordingProbeBudget();
+            var reserved = Enumerable.Range(0, 7).Select(_ => budget.TryAcquire(false)!).ToArray();
+            try
+            {
+                foreach (var claim in new[] { false, true })
+                {
+                    using var input = await FlvBackupPrefix.ReadAsync(new MemoryStream(VideoPrefix()), CancellationToken.None);
+                    input.HoldBudget(budget.TryAcquire(false)!);
+                    Assert.Null(budget.TryAcquire(false));
+                    if (claim)
+                    {
+                        var source = new BilibiliRecordingSource("http://b.example/live.flv", "b.example", false,
+                            new StreamCodecQn { Codec = StreamCodec.AVC, Qn = 10000 }, 10000);
+                        using var probe = new BilibiliBackupProbe(_ => Task.FromResult<PreparedFlvBackup?>(new(source, input)));
+                        Assert.Same(input, (await probe.ClaimAsync(CancellationToken.None))!.Input);
+                        Assert.True(input.CanRead);
+                    }
+                    else input.Dispose();
+                    using var available = budget.TryAcquire(false);
+                    Assert.NotNull(available);
+                    Assert.Null(budget.TryAcquire(false));
+                }
+            }
+            finally { foreach (var lease in reserved) lease.Dispose(); }
+        }
+
+        [Fact]
+        public async Task AProvenOldBurstAllowsTheOtherRouteToCompeteAndSurvivesIfTheOtherRouteFailsAsync()
+        {
+            var b = new BilibiliRecordingSource("http://b.example/live.flv", "b.example", false,
+                new StreamCodecQn { Codec = StreamCodec.AVC, Qn = 10000 }, 10000);
+            var c = b with { Route = "c.example", Url = "http://c.example/live.flv" };
+            var bytes = VideoPrefix().Concat(AudioPacket()).ToArray();
+            using var deadline = new CancellationTokenSource(5000);
+            using var input = await FlvBackupPrefix.ReadAsync(new MemoryStream(bytes), deadline.Token, true, _ => FlvBackupFit.Stale);
+            Assert.False(input.HasContinuedMedia);
+            var cTried = false;
+            Task<PreparedFlvBackup?> OpenAsync(BilibiliRecordingSource route, bool concurrent, CancellationToken token)
+            {
+                if (route == b) return Task.FromResult<PreparedFlvBackup?>(new(b, input));
+                cTried = true;
+                Assert.True(concurrent);
+                return Task.FromResult<PreparedFlvBackup?>(null);
+            }
+            var chosen = await FlvBackupRace.PrepareAsync(new[] { b, c }, OpenAsync, deadline.Token, (_, _) => FlvBackupFit.Stale);
+            Assert.True(cTried);
+            Assert.Same(input, chosen!.Input);
+            using var copy = new MemoryStream();
+            await chosen.Input.CopyToAsync(copy);
+            Assert.Equal(bytes, copy.ToArray());
+        }
+
+        private static byte[] AdvancingPackets()
+        {
+            using var stream = new MemoryStream();
+            WriteTag(stream, 9, 2200, 0x27, 1, 0, 0, 0, 5);
+            WriteTag(stream, 8, 2200, 0xaf, 1, 6);
+            return stream.ToArray();
+        }
+
         [Fact]
         public async Task VideoOnlyRecordingKeepsItsTwoKeyframeStartAsync()
         {

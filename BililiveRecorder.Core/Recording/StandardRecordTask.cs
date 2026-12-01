@@ -118,6 +118,13 @@ namespace BililiveRecorder.Core.Recording
             lock (this.seamLock) this.tailJoin?.Remember(backup);
         }
 
+        protected override FlvBackupFit EvaluateBackup(BilibiliRecordingSource source, FlvSeamTimeline timeline)
+        {
+            lock (this.seamLock)
+                return this.tailJoin != null && this.overlap != null
+                    ? this.tailJoin.EvaluateBackup(source, timeline, this.overlap.GetWrittenMarks()) : FlvBackupFit.Unconfirmed;
+        }
+
         protected override bool TryFinishForBackup(BilibiliBackupProbe? backup, long observedAt,
             RecordingProgressWatchdog.MediaPosition origin)
         {
@@ -156,8 +163,8 @@ namespace BililiveRecorder.Core.Recording
                     if (ready != null && !ReferenceEquals(ready, checkedBackup))
                     {
                         checkedBackup = ready;
-                        lock (this.seamLock)
-                            if (this.tailJoin!.BackupCoversWrittenTail(ready, this.overlap!.GetWrittenMarks())) break;
+                        if (ready.Input.HasContinuedMedia &&
+                            this.EvaluateBackup(ready.Source, ready.Input.Timeline) == FlvBackupFit.CoversWrittenTail) break;
                     }
 
                     // A live connection can deliver packets even if every probe
@@ -508,6 +515,8 @@ namespace BililiveRecorder.Core.Recording
                 {
                     if (tail.Aligned)
                         this.logger.Information("录制主线已按备线限尾：保留 {Video} 帧画面、{Audio} 个音频包", tail.Video, tail.Audio);
+                    else if (tail.Earlier)
+                        this.logger.Information("上游编码时间确认主线尾组早于备线：保留 {Video} 帧画面、{Audio} 个音频包", tail.Video, tail.Audio);
                     else
                         this.logger.Debug("录制主线保留既有收尾：无法确认备线与主线的时间轴一致");
                 }

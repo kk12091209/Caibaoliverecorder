@@ -45,7 +45,7 @@ namespace BililiveRecorder.Core
         private readonly CancellationToken ct;
 
         private ILogger logger;
-        private bool disposedValue;
+        private volatile bool disposedValue;
 
         private int shortId;
         private string name = string.Empty;
@@ -114,12 +114,25 @@ namespace BililiveRecorder.Core
             this.danmakuClient.DanmakuReceived += this.DanmakuClient_DanmakuReceived;
             this.danmakuClient.BeforeHandshake = this.DanmakuClient_BeforeHandshake;
 
-            _ = Task.Run(async () =>
+            _ = this.StartMonitoringAsync(initDelayFactor);
+        }
+
+        private async Task StartMonitoringAsync(int initDelayFactor)
+        {
+            try
             {
-                await Task.Delay(1500 + (initDelayFactor * 500));
+                await Task.Delay(1500 + (initDelayFactor * 500), this.ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (this.ct.IsCancellationRequested)
+            {
+                return;
+            }
+            lock (this.recordStartLock)
+            {
+                if (this.disposedValue) return;
                 this.timer.Start();
-                await this.RefreshRoomInfoAsync();
-            });
+            }
+            await this.RefreshRoomInfoAsync().ConfigureAwait(false);
         }
 
         public int ShortId { get => this.shortId; private set => this.SetField(ref this.shortId, value); }
@@ -234,7 +247,7 @@ namespace BililiveRecorder.Core
             if (this.disposedValue)
                 return;
             var room = (await this.apiClient.GetRoomInfoAsync(this.RoomConfig.RoomId).ConfigureAwait(false)).Data;
-            if (room != null)
+            if (room != null && !this.disposedValue)
             {
                 this.logger.Debug("拉取房间信息成功: {@room}", room);
 
@@ -407,7 +420,8 @@ namespace BililiveRecorder.Core
                 {
                     var delay = restartRecordingReason switch
                     {
-                        RestartRecordingReason.GenericRetry => this.RoomConfig.TimingStreamRetry,
+                        RestartRecordingReason.GenericRetry => this.RoomConfig.HasExplicitStreamRetry ? this.RoomConfig.TimingStreamRetry :
+                            this.RouteRecovery.NextRetryDelay(this.RoomConfig.TimingStreamRetry, this.RoomConfig.RoomId),
                         RestartRecordingReason.NoMatchingQnValue => this.RoomConfig.TimingStreamRetryNoQn * 1000,
                         _ => throw new InvalidOperationException()
                     };
@@ -728,6 +742,7 @@ namespace BililiveRecorder.Core
 
         private void Timer_Elapsed(object? sender, System.Timers.ElapsedEventArgs e)
         {
+            if (this.disposedValue) return;
             this.StartDamakuConnection(delay: false);
 
             // 如果开启了自动录制 或者 还没有获取过第一次房间信息
@@ -785,7 +800,10 @@ namespace BililiveRecorder.Core
                     this.logger = this.loggerWithoutContext.ForContext(LoggingContext.RoomId, this.RoomConfig.RoomId);
                     break;
                 case nameof(this.RoomConfig.TimingCheckInterval):
-                    this.timer.Interval = this.RoomConfig.TimingCheckInterval * 1000d;
+                    lock (this.recordStartLock)
+                    {
+                        if (!this.disposedValue) this.timer.Interval = this.RoomConfig.TimingCheckInterval * 1000d;
+                    }
                     break;
                 case nameof(this.RoomConfig.AutoRecord):
                     if (this.RoomConfig.AutoRecord)
@@ -826,23 +844,22 @@ namespace BililiveRecorder.Core
 
         protected virtual void Dispose(bool disposing)
         {
-            if (!this.disposedValue)
+            lock (this.recordStartLock)
             {
+                if (this.disposedValue) return;
                 this.disposedValue = true;
-                if (disposing)
-                {
-                    // dispose managed state (managed objects)
-                    this.cts.Cancel();
-                    this.cts.Dispose();
-                    this.recordTask?.RequestStop();
-                    this.RouteRecovery.Reset();
-                    this.basicDanmakuWriter.Disable();
-                    this.scope.Dispose();
-                }
-
-                // free unmanaged resources (unmanaged objects) and override finalizer
-                // set large fields to null
             }
+            if (!disposing) return;
+            this.PropertyChanged -= this.Room_PropertyChanged;
+            this.RoomConfig.PropertyChanged -= this.RoomConfig_PropertyChanged;
+            this.timer.Elapsed -= this.Timer_Elapsed;
+            this.timer.Dispose();
+            this.cts.Cancel();
+            this.cts.Dispose();
+            this.recordTask?.RequestStop();
+            this.RouteRecovery.Reset();
+            this.basicDanmakuWriter.Disable();
+            this.scope.Dispose();
         }
 
         // override finalizer only if 'Dispose(bool disposing)' has code to free unmanaged resources
