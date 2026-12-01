@@ -28,6 +28,18 @@ test('a known later overlap does not fill an earlier true outage',()=>{
   assert.deepEqual(pieces(availableSegments(sources,{start:7,end:10})),[]);
   assert.throws(()=>plan(6,9),/末尾尚未完整/);
 });
+test('a clip crosses late file openings only between adjacent selected sources with verified media continuity',()=>{
+  const left={...old,seamToNext:{...old.seamToNext,nextVideoStart:22,nextAudioStart:22.004}};
+  const middle={...right,start:22,seamToNext:{next:'c',videoCut:31.5,nextVideoStart:34}};
+  const last={id:'c',start:34,duration:5};
+  const select=(from,to,series=[left,middle,last])=>exportSegments(series,[{start:from,end:to}],'clips');
+  assert.deepEqual(pieces(select(19,35)),[['b',19,19.5],['a',22,31.5],['c',34,35]]);
+  assert.deepEqual(pieces(select(19.625,19.875)),[['a',22.125,22.375]]);
+  assert.throws(()=>select(20.5,21.5),/末尾尚未完整/);
+  assert.throws(()=>select(21,23),/断流空缺/);
+  assert.throws(()=>select(19,21),/末尾尚未完整/);
+  assert.throws(()=>select(19,35,[left,{...middle,seamToNext:undefined},last]),/断流空缺/);
+});
 test('old cache tail no longer matches and selected repeated-only footage prepares the right source',()=>{
   const all=renderBlocks(sources,60,30);
   assert.deepEqual(all.map(b=>[b.source.id,b.endMs]),[['first',7000],['b',19500],['a',30000]]);

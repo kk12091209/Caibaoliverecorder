@@ -8,6 +8,7 @@ import {FLV_HEADER,Ingestor} from '../server/ingest.js';
 import {prepareDeletion} from '../server/deletion.js';
 import {CompactStorage} from '../server/compact-storage.js';
 import {BackgroundPreparation} from '../server/background-preparation.js';
+import {Media} from '../server/media.js';
 import {recordingSeamKey} from '../server/recording-seams.js';
 import {flvTag} from './helpers/source-stream-fixture.js';
 
@@ -56,6 +57,28 @@ test('已封口的相邻来源双轨同一偏移才认作新段关键帧上的�
   assert.deepEqual(proof(),{next:sources[1].id,videoCut:4,audioCut:4.004,
     nextVideoStart:5,nextAudioStart:5.004,videoPackets:6,audioPackets:6,compositionMs:20});
   assert.deepEqual(await fs.readFile(sources[0].path),input(0,45));
+});
+
+test('重复尾部的已保存选段按实际画面来源冻结连麦名牌和摄像头样式',async t=>{
+  const {store,session,sources,dir}=await fixture(t);
+  const media=new Media(store,{});
+  media.work=async()=>{};
+  const [old,next]=sources;
+  const intervals=[{source:old.id,time:4,end:4.5},{source:next.id,time:5,end:5.5}];
+  const labels=intervals.map(interval=>({...interval,participants:[{name:'嘉宾'}]}));
+  const cameras=intervals.map(interval=>({...interval,layout:{main:{x:0,y:0,w:.75,h:1},camera:{x:.75,y:0,w:.25,h:1}}}));
+  store.linkmic={async ensure(){},events:()=>labels,cameraEvents:()=>cameras};
+  store.saveEdit(session.id,{...store.edit(session.id),ranges:[{start:4.1,end:4.4,selected:true}]});
+  const options={mode:'clean',exportDirectory:path.join(dir,'exports')};
+  try{
+    const saved=await media.enqueue(session.id,options);
+    const canonical=await media.enqueue(session.id,{...options,ranges:[{start:5.1,end:5.4}]});
+    assert.deepEqual(saved.linkmicEvents,[labels[1]]);
+    assert.deepEqual(saved.cameraEvents,[cameras[1]]);
+    assert.deepEqual(saved.linkmicEvents,canonical.linkmicEvents);
+    assert.deepEqual(saved.cameraEvents,canonical.cameraEvents);
+    assert.equal(store.edit(session.id).ranges[0].start,4.1);
+  }finally{await media.close();}
 });
 
 test('已核对接缝在重启后立即可见，反复打开和并发请求不重读文件',async t=>{

@@ -5,8 +5,8 @@ import {canCopyFullSource} from './export-encoding.js';
 import {codecHeaderSignature,stableSourceRangeStatus} from './source-range-identity.js';
 import {cameraLayout} from '../shared/recording-style.js';
 
-// Check physical coverage before moving any verified duplicate. An old edit
-// keeps its recorded clock, including any real offline interval that it spans.
+// Select by the saved wall clock. Only a proved media overlap can bridge a
+// delay between file openings when the selection has footage on both sides.
 function recordedSegments(sources, range, checkGaps) {
   const result=[];
   let cursor=range.start;
@@ -18,7 +18,11 @@ function recordedSegments(sources, range, checkGaps) {
       ? Math.min(source.start+source.duration,next.start) : source.start+source.duration;
     const from=Math.max(cursor,source.start),to=Math.min(range.end,end);
     if(to<=from)continue;
-    if(checkGaps && from-cursor>.15)throw new Error('选段跨越直播断流空缺，请分别添加空缺前后的选段，避免伪造缺失画面。');
+    if(checkGaps && from-cursor>.15) {
+      const previous=sources[i-1];
+      if(previous?.seamToNext?.next!==source.id || result.at(-1)?.source!==previous)
+        throw new Error('选段跨越直播断流空缺，请分别添加空缺前后的选段，避免伪造缺失画面。');
+    }
     result.push({source,from,to});
     cursor=to;
   }

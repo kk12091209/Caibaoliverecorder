@@ -88,22 +88,48 @@ Windows 的 Node、FFmpeg 源码、工具链和 macOS 运行时的下载地址�
 
 发布附件含中文安装包、ZIP、7z、安装体积报告、完整对应源码及清单、`windows-build.json` 与 `SHA256SUMS.txt`。`windows-build.json` 记录确切源码提交和检查结果；发布标签必须指向该提交。云端安装与软件编码测试不等同于用户显卡硬件加速、WebView2 窗口和真实直播的完整实机验收。
 
+## Mac 原生验收报告
+
+在同一候选提交的干净工作树及独立输出目录完成构建与回归。先按 [Mac 构建说明](MACOS.md) 生成 App、ZIP、DMG 与 `manifest.json`。每次原生验收将以下结果写入同一 QA 目录。
+
+| 验收记录 | 来源 |
+| --- | --- |
+| `macos-archives.json` | 只读挂载 DMG、另行解开 ZIP，两次都对照逐文件清单，校验包签名和随包 Node、录制核心的 entitlement。记录四项检查结果、文件数、两个归档名、大小及 SHA-256。 |
+| `macos-source-audit.json` | 将实际包内文件与构建提交比较，记录版本、修订、核心 SHA-256 与 CLI 版本中的提交、通过数量及不匹配列表。 |
+| `macos-native-window.json` | 用隔离的数据和导出目录启动同一 App，记录真实 bundle 路径、HTTP 就绪状态、退出码、后台退出和服务描述文件回收结果。汇总时保留受测 App 可读。 |
+
+两份测试日志的首行记录本次实际检出的提交。以下命令从仓库根运行，`qa` 和 `out` 分别是本轮 QA 和打包的绝对路径；先按开发环境说明准备好工具与依赖。
+
+```sh
+set -e
+source live-editor/scripts/dev-env.sh
+printf 'Source commit: %s\n' "$(git rev-parse HEAD)" > "$qa/node.log"
+(cd live-editor && npm test) >> "$qa/node.log" 2>&1
+printf 'Source commit: %s\n' "$(git rev-parse HEAD)" > "$qa/core.log"
+dotnet test test/BililiveRecorder.Core.UnitTests/BililiveRecorder.Core.UnitTests.csproj -c Release -f net8.0 --logger 'trx;LogFileName=core.trx' --results-directory "$qa" >> "$qa/core.log" 2>&1
+python3 live-editor/scripts/create-macos-build-report.py "$out" "$qa" "$out/manifest.json" "$qa/node.log" "$qa/core.log" "$qa/core.trx" "$out/macos-build.json"
+```
+
+汇总入口读取原生验收记录、Node 汇总和 .NET TRX，复算两个归档的 SHA-256，并对照受测 App、逐文件清单及 ZIP 中的桌面程序、核心和签名资源。已发布测试版的同构建晋升沿用原始两端报告及签名清单。
+
 ## 更新清单与版本号
 
-`live-editor/package.json` 的 `version` 是产品版本。0.1.7 起，每次发布更新递增补丁版本，两端保持一致，不再递增内部修订。更新清单保留固定的 `revision: 1`，Mac 打包时补入固定的 `buildRevision: 1`，仅用于让已安装的 0.1.6 更新器接受新应用；这些兼容字段不显示给用户，也不用于新版的同版本更新。
+`live-editor/package.json` 的 `version` 是目标产品版本，`buildRevision` 是该版本的构建序号。自 0.4.3 起，同一序号绑定同一源码和两端原始安装包。修改源码或打包输入后递增序号并重新验证。已验收的同一构建转正时沿用原安装包和序号。流程见[开发规范](DEVELOPMENT.md)。
 
 1. 从同一提交构建 Windows 与 Mac；通过共用回归、原生构建、安装及归档检查。两个构建记录都写入版本及源码提交。
-2. 新建草稿 Release；替换现有同版本发布时，先将其转为草稿。上传并核对两端安装包、便携包、源码、构建记录与校验文件。
+2. 为目标发布标签新建草稿 Release。上传并核对两端安装包、便携包、源码、构建记录与校验文件。
 3. 获取该草稿的 GitHub Release JSON，准备简短更新说明 JSON 数组；运行：
 
 ```sh
 node live-editor/scripts/create-update-manifest.mjs release.json windows-build.json macos-build.json notes.json update-manifest.json
 ```
 
-脚本要求 Release 的 `target_commitish`、两端构建记录源码提交和版本完全一致，且安装包均已上传并有 GitHub SHA-256。Mac 构建记录需包含 `version`、`applicationSourceRevision`、`releaseRevision`、`nodeTests` 及 `localChecks.dmgManifest/zipManifest`。使用实际验证结果，不能填造通过记录。
+脚本将 Release 的 `target_commitish` 与两端的构建提交核对，并要求 GitHub 上两份安装包的文件名、大小和 SHA-256 与各自原生报告的 `assets[文件名].bytes`、`sha256` 一致。Windows 报告包含原生桌面检查和便携包回放结果。Mac 报告分别核对编辑器和录制核心测试的源码提交，并包含原生窗口启停、DMG/ZIP 校验、签名与运行时权限校验及包内源码核对的结果。
+
+同一构建转正时，生成和签名两步都传入原测试版的 `caibao-update.json` 作为最后一个参数。原先没有安装包摘要字段的 Windows 报告可在这种情况下沿用，脚本会逐项核对已签名的测试清单。新构建直接发布时需提供该构建自己的原生报告和安装包摘要。
 
 4. **最后上传 `update-manifest.json`**，核对清单中的安装包大小/哈希与 GitHub 附件一致，再公开 Release 并设为最新。不可在公开发布中逐个替换附件，让用户取得混合版本。
-5. 从公开地址测试清单和两端安装包。已安装相同版本不提醒，较新的产品版本才提示更新。0.2.2 及更早更新器只连接本仓库正式发布和 GitHub 发布 CDN；0.2.3 起优先使用下述菜包签名渠道。
+5. 从公开地址测试清单和两端安装包。已安装相同构建的设备确认其渠道，较高的产品版本或同版本更高的构建号可触发更新。0.2.3 起客户端优先使用下述菜包签名渠道。
 
 更新器仅下载到内部数据目录的 `updates`，下载与安装均需用户点击。安装会等待当前任务空闲，Windows 在原安装目录静默升级，Mac 校验并替换应用，失败时恢复原程序；安装后自动重新打开。临时签名、公证和系统安全提示仍按原发布要求处理，哈希校验不等同于代码签名或公证。
 
@@ -112,10 +138,10 @@ node live-editor/scripts/create-update-manifest.mjs release.json windows-build.j
 
 客户端优先读取 `https://caibao.media/releases/caibo-recorder-update.json`，网络故障时读取 GitHub Release 的 `caibao-update.json` 并使用同一公钥验证。收到主源内容但签名或结构无效时停止检查，不降级；`update-manifest.json` 仅继续提供给旧客户端。主源更新包失败后，备用下载仍绑定同一版本、文件大小与 SHA-256；用户取消或退出不继续备用下载。更新文件继续由应用后台准备，等待任务空闲后自动覆盖并重启，不执行卸载。
 
-两端验证完成并上传全部附件后，先用原有 `create-update-manifest.mjs` 生成旧客户端兼容清单，再用下列命令生成新渠道附件：
+两端验证完成并上传全部附件后，先生成旧客户端兼容清单。签名时重新读取同一组发布记录和日志说明，重新生成清单并与待签内容比较。以下示例为新构建直接发布。
 
 ```sh
-CAIBAO_UPDATE_SIGNING_KEY_FILE='<release-machine-private-key.pem>' node live-editor/scripts/create-caibao-update.mjs update-manifest.json caibao-update.json
+CAIBAO_UPDATE_SIGNING_KEY_FILE='<release-machine-private-key.pem>' node live-editor/scripts/create-caibao-update.mjs update-manifest.json caibao-update.json release.json windows-build.json macos-build.json notes.json
 ```
 
 发布附件必须同时包含 `update-manifest.json` 与 `caibao-update.json`。签名私钥只保存在发布机器，不提交源码、不传到客户端或同步服务器。客户端公钥固定在 `server/update-trust.js`。菜包同步程序从 GitHub 获取签名附件，核对签名、同一源码提交与两端安装包，所有文件公开下载验证成功后才原子发布稳定更新入口。旧客户端先通过原有渠道升级一次，之后使用主备渠道。
@@ -125,6 +151,6 @@ CAIBAO_UPDATE_SIGNING_KEY_FILE='<release-machine-private-key.pem>' node live-edi
 
 ## GitHub 测试版本
 
-测试包与正式包使用同一仓库，产品版本写成 `0.4.2-beta.1`、`0.4.2-beta.2` 等。按上面的流程从同一提交构建两端，草稿标记为 `Pre-release`，上传并校验两端安装包与签名清单后再公开。GitHub 公开预发布可以手动下载；官网公开下载目录只同步最新正式发布。发布后可在同步主机单独运行 `node scripts/sync-releases.mjs --recorder-beta=v0.4.3-beta.1`。它验证两个安装包和签名清单，再发布独立测试更新入口，不修改正式目录。正式版用独立的 `v0.4.2` 标签和两端正式安装包发布。
+测试包与正式包使用同一仓库。自 0.4.3 起，包内使用目标产品版本，GitHub 测试标签使用 `v版本-beta.构建序号`，正式标签使用 `v版本`。按上面的流程从同一提交构建两端，测试草稿标记为 `Pre-release`。GitHub 公开预发布可以手动下载，官网公开下载目录只同步最新正式发布。发布后可在同步主机单独运行 `node scripts/sync-releases.mjs --recorder-beta=v0.4.3-beta.1`，同步经验证的测试更新入口。
 
 用户在「设置 → 版本更新」连点版本号十次后，可在本机开启「接收测试版本」。初次需要安装支持通道的应用。默认只检查正式渠道；开启后从菜包测试镜像检查更新，网络不可用时读取 GitHub 预发布列表，并在已验证候选中选择更新的版本。0.4.2 只通过 GitHub 检查测试版。`0.4.2` 高于同系列的测试版。关闭开关会撤销待安装的测试更新，已安装的版本等待正式版接替。测试和正式安装均使用同样的校验及空闲安装规则。

@@ -258,6 +258,10 @@ export class Media {
     const exportSignal=this.exportContext?.getStore()?.controller.signal;
     if(this.closed)return Promise.reject(new Error('视频服务已关闭。'));
     if(signal?.aborted)return Promise.reject(Object.assign(new Error('处理已取消。'),{name:'AbortError'}));
+    // A live preview may be waiting for its next chunk, or for the browser
+    // to read its last one. The idle watchdog must release both waits.
+    const ioController=new AbortController();
+    const source=typeof input==='function'?input(ioController.signal):input;
     const child = this.spawnTracked(this.ffmpeg, ['-hide_banner','-loglevel','warning','-nostdin','-progress','pipe:3','-nostats',...args], { cwd, windowsHide: true, stdio: ['pipe', output ? 'pipe' : 'ignore', 'pipe','pipe'] },cwd);
     this.children.add(child);if(background)this.backgroundChildren.add(child);if(interactive)this.interactiveChildren.add(child); let log = '', diagnosticTail='', expressionFilter, failedEnable=false, expressionMemoryError=false;
     try { os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL); } catch {}
@@ -281,20 +285,26 @@ export class Media {
         else reject(new Error(`视频处理失败 (${code})：${log.slice(-1200)}`));
       });
     });
-    const inputStream = input ? Readable.from(input,{objectMode:false,highWaterMark:256*1024}) : null;
+    const inputStream = source ? Readable.from(source,{objectMode:false,highWaterMark:256*1024}) : null;
     // Mark cancellation as an error on the readable as well as closing stdin.
     // A normal destroy racing its async iterator's final read can leave Node's
     // pipeline waiting for an end event that the destroyed stream cannot emit.
-    const abort = () => { inputStream?.destroy(Object.assign(new Error('媒体输入已取消。'),{name:'AbortError',code:'ABORT_ERR'})); child.stdin.destroy(); stopChild(child); }; signal?.addEventListener('abort', abort, { once: true });
     let idleTimer,stalled=false,tail='';const counters=new Map();
-    const touch=()=>{clearTimeout(idleTimer);idleTimer=setTimeout(()=>{stalled=true;abort();},idleMs);idleTimer.unref?.();};
+    const abort = () => {
+      clearTimeout(idleTimer);
+      ioController.abort();
+      inputStream?.destroy(Object.assign(new Error('媒体输入已取消。'),{name:'AbortError',code:'ABORT_ERR'}));
+      child.stdin.destroy();stopChild(child);
+    };
+    signal?.addEventListener('abort', abort, { once: true });
+    const touch=()=>{if(ioController.signal.aborted)return;clearTimeout(idleTimer);idleTimer=setTimeout(()=>{stalled=true;abort();},idleMs);idleTimer.unref?.();};
     const progressPipe=args.some((value,index)=>value==='-progress'&&args[index+1]==='pipe:2')?child.stderr:child.stdio[3];
     progressPipe?.on('data',bytes=>{tail+=bytes;const lines=tail.split('\n');tail=lines.pop().slice(-1000);for(const line of lines){const match=/^(frame|out_time_us|total_size)=(\d+)$/.exec(line);if(match&&counters.get(match[1])!==match[2]){counters.set(match[1],match[2]);touch();}}});
     touch();
     const inputDone = inputStream ? pipeline(inputStream, child.stdin).catch(e => { if (!['EPIPE','ERR_STREAM_DESTROYED','ERR_STREAM_PREMATURE_CLOSE'].includes(e.code) && !signal?.aborted) { stopChild(child); throw e; } }) : (child.stdin.end(), Promise.resolve());
     // A paused native player may stop draining the response. Killing FFmpeg
     // alone cannot release that blocked pipe; cancel both ends before handoff.
-    const outputDone = output ? pipeline(child.stdout, output, {signal}).catch(e => { stopChild(child); if (!signal?.aborted) throw e; }) : Promise.resolve();
+    const outputDone = output ? pipeline(child.stdout, output, {signal:ioController.signal}).catch(e => { stopChild(child); if (!signal?.aborted) throw e; }) : Promise.resolve();
     if(signal?.aborted)abort();
     // A failed pipe can reject before FFmpeg closes. Do not hand its workspace
     // back to the scheduler or cleanup until every pipe and the child settles.
@@ -423,7 +433,7 @@ export class Media {
       await this.process(['-fflags','+genpts','-probesize','1000000','-analyzeduration','1000000','-f','flv','-i','pipe:0','-ss',String(Math.max(0,start-base)),
         '-t',String(PREVIEW_WINDOW_SECONDS),'-map','0:v:0','-map','0:a:0?','-vf',"scale=w='min(1280,iw)':h=-2",'-c:v','libx264','-preset','ultrafast','-crf','24','-threads','2','-pix_fmt','yuv420p','-g','30','-bf','0',
         '-c:a','aac','-b:a','128k','-movflags','frag_keyframe+empty_moov+default_base_moof','-flush_packets','1','-f','mp4','pipe:1'],
-      {input:sourceStream(this.store,source.id,readFromHead?source.start:start,to,{follow:true,signal,wholeSource:readFromHead,seamEnd}),output:response,signal,interactive:true});
+      {input:ioSignal=>sourceStream(this.store,source.id,readFromHead?source.start:start,to,{follow:true,signal:ioSignal,wholeSource:readFromHead,seamEnd}),output:response,signal,interactive:true});
     } finally { this.previews.delete(token);done.resolve(); }
   }
   async enqueue(id, input, options) {
@@ -454,13 +464,19 @@ export class Media {
     const batchId=randomUUID(),jobs=(scope==='full'?[ranges]:ranges.map(range=>[range])).map((part,index)=>({id:randomUUID(),session:id,ranges:part,excluded:[...edit.excluded],highlighted:[...(edit.highlighted||[])],highlightStyle:savedHighlightStyle(this.store),messageEdits:edit.messageEdits||{},filterLottery:edit.filterLottery!==false,revision:edit.revision,font:this.fonts.selected(),danmakuStyle:savedDanmakuStyle(this.store),danmakuPerSecond:chatRate(this.store),mode,scope,batchId,clipIndex:index+1,clipCount:scope==='full'?1:ranges.length}));
     for(const job of jobs) {
       if(autoPost)job.autoPost=autoPost;
-      job.linkmicEvents=linkmicEvents.filter(event=>event.participants.length&&job.ranges.some(range=>event.time<range.end&&event.end>range.start));
+      // Saved wall-clock positions in an overlapping tail can select pictures
+      // from the next file. Freeze each clip's overlays on those pictures.
+      const segments=job.ranges.flatMap(range=>availableSegments(sources,range));
+      const pictures=presentationSegments(segments);
+      const selectedEvent=job.scope==='full'
+        ? event=>event.time<session.duration&&event.end>0
+        : event=>pictures.some(({source,from,to})=>event.source===source.id&&event.time<to&&event.end>from);
+      job.linkmicEvents=linkmicEvents.filter(event=>event.participants.length&&selectedEvent(event));
       job.recordingStyle=savedRecordingStyle(this.store);
-      job.cameraEvents=cameraEvents.filter(event=>job.ranges.some(range=>event.time<range.end&&event.end>range.start));
+      job.cameraEvents=cameraEvents.filter(selectedEvent);
       if(giftsEnabled || superChatEnabled){
         job.giftStyle={...giftStyle,export:giftsEnabled,scExport:superChatEnabled};
         job.giftLayoutVersion=GIFT_LAYOUT_VERSION;
-        const segments=job.ranges.flatMap(range=>availableSegments(sources,range));
         const from=giftHistoryStart(this.store,id,Math.min(job.ranges[0].start,...segments.map(s=>s.from)));
         const to=Math.max(job.ranges.at(-1).end,...segments.map(s=>s.to));
         const excluded=new Set(job.excluded);

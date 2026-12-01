@@ -17,7 +17,6 @@ namespace BililiveRecorder.Core.Recording
         private (BilibiliRecordingSource Source, FlvSeamTimeline Timeline, long SavedAt)? previous;
         private long? submittedVideo, submittedAudio, lastInputDts;
         private bool continuous = true;
-        private bool drainBoundaryReached;
 
         internal void Remember(PreparedFlvBackup backup)
         {
@@ -42,13 +41,15 @@ namespace BililiveRecorder.Core.Recording
             var endAudio = nextAudio + (timeline.LastAudio!.Value - timeline.FirstAudio!.Value);
             if (endVideo < lastWrittenVideo && endAudio < lastWrittenAudio) return FlvBackupFit.Stale;
             return nextVideo <= lastWrittenVideo + 1 && nextAudio <= lastWrittenAudio + 1 &&
-                endVideo >= video && endAudio >= audio ? FlvBackupFit.CoversWrittenTail : FlvBackupFit.Unconfirmed;
+                endVideo >= video && endAudio >= audio &&
+                written.Where(mark => mark.Pts >= (mark.IsVideo ? nextVideo : nextAudio))
+                    .All(mark => timeline.ContainsPrimaryPacket(mark, nextVideo - timeline.FirstVideo!.Value))
+                ? FlvBackupFit.CoversWrittenTail : FlvBackupFit.Unconfirmed;
         }
 
         internal bool Observe(PipelineDataAction data, PreparedFlvBackup? backup, out (int Video, int Audio, bool Aligned, bool Earlier) kept)
         {
             kept = default;
-            if (backup != null && this.drainBoundaryReached) return Drop(data);
             var stamps = new FlvMediaStamp?[data.Tags.Count];
             for (var i = 0; i < data.Tags.Count; i++)
             {
@@ -72,81 +73,99 @@ namespace BililiveRecorder.Core.Recording
             if (backup is null) { this.RememberSubmitted(stamps); return true; }
 
             var aligned = this.TryGetBoundary(backup.Source, backup.Input.Timeline, out var nextVideo, out var nextAudio, out var noCommonPackets);
-            if (this.continuous && !aligned && noCommonPackets && this.EntireGroupPrecedesBackup(stamps, backup.Input.Timeline))
-            {
-                this.RememberSubmitted(stamps);
-                kept = (stamps.Count(x => x!.Value.IsVideo), stamps.Count(x => !x!.Value.IsVideo), false, true);
-                return true;
-            }
+            // Without a trustworthy cut, seal the original input as a separate FLV.
+            // A later group may still supply the matching packets needed to trim it.
             if (!this.continuous || this.submittedVideo is not long savedVideo || this.submittedAudio is not long savedAudio ||
-                !aligned || nextVideo <= savedVideo || nextAudio <= savedAudio ||
+                !aligned ||
                 nextVideo - savedVideo > MaxBoundaryDistanceMs || nextAudio - savedAudio > MaxBoundaryDistanceMs)
             {
-                this.drainBoundaryReached = true;
-                return Drop(data);
+                if (this.continuous && !aligned && noCommonPackets && this.EntireGroupPrecedesBackup(stamps, backup.Input.Timeline))
+                    kept = (stamps.Count(x => x!.Value.IsVideo), stamps.Count(x => !x!.Value.IsVideo), false, true);
+                this.RememberSubmitted(stamps);
+                return true;
+            }
+            var firstDroppedVideo = 0;
+            var videoEnd = long.MinValue;
+            var audioStep = EstimateStep(stamps, false);
+            if (nextVideo > savedVideo || nextAudio > savedAudio)
+            {
+                var videoStep = EstimateStep(stamps, true);
+                if (videoStep == 0 || audioStep == 0)
+                {
+                    this.RememberSubmitted(stamps);
+                    return true;
+                }
+                var audioEnd = stamps.OfType<FlvMediaStamp>().Where(x => !x.IsVideo && x.Pts > savedAudio && x.Pts < nextAudio)
+                    .Select(x => x.Pts + audioStep).DefaultIfEmpty(long.MinValue).Max();
+                firstDroppedVideo = stamps.Length;
+                for (var i = 0; i < stamps.Length; i++)
+                {
+                    if (stamps[i] is not { IsVideo: true } video) continue;
+                    var end = video.Pts + videoStep;
+                    // A later B-frame may depend on the first excluded frame.
+                    if (video.Pts <= savedVideo || video.Pts >= nextVideo || end > audioEnd + 1)
+                    {
+                        firstDroppedVideo = i;
+                        break;
+                    }
+                    videoEnd = Math.Max(videoEnd, end);
+                }
+                var keptAudioEnd = stamps.OfType<FlvMediaStamp>().Where(x => !x.IsVideo && x.Pts > savedAudio &&
+                    x.Pts < nextAudio && x.Pts + audioStep <= videoEnd + 1)
+                    .Select(x => x.Pts + audioStep).DefaultIfEmpty(long.MinValue).Max();
+                if (keptAudioEnd == long.MinValue || videoEnd - keptAudioEnd > videoStep + 1)
+                {
+                    firstDroppedVideo = 0;
+                    videoEnd = long.MinValue;
+                }
+            }
+
+            var keep = new bool[stamps.Length];
+            var offset = nextVideo - backup.Input.Timeline.FirstVideo!.Value;
+            for (var i = 0; i < stamps.Length; i++)
+            {
+                if (stamps[i] is not { } media)
+                {
+                    this.RememberSubmitted(stamps);
+                    return true;
+                }
+                keep[i] = media.IsVideo ? i < firstDroppedVideo : media.Pts > savedAudio &&
+                    media.Pts < nextAudio && media.Pts + audioStep <= videoEnd + 1;
+                if (keep[i]) continue;
+
+                // Shared keyframes and a clock offset do not prove the intervening
+                // packets exist on both tracks. Verify each omission before changing the GOP.
+                var body = data.Tags[i].BinaryData!;
+                body.TryGetBuffer(out var bytes);
+                if (!backup.Input.Timeline.ContainsPrimaryPacket(media.Fingerprint(bytes.Array!, bytes.Offset, bytes.Count), offset))
+                {
+                    this.RememberSubmitted(stamps);
+                    return true;
+                }
             }
 
             kept = (0, 0, true, false);
-            var videoStep = EstimateStep(stamps, true);
-            var audioStep = EstimateStep(stamps, false);
-            if (videoStep == 0 || audioStep == 0)
-            {
-                this.drainBoundaryReached = true;
-                return Drop(data);
-            }
-
-            var audioEnd = stamps.OfType<FlvMediaStamp>().Where(x => !x.IsVideo && x.Pts > savedAudio && x.Pts < nextAudio)
-                .Select(x => x.Pts + audioStep).DefaultIfEmpty(long.MinValue).Max();
-            var firstDroppedVideo = stamps.Length;
-            var videoEnd = long.MinValue;
-
-            for (var i = 0; i < stamps.Length; i++)
-            {
-                if (stamps[i] is not { IsVideo: true } video) continue;
-                var end = video.Pts + videoStep;
-                // Keep a decode prefix. A later B-frame may depend on the first excluded frame.
-                if (video.Pts <= savedVideo || video.Pts >= nextVideo || end > audioEnd + 1)
-                {
-                    firstDroppedVideo = i;
-                    break;
-                }
-                videoEnd = Math.Max(videoEnd, end);
-            }
-
-            var keptAudioEnd = stamps.OfType<FlvMediaStamp>().Where(x => !x.IsVideo && x.Pts > savedAudio &&
-                x.Pts < nextAudio && x.Pts + audioStep <= videoEnd + 1)
-                .Select(x => x.Pts + audioStep).DefaultIfEmpty(long.MinValue).Max();
-            if (keptAudioEnd == long.MinValue || videoEnd - keptAudioEnd > videoStep + 1)
-            {
-                this.drainBoundaryReached = true;
-                return Drop(data);
-            }
-            this.drainBoundaryReached = firstDroppedVideo < stamps.Length;
-
             var tags = new List<Tag>(data.Tags.Count);
             for (var i = 0; i < data.Tags.Count; i++)
             {
-                var tag = data.Tags[i];
-                var stamp = stamps[i];
-                if (stamp is { IsVideo: true } && i < firstDroppedVideo)
+                if (!keep[i])
                 {
-                    tags.Add(tag);
-                    kept.Video++;
-                    this.submittedVideo = Math.Max(this.submittedVideo!.Value, stamp.Value.Pts);
+                    data.Tags[i].BinaryData?.Dispose();
+                    continue;
                 }
-                else if (stamp is { IsVideo: false } audio && audio.Pts > savedAudio && audio.Pts < nextAudio &&
-                    audio.Pts + audioStep <= videoEnd + 1)
+                tags.Add(data.Tags[i]);
+                var media = stamps[i]!.Value;
+                if (media.IsVideo)
                 {
-                    tags.Add(tag);
-                    kept.Audio++;
-                    this.submittedAudio = Math.Max(this.submittedAudio!.Value, audio.Pts);
+                    kept.Video++;
+                    this.submittedVideo = Math.Max(this.submittedVideo!.Value, media.Pts);
                 }
                 else
                 {
-                    tag.BinaryData?.Dispose();
+                    kept.Audio++;
+                    this.submittedAudio = Math.Max(this.submittedAudio!.Value, media.Pts);
                 }
             }
-
             data.Tags = tags;
             return tags.Count > 0;
         }
@@ -250,11 +269,5 @@ namespace BililiveRecorder.Core.Recording
             return differences.Length >= 2 ? differences[differences.Length / 2] : 0;
         }
 
-        private static bool Drop(PipelineDataAction data)
-        {
-            foreach (var tag in data.Tags) tag.BinaryData?.Dispose();
-            data.Tags = Array.Empty<Tag>();
-            return false;
-        }
     }
 }

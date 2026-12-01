@@ -60,7 +60,8 @@ $name = "BiliLiveEditor-$version-win-x64"
 foreach ($extension in @('zip','7z')) {
     & (Join-Path $PSScriptRoot 'test-release.ps1') -ProjectRoot $root -Package (Join-Path $output "$name.$extension") -OutputRoot (Join-Path $qa $extension) -RequireBilibiliUpload
 }
-$portable = (Get-Content (Join-Path $qa 'zip/verification.json') -Raw | ConvertFrom-Json).extractedRoot
+$verifiedZip = Get-Content -LiteralPath (Join-Path $qa 'zip/verification.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$portable = $verifiedZip.extractedRoot
 foreach ($launch in @('first','reopened')) {
     $probeArgs = @('live-editor/scripts/verify-windows-ui.mjs', $portable, (Join-Path $qa "ui/$launch"))
     if ($launch -eq 'first') { $probeArgs += '--auto-post' }
@@ -68,11 +69,25 @@ foreach ($launch in @('first','reopened')) {
     if ($LASTEXITCODE -ne 0) { throw "Packaged Windows desktop UI failed: $launch" }
 }
 & (Join-Path $PSScriptRoot 'test-installer.ps1') -ProjectRoot $root -Stage (Join-Path $output $name) -ToolsRoot $tools -Version $version
+$packagedRuntime = Join-Path $verifiedZip.componentRoot 'runtime'
+python test/recovery-replay/verify.py --cli (Join-Path $packagedRuntime 'recorder/BililiveRecorder.Cli.exe') --ffmpeg (Join-Path $packagedRuntime 'ffmpeg/ffmpeg.exe') --ffprobe (Join-Path $packagedRuntime 'ffmpeg/ffprobe.exe') --output (Join-Path $qa 'recovery-replay')
+if ($LASTEXITCODE -ne 0) { throw 'Packaged recording recovery replay failed.' }
 & (Join-Path $PSScriptRoot 'package-source.ps1') -ProjectRoot $root -AppRoot (Join-Path $root 'live-editor') -OutputFile (Join-Path $output "Caibo-$version-source.zip") -RepositoryUrl 'https://github.com/kk12091209/Caibaoliverecorder.git'
+# The lifecycle test uses an isolated QA AppId with the same stage. Bind the
+# release report to the public Setup produced by build-release.ps1.
+$built = Get-Content -LiteralPath (Join-Path $output "$name-size.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+$setupName = "$name-setup.exe"
+$setup = Get-Item -LiteralPath (Join-Path $output $setupName)
+$setupSha256 = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($built.version -cne $version -or $built.installer -cne $setupName -or $built.bytes -ne $setup.Length -or $built.sha256 -cne $setupSha256) {
+    throw 'Public installer no longer matches the build output.'
+}
 $metadata = [ordered]@{version=$version;sourceRevision=$revision;sourceUrl=$sourceUrl;runtimeNode=$pinned.node.version;runtimeNodeSha256=$pinned.node.sha256;runtimeFFmpeg=$pinned.ffmpeg.version;runtimeFFmpegManifestSha256=(Get-FileHash -LiteralPath (Join-Path $media 'component.json') -Algorithm SHA256).Hash.ToLowerInvariant();workflowRun=$env:GITHUB_RUN_ID;nodeTests='passed';coreTests='passed';coreLifecycle='passed';portableZip='passed';portable7z='passed';installerUpgradeUninstall='passed';nativeDesktopUI='passed'}
 $metadata.buildRevision=[int]$buildRevision
+$metadata.packagedRecoveryReplay = 'passed'
+$metadata.assets = @{ $setupName = @{ bytes = $setup.Length; sha256 = $setupSha256 } }
 if ($version -cnotmatch '-beta\.') { $metadata.buildId="$version-r$buildRevision" }
-$metadata | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'windows-build.json') -Encoding UTF8
+$metadata | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $output 'windows-build.json') -Encoding UTF8
 $hashes = @(Get-ChildItem -LiteralPath $output -File | Sort-Object Name | ForEach-Object { ((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()) + '  ' + $_.Name })
 [IO.File]::WriteAllText((Join-Path $output 'SHA256SUMS.txt'),($hashes -join "`n") + "`n",[Text.UTF8Encoding]::new($false))
 Write-Output "Verified Windows $version release files: $output"

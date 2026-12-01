@@ -548,8 +548,6 @@ namespace BililiveRecorder.Core.Recording
                                 ready.Input.Dispose();
                                 ready = null;
                             }
-                            else if (ready != null)
-                                ready = ready with { FromEarlyRetry = true };
                         }
                     }
                 }

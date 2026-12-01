@@ -180,12 +180,7 @@ namespace BililiveRecorder.Core.Recording
                 if (this.ct.IsCancellationRequested) return;
                 if (staged && ready!.Input.Timeline.HasBoundary)
                 {
-                    // Without this extra request the old file drains independently. Do
-                    // not sacrifice its received tail for a speculative, unaligned join.
-                    if (ready.FromEarlyRetry && this.EvaluateBackup(ready.Source, ready.Input.Timeline) != FlvBackupFit.CoversWrittenTail)
-                        this.logger.Information("备线补试接管，切点未确认，保留已收到的主线尾部并分段：{Route}", ready.Source.Route);
-                    else
-                        lock (this.seamLock) this.drainBackup = ready;
+                    lock (this.seamLock) this.drainBackup = ready;
                 }
                 else if (!staged)
                     this.logger.Debug("录制备线未就绪，按原方式收尾");
@@ -524,14 +519,12 @@ namespace BililiveRecorder.Core.Recording
                         this.logger.Information("录制主线已按备线限尾：保留 {Video} 帧画面、{Audio} 个音频包", tail.Video, tail.Audio);
                     else if (tail.Earlier)
                         this.logger.Information("上游编码时间确认主线尾组早于备线：保留 {Video} 帧画面、{Audio} 个音频包", tail.Video, tail.Audio);
-                    else
-                        this.logger.Debug("录制主线保留既有收尾：无法确认备线与主线的时间轴一致");
+                    else if (keep)
+                        this.logger.Debug("备线切点未确认，保留收到的主线尾组并分段");
                 }
                 return keep;
             }
-            if (this.drainBackup == null) return true;
-            DiscardGroup(group);
-            return false;
+            return true;
         }
 
         private static void DiscardGroup(PipelineAction group)

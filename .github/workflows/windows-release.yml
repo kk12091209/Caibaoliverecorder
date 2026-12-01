@@ -78,13 +78,6 @@ jobs:
       - name: Build, test and package Windows application
         shell: pwsh
         run: ./live-editor/scripts/build-windows-ci.ps1
-      - name: Replay short stalls and temporary CDN failures with the packaged recorder
-        shell: pwsh
-        run: |
-          $verified = Get-Content .tools/windows-release-qa/zip/verification.json -Raw -Encoding UTF8 | ConvertFrom-Json
-          $runtime = Join-Path $verified.componentRoot 'runtime'
-          python test/recovery-replay/verify.py --cli (Join-Path $runtime 'recorder/BililiveRecorder.Cli.exe') --ffmpeg (Join-Path $runtime 'ffmpeg/ffmpeg.exe') --ffprobe (Join-Path $runtime 'ffmpeg/ffprobe.exe') --output .tools/windows-release-qa/recovery-replay
-          if ($LASTEXITCODE -ne 0) { throw 'Packaged recording recovery replay failed.' }
       - name: Upload verified release files
         uses: actions/upload-artifact@v4
         with:
@@ -143,16 +136,18 @@ jobs:
           data = json.loads((root/'windows-build.json').read_text(encoding='utf-8-sig'))
           assert data['sourceRevision'] == os.environ['GITHUB_SHA']
           assert data['version'] == os.environ['RELEASE_VERSION']
-          for name in ('nodeTests', 'coreTests', 'coreLifecycle', 'portableZip', 'portable7z', 'installerUpgradeUninstall', 'nativeDesktopUI'):
+          for name in ('nodeTests', 'coreTests', 'coreLifecycle', 'portableZip', 'portable7z', 'installerUpgradeUninstall', 'nativeDesktopUI', 'packagedRecoveryReplay'):
               assert data[name] == 'passed', name
-          listed = set()
+          setup = f"BiliLiveEditor-{data['version']}-win-x64-setup.exe"
+          listed = {}
           for line in (root/'SHA256SUMS.txt').read_text().splitlines():
               digest, name = line.split('  ', 1)
               assert re.fullmatch(r'[A-Za-z0-9._-]+', name) and name not in listed
-              listed.add(name)
               with (root/name).open('rb') as stream:
                   assert hashlib.file_digest(stream, 'sha256').hexdigest() == digest, name
-          assert listed == {p.name for p in root.iterdir()} - {'SHA256SUMS.txt'}
+              listed[name] = digest
+          assert set(listed) == {p.name for p in root.iterdir()} - {'SHA256SUMS.txt'}
+          assert data['assets'][setup] == {'bytes': (root/setup).stat().st_size, 'sha256': listed[setup]}, setup
           print('Verified source revision, successful checks and all release hashes.')
           PYVERIFY
           channel_flags=()

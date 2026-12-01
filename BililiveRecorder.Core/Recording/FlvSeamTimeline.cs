@@ -40,6 +40,7 @@ namespace BililiveRecorder.Core.Recording
     internal sealed class FlvSeamTimeline
     {
         private readonly List<FlvPacketMark> marks = new();
+        private readonly HashSet<FlvPacketMark> packets = new();
         private const int MaxMarks = 2048;
         internal IReadOnlyList<FlvPacketMark> Marks => this.marks;
         internal long? FirstVideo { get; private set; }
@@ -49,6 +50,13 @@ namespace BililiveRecorder.Core.Recording
         internal bool StartsAtKeyframe { get; private set; }
         internal bool HasBoundary => this.StartsAtKeyframe && this.FirstAudio.HasValue && this.FirstVideo.HasValue;
         internal BilibiliEncoderClock EncoderClock { get; } = new(trackOpening: true);
+
+        internal bool ContainsPrimaryPacket(FlvPacketMark mark, long primaryMinusBackup)
+        {
+            var aligned = mark with { Pts = mark.Pts - primaryMinusBackup };
+            return this.packets.Contains(aligned) || this.packets.Contains(aligned with { Pts = aligned.Pts - 1 }) ||
+                this.packets.Contains(aligned with { Pts = aligned.Pts + 1 });
+        }
 
         internal void Observe(TagType type, byte[] bytes, int start, int length, long dts)
         {
@@ -66,8 +74,12 @@ namespace BililiveRecorder.Core.Recording
                 this.LastAudio = Math.Max(this.LastAudio ?? stamp.Pts, stamp.Pts);
             }
 
-            if (this.marks.Count < MaxMarks && (!stamp.IsVideo || stamp.IsKeyframe))
-                this.marks.Add(stamp.Fingerprint(bytes, start, length));
+            if (this.packets.Count < MaxMarks)
+            {
+                var mark = stamp.Fingerprint(bytes, start, length);
+                this.packets.Add(mark);
+                if ((!stamp.IsVideo || stamp.IsKeyframe) && this.marks.Count < MaxMarks) this.marks.Add(mark);
+            }
         }
     }
 }
