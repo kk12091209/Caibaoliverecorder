@@ -21,11 +21,17 @@ def verify(directory, scenario, ffprobe, ffmpeg):
     if scenario == 'first-503':
         requests = [e for e in events if e['kind'] == 'request' and e['at'] < SCENARIOS[scenario]]
         order = [(e['route'], e['status']) for e in requests]
-        if len(parts) != 2 or order != [('A', 200), ('B', 503), ('C', 503), ('B', 200)]:
-            raise AssertionError(f'Expected two recordings and one bounded retry, got {order}')
+        # C may use its own retry while B is still obtaining usable pictures.
+        status_by_route = {route: [status for key, status in order if key == route] for route in 'ABC'}
+        if (len(parts) != 2 or order[:1] != [('A', 200)] or len(order) not in (4, 5) or
+                status_by_route['A'] != [200] or status_by_route['B'] != [503, 200] or
+                status_by_route['C'] not in ([503], [503, 503]) or
+                any(route not in status_by_route for route, _ in order)):
+            raise AssertionError(f'Expected two recordings and at most one retry per backup, got {order}')
         # Baseline cold retry follows the ~8 s watchdog and the primary catch-up period.
         # The extra attempt should fit in the original warmup probe's deadline.
-        if requests[-1]['at'] - requests[1]['at'] > 4.5:
+        failed, successful = [e for e in requests if e['route'] == 'B']
+        if successful['at'] - failed['at'] > 4.5:
             raise AssertionError(f'Backup was only retried after normal recovery: {requests}')
         join = next(e for e in events if e['kind'] == 'join' and e['route'] == 'B')
         sample = Sample(reference, 0, SCENARIOS[scenario])
