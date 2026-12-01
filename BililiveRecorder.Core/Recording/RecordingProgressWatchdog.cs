@@ -1,4 +1,5 @@
 using System;
+using BililiveRecorder.Flv;
 
 namespace BililiveRecorder.Core.Recording
 {
@@ -11,6 +12,7 @@ namespace BililiveRecorder.Core.Recording
         private double started, network, disk, video, audio;
         private bool checkMedia, wrote, sawVideo, sawAudio, inputEnded;
         private int videoTimestamp = -1, audioTimestamp = -1;
+        private InputTrack inputVideo, inputAudio;
 
         // Standard mode can exclude file headers. Raw mode can confirm a
         // completed stream write without decoding its contents.
@@ -28,6 +30,7 @@ namespace BililiveRecorder.Core.Recording
                 this.wrote = this.sawVideo = this.sawAudio = false;
                 this.inputEnded = false;
                 this.videoTimestamp = this.audioTimestamp = -1;
+                this.inputVideo = this.inputAudio = default;
             }
         }
 
@@ -70,6 +73,96 @@ namespace BililiveRecorder.Core.Recording
         internal double NetworkSilence(double now)
         {
             lock (this.sync) return this.inputEnded ? 0 : now - this.network;
+        }
+
+        internal bool MediaReceived(double now, TagType track, int timestamp)
+        {
+            lock (this.sync)
+            {
+                if (this.inputEnded) return false;
+                return track switch
+                {
+                    TagType.Video => this.inputVideo.Observe(now, timestamp),
+                    TagType.Audio => this.inputAudio.Observe(now, timestamp),
+                    _ => false,
+                };
+            }
+        }
+
+        internal double MediaSilence(double now)
+        {
+            lock (this.sync) return this.GetMediaSilence(now);
+        }
+
+        internal bool BothInputTracksStalled(double now, uint timeout)
+        {
+            lock (this.sync)
+                return !this.inputEnded && this.inputVideo.Silence(now) >= timeout && this.inputAudio.Silence(now) >= timeout;
+        }
+
+        private double GetMediaSilence(double now) => this.inputEnded ? 0 :
+            Math.Max(this.inputVideo.Silence(now), this.inputAudio.Silence(now));
+
+        internal MediaPosition CaptureInputProgress()
+        {
+            lock (this.sync) return new(this.inputVideo.Position, this.inputAudio.Position);
+        }
+
+        internal bool HasInputCaughtUp(double now, MediaPosition origin, int minimumAdvanceMs, int freshnessMs)
+        {
+            lock (this.sync)
+            {
+                return !this.inputEnded &&
+                    (origin.Video.Timestamp.HasValue || origin.Audio.Timestamp.HasValue) &&
+                    now - this.network <= freshnessMs &&
+                    this.GetMediaSilence(now) <= freshnessMs &&
+                    this.inputVideo.HasAdvancedFrom(origin.Video, minimumAdvanceMs) &&
+                    this.inputAudio.HasAdvancedFrom(origin.Audio, minimumAdvanceMs);
+            }
+        }
+
+        internal readonly record struct MediaPosition(TrackPosition Video, TrackPosition Audio);
+
+        internal readonly record struct TrackPosition(int? Timestamp, int Discontinuity);
+
+        private struct InputTrack
+        {
+            // Match the FLV pipeline's timestamp-jump tolerance. A timestamp
+            // jump establishes a new baseline, but cannot prove catch-up.
+            private const int TimelineJumpMs = 500;
+            private int? timestamp;
+            private double advancedAt;
+            private int discontinuity;
+
+            internal TrackPosition Position => new(this.timestamp, this.discontinuity);
+
+            internal double Silence(double now) => this.timestamp.HasValue ? now - this.advancedAt : 0;
+
+            internal bool Observe(double now, int timestamp)
+            {
+                if (this.timestamp is int previous)
+                {
+                    var delta = unchecked(timestamp - previous);
+                    if (delta is < -TimelineJumpMs or > TimelineJumpMs)
+                    {
+                        this.discontinuity++;
+                        this.timestamp = timestamp;
+                        // A forward jump still means the input is advancing,
+                        // for example on a low-frame-rate source.
+                        if (delta < 0) return false;
+                    }
+                    if (delta <= 0) return false;
+                }
+
+                this.timestamp = timestamp;
+                this.advancedAt = now;
+                return true;
+            }
+
+            internal bool HasAdvancedFrom(TrackPosition origin, int minimumAdvanceMs) =>
+                origin.Timestamp is not int previous ||
+                (this.timestamp is int current && this.discontinuity == origin.Discontinuity &&
+                    unchecked(current - previous) >= minimumAdvanceMs);
         }
 
         public string? Check(double now, uint networkTimeout)

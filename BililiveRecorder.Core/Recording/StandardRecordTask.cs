@@ -24,6 +24,7 @@ namespace BililiveRecorder.Core.Recording
 {
     internal class StandardRecordTask : RecordTaskBase
     {
+        private const int PrimaryCatchUpWindowMs = 2300;
         private readonly IFlvTagReaderFactory flvTagReaderFactory;
         private readonly ITagGroupReaderFactory tagGroupReaderFactory;
         private readonly IFlvProcessingContextWriterFactory writerFactory;
@@ -46,6 +47,7 @@ namespace BililiveRecorder.Core.Recording
         private FlvOverlap? overlap;
         private PreparedFlvBackup? drainBackup;
         private volatile Task? tailHandoff;
+        private volatile bool primaryInputEnded;
 
         public StandardRecordTask(IRoom room,
                           ILogger logger,
@@ -111,47 +113,61 @@ namespace BililiveRecorder.Core.Recording
             lock (this.seamLock) this.tailJoin?.Remember(backup);
         }
 
-        protected override bool TryFinishForBackup(BilibiliBackupProbe backup)
+        protected override bool TryFinishForBackup(BilibiliBackupProbe backup, long observedAt)
         {
             if (this.ct.IsCancellationRequested) return false;
             var settled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var origin = this.CaptureInputProgress();
             lock (this.seamLock)
             {
                 if (this.tailJoin == null) return false;
                 this.tailHandoff = settled.Task;
             }
-            var waiting = backup.WaitForReadyAsync(this.ct);
-            try
-            {
-                // Freeze the primary input before deciding whether to release the buffered tail.
-                this.stopInput.Cancel();
-            }
-            finally
-            {
-                _ = this.FinishForBackupAsync(backup, waiting, settled);
-            }
+            _ = this.FinishForBackupAsync(backup, origin, observedAt, settled);
             return true;
         }
 
-        private async Task FinishForBackupAsync(BilibiliBackupProbe backup, Task<PreparedFlvBackup?> waiting,
+        private async Task FinishForBackupAsync(BilibiliBackupProbe backup, RecordingProgressWatchdog.MediaPosition origin, long observedAt,
             TaskCompletionSource<bool> settled)
         {
-            bool staged = false, drain = false;
+            bool staged = false, drain = false, primaryRecovered = false;
             try
             {
-                var ready = await waiting.ConfigureAwait(false);
+                var deadline = this.progressClock.Elapsed.TotalMilliseconds + PrimaryCatchUpWindowMs;
+                var ready = await backup.WaitForReadyAsync(this.ct).ConfigureAwait(false);
+                bool backupCoversTail;
+                lock (this.seamLock)
+                    backupCoversTail = ready != null && this.tailJoin!.BackupCoversWrittenTail(ready);
+                while (!backupCoversTail && !this.primaryInputEnded)
+                {
+                    // The backup has buffered a decodable start. Keep one writer
+                    // and give the old connection a short chance to fill the seam.
+                    this.ct.ThrowIfCancellationRequested();
+                    if (this.HasInputCaughtUp(origin, minimumAdvanceMs: 400, freshnessMs: 750))
+                    {
+                        this.ContinueAfterBackupProbe(ready);
+                        primaryRecovered = true;
+                        this.logger.Information("录制主线已补发音视频，继续使用主线");
+                        return;
+                    }
+
+                    var remaining = deadline - this.progressClock.Elapsed.TotalMilliseconds;
+                    if (ready == null || remaining <= 0) break;
+                    await Task.Delay((int)Math.Min(50, remaining + 1), this.ct).ConfigureAwait(false);
+                }
+
+                this.MarkStreamRouteFailed(observedAt);
                 if (ready == null)
                 {
                     this.logger.Debug("录制备线未就绪，按原方式收尾");
                     return;
                 }
 
-                // Only hand a ready input to the next task. An expired probe must
-                // not start a second wait after the primary file has closed.
                 staged = this.StageBackup(backup);
                 if (!staged || !ready.Input.Timeline.HasBoundary || this.ct.IsCancellationRequested) return;
                 lock (this.seamLock) this.drainBackup = ready;
                 this.cts.CancelAfter(1500);
+                this.stopInput.Cancel();
                 drain = true;
             }
             catch (OperationCanceledException) when (this.ct.IsCancellationRequested) { }
@@ -163,7 +179,7 @@ namespace BililiveRecorder.Core.Recording
             {
                 try
                 {
-                    if (!drain) this.RequestStop();
+                    if (!drain && !primaryRecovered) this.RequestStop();
                 }
                 finally
                 {
@@ -182,13 +198,15 @@ namespace BililiveRecorder.Core.Recording
         protected override void StartRecordingLoop(Stream stream)
         {
             var pipe = new Pipe(new PipeOptions(useSynchronizationContext: false));
-            if (this.SupportsBilibiliPrewarm)
+            var trackInputProgress = this.SupportsBilibiliPrewarm;
+            if (trackInputProgress)
             {
                 this.tailJoin = new FlvTailJoin();
                 this.overlap = new FlvOverlap(this.GetWrittenTail());
             }
 
-            this.reader = this.tagGroupReaderFactory.CreateTagGroupReader(this.flvTagReaderFactory.CreateFlvTagReader(pipe.Reader));
+            this.reader = this.tagGroupReaderFactory.CreateTagGroupReader(
+                this.flvTagReaderFactory.CreateFlvTagReader(pipe.Reader, trackInputProgress ? this.MediaTagReceived : null));
 
             this.writer = this.writerFactory.CreateWriter(this.targetProvider);
             this.writer.BeforeScriptTagWrite = this.Writer_BeforeScriptTagWrite;
@@ -251,6 +269,7 @@ namespace BililiveRecorder.Core.Recording
                 // Drain already received frames after EOF without treating the
                 // closed input as another network stall. Output stays guarded.
                 this.progressWatchdog.InputEnded();
+                this.primaryInputEnded = true;
                 try
                 {
 #if NET6_0_OR_GREATER
@@ -392,6 +411,8 @@ namespace BililiveRecorder.Core.Recording
                     handoff = this.tailHandoff;
                     if (handoff == null || handoff.IsCompleted) return this.KeepGroup(group);
                 }
+                // Parsed media can prove the primary recovered. Wait before
+                // writing this group so a partial burst cannot overlap the backup.
                 await handoff.ConfigureAwait(false);
             }
         }

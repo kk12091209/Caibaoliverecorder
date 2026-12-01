@@ -25,6 +25,12 @@ namespace BililiveRecorder.Core.Recording
                 this.previous = (backup.Source, timeline, Stopwatch.GetTimestamp());
         }
 
+        internal bool BackupCoversWrittenTail(PreparedFlvBackup backup) =>
+            this.continuous &&
+            this.submittedVideo is long video && this.submittedAudio is long audio &&
+            this.TryGetBoundary(backup, out var nextVideo, out var nextAudio) &&
+            nextVideo <= video + 1 && nextAudio <= audio + 1;
+
         internal bool Observe(PipelineDataAction data, PreparedFlvBackup? backup, out (int Video, int Audio, bool Aligned) kept)
         {
             kept = default;

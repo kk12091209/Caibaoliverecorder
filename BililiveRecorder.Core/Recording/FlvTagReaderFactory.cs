@@ -16,7 +16,11 @@ namespace BililiveRecorder.Core.Recording
             this.serviceProvider = serviceProvider;
         }
 
-        public IFlvTagReader CreateFlvTagReader(PipeReader pipeReader) =>
-            new FlvTagPipeReader(pipeReader, this.serviceProvider.GetRequiredService<IMemoryStreamProvider>(), this.serviceProvider.GetService<ILogger>());
+        public IFlvTagReader CreateFlvTagReader(PipeReader pipeReader, Action<Tag>? tagParsed = null)
+        {
+            var reader = new FlvTagPipeReader(pipeReader, this.serviceProvider.GetRequiredService<IMemoryStreamProvider>(), this.serviceProvider.GetService<ILogger>());
+            if (tagParsed != null) reader.TagParsed += tagParsed;
+            return reader;
+        }
     }
 }

@@ -14,6 +14,7 @@ using BililiveRecorder.Core.Config;
 using BililiveRecorder.Core.Event;
 using BililiveRecorder.Core.Scripting;
 using BililiveRecorder.Core.Templating;
+using BililiveRecorder.Flv;
 using Nerdbank.Streams;
 using Serilog;
 using Timer = System.Timers.Timer;
@@ -73,7 +74,7 @@ namespace BililiveRecorder.Core.Recording
         protected void RememberWrittenTail(FlvOverlap overlap) => this.recovery.RememberWrittenTail(this.SessionId, overlap);
 
         protected virtual void OnUnusedBackup(PreparedFlvBackup backup) { }
-        protected virtual bool TryFinishForBackup(BilibiliBackupProbe backup) => false;
+        protected virtual bool TryFinishForBackup(BilibiliBackupProbe backup, long observedAt) => false;
 
         protected RecordTaskBase(IRoom room, ILogger logger, IApiClient apiClient, UserScriptRunner userScriptRunner)
         {
@@ -181,12 +182,12 @@ namespace BililiveRecorder.Core.Recording
             }
         }
 
-        protected void MarkStreamRouteFailed()
+        protected void MarkStreamRouteFailed(long? observedAt = null)
         {
             if (!this.ct.IsCancellationRequested && this.selectedRouteHost is { Length: > 0 } host)
             {
                 StreamRouteHealth.Shared.Failed(this.room.RoomConfig.RoomId, host, DateTimeOffset.UtcNow);
-                this.recovery.Failed(host, this.SessionId);
+                this.recovery.Failed(host, this.SessionId, observedAt);
             }
         }
         private string? selectedRouteHost;
@@ -282,21 +283,42 @@ namespace BililiveRecorder.Core.Recording
 
         protected void NetworkBytesReceived(int bytes)
         {
+            lock (this.backupLock)
+                this.progressWatchdog.Received(this.progressClock.Elapsed.TotalMilliseconds);
+            Interlocked.Add(ref this.ioNetworkDownloadedBytes, bytes);
+        }
+
+        protected void MediaTagReceived(Tag tag)
+        {
+            if (!tag.IsData() || tag.Size <= (tag.Type == TagType.Video ? 5 : 2)) return;
+
             BilibiliBackupProbe? recovered;
             lock (this.backupLock)
             {
-                this.progressWatchdog.Received(this.progressClock.Elapsed.TotalMilliseconds);
+                var now = this.progressClock.Elapsed.TotalMilliseconds;
+                if (!this.progressWatchdog.MediaReceived(now, tag.Type, tag.Timestamp) ||
+                    this.backupProbe == null || this.progressWatchdog.MediaSilence(now) >= BilibiliBackupProbe.StartAfterMs)
+                    return;
+
                 recovered = this.backupProbe;
                 this.backupProbe = null;
             }
-            if (recovered != null)
-            {
-                if (recovered.Ready is { } ready)
-                    this.OnUnusedBackup(ready);
-                recovered.Dispose();
-                this.logger.Debug("主线路恢复，释放备线预连");
-            }
-            Interlocked.Add(ref this.ioNetworkDownloadedBytes, bytes);
+
+            if (recovered.Ready is { } ready) this.OnUnusedBackup(ready);
+            recovered.Dispose();
+            this.logger.Debug("主线路恢复，释放备线预连");
+        }
+
+        protected RecordingProgressWatchdog.MediaPosition CaptureInputProgress() =>
+            this.progressWatchdog.CaptureInputProgress();
+
+        protected bool HasInputCaughtUp(RecordingProgressWatchdog.MediaPosition origin, int minimumAdvanceMs, int freshnessMs) =>
+            this.progressWatchdog.HasInputCaughtUp(this.progressClock.Elapsed.TotalMilliseconds, origin, minimumAdvanceMs, freshnessMs);
+
+        protected void ContinueAfterBackupProbe(PreparedFlvBackup? ready)
+        {
+            if (ready != null) this.OnUnusedBackup(ready);
+            lock (this.backupLock) Volatile.Write(ref this.timeoutTriggered, 0);
         }
 
         private void CancelLocalBackup()
@@ -321,6 +343,7 @@ namespace BililiveRecorder.Core.Recording
         {
             BilibiliBackupProbe? promote = null;
             string? stalled;
+            long observedAt;
             lock (this.backupLock)
             {
                 if (this.ct.IsCancellationRequested || Volatile.Read(ref this.timersStopped) != 0 ||
@@ -331,27 +354,34 @@ namespace BililiveRecorder.Core.Recording
                 var timeout = canWarm && !this.room.RoomConfig.HasExplicitWatchdogTimeout ? 8000u : this.room.RoomConfig.TimingWatchdogTimeout;
                 var now = this.progressClock.Elapsed.TotalMilliseconds;
                 var silence = this.progressWatchdog.NetworkSilence(now);
+                var mediaStalled = canWarm && silence < BilibiliBackupProbe.StartAfterMs &&
+                    this.progressWatchdog.MediaSilence(now) >= BilibiliBackupProbe.StartAfterMs;
                 stalled = this.progressWatchdog.Check(now, timeout);
+                if (stalled == null && mediaStalled && !this.room.RoomConfig.HasExplicitWatchdogTimeout &&
+                    this.backupProbe?.Ready != null && this.progressWatchdog.BothInputTracksStalled(now, timeout))
+                    stalled = "输入视频和音频停止推进，备线已就绪";
                 if (stalled == null)
                 {
                     var startAfter = Math.Max(BilibiliBackupProbe.StartAfterMs, (double)timeout - 3000);
-                    if (canWarm && silence >= startAfter && this.HasRecordedOutput && this.room.Streaming && this.room.AutoRecordForThisSession)
+                    if (canWarm && (silence >= startAfter || mediaStalled) &&
+                        this.HasRecordedOutput && this.room.Streaming && this.room.AutoRecordForThisSession)
                         this.backupProbe ??= new BilibiliBackupProbe(ct => this.PrepareBackupAsync(active!, ct));
                     return;
                 }
 
+                observedAt = Stopwatch.GetTimestamp();
                 Volatile.Write(ref this.timeoutTriggered, 1);
-                if (silence >= Math.Max(1000, timeout))
+                if (silence >= Math.Max(1000, timeout) || mediaStalled)
                 {
                     promote = this.backupProbe;
                     this.backupProbe = null;
                 }
             }
 
-            this.MarkStreamRouteFailed();
-            this.logger.Warning("录制进度异常：{Reason}；主动断开以重新连接", stalled);
-            if (promote != null && this.TryFinishForBackup(promote))
+            this.logger.Warning("录制进度异常：{Reason}；{Action}", stalled, promote != null ? "检查备线" : "主动断开以重新连接");
+            if (promote != null && this.TryFinishForBackup(promote, observedAt))
                 return;
+            this.MarkStreamRouteFailed(observedAt);
             this.StageBackup(promote);
             this.RequestStop();
         }

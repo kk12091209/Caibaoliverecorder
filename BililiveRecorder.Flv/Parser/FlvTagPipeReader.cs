@@ -33,6 +33,8 @@ namespace BililiveRecorder.Flv.Parser
 
         public PipeReader Reader { get; }
 
+        public event Action<Tag>? TagParsed;
+
         public FlvTagPipeReader(PipeReader reader, IMemoryStreamProvider memoryStreamProvider, ILogger? logger = null) : this(reader, memoryStreamProvider, false, logger) { }
 
         public FlvTagPipeReader(PipeReader reader, IMemoryStreamProvider memoryStreamProvider, bool skipData = false, ILogger? logger = null) : this(reader, memoryStreamProvider, skipData, false, logger) { }
@@ -99,6 +101,7 @@ namespace BililiveRecorder.Flv.Parser
                         // one.
                         examined = consumed;
 
+                        this.TagParsed?.Invoke(tag);
                         return tag;
                     }
                     else

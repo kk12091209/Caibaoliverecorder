@@ -64,10 +64,10 @@ namespace BililiveRecorder.Core.Recording
             backup.Dispose();
         }
 
-        internal void Failed(string route, Guid taskId)
+        internal void Failed(string route, Guid taskId, long? observedAt = null)
         {
             lock (this.sync)
-                this.incident ??= (route, taskId, Stopwatch.GetTimestamp(), this.lastOutput);
+                this.incident ??= (route, taskId, observedAt ?? Stopwatch.GetTimestamp(), this.lastOutput);
         }
 
         internal (string Route, double RecoverySeconds, double? WriteGapSeconds)? Written(string? route, Guid taskId)

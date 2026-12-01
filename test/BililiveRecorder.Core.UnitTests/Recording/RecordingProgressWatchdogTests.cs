@@ -1,4 +1,5 @@
 using BililiveRecorder.Core.Recording;
+using BililiveRecorder.Flv;
 using Xunit;
 
 namespace BililiveRecorder.Core.UnitTests.Recording
@@ -55,6 +56,77 @@ namespace BililiveRecorder.Core.UnitTests.Recording
                 var reason = CheckAfterRead(guard, now);
                 if (now < 15000) Assert.Null(reason); else Assert.Contains("视频时间停止", reason);
             }
+        }
+
+        [Fact]
+        public void MetadataAndRepeatedTimestampsDoNotMaskAnInputMediaStall()
+        {
+            var guard = Create();
+            guard.MediaReceived(0, TagType.Video, 100);
+            guard.MediaReceived(0, TagType.Audio, 100);
+            guard.Received(5000);
+            Assert.False(guard.MediaReceived(5000, TagType.Script, 5000));
+            Assert.False(guard.MediaReceived(5000, TagType.Video, 100));
+            Assert.Equal(0, guard.NetworkSilence(5000));
+            Assert.Equal(5000, guard.MediaSilence(5000));
+
+            Assert.True(guard.MediaReceived(5100, TagType.Video, 133));
+            Assert.Equal(5100, guard.MediaSilence(5100));
+            Assert.True(guard.MediaReceived(5100, TagType.Audio, 122));
+            Assert.Equal(0, guard.MediaSilence(5100));
+            Assert.True(guard.BothInputTracksStalled(13100, 8000));
+            guard.MediaReceived(13100, TagType.Audio, 144);
+            Assert.False(guard.BothInputTracksStalled(13100, 8000));
+        }
+
+        [Fact]
+        public void CatchUpRequiresFreshContinuousProgressOnBothPreviouslySeenTracks()
+        {
+            var guard = Create();
+            guard.MediaReceived(0, TagType.Video, 100);
+            guard.MediaReceived(0, TagType.Audio, 100);
+            var origin = guard.CaptureInputProgress();
+
+            guard.Received(9100);
+            guard.MediaReceived(9100, TagType.Video, 500);
+            Assert.False(guard.HasInputCaughtUp(9100, origin, 400, 500));
+            guard.MediaReceived(9100, TagType.Audio, 500);
+            Assert.True(guard.HasInputCaughtUp(9100, origin, 400, 500));
+            Assert.False(guard.HasInputCaughtUp(9601, origin, 400, 500));
+
+            guard.Received(9800);
+            guard.MediaReceived(9800, TagType.Video, 1500);
+            guard.MediaReceived(9800, TagType.Video, 1533);
+            guard.MediaReceived(9800, TagType.Audio, 900);
+            Assert.False(guard.HasInputCaughtUp(9800, origin, 400, 500));
+        }
+
+        [Fact]
+        public void CatchUpSupportsAudioOnlyAndStopsAfterInputEnds()
+        {
+            var guard = Create();
+            guard.MediaReceived(0, TagType.Audio, 100);
+            var origin = guard.CaptureInputProgress();
+            guard.Received(9500);
+            guard.MediaReceived(9500, TagType.Audio, 500);
+            Assert.True(guard.HasInputCaughtUp(9500, origin, 400, 500));
+            guard.InputEnded();
+            Assert.False(guard.HasInputCaughtUp(9500, origin, 400, 500));
+            Assert.Equal(0, guard.MediaSilence(9500));
+        }
+
+        [Fact]
+        public void SparseVideoDoesNotLookFrozenButDoesNotProveContinuousCatchUp()
+        {
+            var guard = Create();
+            guard.Received(0);
+            guard.MediaReceived(0, TagType.Video, 0);
+            var origin = guard.CaptureInputProgress();
+            for (var now = 1000; now <= 8000; now += 1000)
+                Assert.True(guard.MediaReceived(now, TagType.Video, now));
+            guard.Received(8000);
+            Assert.Equal(200, guard.MediaSilence(8200));
+            Assert.False(guard.HasInputCaughtUp(8200, origin, 400, 750));
         }
 
         [Fact]

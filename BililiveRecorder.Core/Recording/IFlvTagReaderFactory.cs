@@ -1,3 +1,4 @@
+using System;
 using System.IO.Pipelines;
 using BililiveRecorder.Flv;
 
@@ -5,6 +6,6 @@ namespace BililiveRecorder.Core.Recording
 {
     internal interface IFlvTagReaderFactory
     {
-        IFlvTagReader CreateFlvTagReader(PipeReader pipeReader);
+        IFlvTagReader CreateFlvTagReader(PipeReader pipeReader, Action<Tag>? tagParsed = null);
     }
 }
