@@ -87,6 +87,9 @@ foreach ($item in Get-ChildItem -LiteralPath $root -Recurse -Force) {
 }
 'import { DatabaseSync } from "node:sqlite"; const db = new DatabaseSync(":memory:"); console.log(db.prepare("select 1 as ok").get()); db.close();' | & (Join-Path $componentRoot 'runtime\node\node.exe') --input-type=module -
 if ($LASTEXITCODE -ne 0) { throw 'Bundled Node/SQLite check failed.' }
+$backendEntry = Join-Path $componentRoot 'live-editor\server\index.js'
+'import { pathToFileURL } from "node:url"; await import(pathToFileURL(process.argv[2]).href);' | & (Join-Path $componentRoot 'runtime\node\node.exe') --input-type=module - $backendEntry
+if ($LASTEXITCODE -ne 0) { throw 'The bundled Node runtime could not load the packaged backend entry point.' }
 if ($RequireBilibiliUpload) {
     $uploadSdk = [IO.Path]::GetFullPath((Join-Path $componentRoot 'live-editor/server/bilibili-upload-sdk.cjs'))
     $uploadNotices = [IO.Path]::GetFullPath((Join-Path $componentRoot 'licenses/bilibili-upload-sdk-NOTICES.txt'))
