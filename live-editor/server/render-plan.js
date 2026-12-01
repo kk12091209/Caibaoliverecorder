@@ -1,10 +1,11 @@
+import {sourcePlaybackEnd,recordingSeamAliases,projectedEventTime} from '../shared/recording-seams.js';
 import { createHash } from 'node:crypto';
 import { isStickerPlaceholder } from './chat-filter.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { sourceStream, seekBase } from './ingest.js';
-import {availableSegments,exportSegments,sourceExportPlan,copyOriginal} from './export-plan.js';
+import {availableSegments,exportSegments,sourceExportPlan,copyOriginal,connectedClip} from './export-plan.js';
 import {copyFullAudio,audioSourceStream} from './export-audio.js';
 import {cachedVideoIndex,splitCachedVideo} from './cached-video-slice.js';
 import {videoReadStart,sequenceEligible,renderRendezvous} from './render-sequence.js';
@@ -88,14 +89,51 @@ export function visibleComments(layout, snapshot, from, to) {
   return result;
 }
 
+// Cached video is selected by presentation time. The FLV index and clean
+// packet-copy bounds use DTS, which can precede an IDR's PTS on B-frame streams.
+function visibleSourceEnd(source) {
+  const cut=sourcePlaybackEnd(source);
+  return Math.min(source.start+source.duration,cut+Math.max(0,source.seamToNext?.compositionMs??0)/1000);
+}
+
+export function presentationSegments(segments) {
+  const video=segments.map(s=>({...s}));
+  for(let i=0;i+1<video.length;i++){
+    const old=video[i],next=video[i+1],seam=old.seamEnd;
+    if(!seam || seam.next!==next.source.id || next.from>seam.nextVideoStart+.001)continue;
+    const shift=Math.min(Math.max(0,seam.compositionMs??0)/1000,old.source.start+old.source.duration-old.to,
+      next.to-next.from);
+    // Preserve the total selected A/V interval. Only move this boundary
+    // if the right interval actually contains frames from the shared GOP.
+    if(shift>0){old.to+=shift;next.from+=shift;}
+  }
+  return video.filter(segment=>segment.to>segment.from);
+}
+
+// The new file has its own wall-clock origin. Align its sampling phase to
+// the shared keyframe so a 30→60 conversion chooses the same frames as a
+// continuous decoder. Keep cache block and subtitle coordinates in wall time.
+export function seamFramePhase(sources,source,fps) {
+  let phase=0;
+  for(let i=0;i<(sources?.length??0);i++){
+    if(sources[i].id===source.id)return phase;
+    const seam=sources[i].seamToNext;
+    if(!seam || seam.next!==sources[i+1]?.id){phase=0;continue;}
+    const cts=(seam.compositionMs??0)/1000;
+    const old=seam.videoCut+cts+phase,next=seam.nextVideoStart+cts;
+    phase=old-next+(Math.round(next*fps)-Math.round(old*fps))/fps;
+  }
+  return 0;
+}
+
 export function renderBlocks(sources, seconds = 60, fps = 60, ranges) {
   const result = [];
   const selected = ranges && Map.groupBy(
-    ranges.filter(r=>r.selected!==false).flatMap(r=>[...availableSegments(sources,r)]), segment=>segment.source.id);
+    ranges.filter(r=>r.selected!==false).flatMap(r=>presentationSegments(availableSegments(sources,r))), segment=>segment.source.id);
   for (const source of sources) {
     const segments = selected?.get(source.id);
     if (selected && !segments) continue;
-    const start = Math.round(source.start * 1000), end = Math.round((source.start + source.duration) * 1000);
+    const start = Math.round(source.start * 1000), end = Math.round(visibleSourceEnd(source) * 1000);
     for (let from = start; from < end; from += seconds * 1000) {
       const to = Math.min(end, from + seconds * 1000);
       if (segments && !segments.some(s => frameSpan(Math.max(s.from, from/1000), Math.min(s.to, to/1000), fps).frames)) continue;
@@ -110,7 +148,7 @@ export function renderBlocks(sources, seconds = 60, fps = 60, ranges) {
 // Verify only the covered source intervals. Adjacent selected blocks share a
 // single audit, while a gap between selections never pulls in unrelated media.
 function preparationIntervals(plan, scoped) {
-  if (!scoped && !plan.live) return plan.sources.map(source => ({source, from:source.start, to:source.start+source.duration}));
+  if (!scoped && !plan.live) return plan.sources.map(source => ({source, from:source.start, to:visibleSourceEnd(source)}));
   const result = [];
   for (const block of plan.blocks) {
     const previous = result.at(-1), from = block.startMs / 1000, to = block.endMs / 1000;
@@ -184,7 +222,8 @@ export class RenderPipeline {
     await this.store.chatRules?.prepare(id);
     const stamp=this.store.get(`SELECT COALESCE(MAX(rowid),0) AS last,COUNT(*) AS count FROM danmaku WHERE session=?`,id);
     const revision=this.store.layoutRevision, external=this.store.get('PRAGMA data_version').data_version;
-    const signature=JSON.stringify([revision,external,rate,geometry]),cached=this.layouts.get(id);
+    const aliases=recordingSeamAliases(this.store.seamSessions?.has(id)?this.store.sources(id):[]);
+    const signature=JSON.stringify([revision,external,rate,geometry,...aliases]),cached=this.layouts.get(id);
     const append=revision!==undefined&&cached?.signature===signature&&stamp.last>=cached.stamp.last&&stamp.count>=cached.stamp.count;
     if(append&&stamp.last===cached.stamp.last&&stamp.count===cached.stamp.count)return cached.messages;
     const readRows=async(from)=>{
@@ -195,6 +234,7 @@ export class RenderPipeline {
         EXISTS(SELECT 1 FROM danmaku_filters f WHERE f.message=d.id AND f.reason IN ('length','repeat')) AS policyFiltered
         FROM danmaku d WHERE d.session=? AND d.rowid>? AND d.rowid<=? ORDER BY d.rowid LIMIT 2048`,id,cursor,stamp.last);
       if(!batch.length)break;
+      if(aliases.size)for(const row of batch)row.time=projectedEventTime(aliases,row.source,row.time);
       rows.push(...batch);cursor=batch.at(-1).rowid;await yieldTurn();
     }
     return rows;
@@ -224,6 +264,7 @@ export class RenderPipeline {
     return encoder;
   }
   async describe(id,snapshot,encoder,options={}) {
+    await this.store.indexRecordingSeams?.(id);
     const session=this.store.session(id),sources=this.store.sources(id);
     const live=options.live?(typeof options.live==='object'?options.live:{}):null;
     if(!live)this.media.assertFullReady(session,sources);
@@ -290,6 +331,16 @@ export class RenderPipeline {
     const span=frameSpan(block.startMs/1000,block.endMs/1000,plan.profile?.fps);
     const events=visibleComments(plan.layout,plan.snapshot,span.from,span.to);
     const signatures=[commentSignature(events),blockLinkmicEvents(plan.linkmicEvents,block.source.id,span.from,span.to)];
+    // Preserve unrelated blocks. A proven new source uses the original clock
+    // for frame-rate conversion across all of its blocks.
+    const index=plan.sources?.findIndex(source=>source.id===block.source.id)??-1;
+    if(index>=0){
+      const source=plan.sources[index],opening=plan.sources[index-1]?.seamToNext;
+      const phase=seamFramePhase(plan.sources,source,plan.profile?.fps??60);
+      if(Math.abs(phase)>.000001)signatures.push(['seam-rate-phase',phase]);
+      if(opening?.next===source.id && block.startMs===Math.round(source.start*1000))signatures.push(['seam-start',opening]);
+      if(source.seamToNext && block.endMs>=Math.round(source.seamToNext.videoCut*1000))signatures.push(['seam-end-presentation',source.seamToNext]);
+    }
     const cameras=blockCameraEvents(plan.cameraEvents,block.source.id,span.from,span.to);if(cameras.length)signatures.push(cameras);
     return {sessionId:plan.id,sourceId:block.source.id,startMs:block.startMs,endMs:block.endMs,
       sourceFingerprint:await this.sourceFingerprint(block.source,span.from,span.to),profileHash:plan.profileHash,assHash:hashRender(signatures),version:1};
@@ -321,7 +372,9 @@ export class RenderPipeline {
       const labels=(plan.linkmicEvents||[]).filter(e=>e.source===source.id&&e.time<span.to&&e.end>span.from&&e.participants.length);
       if(labels.length)await fs.writeFile(path.join(workDir,'names.ass'),linkmicAss(labels,plan.profile.width,plan.profile.height,{from:span.from,to:span.to,sourceWidth:sourceInfo.width,sourceHeight:sourceInfo.height}));
       const cards=await avatarFilter(this.store,labels,plan.profile.width,plan.profile.height,workDir,{from:span.from,to:span.to,sourceWidth:sourceInfo.width,sourceHeight:sourceInfo.height});
-      const chain=[`setpts=PTS+${base}/TB`,geometry,'format=yuv420p',`tpad=stop_mode=clone:stop_duration=${plan.cleanVideo?Math.max(.1,2/fps):.1}`,`fps=fps=${plan.profile.fps}:start_time=${span.from}:round=near`,plan.cleanVideo?'':`ass=part-0.ass${fontDirectory?':fontsdir='+fontDirectory:''}`,cards,labels.length?'ass=names.ass':'',`trim=start=${span.from}:end=${span.to}`,'setpts=PTS-STARTPTS'].filter(Boolean).join(',');
+      const phase=seamFramePhase(plan.sources,source,fps);
+      const phasing=Math.abs(phase)>.000001?[`settb=AVTB`,`setpts=PTS+(${phase})/TB`]:[];
+      const chain=[`setpts=PTS+${base}/TB`,geometry,...phasing,'format=yuv420p',`tpad=stop_mode=clone:stop_duration=${plan.cleanVideo?Math.max(.1,2/fps):.1}`,`fps=fps=${plan.profile.fps}:start_time=${span.from}:round=near`,plan.cleanVideo?'':`ass=part-0.ass${fontDirectory?':fontsdir='+fontDirectory:''}`,cards,labels.length?'ass=names.ass':'',`trim=start=${span.from}:end=${span.to}`,'setpts=PTS-STARTPTS'].filter(Boolean).join(',');
       const threads=String(m.idlePolicy?.threads||2);
       let frames=0;const cuts=spans.slice(0,-1).map(s=>(frames+=s.frames));
       // These are local intermediate blocks, read by seeking. Faststart only
@@ -426,7 +479,7 @@ export class RenderPipeline {
       const incremental=!live&&cache.maxBytes===Infinity;
       const intervals=preparationIntervals(plan,!!ranges);
       const scope=ranges?hashRender(intervals.map(({source,from,to})=>[source.id,from,to])):null;
-      const sourceShape=incremental?hashRender(plan.sources.map(s=>[s.id,s.path,s.start,s.duration,s.pos,s.closed,s.header])):null;
+      const sourceShape=incremental?hashRender(plan.sources.map(s=>[s.id,s.path,s.start,s.duration,s.pos,s.closed,s.header,s.seamToNext])):null;
       const resume=incremental&&state?.missing.length&&state.scope===scope&&state.sourceShape===sourceShape&&state.layout===plan.layout&&state.revision===cache.revision;
       const fingerprints=resume?state.fingerprints:[],liveComments=live?[]:null,liveLabels=live?[]:null,liveCameras=live?[]:null;
       if(!resume)for(const {source,from,to} of intervals){
@@ -691,6 +744,12 @@ export class RenderPipeline {
         {cwd:workDir,stage:'audio',input:sourceStream(this.store,single.source.id,single.from,single.to)});
       return 'audio.m4a';
     }
+    const connected=job.scope==='clips'&&connectedClip(this.store,segments);
+    if(connected){
+      await this.media.process(['-copyts','-f','flv','-i','pipe:0','-ss',String(connected.start),'-t',String(connected.duration),'-map','0:a:0','-vn','-c:a','aac','-b:a','192k','-movflags','+faststart','-y','audio.m4a'],
+        {cwd:workDir,stage:'audio',input:connected.open()});
+      return 'audio.m4a';
+    }
     // Repair/decode bounded lossless audio blocks, then encode AAC once. This
     // keeps sample continuity and avoids AAC priming at every video checkpoint.
     if(plan.cpuCheckpoints){
@@ -762,11 +821,12 @@ export class RenderPipeline {
     const m=this.media,plan=await this.describe(job.session,job,encoder,{cpuCheckpoints}),segments=exportSegments(plan.sources,job.ranges,job.scope);
     sourcePlan??=await sourceExportPlan(m,job,plan.sources,plan.info);
     plan.sourceExport=sourcePlan;
+    const videoSegments=presentationSegments(segments);
     const leases=[];let checkpoint;
     try {
-      const total=segments.reduce((sum,item)=>sum+frameSpan(item.from,item.to,plan.profile?.fps).duration,0);
+      const total=videoSegments.reduce((sum,item)=>sum+frameSpan(item.from,item.to,plan.profile?.fps).duration,0);
       const cleanOnly=job.mode==='clean';
-      const parts=cleanOnly?[]:await this.foregroundParts(plan,segments,leases,prepareSelected);
+      const parts=cleanOnly?[]:await this.foregroundParts(plan,videoSegments,leases,prepareSelected);
       if(!cleanOnly&&!parts.length)throw new Error('选段中没有完整视频帧。');
       // A cache may exist for a different style/selection. Only actual matches
       // justify the preparation profile; never discard a persisted route.
@@ -782,11 +842,11 @@ export class RenderPipeline {
       if(workers)job.foregroundRenderWorkers=workers;
       if(serialRetry||parallelRetry){job.parallelRenderFallback=true;job.parallelRenderFallbackReason=serialReason;}
       if(!cleanOnly&&!files.length)throw new Error('选段中没有完整视频帧。');
-      const dual=job.mode==='dual';let audio,originalCopied=false;
+      const dual=job.mode==='dual';let audio,cleanReady=false;
       if((dual||cleanOnly)&&sourcePlan.canCopyOriginal){
         try{
           await checkpoint.run('clean-original',()=>copyOriginal(m,sourcePlan,workDir),['final.mp4']);
-          originalCopied=true;job.cleanStreamCopy=true;
+          cleanReady=true;job.cleanStreamCopy=true;
           audio=sourcePlan.entries[0].info.audioStreams===1?'final.mp4':null;
           if(audio)job.audioStreamCopy=true;
         }catch(error){
@@ -797,11 +857,20 @@ export class RenderPipeline {
           // remux only rebuilds the clean/audio outputs, never the baked video.
         }
       }
-      if(!originalCopied)audio=await checkpoint.run('audio',()=>this.audio(segments,plan,workDir,job,checkpoint),name=>name?[name]:[]);
+      if(!cleanReady&&(dual||cleanOnly)){
+        const connected=m.connectedCleanClip?.(job,segments);
+        if(connected){
+          const info=segments[0].source.id===plan.sources[0].id?plan.info:await m.probeSource(segments[0].source,segments[0].from);
+          await checkpoint.run('clean-connected',()=>m.encodeConnectedClip(connected,info,encoder,workDir,'final.mp4'),['final.mp4']);
+          cleanReady=true;
+          audio=info.audioStreams?'final.mp4':null;
+        }
+      }
+      if(!cleanReady)audio=await checkpoint.run('audio',()=>this.audio(segments,plan,workDir,job,checkpoint),name=>name?[name]:[]);
       this.store.run('UPDATE jobs SET progress=MAX(progress,?) WHERE id=?',cleanOnly?.1:.85,job.id);
       const bakedName=dual?'final-danmaku.mp4':'final.mp4';
       if(!cleanOnly)await checkpoint.run('baked-final',()=>this.mux(files,audio,bakedName,workDir,'video-concat-danmaku.txt'),[bakedName]);
-      if((dual||cleanOnly)&&!originalCopied)await checkpoint.run('clean-final',async()=>this.mux(await this.cleanVideos(segments,plan,encoder,workDir,job,checkpoint),audio,'final.mp4',workDir,'video-concat.txt'),['final.mp4']);
+      if((dual||cleanOnly)&&!cleanReady)await checkpoint.run('clean-final',async()=>this.mux(await this.cleanVideos(videoSegments,plan,encoder,workDir,job,checkpoint),audio,'final.mp4',workDir,'video-concat.txt'),['final.mp4']);
       this.store.run("UPDATE jobs SET status='finalizing',progress=.95 WHERE id=?",job.id);
       const results=dual?[{temporary:'final.mp4',file:job.output.file},{temporary:'final-danmaku.mp4',file:clipFile(job.output.file,'danmaku')}]:[{temporary:'final.mp4',file:cleanOnly?job.output.file:clipFile(job.output.file,'danmaku')}];
       if(cleanOnly)delete job.output.danmakuFile;else job.output.danmakuFile=clipFile(job.output.file,'danmaku');

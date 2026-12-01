@@ -12,6 +12,7 @@ import {installGifts} from './gifts.js';
 import {installSenders} from './senders.js';
 import {validateSenderFilter} from '../shared/sender-filter.js';
 import {validateMessageEdits} from '../shared/message-edits.js';
+import {indexRecordingSeams} from './recording-seams.js';
 import {installLotteryRecords} from './lottery-records.js';
 const sourcePathKey = file => process.platform==='win32'?path.resolve(file).toLowerCase():path.resolve(file);
 
@@ -33,6 +34,11 @@ export class Store {
       CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY, session TEXT REFERENCES sessions(id), path TEXT UNIQUE,
         xml TEXT, start REAL, wall TEXT, closed INTEGER DEFAULT 0, pos INTEGER DEFAULT 13, xmlpos INTEGER DEFAULT 0,
         header TEXT DEFAULT '{}', duration REAL DEFAULT 0, error TEXT DEFAULT '');
+      CREATE TABLE IF NOT EXISTS recording_seams(
+        previous TEXT PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,next TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+        previous_pos INTEGER NOT NULL,next_pos INTEGER NOT NULL,proof TEXT CHECK(proof IS NULL OR json_valid(proof)));
+      CREATE INDEX IF NOT EXISTS recording_seams_next ON recording_seams(next);
+      CREATE INDEX IF NOT EXISTS recording_seams_confirmed ON recording_seams(previous) WHERE proof IS NOT NULL;
       CREATE TABLE IF NOT EXISTS chunks(source TEXT REFERENCES sources(id), seq INTEGER, start REAL, end REAL,
         path TEXT, bytes INTEGER, PRIMARY KEY(source, seq));
       CREATE INDEX IF NOT EXISTS chunk_time ON chunks(source,start);
@@ -91,6 +97,8 @@ export class Store {
       CREATE INDEX IF NOT EXISTS sources_ingest_active ON sources(closed) WHERE closed<2 AND error='';
       CREATE INDEX IF NOT EXISTS sources_ingest_history ON sources(session,id) WHERE closed=2 AND error='';
       CREATE INDEX IF NOT EXISTS sources_session_start ON sources(session,start);`);
+    this.seamSessions=new Set(this.all(`SELECT DISTINCT s.session FROM recording_seams r JOIN sources s ON s.id=r.previous
+      WHERE r.proof IS NOT NULL`).map(row=>row.session));
     installLayoutTracking(this);
     installGifts(this);
     installSenders(this);
@@ -197,7 +205,7 @@ export class Store {
       this.transaction(()=>{
         control?.check();
         assertDeletable(this,id);
-        if(JSON.stringify(this.sources(id))!==plan.sourcesSnapshot)throw new Error('素材信息刚发生变化，请稍后重试删除。');
+        if(JSON.stringify(this.sourceRows(id))!==plan.sourcesSnapshot)throw new Error('素材信息刚发生变化，请稍后重试删除。');
         if(JSON.stringify(this.all('SELECT chunks.* FROM chunks JOIN sources ON sources.id=chunks.source WHERE sources.session=? ORDER BY chunks.source,chunks.seq',id))!==plan.chunksSnapshot||this.get('SELECT archive FROM sessions WHERE id=?',id).archive!==plan.archive)throw new Error('素材文件清单刚发生变化，请稍后重试删除。');
         const now=new Date().toISOString();
         // Retain the manifest until physical cleanup succeeds, so partial
@@ -288,12 +296,32 @@ export class Store {
       this.run('DELETE FROM settings WHERE key=?','douyin-session:'+id);
       this.run('DELETE FROM settings WHERE key=?','xiaohongshu-session:'+id);
     });
+    this.seamSessions.delete(id);
     // cancelSession already stopped this producer before physical deletion.
     await this.preparation?.forgetSession(id,{alreadyStopped:true});
     this.density?.drop(id);
     this.chatRules.drop(id);
   }
-  sources(id) { return this.all('SELECT * FROM sources WHERE session=? ORDER BY start,wall,id', id); }
+  indexRecordingSeams(id,changedSource) { return indexRecordingSeams(this,id,changedSource); }
+  sourceRows(id) { return this.all('SELECT * FROM sources WHERE session=? ORDER BY start,wall,id',id); }
+  sources(id) {
+    const rows=this.sourceRows(id);
+    if(!this.seamSessions.has(id))return rows;
+    const receipts=this.all(`SELECT r.* FROM sources s JOIN recording_seams r ON r.previous=s.id
+      WHERE s.session=? AND r.proof IS NOT NULL`,id);
+    const byId=new Map(receipts.map(r=>[r.previous,r]));
+    for(let i=0;i<rows.length-1;i++){
+      const old=rows[i],next=rows[i+1],receipt=byId.get(old.id);
+      if(receipt?.next!==next.id||old.closed!==2||next.closed!==2||old.error||next.error||
+        old.pos!==receipt.previous_pos||next.pos!==receipt.next_pos)continue;
+      const proof=JSON.parse(receipt.proof);
+      if(next.start<old.start+proof.videoCut/1000||Math.abs(next.start-old.start-old.duration)>30)continue;
+      old.seamToNext={next:next.id,videoCut:old.start+proof.videoCut/1000,audioCut:old.start+proof.audioCut/1000,
+        nextVideoStart:next.start+proof.nextVideoStart/1000,nextAudioStart:next.start+proof.nextAudioStart/1000,
+        videoPackets:proof.videoPackets,audioPackets:proof.audioPackets,compositionMs:proof.compositionMs};
+    }
+    return rows;
+  }
   wasSourceDeleted(file) { return !!this.get('SELECT path FROM deleted_source_paths WHERE path=?',sourcePathKey(file)); }
   addSource(session, file, start = 0, wall = new Date().toISOString(), closed = false) {
     file = path.resolve(file);

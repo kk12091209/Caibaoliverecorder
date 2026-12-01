@@ -23,14 +23,14 @@ export function videoGeometryFilter(info, width, height) {
   return `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1`;
 }
 
-export function canCopyFullSource(job, sources, info, base) {
+export function canCopyFullSource(job, sources, info, base, {keepUnspecifiedAspect=false}={}) {
   if (job.scope !== 'full' || sources.length !== 1 || job.ranges?.length !== 1) return false;
   const source = sources[0], range = job.ranges[0];
   return source.closed === 2 && Math.abs(range.start - source.start) < .001 &&
     Math.abs(range.end - source.start - source.duration) < .001 && Math.abs(base - range.start) < .001 &&
     info.metadataVersion >= 2 && info.codec === 'h264' && info.pixelFormat === 'yuv420p' &&
     info.videoStreams === 1 && info.audioStreams <= 1 && (info.audioStreams === 0 || info.audioCodec === 'aac') &&
-    info.width % 2 === 0 && info.height % 2 === 0 && info.sampleAspectRatio === '1:1';
+    info.width % 2 === 0 && info.height % 2 === 0 && (info.sampleAspectRatio === '1:1' || keepUnspecifiedAspect && info.sampleAspectRatio == null);
 }
 
 export function videoMetadata(streams) {

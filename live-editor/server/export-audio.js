@@ -15,9 +15,9 @@ function aacConfiguration(tag){
 
 // Export audio never needs to send video packets through FFmpeg's input pipe.
 // Own the small audio buffers so they do not retain large backing video chunks.
-export async function* audioSourceStream(store,source,from,to,{signal,wholeSource=false,verify,stats={}}={}){
+export async function* audioSourceStream(store,source,from,to,{signal,wholeSource=false,seamEnd,verify,stats={}}={}){
   let header=true,configuration,first,count=0,queued=[],bytes=0;
-  for await(const buffer of sourceStream(store,source.id,from,to,{signal,wholeSource})){
+  for await(const buffer of sourceStream(store,source.id,from,to,{signal,wholeSource,seamEnd})){
     if(header){const value=Buffer.from(buffer);value[4]=4;yield value;header=false;continue;}
     for(let offset=0;offset<buffer.length;){
       const length=11+buffer.readUIntBE(offset+1,3)+4;
@@ -57,7 +57,7 @@ export async function copyFullAudio(media,sourcePlan,fps,workDir){
     const file=sourcePlan.entries.length===1?'audio.m4a':`audio-copy-${index}.m4a`,stats={};
     await media.process(['-copyts','-f','flv','-i','pipe:0','-map','0:a:0','-vn','-t',String(span),'-c:a','copy','-movflags','+faststart','-y',file],
       {cwd:workDir,stage:'audio',input:audioSourceStream(media.store,entry.source,entry.from,entry.to,
-        {wholeSource:entry.wholeFromSource,stats,verify:{duration:span,joined:sourcePlan.entries.length>1}})});
+        {wholeSource:entry.wholeFromSource,seamEnd:entry.seamEnd,stats,verify:{duration:span,joined:sourcePlan.entries.length>1}})});
     if(configuration&&configuration!==stats.signature)throw unsafe('不同来源的 AAC 配置不兼容。');configuration=stats.signature;
     const info=await media.probeAudio(path.join(workDir,file));
     if(info.codec_name!=='aac'||!Number.isFinite(Number(info.start_time))||Number(info.sample_rate)!==stats.rate||Number(info.channels)!==stats.channels||

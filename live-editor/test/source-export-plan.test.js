@@ -6,8 +6,9 @@ import os from 'node:os';
 import {execFileSync} from 'node:child_process';
 import {sourceExportPlan} from '../server/export-plan.js';
 import {Store} from '../server/store.js';
-import {Ingestor} from '../server/ingest.js';
+import {FLV_HEADER,Ingestor,retime,tags,timestamp} from '../server/ingest.js';
 import {Media} from '../server/media.js';
+import {giftFromXml,saveGift} from '../server/gifts.js';
 import {clipFile} from '../server/output-names.js';
 import {sourceReaderCount} from '../server/storage-files.js';
 import {CompactStorage} from '../server/compact-storage.js';
@@ -171,4 +172,58 @@ test('source plan rejects exact clips, overlays and an internal codec epoch even
   const tag=Buffer.from(header.video,'base64');tag[13]^=1;header.video=tag.toString('base64');
   f.store.run('UPDATE chunk_identities SET header=? WHERE source=? AND seq=(SELECT MAX(seq) FROM chunk_identities WHERE source=?)',JSON.stringify(header),sources[1].id,sources[1].id);
   assert.equal((await sourceExportPlan(f.media,job,sources,info)).canCopyOriginal,false);
+});
+
+test('verified partial GOP reconnect keeps each original H.264 and AAC packet once in full clean export',async t=>{
+  const f=await fixture(t,{count:1,bframes:2,delay:0}),session=f.store.createSession({room:7734200,status:'finished'});
+  const original=await fs.readFile(f.files[0]),parsed=tags(original.subarray(13)).items.map(v=>v.tag);
+  const av=parsed.filter(b=>(b[0]===8||b[0]===9)&&b[12]===1),headers=parsed.filter(b=>(b[0]===8||b[0]===9)&&b[12]===0);
+  const key=av.filter(b=>b[0]===9&&b[11]>>4===1)[2],cut=timestamp(key),overlapEnd=cut+550;
+  const earlier=av.filter(b=>timestamp(b)<1170),upToTail=av.filter(b=>timestamp(b)<overlapEnd);
+  const fromKey=av.filter(b=>timestamp(b)>=cut).map(b=>retime(b,timestamp(b)-cut));
+  const starts=[0,4,4+overlapEnd/1000],input=[];
+  for(const [i,media] of [earlier,upToTail,fromKey].entries()){
+    const file=path.join(f.root,`reconnect-${i}.flv`);input.push(file);
+    await fs.writeFile(file,Buffer.concat([FLV_HEADER,...headers,...media]));
+    f.store.addSource(session.id,file,starts[i],session.created,true);
+  }
+  const ingest=new Ingestor(f.store);await ingest.tick();
+  await f.store.indexRecordingSeams(session.id);
+  const sources=f.store.sources(session.id);
+  assert.equal(sources[1].seamToNext?.next,sources[2].id,'matching B frames and interleaved AAC prove the seam');
+  const job=await f.media.enqueue(session.id,{scope:'full',mode:'clean',exportDirectory:path.join(f.root,'exports')});
+  const output=await f.media.exportJob(job);
+  assert.equal(job.cleanStreamCopy,true);
+  for(const stream of ['v:0','a:0']){
+    const first=packets(input[0],stream),whole=packets(f.files[0],stream),actual=packets(output,stream);
+    assert.deepEqual(actual.map(p=>p.data_hash),[...first,...whole].map(p=>p.data_hash));
+    const offset=Number(actual[first.length].pts_time)-Number(whole[0].pts_time);
+    for(const [i,p] of whole.entries())assert.ok(Math.abs(Number(actual[first.length+i].pts_time)-Number(p.pts_time)-offset)<.0015);
+    assert.ok(Math.max(...actual.slice(0,first.length).map(p=>Number(p.pts_time))) < Number(actual[first.length].pts_time));
+  }
+  run(ffmpeg,['-v','error','-xerror','-i',output,'-f','null','-']);
+  f.calls.length=0;
+  // Starting 17 ms off-grid exposes encoder time bases that quantize distinct
+  // millisecond PTS to the same 30 fps tick. This fixture is a 30 fps source.
+  const range={start:starts[1]+cut/1000-.4+.017,end:starts[2]+.55+.017,selected:true};
+  const clip=await f.media.enqueue(session.id,{scope:'clips',mode:'clean',ranges:[range],exportDirectory:path.join(f.root,'exports')});
+  const clipped=await f.media.exportJob(clip);
+  assert.equal(f.calls.filter(args=>args.includes('libx264')).length,1,'continuous B frames decode once through the verified splice');
+  assert.ok(Math.abs(Number(inspect(clipped).format.duration)-.95)<.07);
+  run(ffmpeg,['-v','error','-xerror','-i',clipped,'-f','null','-']);
+  const event=giftFromXml('gift',{ts:String(cut/1000-.3),user:'裁剪测试',giftname:'鲜花',total_price:'100'},sources[1],1);
+  saveGift(f.store,event);
+  const dual=await f.media.enqueue(session.id,{scope:'clips',mode:'dual',giftsEnabled:true,ranges:[range],exportDirectory:path.join(f.root,'exports')});
+  const clean=await f.media.exportJob(dual),baked=clipFile(clean,'danmaku');
+  assert.equal(dual.gifts.length,1);
+  assert.deepEqual(frameHashes(clean),frameHashes(clipped),'dual and standalone clean clips must render the same B frames');
+  for(const file of [clipped,clean]){
+    const pts=packets(file,'v:0').map(p=>Number(p.pts_time)).sort((a,b)=>a-b);
+    for(let i=1;i<pts.length;i++){
+      const interval=pts[i]-pts[i-1];
+      assert.ok(Math.abs(interval-1/30)<.002,`30 fps fixture frame ${i} displayed for ${(interval*1000).toFixed(3)} ms`);
+    }
+  }
+  assert.deepEqual(packets(clean,'a:0').map(p=>p.data_hash),packets(baked,'a:0').map(p=>p.data_hash),'both files share the continuous AAC track');
+
 });

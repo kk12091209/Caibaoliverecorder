@@ -5,6 +5,7 @@ import {normalizedRecordingStyle,originalRecordingStyle,savedRecordingStyle} fro
 import {chatRate} from './chat-rules.js';
 import {exportedJobFile} from './output-names.js';
 import {messageEditsKey} from '../shared/message-edits.js';
+import {recordingSeamKey} from './recording-seams.js';
 
 function renderingKey(edit) {
   const highlighted=[...new Set(edit.highlighted||[])].sort();
@@ -14,7 +15,7 @@ function renderingKey(edit) {
     [...new Set(edit.excluded||[])].sort(),edit.filterLottery!==false,highlighted,edit.font?.id||null,
     normalizedDanmakuStyle(edit.danmakuStyle),edit.danmakuPerSecond??50,messageEditsKey(edit.messageEdits),
     highlighted.length?normalizedHighlightStyle(edit.highlightStyle):null,
-    cameraEvents.length?[recordingStyle,cameraEvents]:null
+    cameraEvents.length?[recordingStyle,cameraEvents]:null,edit.recordingSeamKey??null
   ]);
 }
 
@@ -31,6 +32,7 @@ export class PreparationReconciliation {
       INSERT INTO preparation_export_dirty(session,priority) SELECT session,0 FROM preparation_jobs WHERE scope='full';`);
     const mark=value=>`INSERT INTO preparation_export_dirty(session) SELECT ${value} WHERE EXISTS(SELECT 1 FROM main.preparation_jobs WHERE session=${value} AND scope='full') ON CONFLICT(session) DO UPDATE SET generation=generation+1,priority=1;`;
     const done=value=>`${value}.status='done' AND ${value}.mode IN ('danmaku','dual')`;
+    const seamSession='(SELECT session FROM sources WHERE id=NEW.previous)';
     const triggers={
       job_insert:`AFTER INSERT ON main.jobs WHEN ${done('NEW')} BEGIN ${mark('NEW.session')} END`,
       job_update:`AFTER UPDATE OF session,status,mode,file,data ON main.jobs WHEN (${done('NEW')}) OR (${done('OLD')}) BEGIN ${mark('OLD.session')} ${mark('NEW.session')} END`,
@@ -38,6 +40,14 @@ export class PreparationReconciliation {
       edit_insert:`AFTER INSERT ON main.edits BEGIN ${mark('NEW.session')} END`,
       edit_update:`AFTER UPDATE ON main.edits BEGIN ${mark('NEW.session')} END`,
       edit_delete:`AFTER DELETE ON main.edits BEGIN ${mark('OLD.session')} END`,
+      // Receipt replacement is the first point at which a historical export's
+      // timeline can change. Reuse all blocks whose render keys still match.
+      seam_insert:`BEFORE INSERT ON main.recording_seams WHEN NEW.proof IS NOT NULL OR
+        EXISTS(SELECT 1 FROM recording_seams WHERE previous=NEW.previous AND proof IS NOT NULL)
+        BEGIN UPDATE preparation_jobs SET status='queued',reason='',error='',prepared_seconds=0,total_seconds=0,
+          bytes=0,next_retry=0,live_next_source_seconds=NULL,generation=generation+1
+          WHERE session=${seamSession} AND paused=0 AND status IN ('ready','exported','preparing');
+          ${mark(seamSession)} END`,
       session_update:`AFTER UPDATE OF status,duration,deleted_at ON main.sessions WHEN NEW.status='finished' OR OLD.status='finished' BEGIN ${mark('NEW.id')} END`,
       preparation_insert:`AFTER INSERT ON main.preparation_jobs BEGIN ${mark('NEW.session')} END`,
     };
@@ -53,7 +63,8 @@ export class PreparationReconciliation {
   currentKey(id,duration){
     const settings=this.currentSettings();
     const cameraEvents=settings.recordingStyle.cameraPosition==='original'?[]:this.store.linkmic?.cameraEvents?.(id,0,duration);
-    return renderingKey({...this.store.edit(id),...settings,cameraEvents});
+    const seamKey=this.store.seamSessions.has(id)?recordingSeamKey(this.store.sources(id)):null;
+    return renderingKey({...this.store.edit(id),...settings,cameraEvents,recordingSeamKey:seamKey});
   }
   mark(id,priority=1){this.store.run('INSERT INTO preparation_export_dirty(session,priority) VALUES(?,?) ON CONFLICT(session) DO UPDATE SET generation=generation+1,priority=MAX(priority,excluded.priority)',id,priority);}
   tick(){

@@ -38,6 +38,18 @@ export async function* originalTags(handle,start=13,{signal,checkpoint}={}) {
     await checkpoint?.(bytesRead);
   }
 }
+export function tags(buffer) {
+  const result = []; let offset = 0;
+  while (offset + 15 <= buffer.length) {
+    const length = buffer.readUIntBE(offset + 1, 3) + 15;
+    if (length > 16 * 1024 * 1024) throw new Error('FLV 数据包大小异常。');
+    if (offset + length > buffer.length) break;
+    if (buffer.readUInt32BE(offset + length - 4) !== length - 4) throw new Error('FLV 数据包边界校验失败。');
+    result.push({ tag: buffer.subarray(offset, offset + length), offset }); offset += length;
+  }
+  return { items: result, consumed: offset };
+}
+
 export const isMedia=tag=>tag[0]===8||tag[0]===9;
 export const isCodecHeader=tag=>(tag[0]===9||tag[11]>>4===10)&&tag[12]===0;
 export const isKeyframe=tag=>tag[0]===9&&tag.length>16&&tag[12]===1&&tag[11]>>4===1;

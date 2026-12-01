@@ -1,3 +1,4 @@
+import {readSeamOverlay} from './overlay-seams.js';
 import {jobSummaries} from './workbench-snapshot.js';
 import { json, body } from './http-response.js';
 import {messageFeed} from './message-feed.js';
@@ -34,7 +35,8 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
   }
   if((match=/^\/api\/sessions\/([\w-]+)$/.exec(p))&&req.method==='GET'){
     const session=store.session(match[1]);if(!session)return json(res,{error:'录像不存在。'},404);
-    const sources=store.sources(session.id).map(s=>({id:s.id,start:s.start,wall:s.wall,duration:s.duration,closed:s.closed,error:s.error,path:s.path,metadata:store.setting('metadata:'+s.id)}));
+    await store.indexRecordingSeams?.(session.id);
+    const sources=store.sources(session.id).map(s=>({id:s.id,start:s.start,wall:s.wall,duration:s.duration,closed:s.closed,error:s.error,path:s.path,seamToNext:s.seamToNext,metadata:store.setting('metadata:'+s.id)}));
     for (const source of sources) {
       if (!source.metadata && source.duration > 0 && !source.error) {
         media.requestSourceMetadata(store.get('SELECT * FROM sources WHERE id=?', source.id));
@@ -110,9 +112,9 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
     const overlay=url.searchParams.get('overlay')==='1';
     const includeSuperChat=overlay?style.scPreview:url.searchParams.get('includeSuperChat')==='1';
     if (overlay&&includeSuperChat) await prepareSuperChats(store,id);
-    const events=giftMessages(store,id,overlay?{from:giftHistoryStart(store,id,from),to,overlay,style,
-      includeSuperChat,includeGifts:style.preview,limit:-1}:{
-      from,to,at,search:(url.searchParams.get('q')||'').slice(0,200),limit:500,style,includeSuperChat});
+    const events=overlay ? readSeamOverlay(store.seamSessions?.has(id)?store.sources(id):[],giftHistoryStart(store,id,from),to,
+      (start,end)=>giftMessages(store,id,{from:start,to:end,maxUpdateTime:to,overlay,style,includeSuperChat,includeGifts:style.preview,limit:-1}))
+      : giftMessages(store,id,{from,to,at,search:(url.searchParams.get('q')||'').slice(0,200),limit:500,style,includeSuperChat});
     void store.giftIcons.enrich(events).catch(()=>{});
     return json(res,events);
   }
@@ -137,6 +139,8 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
     if(atParameter!==null&&(!atParameter.trim()||!Number.isFinite(at)||at<from||at>to))throw new Error('弹幕跟随时间无效。');
     await store.chatRules.prepare(match[1]);
     const sender=overlay?null:validateSenderFilter(url.searchParams.has('sender')?JSON.parse(url.searchParams.get('sender')):null);
+    if(overlay&&store.seamSessions?.has(match[1]))return json(res,readSeamOverlay(store.sources(match[1]),from,to,
+      (start,end)=>store.messages(match[1],start,end,search,OVERLAY_MESSAGE_LIMIT),OVERLAY_MESSAGE_LIMIT));
     if(!overlay)await store.senders.prepare(match[1]);
     return json(res,store.messages(match[1],from,to,search,overlay?OVERLAY_MESSAGE_LIMIT:PANEL_MESSAGE_LIMIT,undefined,!overlay&&!search&&!sender?at:undefined,sender));
   }

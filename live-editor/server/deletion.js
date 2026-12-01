@@ -90,7 +90,7 @@ async function protections(store, id, cache) {
 
 export async function prepareDeletion(store, id, { control }={}) {
   control?.check();
-  const session = assertDeletable(store, id), sources = store.sources(id);
+  const session = assertDeletable(store, id), sources = store.sourceRows(id);
   const chunks = store.all('SELECT chunks.* FROM chunks JOIN sources ON sources.id=chunks.source WHERE sources.session=? ORDER BY chunks.source,chunks.seq', id);
   const roots = { originals: path.join(store.root, 'originals'), chunks: path.join(store.root, 'chunks'), archives: path.join(store.root, 'archives') };
   const seen = new Set(), files = new Map(), directories = new Map(), preserved = new Map(), external = new Set();
