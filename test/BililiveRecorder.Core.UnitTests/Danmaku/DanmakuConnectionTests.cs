@@ -65,7 +65,8 @@ namespace BililiveRecorder.Core.UnitTests.Danmaku
         }
         private sealed class Transport : IDanmakuTransport
         {
-            internal readonly Pipe Input = new Pipe();
+            internal readonly Pipe Input;
+            internal Transport(PipeOptions? options = null) { this.Input = new Pipe(options ?? PipeOptions.Default); }
             internal readonly TaskCompletionSource<bool> Hello = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             internal readonly List<int> Sent = new List<int>();
             internal bool AutoAuth = true, AutoPong = true, FailPing, Disposed, StallHello;
@@ -281,6 +282,30 @@ namespace BililiveRecorder.Core.UnitTests.Danmaku
             using var f = new Fixture(); var transport = new Transport { AutoAuth = false }; f.Transports.Enqueue(transport);
             var connect = f.Connect(); await transport.Hello.Task; await f.Client.DisconnectAsync();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connect); Assert.False(f.Client.Connected); Assert.True(transport.Disposed);
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task InlineReceiverDistinguishesHandshakeCancellationFromRemoteEof(bool disconnect)
+        {
+            using var f = new Fixture();
+            var transport = new Transport(new PipeOptions(readerScheduler: PipeScheduler.Inline, useSynchronizationContext: false)) { AutoAuth = false };
+            f.Transports.Enqueue(transport);
+            var connect = f.Connect();
+            await transport.Hello.Task;
+            if (disconnect)
+            {
+                await Task.Run(f.Client.DisconnectAsync);
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connect);
+            }
+            else
+            {
+                await transport.Input.Writer.CompleteAsync();
+                await Assert.ThrowsAsync<IOException>(() => connect);
+            }
+            Assert.False(f.Client.Connected);
+            Assert.Empty(f.States);
         }
 
         [Theory]

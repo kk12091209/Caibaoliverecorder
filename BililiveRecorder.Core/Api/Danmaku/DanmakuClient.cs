@@ -193,8 +193,12 @@ namespace BililiveRecorder.Core.Api.Danmaku
 
         private async Task CloseSessionAsync(Session session, string reason, bool warning = false)
         {
-            // Unblock ConnectAsync before waiting for its semaphore.
-            session.Authentication.TrySetException(new IOException("弹幕连接在认证完成前结束。"));
+            // A cancelled read can finish inline, before the handshake's own
+            // cancellation callback. Unblock ConnectAsync with the same cause.
+            if (session.Token.IsCancellationRequested)
+                session.Authentication.TrySetCanceled();
+            else
+                session.Authentication.TrySetException(new IOException("弹幕连接在认证完成前结束。"));
             await this.semaphoreSlim.WaitAsync().ConfigureAwait(false);
             try { this.Detach(session, reason, warning); }
             finally { this.semaphoreSlim.Release(); }
@@ -266,7 +270,6 @@ namespace BililiveRecorder.Core.Api.Danmaku
             catch (Exception) { reason = "receive-failed"; } // Parser exceptions can contain remote payloads.
             finally
             {
-                session.Authentication.TrySetException(new IOException("弹幕连接在认证完成前结束。"));
                 await this.CloseSessionAsync(session, reason, reason == "receive-failed").ConfigureAwait(false);
             }
         }
