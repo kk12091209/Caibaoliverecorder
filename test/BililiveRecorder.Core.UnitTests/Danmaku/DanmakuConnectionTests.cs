@@ -316,7 +316,8 @@ namespace BililiveRecorder.Core.UnitTests.Danmaku
         {
             using var f = new Fixture(); var transport = new Transport(); f.Transports.Enqueue(transport); await f.Connect();
             var bytes = new byte[16]; BinaryPrimitives.WriteInt32BigEndian(bytes, length); await transport.Bytes(bytes);
-            await Until(() => !f.Client.Connected); Assert.Contains("event=receive-failed", f.Sink.Text);
+            // Detach clears the connection before publishing its failure reason.
+            await Until(() => !f.Client.Connected && f.Sink.Text.Contains("event=receive-failed"));
         }
 
 #if NET8_0_OR_GREATER
