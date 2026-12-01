@@ -48,6 +48,21 @@ namespace BililiveRecorder.Core.UnitTests.Recording
         }
 
 
+        [Fact]
+        public void RecoveryRanksHealthyRoutesFirstAndRetriesCooledRoutesInTheSameRound()
+        {
+            const int roomId = 721;
+            var streams = new[] { Stream("http_stream", "flv", "avc", "https://first.example"),
+                Stream("http_stream", "flv", "avc", "https://second.example") };
+            var health = new StreamRouteHealth();
+            var now = DateTimeOffset.UtcNow;
+            var urls = BilibiliRecordingSource.Plan(streams, Allowed, false, health, roomId, now);
+            health.Failed(roomId, urls[0].Route, now);
+            Assert.Equal(new[] { urls[1], urls[0] }, BilibiliRecordingSource.Plan(streams, Allowed, false, health, roomId, now, true));
+            health.Failed(roomId, urls[1].Route, now.AddSeconds(1));
+            Assert.Equal(urls, BilibiliRecordingSource.Plan(streams, Allowed, false, health, roomId, now.AddSeconds(2), true));
+        }
+
         [Theory]
         [InlineData("http_stream", "flv")]
         [InlineData("http_hls", "fmp4")]

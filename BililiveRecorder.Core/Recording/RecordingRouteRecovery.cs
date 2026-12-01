@@ -10,6 +10,26 @@ namespace BililiveRecorder.Core.Recording
         private long? lastOutput;
         private (string Route, Guid TaskId, long ObservedAt, long? LastOutput)? incident;
         private BilibiliBackupProbe? pendingBackup;
+        private (FlvPacketMark[] Marks, long SavedAt)? writtenTail;
+
+        internal bool IsRecovering
+        {
+            get { lock (this.sync) return this.incident.HasValue; }
+        }
+
+        internal void RememberWrittenTail(Guid taskId, FlvOverlap overlap)
+        {
+            lock (this.sync)
+                if (this.incident?.TaskId == taskId)
+                    this.writtenTail = (overlap.GetWrittenMarks(), Stopwatch.GetTimestamp());
+        }
+
+        internal FlvPacketMark[]? GetWrittenTail()
+        {
+            lock (this.sync)
+                return this.writtenTail is { } tail && SecondsBetween(tail.SavedAt, Stopwatch.GetTimestamp()) <= 30
+                    ? tail.Marks : null;
+        }
 
         internal void StageBackup(BilibiliBackupProbe backup)
         {
@@ -61,6 +81,7 @@ namespace BililiveRecorder.Core.Recording
                 this.lastOutput = now;
                 if (this.incident is not { } interrupted) return null;
                 this.incident = null;
+                this.writtenTail = null;
                 return (interrupted.Route, SecondsBetween(interrupted.ObservedAt, now),
                     interrupted.LastOutput is long last ? SecondsBetween(last, now) : null);
             }
@@ -73,6 +94,7 @@ namespace BililiveRecorder.Core.Recording
             {
                 this.lastOutput = null;
                 this.incident = null;
+                this.writtenTail = null;
                 backup = this.pendingBackup;
                 this.pendingBackup = null;
             }

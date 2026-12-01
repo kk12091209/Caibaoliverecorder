@@ -68,6 +68,10 @@ namespace BililiveRecorder.Core.Recording
             this.activeSource is { IsHls: false, Route.Length: > 0, CurrentQn: > 0, Requested.Codec: StreamCodec.AVC } &&
             string.IsNullOrWhiteSpace(this.room.RoomConfig.UserScript);
 
+        protected FlvPacketMark[]? GetWrittenTail() => this.recovery.GetWrittenTail();
+
+        protected void RememberWrittenTail(FlvOverlap overlap) => this.recovery.RememberWrittenTail(this.SessionId, overlap);
+
         protected virtual void OnUnusedBackup(PreparedFlvBackup backup) { }
         protected virtual bool TryFinishForBackup(BilibiliBackupProbe backup) => false;
 
@@ -578,7 +582,8 @@ namespace BililiveRecorder.Core.Recording
             {
                 var response = await this.apiClient.GetStreamUrlAsync(roomId, qn).ConfigureAwait(false);
                 var streams = response.Data?.PlayurlInfo?.Playurl?.Streams ?? Array.Empty<Api.Model.RoomPlayInfo.StreamItem>();
-                var plan = BilibiliRecordingSource.Plan(streams, qualities, allowHls, StreamRouteHealth.Shared, roomId, DateTimeOffset.UtcNow);
+                var plan = BilibiliRecordingSource.Plan(streams, qualities, allowHls, StreamRouteHealth.Shared, roomId, DateTimeOffset.UtcNow,
+                    retryCoolingRoutes: this.recovery.IsRecovering);
                 if (plan.Count > 0) return plan;
 
                 this.logger.Warning("已开播，当前没有与录制设置兼容的直播线路；稍后重新检查。设置画质 {QnSettings}", qualities);

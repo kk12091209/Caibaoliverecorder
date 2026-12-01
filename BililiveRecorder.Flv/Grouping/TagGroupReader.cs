@@ -111,6 +111,9 @@ namespace BililiveRecorder.Flv.Grouping
             }
         }
 
+        // Call after reading a group. The boundary tag is already buffered.
+        public bool NextTagIsVideoKeyframe() => this.leftoverTag?.IsKeyframeData() == true;
+
         #region Dispose
 
         protected virtual void Dispose(bool disposing)

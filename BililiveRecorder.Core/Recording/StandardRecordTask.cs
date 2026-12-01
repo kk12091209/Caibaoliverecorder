@@ -13,6 +13,7 @@ using BililiveRecorder.Core.Scripting;
 using BililiveRecorder.Core.Templating;
 using BililiveRecorder.Flv;
 using BililiveRecorder.Flv.Amf;
+using BililiveRecorder.Flv.Grouping;
 using BililiveRecorder.Flv.Parser;
 using BililiveRecorder.Flv.Pipeline;
 using BililiveRecorder.Flv.Pipeline.Actions;
@@ -42,6 +43,7 @@ namespace BililiveRecorder.Core.Recording
         private readonly CancellationTokenSource stopInput = new();
         private readonly object seamLock = new();
         private FlvTailJoin? tailJoin;
+        private FlvOverlap? overlap;
         private PreparedFlvBackup? drainBackup;
         private volatile Task? tailHandoff;
 
@@ -181,7 +183,10 @@ namespace BililiveRecorder.Core.Recording
         {
             var pipe = new Pipe(new PipeOptions(useSynchronizationContext: false));
             if (this.SupportsBilibiliPrewarm)
+            {
                 this.tailJoin = new FlvTailJoin();
+                this.overlap = new FlvOverlap(this.GetWrittenTail());
+            }
 
             this.reader = this.tagGroupReaderFactory.CreateTagGroupReader(this.flvTagReaderFactory.CreateFlvTagReader(pipe.Reader));
 
@@ -284,7 +289,16 @@ namespace BililiveRecorder.Core.Recording
                         break;
                     }
 
+                    if (group is PipelineDataAction candidate && this.overlap != null &&
+                        this.overlap.TrySkip(candidate, this.reader is TagGroupReader groups && groups.NextTagIsVideoKeyframe(), out var duplicated))
+                    {
+                        this.logger.Information("录制换线跳过已写入的 {Video} 帧画面和 {Audio} 个音频包", duplicated.Video, duplicated.Audio);
+                        DiscardGroup(group);
+                        continue;
+                    }
+
                     if (!await this.KeepGroupAsync(group).ConfigureAwait(false)) continue;
+                    var inputMarks = group is PipelineDataAction input ? this.overlap?.ReadInput(input) : null;
                     this.context.Reset(group, this.session);
 
                     this.pendingStats = null;
@@ -309,6 +323,8 @@ namespace BililiveRecorder.Core.Recording
                     this.ioDiskStopwatch.Restart();
                     var bytesWritten = await this.writer.WriteAsync(this.context).ConfigureAwait(false);
                     this.ioDiskStopwatch.Stop();
+                    if (bytesWritten > 0 && inputMarks != null)
+                        this.overlap!.RememberWritten(inputMarks, this.context.Actions);
                     var stats = this.pendingStats;
                     this.MediaWritten(bytesWritten, videoTimestamp, audioTimestamp);
                     if (stats is not null) this.OnRecordingStats(stats);
@@ -354,6 +370,7 @@ namespace BililiveRecorder.Core.Recording
                 this.reader = null;
                 this.writer?.Dispose();
                 this.writer = null;
+                if (this.overlap != null) this.RememberWrittenTail(this.overlap);
                 this.OnRecordSessionEnded(EventArgs.Empty);
 
                 this.logger.Information("录制结束");
