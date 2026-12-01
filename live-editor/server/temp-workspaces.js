@@ -214,7 +214,7 @@ export class TemporaryWorkspaces {
         if (directoryIdentity(directory) !== directoryId || !owner || owner.token !== expected.token ||
           owner.ownerPid !== expected.ownerPid || owner.retained || owner.pendingSpawns ||
           (!owner.cleanupKept && !ownActive && this.alive(owner.ownerPid)) || owner.childPids.some(pid => this.alive(pid)) ||
-          (checkReferences && this.isReferenced(directory, sessionId))) return null;
+          (checkReferences && this.isReferenced(directory, sessionId, owner.sessionId))) return null;
         return owner;
       };
       const marker = currentOwner();
@@ -385,7 +385,7 @@ export class TemporaryWorkspaces {
       try {
         ownedDirectory(this.root, directory);
         const marker = this.reviewMarker(directory);
-        const referenced = this.isReferenced(directory);
+        const referenced = this.isReferenced(directory, undefined, marker?.sessionId);
         const status = marker?.retained || referenced ? 'retained' : !marker ? 'unverified' :
           !this.inactive(directory, marker) ? 'active' : marker.cleanupKept ? 'kept' : 'review';
         const waiting = this.waiting.get(key(directory));
@@ -424,7 +424,7 @@ export class TemporaryWorkspaces {
     const target = path.join(directory, file);
     const verify = stat => {
       const marker = this.reviewMarker(directory);
-      if (!this.checkRoot() || !marker || !this.inactive(directory, marker) || marker.retained || this.isReferenced(directory) ||
+      if (!this.checkRoot() || !marker || !this.inactive(directory, marker) || marker.retained || this.isReferenced(directory, undefined, marker.sessionId) ||
         !ordinary(stat) || key(sync.realpathSync(target)) !== key(target) || this.confirmation(directory, marker, file, stat) !== confirmation) {
         throw new Error('文件身份、归属或使用状态已变化，请重新检查。');
       }

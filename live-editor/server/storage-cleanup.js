@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { checkedFile, pathKey } from './storage-files.js';
+import { matchesDeletionLocation } from './deletion.js';
 
 function within(directory, file) {
   if (typeof file !== 'string' || !path.isAbsolute(file)) return false;
@@ -11,6 +12,20 @@ function within(directory, file) {
 export function temporaryCleanupOptions(store) {
   if (!store.db) return {};
   store.db.exec(`CREATE TABLE IF NOT EXISTS temporary_cleanup_plans(directory TEXT PRIMARY KEY, plan TEXT NOT NULL)`);
+  const oldTasks = new Set(store.all("SELECT id FROM sessions WHERE deleted_at<>'' AND purge_started_at<>''").map(row => row.id));
+  const foreignTasks = new Set();
+  function belongsToOtherStorage(id) {
+    // Only a plan carried into this process can refer to a previous root.
+    // Parse it once, on encountering its workspace, not for every file.
+    if (oldTasks.delete(id)) {
+      const plan = store.get('SELECT purge_plan FROM sessions WHERE id=?', id)?.purge_plan;
+      if (plan && plan !== 'new') {
+        try { if (!matchesDeletionLocation(JSON.parse(plan), store.root, store.cleanupStorage)) foreignTasks.add(id); }
+        catch { foreignTasks.add(id); }
+      }
+    }
+    return foreignTasks.has(id) || !!store.get('SELECT 1 FROM cleanup_relocated WHERE session=?', id);
+  }
   return {
     storageIdentity: store.cleanupStorage.join(':'),
     journal: {
@@ -21,7 +36,8 @@ export function temporaryCleanupOptions(store) {
       set: (directory, plan) => store.run('INSERT INTO temporary_cleanup_plans VALUES(?,?)', directory, JSON.stringify(plan)),
       delete: directory => store.run('DELETE FROM temporary_cleanup_plans WHERE directory=?', directory),
     },
-    isReferenced(directory, deletingSession) {
+    isReferenced(directory, deletingSession, ownerSession) {
+      if (ownerSession && ownerSession !== deletingSession && belongsToOtherStorage(ownerSession)) return true;
       const fileInside = file => within(directory, file);
       const prefix = pathKey(directory) + path.sep;
       // Check persisted references before deleting from an old workspace.
@@ -90,7 +106,8 @@ export async function reviewStorageCleanup(store, temporary) {
   const workspaces = reviewed.filter(({ path: directory, files, sessionId }) => {
     if (retainedPaths.has(pathKey(directory)) || files.some(file => retainedPaths.has(pathKey(path.join(directory, file.name))))) return true;
     // Old workspaces can outlive their session even if no cleanup receipt was written.
-    return files.length > 0 && sessionId && !store.get('SELECT 1 FROM sessions WHERE id=?', sessionId);
+    return files.length > 0 && sessionId && !store.get(`SELECT 1 FROM sessions WHERE id=?
+      UNION ALL SELECT 1 FROM cleanup_relocated WHERE session=? LIMIT 1`, sessionId, sessionId);
   });
   return { usage, workspaces, removedBytes: temporary.removedBytes };
 }

@@ -3,8 +3,8 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { assertDeletable, prepareDeletion, removeDeletionFiles, deletionStorageIdentity } from './deletion.js';
-import { sourceReaderCount } from './storage-files.js';
+import { assertDeletable, prepareDeletion, removeDeletionFiles, deletionStorageIdentity, matchesDeletionLocation, canSettleRelocatedPlan } from './deletion.js';
+import { checkedFile, sourceReaderCount } from './storage-files.js';
 import { isStickerPlaceholder } from './chat-filter.js';
 import { ChatRuleIndex } from './chat-rules.js';
 import { installLayoutTracking } from './layout-tracking.js';
@@ -23,6 +23,8 @@ export class Store {
     this.cleanupStorage=[String(rootStat.dev),String(rootStat.ino)];
     try {
     this.db = new DatabaseSync(path.join(this.root, 'editor.sqlite'));
+    const databaseStat = fs.statSync(path.join(this.root, 'editor.sqlite'), {bigint:true});
+    this.cleanupDatabase = [String(databaseStat.dev), String(databaseStat.ino)];
     this.db.function('is_sticker_placeholder', { deterministic: true }, text => Number(isStickerPlaceholder(text)));
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, title TEXT, room INTEGER, created TEXT, status TEXT,
@@ -67,6 +69,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS cleanup_completed(session TEXT REFERENCES sessions(id) ON DELETE CASCADE, path TEXT, PRIMARY KEY(session,path));
       CREATE TABLE IF NOT EXISTS cleanup_retained(session TEXT PRIMARY KEY, title TEXT NOT NULL, paths TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS cleanup_relocated(session TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS deleted_source_paths(path TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT);
       CREATE TABLE IF NOT EXISTS recovery_records(id TEXT PRIMARY KEY,kind TEXT,record_key TEXT,original TEXT,created TEXT);
@@ -116,9 +119,12 @@ export class Store {
     const session = assertDeletable(this, id);
     if (session.purge_started_at) return;
     const now = new Date().toISOString();
-    this.run("UPDATE sessions SET deleted_at=?,purge_started_at=?,purge_plan='new',purge_error='' WHERE id=?",now,now,id);
+    // Capture the root with the confirmation, even if the process exits
+    // before it can inventory the files. Older clients can read an empty list.
+    const origin = {storageRoot:this.root, storageIdentity:this.cleanupStorage, pending:true, files:[], directories:[]};
+    this.run("UPDATE sessions SET deleted_at=?,purge_started_at=?,purge_plan=?,purge_error='' WHERE id=?",now,now,JSON.stringify(origin),id);
   }
-  async deleteSession(id, confirmed, { control, resourcesStopped = false, keepRetained = false }={}) {
+  async deleteSession(id, confirmed, { control, resourcesStopped = false, keepRetained = false, manualRetry = false }={}) {
     if (confirmed !== true) throw new Error('请先确认是否删除这份素材。');
     this.deletions??=new Set();
     if(this.deletions.has(id))throw new Error('这份素材正在删除，请稍候。');
@@ -133,12 +139,36 @@ export class Store {
       if(this.storage?.currentSession===id||this.sources(id).some(source=>sourceReaderCount(this,source.id)))throw new Error('素材仍在读取或整理，请等待结束后再删除。');
       control?.stage('checking', '正在核对素材文件');
       const storageIdentity=await wait(deletionStorageIdentity(this.root));
-      const savedPlan=session.purge_plan && session.purge_plan!=='new' ? JSON.parse(session.purge_plan) : null;
-      if (JSON.stringify(savedPlan?.storageIdentity||this.cleanupStorage)!==JSON.stringify(storageIdentity)) {
-        throw Object.assign(new Error('原存储位置已变化，等待原磁盘连接'), {code:'CLEANUP_STORAGE'});
+      const origin=session.purge_plan && session.purge_plan!=='new' ? JSON.parse(session.purge_plan) : null;
+      if (JSON.stringify(storageIdentity) !== JSON.stringify(this.cleanupStorage)) {
+        throw Object.assign(new Error('当前素材库连接已变化，请接回原盘。已迁移资料库时，请重新打开软件。'), {code:'CLEANUP_STORAGE'});
       }
+      if (!matchesDeletionLocation(origin, this.root, storageIdentity)) {
+        if (!await wait(canSettleRelocatedPlan(origin, this.root, storageIdentity))) {
+          throw Object.assign(new Error('无法核实原存储位置，等待原磁盘连接'), {code:'CLEANUP_STORAGE'});
+        }
+        if (!manualRetry || !session.deleted_at || !session.purge_started_at) {
+          throw Object.assign(new Error('原存储位置已变化，点击「重试清理」可结束这条任务。'), {code:'CLEANUP_RELOCATED'});
+        }
+        // Settle a copied queue only in the readable database opened at startup.
+        // Never follow the old plan into either directory on this path.
+        await wait(fs.promises.access(this.root, fs.constants.R_OK | fs.constants.X_OK));
+        const databaseFile = path.join(this.root, 'editor.sqlite');
+        const dbStat = await wait(checkedFile(this.root, databaseFile, {missing:true}));
+        if (dbStat) await wait(fs.promises.access(databaseFile, fs.constants.R_OK | fs.constants.W_OK));
+        const currentRoot = await wait(deletionStorageIdentity(this.root));
+        if (!dbStat || String(dbStat.dev) !== this.cleanupDatabase[0] || String(dbStat.ino) !== this.cleanupDatabase[1] ||
+            JSON.stringify(currentRoot) !== JSON.stringify(storageIdentity)) {
+          throw Object.assign(new Error('当前素材库暂时不可用，等待原磁盘连接'), {code:'CLEANUP_STORAGE'});
+        }
+        await this.finishDeletionRecords(session, [], control, true);
+        const message = '原存储位置已变化，清理任务已结束。';
+        this.diagnostics?.record('素材删除', `素材 ${id}；${message} 本次释放 0 字节。`);
+        return {ok:true, pending:false, storageChanged:true, deletedFiles:0, freedBytes:0, retained:[], preserved:[], externalFilesPreserved:0, message};
+      }
+      const savedPlan = origin?.pending ? null : origin;
       const plan=await wait(prepareDeletion(this,id,{control}));
-      const legacy=!session.purge_plan && !!session.purge_started_at;
+      const legacy=!origin && !!session.purge_started_at;
       const retained=[];
       if (legacy) {
         retained.push(...plan.files.map(({file})=>({path:file,reason:'旧任务无法确认文件归属，已保留'})));
@@ -152,7 +182,7 @@ export class Store {
         plan.directories=savedPlan.directories;
       }
       const serialized=savedPlan||legacy?session.purge_plan:JSON.stringify(
-        {storageIdentity,files:plan.files,directories:plan.directories},(_,value)=>typeof value==='bigint'?String(value):value
+        {storageRoot:this.root,storageIdentity,files:plan.files,directories:plan.directories},(_,value)=>typeof value==='bigint'?String(value):value
       );
       this.transaction(()=>{
         control?.check();
@@ -201,37 +231,7 @@ export class Store {
       if (JSON.stringify(await wait(deletionStorageIdentity(this.root)))!==JSON.stringify(storageIdentity)) {
         throw Object.assign(new Error('原存储位置已变化，等待原磁盘连接'), {code:'CLEANUP_STORAGE'});
       }
-      control?.stage('records', '正在清理编辑记录');
-      this.transaction(()=>{
-        if (remaining.length) this.run('INSERT OR REPLACE INTO cleanup_retained VALUES(?,?,?)',id,session.title,JSON.stringify(remaining));
-        for(const source of this.sources(id)) {
-          control?.check();
-          // A tiny path receipt prevents delayed webhooks/recovery scans from
-          // resurrecting deleted files without retaining session/source rows.
-          this.run('INSERT OR IGNORE INTO deleted_source_paths VALUES(?)',sourcePathKey(source.path));
-          this.run('DELETE FROM chunks WHERE source=?',source.id);
-          this.run('DELETE FROM keyframes WHERE source=?',source.id);
-          this.run('DELETE FROM direct_keyframes WHERE source=?',source.id);
-          this.run('DELETE FROM compact_chunks WHERE source=?',source.id);
-          this.run('DELETE FROM source_storage WHERE source=?',source.id);
-          if(this.get("SELECT name FROM sqlite_master WHERE type='table' AND name='waveform_blocks'"))this.run('DELETE FROM waveform_blocks WHERE source=?',source.id);
-          this.run('DELETE FROM settings WHERE key=?','metadata:'+source.id);
-          this.run('DELETE FROM settings WHERE key IN (?,?,?)','linkmic-index:'+source.id,'linkmic-owner:'+source.id,'recording-camera:'+source.id);
-        }
-        this.run('DELETE FROM danmaku_filters WHERE message IN (SELECT id FROM danmaku WHERE session=?)',id);
-        this.run('DELETE FROM danmaku WHERE session=?',id);
-        this.run('DELETE FROM edits WHERE session=?',id);
-        for(const table of ['preparation_jobs','preparation_seen'])if(this.get("SELECT name FROM sqlite_master WHERE type='table' AND name=?",table))this.run(`DELETE FROM ${table} WHERE session=?`,id);
-        this.run('UPDATE jobs SET session=NULL WHERE session=?',id);
-        this.run('DELETE FROM sources WHERE session=?',id);
-        this.run('DELETE FROM sessions WHERE id=?',id);
-        this.run('DELETE FROM settings WHERE key=?','douyin-session:'+id);
-        this.run('DELETE FROM settings WHERE key=?','xiaohongshu-session:'+id);
-      });
-      // cancelSession already stopped this producer before physical deletion.
-      await this.preparation?.forgetSession(id,{alreadyStopped:true});
-      this.density?.drop(id);
-      this.chatRules.drop(id);
+      await this.finishDeletionRecords(session, remaining, control);
       return {...result,ok:true,pending:false,message:remaining.length?'素材清理已结束，已保留需核对的文件。':result.message};
     } catch(error) {
       if(started||this.get('SELECT purge_started_at FROM sessions WHERE id=?',id)?.purge_started_at)this.run("UPDATE sessions SET purge_error=?,purge_retained='' WHERE id=?",error.message,id);
@@ -241,6 +241,46 @@ export class Store {
       if(preparationBlocked)this.preparation.allowSession(id);
       this.deletions.delete(id);
     }
+  }
+  async finishDeletionRecords(session, remaining, control, storageChanged = false) {
+    const id = session.id;
+    control?.stage('records', '正在清理编辑记录');
+    this.transaction(()=>{
+      control?.check();
+      if (storageChanged) {
+        const pending = assertDeletable(this, id);
+        if (!pending.deleted_at || !pending.purge_started_at || pending.purge_plan !== session.purge_plan) throw new Error('清理任务已变化，请重新检查。');
+        this.run('INSERT INTO cleanup_relocated(session) VALUES(?)', id);
+      }
+      if (remaining.length) this.run('INSERT OR REPLACE INTO cleanup_retained VALUES(?,?,?)',id,session.title,JSON.stringify(remaining));
+      for(const source of this.sources(id)) {
+        control?.check();
+        // A tiny path receipt prevents delayed webhooks/recovery scans from
+        // resurrecting deleted files without retaining session/source rows.
+        if (!storageChanged) this.run('INSERT OR IGNORE INTO deleted_source_paths VALUES(?)',sourcePathKey(source.path));
+        this.run('DELETE FROM chunks WHERE source=?',source.id);
+        this.run('DELETE FROM keyframes WHERE source=?',source.id);
+        this.run('DELETE FROM direct_keyframes WHERE source=?',source.id);
+        this.run('DELETE FROM compact_chunks WHERE source=?',source.id);
+        this.run('DELETE FROM source_storage WHERE source=?',source.id);
+        if(this.get("SELECT name FROM sqlite_master WHERE type='table' AND name='waveform_blocks'"))this.run('DELETE FROM waveform_blocks WHERE source=?',source.id);
+        this.run('DELETE FROM settings WHERE key=?','metadata:'+source.id);
+        this.run('DELETE FROM settings WHERE key IN (?,?,?)','linkmic-index:'+source.id,'linkmic-owner:'+source.id,'recording-camera:'+source.id);
+      }
+      this.run('DELETE FROM danmaku_filters WHERE message IN (SELECT id FROM danmaku WHERE session=?)',id);
+      this.run('DELETE FROM danmaku WHERE session=?',id);
+      this.run('DELETE FROM edits WHERE session=?',id);
+      for(const table of ['preparation_jobs','preparation_seen'])if(this.get("SELECT name FROM sqlite_master WHERE type='table' AND name=?",table))this.run(`DELETE FROM ${table} WHERE session=?`,id);
+      this.run('UPDATE jobs SET session=NULL WHERE session=?',id);
+      this.run('DELETE FROM sources WHERE session=?',id);
+      this.run('DELETE FROM sessions WHERE id=?',id);
+      this.run('DELETE FROM settings WHERE key=?','douyin-session:'+id);
+      this.run('DELETE FROM settings WHERE key=?','xiaohongshu-session:'+id);
+    });
+    // cancelSession already stopped this producer before physical deletion.
+    await this.preparation?.forgetSession(id,{alreadyStopped:true});
+    this.density?.drop(id);
+    this.chatRules.drop(id);
   }
   sources(id) { return this.all('SELECT * FROM sources WHERE session=? ORDER BY start,wall,id', id); }
   wasSourceDeleted(file) { return !!this.get('SELECT path FROM deleted_source_paths WHERE path=?',sourcePathKey(file)); }

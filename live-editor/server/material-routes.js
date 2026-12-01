@@ -54,6 +54,9 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
     if(visibility(previous)!==visibility(saved))await preparation.invalidate(id);
     return json(res,saved);
   }
+  if((match=/^\/api\/sessions\/([\w-]+)\/cleanup-result$/.exec(p))&&req.method==='GET'){
+    return json(res,{storageChanged:!!store.get('SELECT 1 FROM cleanup_relocated WHERE session=?',match[1])});
+  }
   if((match=/^\/api\/sessions\/([\w-]+)\/retry-cleanup$/.exec(p))&&req.method==='POST'){
     const input=await body(req);
     return json(res,deletingSessions.start(match[1],{retry:true,keepRetained:input.keepRetained===true}).accepted,202);

@@ -19,6 +19,7 @@ export class SessionDeletion {
     if (this.closed) throw new Error('后台正在退出，请稍后重试。');
     const running = this.tasks.get(id);
     if (running) {
+      if (retry) running.manualRetry = true;
       if (keepRetained) running.keepRetained = true;
       return running;
     }
@@ -27,7 +28,7 @@ export class SessionDeletion {
     }
     this.store.confirmDeletion(id);
     const task = { control: new DeletionControl({ idleMs: this.idleMs }), attempt: 1,
-      accepted: { accepted: true, pending: true, id }, keepRetained, done: null };
+      accepted: { accepted: true, pending: true, id }, keepRetained, manualRetry: retry, done: null };
     this.tasks.set(id, task);
     task.done = this.run(id, task).finally(() => { this.tasks.delete(id); task.control.close(); });
     // Background submissions have no waiting HTTP handler to observe failure.
@@ -45,13 +46,14 @@ export class SessionDeletion {
   }
   async run(id, task) {
     for (;;) {
+      const { keepRetained, manualRetry } = task;
       try {
-        const keepRetained = task.keepRetained;
-        const result = await this.remove(id, task.control, keepRetained);
+        const result = await this.remove(id, task.control, keepRetained, manualRetry);
         if (result.pending && task.keepRetained && !keepRetained) continue;
         return result;
       }
       catch (error) {
+        if (error.code === 'CLEANUP_RELOCATED' && !manualRetry && task.manualRetry) continue;
         const phase = task.control.phase || 'resources';
         this.store.run('UPDATE sessions SET purge_error=? WHERE id=?', `${error.message}（${task.control.detail || phase}）`, id);
         this.store.diagnostics?.record('素材删除',`素材 ${id}；阶段 ${phase}；重试 ${task.attempt}；${error.code||'DELETE_FAILED'}：${error.message}`,{level:'警告'});
@@ -64,7 +66,7 @@ export class SessionDeletion {
       }
     }
   }
-  async remove(id, control, keepRetained) {
+  async remove(id, control, keepRetained, manualRetry) {
     const { store, storage, waveform, media, density } = this;
     const resources = [
       ['素材整理', storage, () => storage.blockSession(id)],
@@ -85,7 +87,7 @@ export class SessionDeletion {
       }));
       control.check();
       const failed = results.find(result => result.status === 'rejected'); if (failed) throw failed.reason;
-      return await store.deleteSession(id, true, { control, resourcesStopped: true, keepRetained });
+      return await store.deleteSession(id, true, { control, resourcesStopped: true, keepRetained, manualRetry });
     } finally {
       density.drop(id);
       for (const [, owner] of resources) owner.allowSession(id);

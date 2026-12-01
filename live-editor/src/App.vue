@@ -498,11 +498,19 @@ function resetSelection(){
   edit.value={revision:0,ranges:[],excluded:[],undo:[]};messages.value=[];giftRows.value=[];lotteryRows.value=[];giftFeed.value=[];overlayFeed.value=[];position.value=0;
   clearDraftMarks();
 }
+async function notifyCleanupFinished(id, title, retained) {
+  if (retained) return tell(ui.workbench.清理结束已保留文件, 'success');
+  const result = await api('sessions/'+id+'/cleanup-result').catch(() => null);
+  const message = result?.storageChanged ? ui.workbench.原存储位置已变化清理任务已结束 :
+    result ? ui.workbench.素材清理完成(title) : ui.workbench.清理任务已结束;
+  tell(message, 'success');
+}
 function applyState(value){
   state.value=value;if(selected.value&&!materialSessions.value.some(s=>s.id===selected.value))resetSelection();
   for(const [id,title] of requestedDeletions){
     if(!value.sessions.some(s=>s.id===id)&&!value.pendingCleanup?.some(s=>s.id===id)&&!value.deletions?.some(s=>s.id===id)){
-      requestedDeletions.delete(id);tell(value.retainedCleanup?.some(item=>item.session===id)?ui.workbench.清理结束已保留文件:ui.workbench.素材清理完成(title),'success');
+      requestedDeletions.delete(id);
+      void notifyCleanupFinished(id, title, value.retainedCleanup?.some(item=>item.session===id));
     }
   }
 }

@@ -244,3 +244,46 @@ export async function deletionStorageIdentity(root) {
   if (!stat) throw Object.assign(new Error('等待磁盘连接'), {code:'CLEANUP_STORAGE'});
   return [String(stat.dev), String(stat.ino)];
 }
+
+// Plans through 0.4.10-r3 stored absolute managed roots on their entries.
+// An external source path is not evidence of a previous data directory.
+function savedDataRoot(plan) {
+  if (plan.storageRoot) return absolute(plan.storageRoot);
+  const root = plan.directories?.[0]?.root || plan.files?.[0]?.root;
+  if (!root || !path.isAbsolute(root)) return null;
+  if (['originals', 'chunks', 'archives'].includes(path.basename(root))) return path.dirname(root);
+  const parent = path.dirname(root);
+  if (path.basename(parent) === 'chunks') return path.dirname(parent);
+  return null;
+}
+
+export function matchesDeletionLocation(plan, root, current) {
+  if (!plan) return true;
+  const previousRoot = savedDataRoot(plan);
+  return (!previousRoot || key(previousRoot) === key(root)) &&
+    (!plan.storageIdentity || JSON.stringify(plan.storageIdentity) === JSON.stringify(current));
+}
+
+// Called for mismatched plans only. When the device changed, a copied index
+// alone cannot distinguish migration from an unplugged volume.
+export async function canSettleRelocatedPlan(plan, root, current) {
+  const previous = plan.storageIdentity;
+  if (!Array.isArray(previous) || previous.length !== 2 ||
+      !previous.every(id => typeof id === 'string' && /^-?\d+$/.test(id))) return false;
+  if (previous[0] === current[0]) return true;
+  let directory = savedDataRoot(plan);
+  if (!directory || key(directory) === key(root)) return false;
+  // The old folder may have been removed. Its nearest accessible ancestor
+  // must still be on the recorded device; an empty mount point is insufficient.
+  while (true) {
+    try {
+      const stat = await fs.lstat(directory, {bigint:true});
+      return stat.isDirectory() && String(stat.dev) === previous[0] && key(await fs.realpath(directory)) === key(directory);
+    } catch (error) {
+      if (error.code !== 'ENOENT') return false;
+      const parent = path.dirname(directory);
+      if (parent === directory) return false;
+      directory = parent;
+    }
+  }
+}
