@@ -72,10 +72,12 @@ export async function update(requestFile){
       await run('/usr/bin/codesign',['--verify','--deep','--strict',source]);
       stage=path.join(path.dirname(target),`.Caibo-update-${path.basename(root)}.app`);backup=stage+'.backup';
       if(!await absent(backup))throw new Error('更新回退目录已存在。');
-      await fs.mkdir(stage,{mode:0o700});stageId=await directoryId(stage);
+      const bundleMode=(await fs.stat(source)).mode&0o777;
+      await fs.mkdir(stage,{mode:bundleMode});stageId=await directoryId(stage);
       // Copy the signed bundle without Finder/resource-fork attributes that ditto
       // can add to a new .app; they invalidate strict bundle verification.
       await run('/usr/bin/ditto',['--norsrc','--noextattr',source,stage]);
+      await fs.chmod(stage,bundleMode);
       await run('/usr/bin/codesign',['--verify','--deep','--strict',stage]);
       await run('/usr/bin/hdiutil',['detach',mount]);mounted=false;
     }else{
