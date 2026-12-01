@@ -78,6 +78,13 @@ jobs:
       - name: Build, test and package Windows application
         shell: pwsh
         run: ./live-editor/scripts/build-windows-ci.ps1
+      - name: Replay short stalls and temporary CDN failures with the packaged recorder
+        shell: pwsh
+        run: |
+          $verified = Get-Content .tools/windows-release-qa/zip/verification.json -Raw -Encoding UTF8 | ConvertFrom-Json
+          $runtime = Join-Path $verified.componentRoot 'runtime'
+          python test/recovery-replay/verify.py --cli (Join-Path $runtime 'recorder/BililiveRecorder.Cli.exe') --ffmpeg (Join-Path $runtime 'ffmpeg/ffmpeg.exe') --ffprobe (Join-Path $runtime 'ffmpeg/ffprobe.exe') --output .tools/windows-release-qa/recovery-replay
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged recording recovery replay failed.' }
       - name: Upload verified release files
         uses: actions/upload-artifact@v4
         with:
@@ -98,6 +105,7 @@ jobs:
           name: windows-${{ steps.version.outputs.version }}-validation
           path: |
             .tools/windows-release-qa/**/verification.json
+            .tools/windows-release-qa/recovery-replay/*/audit.json
             .tools/release-qa/**/verification.json
             .tools/release-qa/**/*.log
             .tools/windows-release-qa/ui/**

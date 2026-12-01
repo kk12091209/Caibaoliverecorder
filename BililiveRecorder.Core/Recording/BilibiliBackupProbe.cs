@@ -5,7 +5,7 @@ using System.Threading.Tasks;
 
 namespace BililiveRecorder.Core.Recording
 {
-    internal sealed record PreparedFlvBackup(BilibiliRecordingSource Source, FlvBackupPrefix Input);
+    internal sealed record PreparedFlvBackup(BilibiliRecordingSource Source, FlvBackupPrefix Input, bool FromEarlyRetry = false);
 
     internal sealed class BilibiliBackupProbe : IDisposable
     {

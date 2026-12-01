@@ -415,6 +415,67 @@ namespace BililiveRecorder.Core.UnitTests.Recording
         }
 
         [Theory]
+        [InlineData("503 Service Unavailable", false, true, false)]
+        [InlineData("503 Service Unavailable", false, false, true)]
+        [InlineData("503 Service Unavailable", true, true, false)]
+        [InlineData("403 Forbidden", false, false, false)]
+        [InlineData("503 Service Unavailable\r\nRetry-After: 30", false, false, false)]
+        public async Task TwoTemporaryBackupFailuresAllowOnlyOneEarlyRetryAsync(string firstStatus, bool secondFails, bool shouldRetry, bool stopDuringDelay)
+        {
+            var fixture = ReadPublicFlvFixture();
+            var directory = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "caibo-warm-retry-" + Guid.NewGuid().ToString("N")));
+            await using var primary = new LocalStream(fixture);
+            await using var preferred = new LocalStream(secondFails ? null : fixture, firstFailure: firstStatus);
+            await using var other = new LocalStream(null);
+            using var api = new FixtureApi(primary, preferred, other);
+            var config = new ConfigV3 { DisableConfigSave = true };
+            config.Global.WorkDirectory = directory.FullName;
+            config.Global.RecordDanmaku = false;
+            config.Global.SaveStreamCover = false;
+            var sink = new EventLog();
+            using var logger = new LoggerConfiguration().WriteTo.Sink(sink).CreateLogger();
+            using var services = new ServiceCollection().AddSingleton<ILogger>(logger)
+                .AddRecorderConfig(config).AddRecorder().AddFlv().AddSingleton<IApiClient>(api)
+                .AddScoped<IDanmakuClient>(_ => new IdleDanmaku()).BuildServiceProvider();
+            using var recorder = services.GetRequiredService<IRecorder>();
+            var room = recorder.AddRoom(12303, true);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            try
+            {
+                await UntilAsync(() => sink.WarmFailures.Count >= 2, timeout.Token);
+                if (stopDuringDelay) room.StopRecord();
+                // The cold reconnect happens later; keep this assertion inside the original
+                // primary's catch-up window so it cannot accidentally satisfy the test.
+                await Task.Delay(1750, timeout.Token);
+                var retries = sink.Events.Where(e => e.MessageTemplate.Text.StartsWith("备线首轮均返回", StringComparison.Ordinal)).ToArray();
+                Assert.Equal(shouldRetry ? 1 : 0, retries.Length);
+                Assert.Equal(shouldRetry ? 2 : 1, preferred.Requests);
+                Assert.Equal(1, other.Requests);
+                Assert.Equal(2, api.StreamFetches);
+                if (shouldRetry)
+                {
+                    var retry = Assert.Single(retries);
+                    Assert.EndsWith(new Uri(preferred.Origin).Authority, Property(retry, "Route"));
+                    Assert.Equal(sink.WarmFailures.First().Properties["RecordingTaskId"], retry.Properties["RecordingTaskId"]);
+                    Assert.Equal(secondFails ? 3 : 2, sink.WarmFailures.Count);
+                    if (!secondFails)
+                    {
+                        // This fixture returns a cached FLV burst and leaves the socket open
+                        // without sending further live audio or video.
+                        Assert.Contains(sink.Events, e => e.MessageTemplate.Text.StartsWith("备线补试尚未确认", StringComparison.Ordinal));
+                        Assert.DoesNotContain(sink.Events, e => e.MessageTemplate.Text.StartsWith("录制备线已就绪", StringComparison.Ordinal));
+                    }
+                }
+            }
+            finally
+            {
+                recorder.RemoveRoom(room);
+                await UntilAsync(() => !room.Recording, timeout.Token);
+                directory.Delete(recursive: true);
+            }
+        }
+
+        [Theory]
         [InlineData(false)]
         [InlineData(true)]
         public async Task RepeatedLiveStallsAnd503SwitchWithinTheCurrentAttemptAndCloseEveryFlvAsync(bool prewarm)
@@ -697,20 +758,28 @@ namespace BililiveRecorder.Core.UnitTests.Recording
             private readonly CancellationTokenSource stop = new();
             private int requests;
 
-            internal LocalStream(byte[]? video, Func<NetworkStream, CancellationToken, Task>? afterInitialVideo = null)
+            internal LocalStream(byte[]? video, Func<NetworkStream, CancellationToken, Task>? afterInitialVideo = null,
+                string? firstFailure = null)
             {
                 this.listener.Start();
                 this.Origin = "http://127.0.0.1:" + ((IPEndPoint)this.listener.LocalEndpoint).Port;
-                this.Serving = this.ServeAsync(video, afterInitialVideo);
+                this.Serving = this.ServeAsync(video, afterInitialVideo, firstFailure);
             }
 
             internal string Origin { get; }
             internal int Requests => Volatile.Read(ref this.requests);
             private Task Serving { get; }
 
-            private async Task ServeAsync(byte[]? video, Func<NetworkStream, CancellationToken, Task>? afterInitialVideo)
+            private async Task ServeAsync(byte[]? video, Func<NetworkStream, CancellationToken, Task>? afterInitialVideo, string? firstFailure)
             {
                 try
+                {
+                    if (firstFailure != null) await ServeConnectionAsync(null, firstFailure);
+                    await ServeConnectionAsync(video, "503 Service Temporarily Unavailable");
+                }
+                catch (Exception) when (this.stop.IsCancellationRequested) { }
+
+                async Task ServeConnectionAsync(byte[]? content, string failure)
                 {
                     using var socket = await this.listener.AcceptTcpClientAsync();
                     using var cancellation = this.stop.Token.Register(socket.Dispose);
@@ -719,19 +788,18 @@ namespace BililiveRecorder.Core.UnitTests.Recording
                     string? line;
                     do { line = await reader.ReadLineAsync(); } while (!string.IsNullOrEmpty(line));
                     Interlocked.Increment(ref this.requests);
-                    var header = Encoding.ASCII.GetBytes(video == null
-                        ? "HTTP/1.1 503 Service Temporarily Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    var header = Encoding.ASCII.GetBytes(content == null
+                        ? $"HTTP/1.1 {failure}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         : "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nConnection: close\r\n\r\n");
                     await network.WriteAsync(header, 0, header.Length, this.stop.Token);
-                    if (video == null) return;
-                    await network.WriteAsync(video, 0, video.Length, this.stop.Token);
+                    if (content == null) return;
+                    await network.WriteAsync(content, 0, content.Length, this.stop.Token);
                     if (afterInitialVideo != null) await afterInitialVideo(network, this.stop.Token);
                     // The socket remains open after the last bytes just as it
                     // did during the logged outage. The production watchdog
                     // detects the loss of incoming data.
                     await Task.Delay(Timeout.Infinite, this.stop.Token);
                 }
-                catch (Exception) when (this.stop.IsCancellationRequested) { }
             }
 
             public async ValueTask DisposeAsync()

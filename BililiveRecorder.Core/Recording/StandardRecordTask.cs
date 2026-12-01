@@ -179,7 +179,14 @@ namespace BililiveRecorder.Core.Recording
                 staged = ready != null && backup != null && this.StageBackup(backup);
                 if (this.ct.IsCancellationRequested) return;
                 if (staged && ready!.Input.Timeline.HasBoundary)
-                    lock (this.seamLock) this.drainBackup = ready;
+                {
+                    // Without this extra request the old file drains independently. Do
+                    // not sacrifice its received tail for a speculative, unaligned join.
+                    if (ready.FromEarlyRetry && this.EvaluateBackup(ready.Source, ready.Input.Timeline) != FlvBackupFit.CoversWrittenTail)
+                        this.logger.Information("备线补试接管，切点未确认，保留已收到的主线尾部并分段：{Route}", ready.Source.Route);
+                    else
+                        lock (this.seamLock) this.drainBackup = ready;
+                }
                 else if (!staged)
                     this.logger.Debug("录制备线未就绪，按原方式收尾");
 

@@ -83,7 +83,7 @@ namespace BililiveRecorder.Core.Recording
         protected RecordTaskBase(IRoom room, ILogger logger, IApiClient apiClient, UserScriptRunner userScriptRunner)
         {
             this.room = room ?? throw new ArgumentNullException(nameof(room));
-            this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
+            this.logger = (logger ?? throw new ArgumentNullException(nameof(logger))).ForContext("RecordingTaskId", this.SessionId);
             this.apiClient = apiClient ?? throw new ArgumentNullException(nameof(apiClient));
             this.userScriptRunner = userScriptRunner ?? throw new ArgumentNullException(nameof(userScriptRunner));
             this.recovery = (room as Room)?.RouteRecovery ?? new RecordingRouteRecovery();
@@ -245,8 +245,8 @@ namespace BililiveRecorder.Core.Recording
             if (this.recovery.Written(this.selectedRouteHost, this.SessionId) is not { } restored) return;
 
             var gap = restored.WriteGapSeconds?.ToString("F3", System.Globalization.CultureInfo.InvariantCulture) ?? "未知";
-            this.logger.Information("录制线路已恢复：{PreviousRoute} → {Route}；实际画质 {Quality}；故障检测至写入 {Seconds:F3} 秒；有效写入间隔 {Gap} 秒",
-                restored.Route, this.selectedRouteHost, this.qn, restored.RecoverySeconds, gap);
+            this.logger.Information("录制线路已恢复：{PreviousRoute} → {Route}；实际画质 {Quality}；故障检测至写入 {Seconds:F3} 秒；有效写入间隔 {Gap} 秒；任务 {PreviousTaskId} → {RecordingTaskId}",
+                restored.Route, this.selectedRouteHost, this.qn, restored.RecoverySeconds, gap, restored.PreviousTaskId, this.SessionId);
         }
 
         private async Task<(BilibiliRecordingSource Source, Stream Stream)> OpenSourcesAsync(
@@ -415,7 +415,7 @@ namespace BililiveRecorder.Core.Recording
                 }
             }
 
-            this.logger.Warning("录制进度异常：{Reason}；{Action}", stalled, checkHandoff ? "核对主线恢复及可用备线" : "主动断开以重新连接");
+            this.logger.Warning("录制进度异常：{Reason}；{Action}；任务 {RecordingTaskId}", stalled, checkHandoff ? "核对主线恢复及可用备线" : "主动断开以重新连接", this.SessionId);
             if (checkHandoff && this.TryFinishForBackup(promote, observedAt, origin))
                 return;
             if (!outputOnlyStall) this.MarkStreamRouteFailed(observedAt);
@@ -452,8 +452,8 @@ namespace BililiveRecorder.Core.Recording
                 token.ThrowIfCancellationRequested();
                 var elapsed = Stopwatch.StartNew();
                 var now = this.progressClock.Elapsed.TotalMilliseconds;
-                this.logger.Information("录制备线预连：主线路 {Route}；距收包 {NetworkMs:F0} 毫秒；音视频轨道最长未推进 {MediaMs:F0} 毫秒",
-                    active.Route, this.progressWatchdog.NetworkSilence(now), this.progressWatchdog.MediaSilence(now));
+                this.logger.Information("录制备线预连：主线路 {Route}；距收包 {NetworkMs:F0} 毫秒；音视频轨道最长未推进 {MediaMs:F0} 毫秒；任务 {RecordingTaskId}",
+                    active.Route, this.progressWatchdog.NetworkSilence(now), this.progressWatchdog.MediaSilence(now), this.SessionId);
                 var response = await this.apiClient.GetStreamUrlAsync(roomId, active.CurrentQn, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 if (response.Data?.LiveStatus != 1) return null;
@@ -463,6 +463,7 @@ namespace BililiveRecorder.Core.Recording
                     false, StreamRouteHealth.Shared, roomId, DateTimeOffset.UtcNow, retryCoolingRoutes: true);
                 var candidates = sources.Where(x => x.Route != active.Route && x.CurrentQn == active.CurrentQn).Take(2).ToArray();
                 var requireAudio = this.CaptureInputProgress().Audio.Timestamp.HasValue;
+                int temporaryFailures = 0;
 
                 async Task<PreparedFlvBackup?> OpenBackupAsync(BilibiliRecordingSource source, bool concurrent, CancellationToken attempt)
                 {
@@ -504,6 +505,8 @@ namespace BililiveRecorder.Core.Recording
                     }
                     catch (Exception error) when (!attempt.IsCancellationRequested)
                     {
+                        if (error is StreamHttpException { StatusCode: HttpStatusCode.ServiceUnavailable, HasRetryAfter: false })
+                            Interlocked.Increment(ref temporaryFailures);
                         if (CanSwitchRoute(error) || error is InvalidDataException)
                             StreamRouteHealth.Shared.Failed(roomId, source.Route, DateTimeOffset.UtcNow);
                         var reason = error is StreamHttpException http ? $"HTTP {(int)http.StatusCode}" : error.GetType().Name;
@@ -521,6 +524,35 @@ namespace BililiveRecorder.Core.Recording
                 }
 
                 var ready = await FlvBackupRace.PrepareAsync(candidates, OpenBackupAsync, token, this.EvaluateBackup, cutoff).ConfigureAwait(false);
+                // Keep the original input and the original deadline. Only two explicitly
+                // transient responses justify one more request to the highest-ranked backup.
+                if (ready == null && candidates.Length == 2 && Volatile.Read(ref temporaryFailures) == 2)
+                {
+                    var delayMs = 900 + (int)(unchecked((uint)roomId * 2654435761u) % 251);
+                    if (cutoff - Stopwatch.GetTimestamp() > delayMs * Stopwatch.Frequency / 1000)
+                    {
+                        await Task.Delay(delayMs, token).ConfigureAwait(false);
+                        token.ThrowIfCancellationRequested();
+                        if (Stopwatch.GetTimestamp() < cutoff)
+                        {
+                            this.logger.Information("备线首轮均返回 HTTP 503，补试 {Route}；距开始探测 {ElapsedMs} 毫秒；任务 {RecordingTaskId}",
+                                candidates[0].Route, elapsed.ElapsedMilliseconds, this.SessionId);
+                            ready = await FlvBackupRace.PrepareAsync(new[] { candidates[0] }, OpenBackupAsync, token,
+                                this.EvaluateBackup, cutoff).ConfigureAwait(false);
+                            // A speculative retry must not take over with only an old cached burst
+                            // while a fresh cold reconnect would still be possible.
+                            if (ready != null && (!ready.Input.HasContinuedMedia ||
+                                this.EvaluateBackup(ready.Source, ready.Input.Timeline) == FlvBackupFit.Stale))
+                            {
+                                this.logger.Information("备线补试尚未确认有新音视频，留待正常重连：{Route}", ready.Source.Route);
+                                ready.Input.Dispose();
+                                ready = null;
+                            }
+                            else if (ready != null)
+                                ready = ready with { FromEarlyRetry = true };
+                        }
+                    }
+                }
                 if (ready != null)
                     this.logger.Information("录制备线已就绪：{Route}；预收 {Bytes} 字节", ready.Source.Route, ready.Input.BufferedBytes);
                 return ready;
@@ -710,9 +742,14 @@ namespace BililiveRecorder.Core.Recording
 
         private sealed class StreamHttpException : IOException
         {
-            internal StreamHttpException(HttpStatusCode statusCode, string? reasonPhrase)
+            internal StreamHttpException(HttpStatusCode statusCode, string? reasonPhrase, bool hasRetryAfter)
                 : base($"尝试下载直播流时服务器返回了 ({statusCode}){reasonPhrase}")
-                => this.StatusCode = statusCode;
+            {
+                this.StatusCode = statusCode;
+                this.HasRetryAfter = hasRetryAfter;
+            }
+
+            internal bool HasRetryAfter { get; }
 
             internal HttpStatusCode StatusCode { get; }
         }
@@ -858,7 +895,7 @@ namespace BililiveRecorder.Core.Recording
                             break;
                         }
                     default:
-                        using (resp) throw new StreamHttpException(resp.StatusCode, resp.ReasonPhrase);
+                        using (resp) throw new StreamHttpException(resp.StatusCode, resp.ReasonPhrase, resp.Headers.RetryAfter != null);
                 }
             }
             throw new IOException("直播线路跳转次数过多");

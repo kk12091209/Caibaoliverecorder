@@ -81,6 +81,7 @@ jobs:
           RID=osx-x64
           if [[ $(uname -m) == arm64 ]]; then RID=osx-arm64; fi
           dotnet publish BililiveRecorder.Cli/BililiveRecorder.Cli.csproj -c Release -r "$RID" -p:RuntimeIdentifiers="$RID" --self-contained true -o .tools/runtime/recorder
+          python3 test/recovery-replay/verify.py --cli "$RECORDER_PATH" --ffmpeg "$FFMPEG_PATH" --ffprobe "$FFPROBE_PATH" --output "$RUNNER_TEMP/caibo-recovery-replay"
           cd live-editor
           npm ci
           node --test --test-concurrency=2 test/*.test.js scripts/dev.test.js

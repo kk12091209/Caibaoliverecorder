@@ -101,7 +101,7 @@ namespace BililiveRecorder.Core.Recording
             }
         }
 
-        internal (string Route, double RecoverySeconds, double? WriteGapSeconds)? Written(string? route, Guid taskId)
+        internal (string Route, Guid PreviousTaskId, double RecoverySeconds, double? WriteGapSeconds)? Written(string? route, Guid taskId)
         {
             lock (this.sync)
             {
@@ -114,7 +114,7 @@ namespace BililiveRecorder.Core.Recording
                 this.incident = null;
                 this.retrySlot = 0;
                 this.writtenTail = null;
-                return (interrupted.Route, SecondsBetween(interrupted.ObservedAt, now),
+                return (interrupted.Route, interrupted.TaskId, SecondsBetween(interrupted.ObservedAt, now),
                     interrupted.LastOutput is long last ? SecondsBetween(last, now) : null);
             }
         }
