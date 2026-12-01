@@ -7,6 +7,31 @@ namespace BililiveRecorder.Core.UnitTests.Recording
     public class StreamRouteHealthTests
     {
         [Fact]
+        public void ServerDeadlineBelongsToOneRoomAndRouteAndSurvivesSoftHealthUpdates()
+        {
+            var health = new StreamRouteHealth();
+            var now = DateTimeOffset.UtcNow;
+            var until = now.AddSeconds(30);
+            const string route = "http_stream/flv:example.test:81";
+            health.Defer(71, route, now, until);
+            health.Failed(71, route, now, shortRun: true);
+            health.Sustained(71, route);
+            for (var i = 0; i < 520; i++)
+                health.Defer(71, "http_stream/flv:alternative" + i, now, until.AddSeconds(1));
+            health.Defer(71, route, now, now.AddSeconds(3));
+            health.Defer(71, route, now, now.AddSeconds(-1));
+
+            Assert.Equal(until, health.RetryAfter(71, route, now));
+            Assert.Null(health.RetryAfter(72, route, now));
+            Assert.Null(health.RetryAfter(71, "http_hls/ts:example.test:81", now));
+            Assert.Null(health.RetryAfter(71, "http_stream/flv:example.test:82", now));
+            var extended = until.AddSeconds(5);
+            health.Defer(71, route, now, extended);
+            Assert.Equal(extended, health.RetryAfter(71, route, until));
+            Assert.Null(health.RetryAfter(71, route, extended));
+        }
+
+        [Fact]
         public void RepeatedBriefRecordingsLosePriorityEvenIfAllRoutesAreCoolingAndSustainedOutputRestoresIt()
         {
             var health = new StreamRouteHealth();

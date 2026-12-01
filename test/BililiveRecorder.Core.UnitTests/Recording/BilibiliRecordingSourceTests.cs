@@ -33,6 +33,38 @@ namespace BililiveRecorder.Core.UnitTests.Recording
             Assert.Null(BilibiliRecordingSource.Select(streams, Allowed, false, new StreamRouteHealth(), 721, DateTimeOffset.UtcNow));
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void HardDeadlinesExcludeOnlyMatchingOriginsAndReportTheEarliestWhenAllAreUnavailable(bool recovering)
+        {
+            var streams = new[] { Stream("http_stream", "flv", "avc", "https://b.example"),
+                Stream("http_stream", "flv", "avc", "https://c.example") };
+            var now = DateTimeOffset.UtcNow;
+            var health = new StreamRouteHealth();
+            const int room = 71;
+            var routes = BilibiliRecordingSource.Plan(streams, Allowed, false, health, room, now);
+            var earlier = now.AddSeconds(2);
+            var later = now.AddSeconds(30);
+
+            health.Defer(room, routes[0].Route, now, later);
+            health.Failed(room, routes[1].Route, now);
+            Assert.Equal(new[] { routes[1] }, BilibiliRecordingSource.Plan(streams, Allowed, false, health,
+                room, now, recovering, out var wait));
+            Assert.Null(wait);
+            Assert.Equal(routes, BilibiliRecordingSource.Plan(streams, Allowed, false, health, room + 1, now));
+
+            health.Defer(room, routes[1].Route, now, earlier);
+            Assert.Empty(BilibiliRecordingSource.Plan(streams, Allowed, false, health, room, now, recovering, out wait));
+            Assert.Equal(earlier, wait);
+            Assert.Equal(new[] { routes[1] }, BilibiliRecordingSource.Plan(streams, Allowed, false, health,
+                room, earlier, recovering, out wait));
+            Assert.Null(wait);
+            Assert.Empty(BilibiliRecordingSource.Plan(Array.Empty<StreamItem>(), Allowed, false, health,
+                room, now, recovering, out wait));
+            Assert.Null(wait);
+        }
+
         [Fact]
         public void PrefersFlvAndFallsBackWhenItsRouteFailsWithoutPenalizingTheOtherRoom()
         {

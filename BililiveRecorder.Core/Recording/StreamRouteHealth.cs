@@ -4,13 +4,45 @@ using System.Linq;
 
 namespace BililiveRecorder.Core.Recording
 {
-    // Process-local, bounded history. Never retain signed stream URLs or cookies.
+    // Owned by the monitored room. Keep only route identities, never signed URLs or cookies.
     internal sealed class StreamRouteHealth
     {
-        internal static readonly StreamRouteHealth Shared = new();
+        private const int MaxEntries = 512;
         private readonly object sync = new();
         private sealed record Failure(DateTimeOffset Until, int ShortRuns);
         private readonly Dictionary<string, Failure> failures = new();
+        // Service deadlines remain independent of soft penalties and concurrent successful connections.
+        private readonly Dictionary<(int Room, string Route), DateTimeOffset> retryAfter = new();
+
+        internal void Defer(int room, string route, DateTimeOffset now, DateTimeOffset until)
+        {
+            if (string.IsNullOrEmpty(route) || until <= now) return;
+            lock (this.sync)
+            {
+                var key = (room, route);
+                if (this.retryAfter.TryGetValue(key, out var old))
+                {
+                    if (until > old) this.retryAfter[key] = until;
+                    return;
+                }
+                foreach (var expired in this.retryAfter.Where(entry => entry.Value <= now).Select(entry => entry.Key).ToArray())
+                    this.retryAfter.Remove(expired);
+                this.retryAfter.Add(key, until);
+            }
+        }
+
+        internal DateTimeOffset? RetryAfter(int room, string route, DateTimeOffset now)
+        {
+            lock (this.sync)
+            {
+                var key = (room, route);
+                if (!this.retryAfter.TryGetValue(key, out var until)) return null;
+                if (until > now) return until;
+                this.retryAfter.Remove(key);
+                return null;
+            }
+        }
+
         internal string Select(int room, IEnumerable<string> hosts, DateTimeOffset now)
             => this.Rank(room, hosts, now).First();
 
@@ -45,7 +77,7 @@ namespace BililiveRecorder.Core.Recording
             {
                 var key = room + ":" + host;
                 this.failures.TryGetValue(key, out var prior);
-                if (prior == null && this.failures.Count >= 512)
+                if (prior == null && this.failures.Count >= MaxEntries)
                     this.failures.Remove(this.failures.OrderBy(x => x.Value.Until).First().Key);
                 var shortRuns = prior != null && prior.Until > now ? prior.ShortRuns : 0;
                 if (shortRun) shortRuns = Math.Min(3, shortRuns + 1);

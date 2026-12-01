@@ -44,6 +44,49 @@ test('省略帧率选项时弹幕版默认 60 帧：每帧重新绘制，纯净�
   } finally {media.close();store.close();}
 });
 
+test('换线后由 30 升至 60 帧时，整场纯净版和双文件纯净版保留两段的全部原画面',async t=>{
+  const store=new Store(path.join(root,'switched-rates'));
+  const media=new Media(store,{ffmpeg,ffprobe,exportAcceleration:'software'});
+  media.work=async()=>{};
+  t.after(async()=>{media.close();await media.waitForSaves();store.close();});
+  const session=store.createSession({room:133,status:'finished'});
+  const expected=[];
+  for(const [rate,first,start] of [[30,0,0],[60,100,2.1]]) {
+    // Each of eight vertical stripes stores one bit of this source frame's ID.
+    const file=path.join(root,`numbered-${rate}.flv`);
+    const mask=`geq=lum='if(bitand(N+${first},pow(2,floor(X/16))),220,30)':cb=128:cr=128`;
+    execFileSync(ffmpeg,['-v','error','-f','lavfi','-i',`color=s=128x72:r=${rate}:d=2,${mask}`,
+      '-f','lavfi','-i','sine=sample_rate=48000:duration=2','-c:v','libx264','-preset','ultrafast',
+      '-g',String(rate),'-bf','0','-c:a','aac','-y',file],{windowsHide:true});
+    store.addSource(session.id,file,start,session.created,true);
+    for(let i=0;i<rate*2;i++)expected.push(first+i);
+  }
+  const ingest=new Ingestor(store);
+  for(let i=0;i<4;i++)await ingest.tick();
+  for(const route of ['clean','dual','CPU clean checkpoints']) {
+    await t.test(route,async()=>{
+      const mode=route==='dual'?'dual':'clean';
+      const job=await media.enqueue(session.id,{scope:'full',mode,exportDirectory:path.join(root,'numbered-exports')});
+      const file=route==='CPU clean checkpoints'
+        ?await media.renderer.exportJob(job,softwareEncoder(),undefined,{cpuCheckpoints:true})
+        :await media.exportJob(job);
+      const outputs=mode==='dual'?[file,clipFile(file,'danmaku')]:[file];
+      for(const output of outputs) {
+        const pixels=execFileSync(ffmpeg,['-v','error','-i',output,'-map','0:v:0','-vf','scale=8:1:flags=area,format=gray',
+          '-fps_mode','passthrough','-f','rawvideo','pipe:1'],{windowsHide:true});
+        const ids=[];
+        for(let i=0;i<pixels.length;i+=8) {
+          let id=0;
+          for(let bit=0;bit<8;bit++)if(pixels[i+bit]>128)id|=1<<bit;
+          // Repeating a 30 fps frame on a 60 fps display grid is expected.
+          if(ids.at(-1)!==id)ids.push(id);
+        }
+        assert.deepEqual(ids,expected,path.basename(output));
+      }
+    });
+  }
+});
+
 test('三种导出版本保持各自文件与帧率，拒绝已停用的导出参数',async()=>{
   const {store,session,media}=await setup('retired-fps');media.work=async()=>{};
   try {

@@ -217,3 +217,29 @@ test('HTTP 素材翻页可以读到第 201 条',async t=>{
   assert.equal(result.status,200,JSON.stringify(result.body));
   assert.deepEqual(result.body.sessions.map(session=>session.id),['session-000']);
 });
+
+test('进程重启时用新一轮双文件保存，并在成功后回收上一轮留下的完整单份',async t=>{
+  const name='restart-after-replacement',base=path.join(root,name),data=path.join(base,'data');
+  const child=`
+    import fs from 'node:fs/promises';import path from 'node:path';
+    import {Store} from ${JSON.stringify(new URL('../server/store.js',import.meta.url).href)};
+    import {saveRetryFixture,collideSave} from ${JSON.stringify(new URL('./helpers/save-retry-fixture.js',import.meta.url).href)};
+    const store=new Store(${JSON.stringify(data)});store.projectRoot=${JSON.stringify(base)};
+    const f=await saveRetryFixture(store);await collideSave(f);
+    const details=()=>JSON.parse(store.get('SELECT data FROM jobs WHERE id=?',f.job.id).data);
+    const old=details().pendingPublication.directory;await fs.unlink(path.join(old,'final.mp4'));
+    await f.media.retryExport(f.job.id);const occupied=details().output.danmakuFile;
+    await fs.writeFile(occupied,'已有成片',{flag:'wx'});await f.run();
+    const current=details().pendingPublication.directory;
+    f.media.close();store.close();process.stdout.write(JSON.stringify({id:f.job.id,old,current,occupied}));`;
+  const prior=JSON.parse(execFileSync(process.execPath,['--input-type=module','-e',child],{encoding:'utf8',windowsHide:true}));
+  assert.notEqual(prior.old,prior.current);
+  const app=await appFor(t,name),details=()=>JSON.parse(app.store.get('SELECT data FROM jobs WHERE id=?',prior.id).data);
+  assert.equal(details().pendingPublication.directory,prior.current);
+  await fs.access(path.join(prior.old,'final-danmaku.mp4'));
+  const response=await app.request(`jobs/${prior.id}/retry-save`,{exportDirectory:path.join(base,'new-save')});
+  assert.equal(response.status,200);await app.media.waitForSaves();
+  assert.equal(app.store.get('SELECT status FROM jobs WHERE id=?',prior.id).status,'done');
+  for(const file of details().publishedFiles)assert.deepEqual(await fs.readFile(file.path),minimalMp4);
+  await missing(prior.old);await missing(prior.current);assert.equal(await fs.readFile(prior.occupied,'utf8'),'已有成片');
+});

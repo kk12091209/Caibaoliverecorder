@@ -357,6 +357,14 @@ namespace BililiveRecorder.Core
                         this.recordingLiveTime = this.liveTime;
                         await task.StartAsync();
                     }
+                    catch (RecordingRoutesDeferredException deferred)
+                    {
+                        this.recordTask = null;
+                        this.OnPropertyChanged(nameof(this.Recording));
+                        this.logger.Information("当前直播线路均要求稍后重试，最早可用时间 {RetryAfter}", deferred.RetryAfter);
+                        _ = this.RestartAfterRecordTaskFailedAsync(RestartRecordingReason.GenericRetry, deferred.RetryAfter);
+                        return;
+                    }
                     catch (NoMatchingQnValueException)
                     {
                         this.recordTask = null;
@@ -404,7 +412,7 @@ namespace BililiveRecorder.Core
         }
 
         ///
-        private async Task RestartAfterRecordTaskFailedAsync(RestartRecordingReason restartRecordingReason)
+        private async Task RestartAfterRecordTaskFailedAsync(RestartRecordingReason restartRecordingReason, DateTimeOffset? routeRetryAfter = null)
         {
             if (this.disposedValue)
                 return;
@@ -418,14 +426,25 @@ namespace BililiveRecorder.Core
 
                 try
                 {
-                    var delay = restartRecordingReason switch
+                    uint delay;
+                    if (routeRetryAfter is { } until)
                     {
-                        RestartRecordingReason.GenericRetry => this.RoomConfig.HasExplicitStreamRetry ? this.RoomConfig.TimingStreamRetry :
-                            this.RouteRecovery.NextRetryDelay(this.RoomConfig.TimingStreamRetry, this.RoomConfig.RoomId),
-                        RestartRecordingReason.NoMatchingQnValue => this.RoomConfig.TimingStreamRetryNoQn * 1000,
-                        _ => throw new InvalidOperationException()
-                    };
-                    await Task.Delay((int)delay, this.ct).ConfigureAwait(false);
+                        // Fetch a fresh signed source list at expiry, or at the normal interval if the
+                        // service may advertise a different available route before then.
+                        var untilMs = Math.Max(0, Math.Ceiling((until - DateTimeOffset.UtcNow).TotalMilliseconds));
+                        delay = (uint)Math.Min(untilMs, Math.Max(1000u, this.RoomConfig.TimingStreamRetry));
+                    }
+                    else
+                    {
+                        delay = restartRecordingReason switch
+                        {
+                            RestartRecordingReason.GenericRetry => this.RoomConfig.HasExplicitStreamRetry ? this.RoomConfig.TimingStreamRetry :
+                                this.RouteRecovery.NextRetryDelay(this.RoomConfig.TimingStreamRetry, this.RoomConfig.RoomId),
+                            RestartRecordingReason.NoMatchingQnValue => this.RoomConfig.TimingStreamRetryNoQn * 1000,
+                            _ => throw new InvalidOperationException()
+                        };
+                    }
+                    await Task.Delay((int)Math.Min(delay, int.MaxValue), this.ct).ConfigureAwait(false);
                 }
                 catch (TaskCanceledException)
                 {

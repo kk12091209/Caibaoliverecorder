@@ -4,6 +4,7 @@ import {sourceStream,seekBase} from './ingest.js';
 import {canCopyFullSource} from './export-encoding.js';
 import {codecHeaderSignature,stableSourceRangeStatus} from './source-range-identity.js';
 import {cameraLayout} from '../shared/recording-style.js';
+import {videoReadStart} from './render-sequence.js';
 
 // Select by the saved wall clock. Only a proved media overlap can bridge a
 // delay between file openings when the selection has footage on both sides.
@@ -114,14 +115,17 @@ export async function sourceExportPlan(media,job,sources,firstInfo) {
   const canCopyStreams=!reason;
   if(!reason&&(job.linkmicEvents||[]).some(e=>e.participants.length))reason='需要把连麦标注绘入画面。';
   if(!reason&&job.recordingStyle&&job.recordingStyle.cameraPosition!=='original'&&(job.cameraEvents||[]).some(e=>cameraLayout(e.layout)&&segments.some(s=>s.source.id===e.source&&s.from<e.end&&s.to>e.time)))reason='需要按录制样式调整独立摄像头。';
-  return {entries,segments,duration:segments.reduce((sum,e)=>sum+e.to-e.from,0),canCopyStreams,canCopyOriginal:!reason,reason};
+  // A clean re-encode uses one output clock across all selected sources.
+  // A lower first rate would discard distinct frames after a reconnect.
+  const cleanFps=entries.reduce((rate,entry)=>Math.max(rate,entry.info.fps),0);
+  return {entries,segments,cleanFps,duration:segments.reduce((sum,e)=>sum+e.to-e.from,0),canCopyStreams,canCopyOriginal:!reason,reason};
 }
 
 const concatPath=file=>path.resolve(file).replace(/\\/g,'/').replace(/'/g,"'\\''");
 
 // A confirmed overlap shares an encoder clock across files. Continue the old
 // clock on both tracks, retaining the new IDR's composition time and AAC lead.
-async function* copyInput(store,group,exact,onVideoPts,firstBase=group[0].source.start,firstWhole=exact) {
+async function* copyInput(store,group,exact,onVideoPts,firstBase=group[0].source.start,firstWhole=exact,signal) {
   let appendAt;
   for(let i=0;i<group.length;i++) {
     const entry=group[i];
@@ -131,7 +135,7 @@ async function* copyInput(store,group,exact,onVideoPts,firstBase=group[0].source
     }
     const from=i ? entry.source.start : entry.from;
     const wholeSource=((i ? exact : firstWhole)&&from===entry.source.start)||entry.wholeFromSource;
-    yield* sourceStream(store,entry.source.id,from,entry.to,{wholeSource,seamEnd:entry.seamEnd,appendAt,onVideoPts});
+    yield* sourceStream(store,entry.source.id,from,entry.to,{wholeSource,seamEnd:entry.seamEnd,appendAt,onVideoPts,signal});
   }
 }
 
@@ -140,20 +144,43 @@ function connectedDuration(segments) {
   return segments.at(-1).to-segments[0].from-skipped;
 }
 
-// A clip that straddles a proven splice can decode its B frames and audio in
-// one pass. Only its outer selection boundaries need an encoder trim.
-export function connectedClip(store,segments) {
-  if(segments.length<2 || !segments.slice(1).every((part,i)=>{
+// The FLV index stores decoding times. At the new source's first IDR the
+// preceding GOP can still own displayed pictures, even for a selection that
+// projects entirely onto the new file. Feed both sides to the same decoder.
+export function clipPreroll(sources,source,from) {
+  const group=[];
+  for(let i=sources.findIndex(s=>s.id===source.id);i>0;i--){
+    const previous=sources[i-1],seam=previous.seamToNext;
+    if(seam?.next!==source.id || !(from<seam.nextVideoStart+seam.compositionMs/1000))break;
+    from-=seam.nextVideoStart-seam.videoCut;source=previous;
+    group.unshift({source,from,to:seam.videoCut,seamEnd:seam});
+  }
+  return group;
+}
+
+export function clipDecodeInput(store,sources,segments,info) {
+  const first=segments[0],group=[...clipPreroll(sources,first.source,first.from),...segments.map(segment=>({...segment}))];
+  const {source,from}=group[0],shift=first.from-from;
+  const readFrom=videoReadStart(source,from,info);
+  const key=seekBase(store,source.id,readFrom);
+  if(key===undefined)throw new Error('选段没有可用关键帧。');
+  const firstWhole=readFrom===source.start && source.closed===2 && store.get('SELECT seq FROM keyframes WHERE source=? ORDER BY time LIMIT 1',source.id)?.seq===0;
+  const base=firstWhole?source.start:key;
+  group[0].from=readFrom;
+  // Negative composition offsets can place a required final frame later in
+  // decode order. sourceStream already reads one tenth of a second of tail.
+  if(info?.bFrames>0 && info.fps>0)group.at(-1).to+=Math.max(0,(info.bFrames+2)/info.fps-.1);
+  return {base:base+shift,start:first.from-(base+shift),duration:connectedDuration(segments),singleSource:segments.length===1,
+    open:signal=>copyInput(store,group,true,undefined,base,firstWhole,signal)};
+}
+
+export function connectedClip(store,sources,segments,info) {
+  if(!segments.length || segments.length===1 && (!info || info.bFrames===0) || !segments.slice(1).every((part,i)=>{
     const seam=segments[i].seamEnd;
     return seam?.next===part.source.id && part.from<=seam.nextVideoStart+.000001;
   }))return null;
   if(segments.some(({source,from,to})=>!stableSourceRangeStatus(store,source,from,to).ready))return null;
-  const first=segments[0],keyBase=seekBase(store,first.source.id,first.from);
-  if(keyBase===undefined)return null;
-  const firstWhole=first.from===first.source.start && store.get('SELECT seq FROM keyframes WHERE source=? ORDER BY time LIMIT 1',first.source.id)?.seq===0;
-  const base=firstWhole ? first.from : keyBase;
-  return {start:first.from-base,duration:connectedDuration(segments),
-    open:()=>copyInput(store,segments,true,undefined,base,firstWhole)};
+  return clipDecodeInput(store,sources,segments,info);
 }
 
 // Independent reconnects still get separate containers, so a true media gap

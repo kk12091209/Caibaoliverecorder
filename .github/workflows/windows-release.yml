@@ -68,13 +68,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Renderer probe restore failed' }
           "CAIBO_PLAYWRIGHT_MODULE=$((Resolve-Path .tools/ui-probe/node_modules/playwright-core/index.mjs).Path)" >> $env:GITHUB_ENV
           $release=Invoke-RestMethod -Uri 'https://api.github.com/repos/kk12091209/Caibaoliverecorder/releases/latest' -Headers @{Authorization="Bearer $env:GH_TOKEN"}
-          $asset=@($release.assets | Where-Object {$_.name -match '^BiliLiveEditor-[0-9.]+-win-x64.zip$'})
+          $previousVersion=$release.tag_name -creplace '^v', ''
+          $asset=@($release.assets | Where-Object {$_.name -ceq "BiliLiveEditor-$previousVersion-win-x64.zip"})
           if ($asset.Count -ne 1 -or $asset[0].digest -notmatch '^sha256:([a-f0-9]{64})$') { throw 'Previous package is not verified' }
-          node live-editor/scripts/fetch-tool.mjs $asset[0].browser_download_url .tools/ui-previous.zip $Matches[1]
+          node live-editor/scripts/fetch-tool.mjs $asset[0].browser_download_url .tools/ui-previous.zip ($asset[0].digest.Substring(7))
           if ($LASTEXITCODE -ne 0) { throw 'Previous package download failed' }
           Expand-Archive .tools/ui-previous.zip .tools/ui-previous
-          $desktop=Get-ChildItem .tools/ui-previous -Recurse -Filter '录播机.exe' | Select-Object -First 1
-          "CAIBO_PREVIOUS_DESKTOP=$($desktop.FullName)" >> $env:GITHUB_ENV
+          $desktop=@(Get-ChildItem .tools/ui-previous -File -Recurse -Filter '录播机.exe')
+          if ($desktop.Count -ne 1) { throw 'Expected exactly one desktop launcher in the previous package.' }
+          "CAIBO_PREVIOUS_DESKTOP=$($desktop[0].FullName)" >> $env:GITHUB_ENV
+          "CAIBO_PREVIOUS_RELEASE_VERSION=$previousVersion" >> $env:GITHUB_ENV
       - name: Build, test and package Windows application
         shell: pwsh
         run: ./live-editor/scripts/build-windows-ci.ps1
@@ -138,6 +141,9 @@ jobs:
           assert data['version'] == os.environ['RELEASE_VERSION']
           for name in ('nodeTests', 'coreTests', 'coreLifecycle', 'portableZip', 'portable7z', 'installerUpgradeUninstall', 'nativeDesktopUI', 'packagedRecoveryReplay'):
               assert data[name] == 'passed', name
+          previous = data['previousUpgrade']
+          assert re.fullmatch(r'\d+\.\d+\.\d+(?:-beta\.\d+)?', previous['version'])
+          assert previous['buildRevision'] > 0 and 0 < previous['changedFiles'] <= previous['verifiedFiles']
           setup = f"BiliLiveEditor-{data['version']}-win-x64-setup.exe"
           listed = {}
           for line in (root/'SHA256SUMS.txt').read_text().splitlines():

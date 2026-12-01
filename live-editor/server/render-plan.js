@@ -5,10 +5,10 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { sourceStream, seekBase } from './ingest.js';
-import {availableSegments,exportSegments,sourceExportPlan,copyOriginal,connectedClip} from './export-plan.js';
+import {availableSegments,exportSegments,sourceExportPlan,copyOriginal,connectedClip,clipDecodeInput,clipPreroll} from './export-plan.js';
 import {copyFullAudio,audioSourceStream} from './export-audio.js';
 import {cachedVideoIndex,splitCachedVideo} from './cached-video-slice.js';
-import {videoReadStart,sequenceEligible,renderRendezvous} from './render-sequence.js';
+import {sequenceEligible,renderRendezvous} from './render-sequence.js';
 import {mediaFailure} from './media-retry.js';
 import {foregroundRenderConcurrency} from './foreground-render-policy.js';
 export {exportSegments} from './export-plan.js';
@@ -202,6 +202,34 @@ export function cleanCheckpointParts(segments,audioFps,fps) {
   });
 }
 
+// Source.duration ends at a packet timestamp. At a sealed file's end this
+// can be the *start* of the last video frame. Give that frame an output slot
+// on the same audio/video clock when joining whole files with different rates.
+async function completeMixedSources(store,segments,sourcePlan,audioFps,signal) {
+  const {cleanFps}=sourcePlan;
+  if(sourcePlan.entries.every(entry=>entry.info.fps===cleanFps))return segments;
+  const completed=[];
+  for(const [i,segment] of segments.entries()){
+    const {source,to}=segment;
+    if(source.closed!==2||segment.seamEnd||Math.abs(to-source.start-source.duration)>.000001){completed.push(segment);continue;}
+    const base=seekBase(store,source.id,to);
+    let last=-Infinity;
+    // Only the final GOP is read. The full export includes presentations
+    // beginning at its last indexed packet, even if rounding puts it on EOF.
+    const packets=sourceStream(store,source.id,to,to,{signal,onVideoPts:ms=>{
+      last=Math.max(last,base+ms/1000);
+    }});
+    for await(const bytes of packets)void bytes;
+    const info=sourcePlan.entries[i].info;
+    // An invalid composition timestamp must not turn the tail into hours of padding.
+    if(last>to+((info.bFrames||0)+2)/info.fps){completed.push(segment);continue;}
+    const videoEnd=(Math.round(last*cleanFps)+1)/cleanFps;
+    const end=Math.ceil(videoEnd*audioFps-.000001)/audioFps;
+    completed.push(end>to?{...segment,to:end}:segment);
+  }
+  return completed;
+}
+
 export function commentSignature(events) {
   return hashRender(events.map(m => [m.id, m.time, m.text, m.lane, m.y, m.textWidth, m.speed, m.entryDelay, m.color,m.fontSize,m.renderColor,m.highlighted]));
 }
@@ -339,6 +367,9 @@ export class RenderPipeline {
       const phase=seamFramePhase(plan.sources,source,plan.profile?.fps??60);
       if(Math.abs(phase)>.000001)signatures.push(['seam-rate-phase',phase]);
       if(opening?.next===source.id && block.startMs===Math.round(source.start*1000))signatures.push(['seam-start',opening]);
+      for(const prior of clipPreroll(plan.sources,source,span.from)){
+        if(prior.to>prior.source.start)signatures.push(['previous-gop',await this.sourceFingerprint(prior.source,Math.max(prior.source.start,prior.to-.001),prior.to)]);
+      }
       if(source.seamToNext && block.endMs>=Math.round(source.seamToNext.videoCut*1000))signatures.push(['seam-end-presentation',source.seamToNext]);
     }
     const cameras=blockCameraEvents(plan.cameraEvents,block.source.id,span.from,span.to);if(cameras.length)signatures.push(cameras);
@@ -359,8 +390,9 @@ export class RenderPipeline {
     const span=frameSpan(parts[0].from,parts.at(-1).to,fps);
     if(!span.frames||spans.some(s=>!s.frames))throw new Error('选段不足一帧。');
     const sourceInfo=source.id===plan.sources[0].id?plan.info:await m.probeSource(source,span.from,{...options,...(plan.live?{fresh:true}:{})});
-    const readFrom=videoReadStart(source,span.from,sourceInfo),base=seekBase(this.store,source.id,readFrom);
-    if(base===undefined)throw new Error('正在等待可解码关键帧。');
+    const readTo=Math.min(span.to,options.readTo??span.to);
+    const input=clipDecodeInput(this.store,plan.sources,[{source,from:span.from,to:readTo}],sourceInfo);
+    const {base}=input;
     const workDir=await m.temporaryDirectory('bili-export-',plan.id);
     try {
       canceled(options.signal);
@@ -384,7 +416,7 @@ export class RenderPipeline {
           '-segment_format','mp4','-segment_format_options','video_track_timescale=60000:movie_timescale=60000','-y','sequence-%d.mp4'];
       await m.processExportVideo(['-copyts','-fflags','+genpts','-threads',threads,'-f','flv','-i','pipe:0','-map','0:v:0','-an','-filter_threads',threads,'-vf',chain,
         ...plan.profile.arguments,'-frames:v',String(span.frames),'-r',String(fps),...output],
-      {cwd:workDir,input:sourceStream(this.store,source.id,readFrom,Math.min(span.to,options.readTo??span.to),{signal:options.signal}),signal:options.signal,background:options.background,stage:'render'});
+      {cwd:workDir,input:input.open(options.signal),signal:options.signal,background:options.background,stage:'render'});
       canceled(options.signal);
       const infos=[];let signature;
       for(let i=0;i<parts.length;i++){
@@ -744,7 +776,7 @@ export class RenderPipeline {
         {cwd:workDir,stage:'audio',input:sourceStream(this.store,single.source.id,single.from,single.to)});
       return 'audio.m4a';
     }
-    const connected=job.scope==='clips'&&connectedClip(this.store,segments);
+    const connected=job.scope==='clips'&&segments.length>1&&connectedClip(this.store,plan.sources,segments,infos[0]);
     if(connected){
       await this.media.process(['-copyts','-f','flv','-i','pipe:0','-ss',String(connected.start),'-t',String(connected.duration),'-map','0:a:0','-vn','-c:a','aac','-b:a','192k','-movflags','+faststart','-y','audio.m4a'],
         {cwd:workDir,stage:'audio',input:connected.open()});
@@ -782,7 +814,7 @@ export class RenderPipeline {
   }
   async cleanVideos(segments,plan,encoder,workDir,job,checkpoint) {
     if(plan.cpuCheckpoints){
-      const cleanPlan={...plan,cleanVideo:true,profile:{...plan.profile,fps:plan.info.fps}};
+      const cleanPlan={...plan,cleanVideo:true,profile:{...plan.profile,fps:plan.sourceExport.cleanFps}};
       const parts=cleanCheckpointParts(segments,plan.profile.fps,cleanPlan.profile.fps);
       const total=parts.reduce((sum,p)=>sum+p.to-p.from,0),start=job.mode==='clean'?.1:.85,end=job.mode==='clean'?.9:.94;
       return (await this.renderForegroundParts(cleanPlan,parts,workDir,{checkpoint,onProgress:processed=>
@@ -790,8 +822,10 @@ export class RenderPipeline {
     }
     const files=[];
     for(let i=0;i<segments.length;i++) {
-      const {source,from,to}=segments[i],span=frameSpan(from,to,plan.profile?.fps),base=seekBase(this.store,source.id,from),name=`part-${i}-danmaku.mp4`;
+      const {source,from,to}=segments[i],span=frameSpan(from,to,plan.profile?.fps),name=`part-${i}-danmaku.mp4`;
       const info=source.id===plan.sources[0].id?plan.info:await this.media.probeSource(source,from);
+      const exact=job.scope==='clips'&&segments.length===1&&info.bFrames!==0?clipDecodeInput(this.store,plan.sources,[segments[i]],info):null;
+      const base=exact?.base??seekBase(this.store,source.id,from);
       const labels=(plan.linkmicEvents||[]).filter(e=>e.source===source.id&&e.time<to&&e.end>from&&e.participants.length);
       if(!labels.length&&(plan.sourceExport?.canCopyOriginal??true)&&canCopyFullSource(job,plan.sources,info,base)) {
         await this.media.process(['-copyts','-f','flv','-i','pipe:0','-map','0:v:0','-an','-c:v','copy','-movflags','+faststart','-y',name],
@@ -804,8 +838,9 @@ export class RenderPipeline {
       if(labels.length)await fs.writeFile(path.join(workDir,labelFile),linkmicAss(labels,plan.profile.width,plan.profile.height,{base,from,to,sourceWidth:info.width,sourceHeight:info.height}));
       const cards=await avatarFilter(this.store,labels,plan.profile.width,plan.profile.height,workDir,{base,from,to,sourceWidth:info.width,sourceHeight:info.height});
       const filters=[geometry,cards,labels.length?`ass=${labelFile}`:''].filter(Boolean).join(',');
-      await this.media.processExportVideo(['-copyts','-threads','2','-f','flv','-i','pipe:0','-ss',String(Math.max(0,span.from-base)),'-t',String(span.duration),'-map','0:v:0','-an',
-        ...(filters?['-vf',filters]:[]),...preparedEncoderArguments(encoder),'-r',String(plan.info.fps),'-movflags','+faststart','-y',name],
+      if(exact)await this.media.encodeConnectedClip(exact,info,encoder,workDir,name,{withAudio:false,videoFilter:filters});
+      else await this.media.processExportVideo(['-copyts','-threads','2','-f','flv','-i','pipe:0','-ss',String(Math.max(0,span.from-base)),'-t',String(span.duration),'-map','0:v:0','-an',
+        ...(filters?['-vf',filters]:[]),...preparedEncoderArguments(encoder),'-r',String(plan.sourceExport.cleanFps),'-movflags','+faststart','-y',name],
         {cwd:workDir,input:sourceStream(this.store,source.id,from,to)});
       files.push({file:path.join(workDir,name),duration:span.duration});
     }
@@ -818,9 +853,11 @@ export class RenderPipeline {
     await this.media.process(['-copyts',...videoInput,...(audio?['-i',audio]:[]),'-map','0:v:0',...(audio?['-map','1:a:0']:['-an']),'-c','copy','-t',String(duration),'-movie_timescale','60000','-movflags','+faststart','-y',name],{cwd:workDir,stage:'mux'});
   }
   async exportJob(job,encoder,sourcePlan,{cpuCheckpoints=false,prepareSelected}={}) {
-    const m=this.media,plan=await this.describe(job.session,job,encoder,{cpuCheckpoints}),segments=exportSegments(plan.sources,job.ranges,job.scope);
-    sourcePlan??=await sourceExportPlan(m,job,plan.sources,plan.info);
+    const m=this.media,plan=await this.describe(job.session,job,encoder,{cpuCheckpoints});
+    let segments=exportSegments(plan.sources,job.ranges,job.scope);
+    sourcePlan??=await sourceExportPlan(m,job,plan.sources,segments[0]?.source.id===plan.sources[0].id?plan.info:undefined);
     plan.sourceExport=sourcePlan;
+    if(cpuCheckpoints&&job.scope==='full'&&job.mode!=='danmaku')segments=await completeMixedSources(this.store,segments,sourcePlan,plan.profile.fps,m.exportSignal());
     const videoSegments=presentationSegments(segments);
     const leases=[];let checkpoint;
     try {
@@ -834,7 +871,8 @@ export class RenderPipeline {
         for(const lease of leases.splice(0))await lease.release();
         return await this.exportJob(job,encoder,sourcePlan,{cpuCheckpoints:true});
       }
-      checkpoint=await m.exportWorkspace(job,{route:cpuCheckpoints?CPU_EXPORT_ROUTE:'prepared-v9',encoder,profile:plan.profile,comments:commentSignature(plan.layout),segments});
+      const profile=job.mode!=='danmaku'&&sourcePlan.cleanFps!==plan.info.fps?{...plan.profile,cleanFps:sourcePlan.cleanFps}:plan.profile;
+      checkpoint=await m.exportWorkspace(job,{route:cpuCheckpoints?CPU_EXPORT_ROUTE:'prepared-v9',encoder,profile,comments:commentSignature(plan.layout),segments});
       const workDir=checkpoint.directory;
       if(cpuCheckpoints)job.cpuCheckpointSeconds=CPU_CHECKPOINT_SECONDS;
       const {files,reused,reusedSeconds,renderedSeconds,workers,parallelRetry,serialRetry,serialReason}=cleanOnly?{files:[],reused:0,reusedSeconds:0,renderedSeconds:0}:await this.renderForegroundParts(plan,parts,workDir,{checkpoint,onProgress:processed=>
@@ -858,7 +896,7 @@ export class RenderPipeline {
         }
       }
       if(!cleanReady&&(dual||cleanOnly)){
-        const connected=m.connectedCleanClip?.(job,segments);
+        const connected=(!cpuCheckpoints||segments.length>1)&&m.connectedCleanClip?.(job,plan.sources,segments,sourcePlan.entries[0].info);
         if(connected){
           const info=segments[0].source.id===plan.sources[0].id?plan.info:await m.probeSource(segments[0].source,segments[0].from);
           await checkpoint.run('clean-connected',()=>m.encodeConnectedClip(connected,info,encoder,workDir,'final.mp4'),['final.mp4']);

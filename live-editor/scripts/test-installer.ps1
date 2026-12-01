@@ -4,9 +4,13 @@ param(
     [Parameter(Mandatory=$true)][string]$ToolsRoot,
     [string]$Version = '',
     [string]$ProjectRoot = '',
-    [string]$QaInstaller = ''
+    [string]$QaInstaller = '',
+    [switch]$RequirePrevious,
+    [string]$ReportPath = ''
 )
 $ErrorActionPreference = 'Stop'
+if ($RequirePrevious -and !$env:CAIBO_PREVIOUS_DESKTOP) { throw 'Previous Windows package is required for release upgrade validation.' }
+if ($env:CAIBO_PREVIOUS_DESKTOP -and !(Test-Path -LiteralPath $env:CAIBO_PREVIOUS_DESKTOP -PathType Leaf)) { throw 'Previous Windows launcher is missing.' }
 . (Join-Path $PSScriptRoot 'release-version.ps1')
 $Version = Get-CaiboVersion -AppRoot (Split-Path $PSScriptRoot -Parent) -Expected $Version
 if (!$ProjectRoot) { $ProjectRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent }
@@ -96,6 +100,7 @@ db.close();
     $uninstallArgs = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG="{0}"' -f (Join-Path $qaRoot 'uninstall.log')
     $expectedDesktopHash=(Get-FileHash -LiteralPath (Join-Path $Stage '录播机.exe')).Hash
     $previousDesktopVersion=$null
+    $previousUpgrade=$null
     $previousPayloadFiles=@()
     $oldOnlyAssets=@()
     $currentFiles=@{}
@@ -108,6 +113,12 @@ db.close();
         # upgrade must replace the actual old application payload as well.
         $previousRoot=Split-Path $env:CAIBO_PREVIOUS_DESKTOP -Parent
         $previousManifest=Get-Content (Join-Path $previousRoot '程序组件/release-manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        $previousApp=Join-Path $previousRoot '程序组件/live-editor'
+        $previousVersion=Get-CaiboVersion -AppRoot $previousApp -Expected $env:CAIBO_PREVIOUS_RELEASE_VERSION
+        Assert-Installer ($previousManifest.version -ceq $previousVersion) 'Previous package version differs from its manifest.'
+        $previousPackage=Get-Content -LiteralPath (Join-Path $previousApp 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        $previousRevision=if ($null -eq $previousPackage.buildRevision) { 1 } else { [int]$previousPackage.buildRevision }
+        Assert-Installer ($previousRevision -gt 0) 'Invalid build revision in previous package.'
         $oldManifest=$previousManifest
         foreach ($file in $previousManifest.files) {
             $changed=$currentFiles.ContainsKey($file.path) -and $currentFiles[$file.path] -ne $file.sha256
@@ -154,6 +165,9 @@ db.close();
     Assert-Installer ([IO.File]::ReadAllText($lockedAsset) -eq 'old UI fixture') 'Locked old UI asset was removed.'
     Assert-Installer ((Get-FileHash (Join-Path $target '录播机.exe')).Hash -eq $expectedDesktopHash) 'Upgrade retained the old desktop executable.'
     foreach ($file in $manifest.files) { Assert-Installer ((Get-FileHash -LiteralPath (Join-Path $target $file.path)).Hash.ToLowerInvariant() -eq $file.sha256) ('Upgrade retained an old application file: '+$file.path) }
+    if ($previousPayloadFiles.Count -gt 0) {
+        $previousUpgrade=[ordered]@{version=$previousVersion;buildRevision=$previousRevision;changedFiles=$previousPayloadFiles.Count;verifiedFiles=$manifest.files.Count}
+    }
 
     foreach ($old in $oldOnlyAssets) {
         # Source enumeration is deliberately narrower than every hashed filename in the old release.
@@ -245,7 +259,10 @@ db.close();
     Assert-Installer (!(Test-Path -LiteralPath $registry)) 'Uninstall registration remained.'
     Assert-Installer (!(Test-Path -LiteralPath $target)) 'Uninstall left the installation directory behind.'
     Assert-Installer ([IO.File]::ReadAllText($outside) -eq 'outside installation') 'Uninstall followed a junction into unrelated files.'
-    [ordered]@{result='passed';qaRoot=$qaRoot;filesVerified=$manifest.files.Count;previousDesktopVersion=$previousDesktopVersion;previousPayloadFiles=$previousPayloadFiles;replacementDesktopVersion=(Get-Item -LiteralPath (Join-Path $Stage '录播机.exe')).VersionInfo.FileVersion;installedBytes=$installedBytes;checks=@('shared-folder-install-refused','install','root-uninstall-shortcut','Windows-uninstall-registration','installed-hashes','busy-upgrade-refused','busy-uninstall-refused','idle-safe-upgrade','previous-application-payload-replaced','obsolete-listed-ui-removed','modified-linked-locked-unlisted-ui-preserved','installed-native-ui','installed-ui-reopened','automatic-update-waits-for-gui','automatic-silent-upgrade-and-relaunch','user-data-survives-automatic-update','user-data-survives-upgrade','ownership-mismatch-refused','all-installation-files-removed','outside-junction-target-preserved','program-directory-and-registration-removed')} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $qaRoot 'verification.json') -Encoding UTF8
+    $verification=[ordered]@{result='passed';qaRoot=$qaRoot;previousUpgrade=$previousUpgrade;filesVerified=$manifest.files.Count;previousDesktopVersion=$previousDesktopVersion;previousPayloadFiles=$previousPayloadFiles;replacementDesktopVersion=(Get-Item -LiteralPath (Join-Path $Stage '录播机.exe')).VersionInfo.FileVersion;installedBytes=$installedBytes;checks=@('shared-folder-install-refused','install','root-uninstall-shortcut','Windows-uninstall-registration','installed-hashes','busy-upgrade-refused','busy-uninstall-refused','idle-safe-upgrade','obsolete-listed-ui-removed','modified-linked-locked-unlisted-ui-preserved','installed-native-ui','installed-ui-reopened','automatic-update-waits-for-gui','automatic-silent-upgrade-and-relaunch','user-data-survives-automatic-update','user-data-survives-upgrade','ownership-mismatch-refused','all-installation-files-removed','outside-junction-target-preserved','program-directory-and-registration-removed')}
+    if ($previousUpgrade) { $verification.checks += 'previous-application-payload-replaced' }
+    $verification | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $qaRoot 'verification.json') -Encoding UTF8
+    if ($ReportPath) { Copy-Item -LiteralPath (Join-Path $qaRoot 'verification.json') -Destination $ReportPath -Force }
     Get-Content (Join-Path $qaRoot 'verification.json') -Raw -Encoding UTF8
 } finally {
     if ($backend) {

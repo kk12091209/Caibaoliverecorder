@@ -78,7 +78,7 @@ export class DouyinPlatform {
   }
 
   async adoptMonitoredRoom(room, metadata) {
-    if (room.followOnly || this.following.closed || this.core.closed ||
+    if (room.followOnly || this.following.closed || this.core.closed || this.core.policy?.switching ||
         !decimal(metadata?.ownerId) || this.core.entries.get(room.webRid) !== room) return;
     if (this.roomTransfers.has(room.webRid)) return this.roomTransfers.get(room.webRid);
 

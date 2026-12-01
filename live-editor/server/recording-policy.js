@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import {renameSync} from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {POLICY_FILES, POLICY_LIMIT, policyUid, readRecordingPolicy} from '../shared/recording-policy.js';
@@ -13,17 +14,52 @@ export class RecordingPolicy {
     Object.assign(this, {store, channel, fetcher, now, publicKey});
     this.coreFile = path.join(store.root, 'bilibili-recording-policy.json');
     this.entries = new Map();
+    this.removals = new Set();
+    this.requests = new Set();
     this.abort = new AbortController();
   }
-  hasRules(platform) { return !!this.entries.get(platform)?.size; }
-  blocked(platform, uid) { return this.entries.get(platform)?.has(policyUid(platform, uid)) ?? false; }
-  assertAllowed(platform, uid) {
+  hasRules(platform) { return !!this.entries.get(platform)?.size && this.activeChannel === this.channel(); }
+  blocked(platform, uid) {
+    return !!this.entries.get(platform)?.has(policyUid(platform, uid)) && this.activeChannel === this.channel();
+  }
+  get switching() { return !!this.changingChannel || this.activeChannel !== this.channel(); }
+  assertAllowed(platform, uid, {requireIdentity=true} = {}) {
+    if (this.switching) throw new Error('正在切换录制规则，请稍后重试。');
     if (this.blocked(platform, uid)) throw new Error(recordingRestricted);
-    if (this.hasRules(platform) && !policyUid(platform, uid)) throw new Error(recordingIdentityPending);
+    if (requireIdentity && this.hasRules(platform) && !policyUid(platform, uid)) throw new Error(recordingIdentityPending);
   }
   stateKey(channel) { return 'recording-policy:' + channel; }
-  removed(name) { this.notice = '已按录制规则移除监控：' + name; }
-  async apply(channel, policy) {
+  async removeIfBlocked(platform, uid, name, remove) {
+    if (this.changingChannel || !this.blocked(platform, uid)) return false;
+    const task = remove();
+    this.removals.add(task);
+    try {
+      await task;
+      this.notice = '已按录制规则移除监控：' + name;
+      return true;
+    } finally { this.removals.delete(task); }
+  }
+  async changeChannel(channel, commit) {
+    let settled;
+    this.changingChannel = new Promise(resolve => { settled = resolve; });
+    try {
+      // Once a platform has issued stop/delete, finish under the policy that
+      // authorized it. No new automatic removal enters during this interval.
+      if (this.removals.size) await Promise.allSettled(this.removals);
+      const cached = this.cached(channel, this.store.setting(this.stateKey(channel)));
+      await this.apply(channel, cached, this.abort.signal, commit);
+      this.error = '';
+    } catch (error) {
+      // If persisting the setting failed after rename, restore the policy for
+      // the channel that is still selected before allowing new operations.
+      const selected = this.channel();
+      if (this.activeChannel !== selected)
+        await this.apply(selected, this.cached(selected, this.store.setting(this.stateKey(selected))));
+      throw error;
+    } finally { this.changingChannel = null; settled(); }
+    void this.check({force:true});
+  }
+  async apply(channel, policy, signal = this.abort.signal, commitChannel) {
     const entries = new Map();
     for (const {platform,uid} of policy?.entries ?? []) {
       if (!entries.has(platform)) entries.set(platform, new Set());
@@ -32,11 +68,16 @@ export class RecordingPolicy {
     const temporary = this.coreFile + '.' + randomUUID() + '.tmp';
     try {
       await fs.writeFile(temporary, JSON.stringify([...(entries.get('bilibili') ?? [])]), {flag:'wx', mode:0o600});
-      await fs.rename(temporary, this.coreFile);
+      if (commitChannel) signal.throwIfAborted();
+      else if (signal.aborted || this.channel() !== channel) return;
+      // Commit the native file and the JS view in the same turn. A late rename
+      // from an abandoned channel must never replace the new channel's file.
+      renameSync(temporary, this.coreFile);
+      this.entries = entries;
+      this.activeChannel = channel;
+      this.revision = policy?.revision ?? 0;
+      commitChannel?.();
     } finally { await fs.rm(temporary, {force:true}); }
-    this.entries = entries;
-    this.activeChannel = channel;
-    this.revision = policy?.revision ?? 0;
   }
   cached(channel, saved) {
     try { return readRecordingPolicy(saved?.envelope, channel, this.publicKey); }
@@ -44,7 +85,7 @@ export class RecordingPolicy {
   }
   async restore() {
     const channel = this.channel();
-    await this.apply(channel, this.cached(channel, this.store.setting(this.stateKey(channel))));
+    await this.apply(channel, this.cached(channel, this.store.setting(this.stateKey(channel))), this.abort.signal);
   }
   start() {
     if (this.timer || this.abort.signal.aborted) return;
@@ -54,27 +95,47 @@ export class RecordingPolicy {
   }
   check({force=false} = {}) {
     if (this.abort.signal.aborted) return Promise.resolve(this.snapshot());
-    return this.pending ??= this.refresh(force).catch(error => {
-      if (!this.abort.signal.aborted) {
+    if (this.changingChannel) return this.changingChannel.then(() => this.check({force}));
+    const channel = this.channel(), previous = this.pending;
+    if (previous?.channel === channel && (!force || previous.force || previous.fetching)) return previous.done;
+    previous?.controller.abort();
+    const request = {channel, force, controller:new AbortController()};
+    const signal = AbortSignal.any([this.abort.signal, request.controller.signal]);
+    this.pending = request;
+    request.done = this.refresh(request, signal).catch(error => {
+      if (!signal.aborted && channel === this.channel()) {
         this.error = '暂时无法同步录制规则，沿用上次校验通过的名单。';
         this.store.diagnostics?.record('录制规则', error, {level:'警告'});
       }
-    }).then(() => this.snapshot()).finally(() => { this.pending = null; });
+    }).then(() => {
+      if (!this.abort.signal.aborted && (signal.aborted || channel !== this.channel())) return this.check();
+      return this.snapshot();
+    }).finally(() => {
+      this.requests.delete(request.done);
+      if (this.pending === request) this.pending = null;
+    });
+    this.requests.add(request.done);
+    return request.done;
   }
-  async refresh(force) {
-    const channel = this.channel(), key = this.stateKey(channel), now = this.now();
+  async refresh(request, signal) {
+    const {channel, force} = request, key = this.stateKey(channel), now = this.now();
     const saved = this.store.setting(key) ?? {};
     const cached = this.cached(channel, saved);
-    if (channel !== this.activeChannel) await this.apply(channel, cached);
+    if (channel !== this.activeChannel) {
+      await this.apply(channel, cached, signal);
+      if (signal.aborted || this.channel() !== channel) return;
+      this.error = '';
+    }
     const checkedAt = saved.checkedAt ?? 0;
     if (!force && checkedAt <= now && now - checkedAt < FOUR_HOURS && localDay(checkedAt) === localDay(now)) return;
     if (!force && this.lastAttempt?.channel === channel && now - this.lastAttempt.at < 15 * 60_000) return;
+    request.fetching = true;
     this.lastAttempt = {channel,at:now};
     const response = await this.fetcher('https://caibao.media/releases/' + POLICY_FILES[channel], {
-      signal:AbortSignal.any([this.abort.signal, AbortSignal.timeout(5000)]), redirect:'error',
+      signal:AbortSignal.any([signal, AbortSignal.timeout(5000)]), redirect:'error',
       headers:cached && saved.etag ? {'If-None-Match':saved.etag, 'Cache-Control':'no-cache'} : {'Cache-Control':'no-cache'},
     });
-    if (this.abort.signal.aborted || this.channel() !== channel) { await response.body?.cancel(); return; }
+    if (signal.aborted || this.channel() !== channel) { await response.body?.cancel(); return; }
     if (response.status === 304 && cached) {
       this.store.setting(key, {...saved,checkedAt:now}); this.error = ''; return;
     }
@@ -92,8 +153,11 @@ export class RecordingPolicy {
         policy.revision === cached.revision && envelope.data !== saved.envelope.data)) {
       throw new Error('官网返回了旧版或冲突的录制规则。');
     }
-    if (this.abort.signal.aborted || this.channel() !== channel) return;
-    if (this.revision !== policy.revision) await this.apply(channel, policy);
+    if (signal.aborted || this.channel() !== channel) return;
+    if (this.revision !== policy.revision) {
+      await this.apply(channel, policy, signal);
+      if (signal.aborted || this.channel() !== channel) return;
+    }
     this.store.setting(key, {envelope,etag:response.headers.get('etag')||'',checkedAt:now});
     this.error = '';
   }
@@ -105,6 +169,6 @@ export class RecordingPolicy {
   async close() {
     clearInterval(this.timer);
     this.abort.abort();
-    await this.pending;
+    await Promise.allSettled([...this.requests, ...this.removals, this.changingChannel]);
   }
 }

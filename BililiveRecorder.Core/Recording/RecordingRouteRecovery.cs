@@ -6,6 +6,7 @@ namespace BililiveRecorder.Core.Recording
 {
     internal sealed class RecordingRouteRecovery
     {
+        internal StreamRouteHealth RouteHealth { get; } = new();
         private readonly object sync = new();
         private long? lastOutput;
         private int retrySlot;

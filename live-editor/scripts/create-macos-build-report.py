@@ -1,15 +1,22 @@
-"""Collect completed native release QA into macos-build.json before signing."""
+"""Run full tests and native checks on a Mac release candidate; retain its receipts."""
 import argparse
 import hashlib
 import json
+import os
+import plistlib
 import re
+import subprocess
+import sys
+import tempfile
 import xml.etree.ElementTree as ET
-import zipfile
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+from macos_release_window import check_window
 
-def require(condition, message):
-    if not condition:
+
+def require(ok, message):
+    if not ok:
         raise ValueError(message)
 
 
@@ -17,88 +24,134 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
-def digest(stream):
-    sha = hashlib.sha256()
-    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-        sha.update(chunk)
-    return sha.hexdigest()
+def write_report(path, data):
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(data, stream, ensure_ascii=False, indent=2)
+        stream.write("\n")
 
 
-def test_log(path, revision):
-    lines = path.read_text(encoding="utf-8-sig").splitlines()
-    require(lines and lines[0] == "Source commit: " + revision, f"Wrong test source in {path}")
-    return "\n".join(lines[1:])
+def sha256(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
-def collect(args):
-    bundle = read_json(args.manifest)
-    archives = read_json(args.qa / "macos-archives.json")
-    source = read_json(args.qa / "macos-source-audit.json")
-    window = read_json(args.qa / "macos-native-window.json")
-    version, build = bundle["version"], bundle["buildRevision"]
-    revision = source["gitCommit"]
-    require(re.fullmatch("[a-f0-9]{40}", revision) and revision in source["cliVersion"], "Core build source mismatch")
-    require((source["appVersion"], source["buildRevision"]) == (version, build), "Bundle version mismatch")
-    require(source["codesignDeepStrict"] is True and source["sourceMismatches"] == [] and
-            source["trackedServerSharedFilesVerified"] > 0, "Packaged source checks failed")
-    files = {row["path"]: row for row in bundle["files"]}
-    require(source["signedManifestFilesVerified"] == archives["bundleFiles"] == len(files) > 0 and
-            bundle["architecture"] == "arm64", "Archive file counts or architecture differ")
-    checks = {key: archives[key] for key in ("dmgManifest", "zipManifest", "signatureVerification", "runtimeEntitlements")}
-    require(all(value == "passed" for value in checks.values()), "Archive verification failed")
-    require(window["nativeExitCode"] == window["nativeQuitRequest"] == 0 and window["backendExited"] is True and
-            window["desktopServiceDescriptorGone"] is True and window["verifiedHttpStatus"] and
-            all(status == 200 for status in window["verifiedHttpStatus"]), "Native window QA failed")
+def revision_of(repo):
+    changed = subprocess.check_output(["git", "status", "--porcelain"], cwd=repo)
+    require(not changed, "Run release QA in a clean checkout with the QA directory outside tracked sources")
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
 
-    base = f"Caibo-{version}-macos-arm64"
-    assets = {}
-    for ext in ("dmg", "zip"):
-        asset = args.assets / f"{base}.{ext}"
-        with asset.open("rb") as stream:
-            assets[asset.name] = {"bytes": asset.stat().st_size, "sha256": digest(stream)}
-        require(assets[asset.name] == archives["assets"][asset.name], f"Archived package changed: {asset.name}")
-    # Match the signed bundle used for window QA to the verified release ZIP.
-    # ditto on some macOS versions stores its non-ASCII prefix without a UTF-8 flag.
-    core = "Contents/Resources/runtime/recorder/BililiveRecorder.Core.dll"
-    require(files[core]["sha256"] == source["coreSha256"], "Tested recorder differs from bundle manifest")
-    with zipfile.ZipFile(args.assets / f"{base}.zip") as archive:
-        for name in (core, "Contents/MacOS/CaiboDesktop", "Contents/_CodeSignature/CodeResources"):
-            entries = [n for n in archive.namelist() if n.partition("/")[0].endswith(".app") and n.partition("/")[2] == name]
-            require(len(entries) == 1, f"Missing or duplicate archived file: {name}")
-            with archive.open(entries[0]) as packed, (Path(window["bundle"]) / name).open("rb") as tested:
-                require(digest(packed) == digest(tested) == files[name]["sha256"], f"Native QA bundle mismatch: {name}")
-    checks.update(nativeWindowStartupShutdown="passed", packagedSourceAudit="passed")
 
-    editor = test_log(args.node_log, revision)
-    totals = dict(re.findall(r"^[ℹ#]\s+(tests|pass|fail|cancelled|skipped|todo)\s+(\d+)\s*$", editor, re.M))
-    counts = {key: int(totals[key]) for key in ("tests", "pass", "fail", "cancelled", "skipped", "todo")}
+def full_tests(repo, qa, revision):
+    editor = repo / "live-editor"
+    tests = sorted(editor.glob("test/*.test.js"))
+    require(tests, "No editor tests found")
+    project = repo / "test/BililiveRecorder.Core.UnitTests/BililiveRecorder.Core.UnitTests.csproj"
+    trx = qa / "core.trx"
+    tasks = [
+        # Media encoders and native Swift test helpers share the release Mac.
+        (editor, qa / "node.log", ["node", "--test", "--test-concurrency=2", "--test-reporter=spec", *tests]),
+        (repo, qa / "core.log", ["dotnet", "test", project, "-c", "Release", "-f", "net8.0", "--no-restore",
+                                 "--logger", "trx;LogFileName=core.trx", "--results-directory", qa]),
+    ]
+    for cwd, log, command in tasks:
+        with log.open("x", encoding="utf-8") as stream:
+            stream.write("Source commit: " + revision + "\n")
+            stream.flush()
+            subprocess.run(command, cwd=cwd, check=True, stdout=stream, stderr=subprocess.STDOUT)
+
+    node = qa / "node.log"
+    summary = dict(re.findall(r"^ℹ\s+(tests|pass|fail|skipped|cancelled|todo)\s+(\d+)\s*$", node.read_text(), re.M))
+    counts = {key: int(summary[key]) for key in ("tests", "pass", "fail", "skipped", "cancelled", "todo")}
     require(counts["pass"] > 0 and counts["fail"] == counts["cancelled"] == 0 and
-            counts["tests"] == counts["pass"] + counts["skipped"] + counts["todo"], "Node tests failed or incomplete")
-    core_log = test_log(args.dotnet_log, revision)
-    require(str(args.trx.resolve()) in core_log, "The .NET test log does not identify this TRX result")
-    trx = ET.parse(args.trx)
-    unit = trx.find(".//{*}UnitTest")
-    require(unit is not None and unit.get("storage", "").lower().endswith("bililiverecorder.core.unittests.dll"),
-            "Expected a recorder core unit test run")
-    summary = trx.find(".//{*}ResultSummary")
-    require(summary is not None and summary.get("outcome") in ("Passed", "Completed"), "Recorder test run failed")
-    counters = summary.find("{*}Counters").attrib
+            counts["tests"] == counts["pass"] + counts["skipped"] + counts["todo"], "Incomplete editor test run")
+    result = ET.parse(trx).find(".//{*}ResultSummary")
+    require(result is not None and result.get("outcome") in ("Completed", "Passed"), "Incomplete recorder test run")
+    counters = result.find("{*}Counters").attrib
     passed, total = int(counters["passed"]), int(counters["total"])
     require(total >= passed > 0 and int(counters["executed"]) == passed and int(counters["failed"]) == 0,
-            "Recorder tests failed or incomplete")
+            "Recorder tests failed")
+    return {
+        "fullRegression": {"sourceRevision": revision, "editorFiles": len(tests), "coreProject": project.stem,
+                           "editorLogSha256": sha256(node), "coreTrxSha256": sha256(trx)},
+        "nodeTests": {"passed": counts["pass"], "failed": 0, "skipped": counts["skipped"], "sourceRevision": revision},
+        "coreTests": {"passed": passed, "failed": 0, "skipped": total - passed, "sourceRevision": revision},
+    }
+
+
+def verify_bundle(app, files, entitlements):
+    actual = {p.relative_to(app).as_posix(): p for p in app.rglob("*") if p.is_file()}
+    require(actual.keys() == files.keys(), f"Packaged files differ from manifest in {app}")
+    for name, path in actual.items():
+        entry = files[name]
+        require(path.stat().st_size == entry["bytes"] and sha256(path) == entry["sha256"], name)
+    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], check=True)
+    for binary in ("node/node", "recorder/BililiveRecorder.Cli"):
+        raw = subprocess.check_output(["/usr/bin/codesign", "-d", "--entitlements", ":-",
+                                       app / "Contents/Resources/runtime" / binary])
+        require(plistlib.loads(raw) == entitlements, f"Runtime entitlements differ: {binary}")
+
+
+def release_report(repo, output, qa):
+    revision = revision_of(repo)
+    info = read_json(repo / "live-editor/package.json")
+    version, build = info["version"], info["buildRevision"]
+    manifest = read_json(output / "manifest.json")
+    require((manifest["version"], manifest["buildRevision"], manifest["architecture"]) == (version, build, "arm64"),
+            "Source and packaged manifest differ")
+    files = {entry["path"]: entry for entry in manifest["files"]}
+    require(len(files) == len(manifest["files"]) > 0, "Incomplete or duplicate manifest entries")
+    entitlements = plistlib.loads((repo / "live-editor/desktop-macos/entitlements.plist").read_bytes())
+    archives = [output / f"Caibo-{version}-macos-arm64.{ext}" for ext in ("zip", "dmg")]
+    def receipts():
+        return {p.name: {"bytes": p.stat().st_size, "sha256": sha256(p)} for p in archives}
+    qa.mkdir(mode=0o700, parents=True, exist_ok=False)
+    assets = receipts()
+    tests = full_tests(repo, qa, revision)
+    with tempfile.TemporaryDirectory(dir=qa, prefix="native-") as temporary:
+        stage = Path(temporary)
+        bundle_name = "菜播·录包机.app"
+        unpacked = stage / "zip"
+        subprocess.run(["/usr/bin/ditto", "-x", "-k", archives[0], unpacked], check=True)
+        app = unpacked / bundle_name
+        verify_bundle(app, files, entitlements)
+        mount = stage / "dmg"
+        mount.mkdir()
+        subprocess.run(["/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, archives[1]], check=True)
+        try:
+            verify_bundle(mount / bundle_name, files, entitlements)
+        finally:
+            subprocess.run(["/usr/bin/hdiutil", "detach", mount], check=True)
+        resources = app / "Contents/Resources"
+        names = subprocess.check_output(["git", "ls-files", "-z", "--", "live-editor/server", "live-editor/shared",
+                                         "live-editor/package.json"], cwd=repo).decode().split("\0")
+        for name in filter(None, names):
+            require((resources / name).read_bytes() == (repo / name).read_bytes(), f"Packaged source differs: {name}")
+        cli = resources / "runtime/recorder/BililiveRecorder.Cli"
+        core_version = subprocess.check_output([cli, "--version"], cwd=stage, text=True,
+                                              env={**os.environ, "BILILIVERECORDER_DISABLE_FILE_LOG": "1"})
+        require(revision in core_version, "Packaged recorder belongs to a different commit")
+        native = check_window(app, stage, qa)
+    require(revision_of(repo) == revision and receipts() == assets, "Candidate changed while being tested")
+    checks = dict.fromkeys(("dmgManifest", "zipManifest", "signatureVerification", "runtimeEntitlements",
+                            "packagedSourceAudit", "nativeWindowStartupShutdown"), "passed")
+    write_report(qa / "macos-native-window.json", native)
+    write_report(qa / "macos-archives.json", {"bundleFiles": len(files), "assets": assets,
+                 **{key: checks[key] for key in ("dmgManifest", "zipManifest", "signatureVerification", "runtimeEntitlements")}})
+    write_report(qa / "macos-source-audit.json", {"gitCommit": revision, "cliVersion": core_version.strip(),
+                 "signedManifestFilesVerified": len(files), "sourceFilesVerified": len(names)-1})
     return {"version": version, "buildRevision": build, "buildId": f"{version}-r{build}",
-            "applicationSourceRevision": revision, "releaseRevision": revision,
-            "architecture": bundle["architecture"], "signing": bundle["signing"], "notarized": bundle["notarized"],
-            "nodeTests": {"passed": counts["pass"], "failed": 0, "skipped": counts["skipped"], "sourceRevision": revision},
-            "coreTests": {"passed": passed, "failed": 0, "skipped": total - passed, "sourceRevision": revision},
-            "localChecks": checks, "assets": assets}
+            "applicationSourceRevision": revision, "releaseRevision": revision, "architecture": "arm64",
+            "signing": manifest["signing"], "notarized": manifest["notarized"], **tests, "localChecks": checks, "assets": assets}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ("assets", "qa", "manifest", "node_log", "dotnet_log", "trx", "output"):
-        parser.add_argument(arg, type=Path)
+    parser.add_argument("assets", type=Path, help="build-macos.sh output containing manifest.json, ZIP and DMG")
+    parser.add_argument("qa", type=Path, help="new QA directory for full test logs and macos-build.json")
+    parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[2], help="clean candidate checkout")
     args = parser.parse_args()
-    report = collect(args)
-    with args.output.open("x", encoding="utf-8") as stream:
-        stream.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    report = release_report(args.source.resolve(), args.assets.resolve(), args.qa.resolve())
+    write_report(args.qa / "macos-build.json", report)

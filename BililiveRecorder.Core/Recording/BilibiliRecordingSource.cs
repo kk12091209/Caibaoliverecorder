@@ -16,10 +16,24 @@ namespace BililiveRecorder.Core.Recording
 
         internal static IReadOnlyList<BilibiliRecordingSource> Plan(StreamItem[] streams, IReadOnlyList<StreamCodecQn> qualities,
             bool allowHls, StreamRouteHealth health, int roomId, DateTimeOffset now, bool retryCoolingRoutes = false)
+            => Plan(streams, qualities, allowHls, health, roomId, now, retryCoolingRoutes, out _);
+
+        internal static IReadOnlyList<BilibiliRecordingSource> Plan(StreamItem[] streams, IReadOnlyList<StreamCodecQn> qualities,
+            bool allowHls, StreamRouteHealth health, int roomId, DateTimeOffset now, bool retryCoolingRoutes,
+            out DateTimeOffset? earliestRetryAfter)
         {
             var preferred = Candidates(streams, qualities.Where(q => q.Qn != AnyCurrentQuality), allowHls, health, roomId, now);
             var fallback = Candidates(streams, qualities.Where(q => q.Qn == AnyCurrentQuality), allowHls, health, roomId, now);
-            var routes = preferred.Concat(fallback).GroupBy(candidate => candidate.Route).Select(group => group.First()).ToArray();
+            var routes = new List<BilibiliRecordingSource>();
+            earliestRetryAfter = null;
+            foreach (var source in preferred.Concat(fallback).GroupBy(candidate => candidate.Route).Select(group => group.First()))
+            {
+                var deadline = health.RetryAfter(roomId, source.Route, now);
+                if (!deadline.HasValue) routes.Add(source);
+                else if (!earliestRetryAfter.HasValue || deadline < earliestRetryAfter) earliestRetryAfter = deadline;
+            }
+            if (routes.Count == 0) return Array.Empty<BilibiliRecordingSource>();
+            earliestRetryAfter = null;
             var healthy = routes.Where(candidate => !health.IsCoolingDown(roomId, candidate.Route, now)).ToArray();
             // The same codec can be advertised across separate stream items. Repeated brief
             // recordings must stay behind the other cooled alternatives across those items too.
@@ -27,7 +41,7 @@ namespace BililiveRecorder.Core.Recording
             if (healthy.Length == 0) return (retryCoolingRoutes ? cooling : cooling.Take(1)).ToArray();
             var primary = healthy[0];
             var preferredRoutes = healthy.OrderBy(candidate => candidate.Requested == primary.Requested ? 0 : 1);
-            // During a recording interruption, cooldown affects order only. A CDN may
+            // During a recording interruption, a local failure penalty affects order only. A CDN may
             // recover before the cooldown expires, so keep it eligible for this round.
             return (retryCoolingRoutes ? preferredRoutes.Concat(cooling) : preferredRoutes).ToArray();
         }

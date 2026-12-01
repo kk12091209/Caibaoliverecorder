@@ -224,8 +224,8 @@ export class XiaohongshuPlatform {
       return this.core.policy?.blocked(this.id,item.uid)&&!room?.recording&&!(room&&this.core.continuesBroadcast(room));
     });
     if(restricted){
-      this.checking=this.anchorAction(userPrefix+restricted.uid,'remove',{confirmed:true})
-        .then(()=>this.core.policy.removed(restricted.name))
+      this.checking=this.core.policy.removeIfBlocked(this.id,restricted.uid,restricted.name,
+        ()=>this.anchorAction(userPrefix+restricted.uid,'remove',{confirmed:true}))
         .catch(error=>this.core.reportPollError(error))
         .finally(()=>{this.checking=null;});
       return this.checking;

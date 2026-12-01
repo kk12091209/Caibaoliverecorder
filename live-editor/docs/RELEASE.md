@@ -49,7 +49,7 @@
 
 完成后分别运行 `scripts/test-release.ps1 -Package <ZIP或7z> -OutputRoot <新的测试解压目录>`，核对逐文件 SHA-256、顶层四项、空视频目录、隐私排除，并验证随包 Node SQLite 与 FFmpeg 软件编码。新布局清单的 `layoutVersion` 为 2。
 
-再运行 `scripts/test-installer.ps1 -Stage <未压缩工作目录> -ToolsRoot <工具缓存>`。脚本编译独立 QA 身份，在 `.tools/release-qa` 实际执行安装、升级与卸载；核对文件哈希、快捷方式与卸载记录、忙时拒绝维护、空闲安全退出。升级必须保留录像、数据库和导出视频；卸载必须删除整个安装目录，包括原片、分片、render-cache、临时文件、浏览器资料、数据库备份和未登记文件。安装目录外的文件及目录链接目标必须保留。安装与卸载不强制结束正在录制或处理的后台，不使用真实录像目录做测试。
+再运行 `scripts/test-installer.ps1 -Stage <未压缩工作目录> -ToolsRoot <工具缓存>`。脚本编译独立 QA 身份，在 `.tools/release-qa` 实际执行安装、升级与卸载。工作流从上一正式版的 ZIP 中定位启动器并设置 `CAIBO_PREVIOUS_DESKTOP`、`CAIBO_PREVIOUS_RELEASE_VERSION`，发布验收使用 `-RequirePrevious`。报告的 `previousUpgrade` 记录实测的旧产品版本、构建号、替换文件数和升级后核验文件数。开发机只跑当前安装器时，此字段为空。脚本核对文件哈希、快捷方式与卸载记录、忙时拒绝维护、空闲安全退出。升级必须保留录像、数据库和导出视频。卸载须清除整个测试安装目录并保留目录外的文件及链接目标。所有测试均使用独立数据目录。
 
 v0.1.3 起采用完整卸载。安装只接受专用文件夹，拒绝磁盘根目录、系统目录和没有本程序安装信息的非空共享目录。安装后保存产品身份与绝对目录标记；卸载前再次核对身份和路径，再执行安装目录清理。卸载确认明确告知目录内全部文件会永久删除，用户需先将要保留的文件移到目录外。升级没有目录清理动作；便携版不创建卸载记录。
 
@@ -90,27 +90,15 @@ Windows 的 Node、FFmpeg 源码、工具链和 macOS 运行时的下载地址�
 
 ## Mac 原生验收报告
 
-在同一候选提交的干净工作树及独立输出目录完成构建与回归。先按 [Mac 构建说明](MACOS.md) 生成 App、ZIP、DMG 与 `manifest.json`。每次原生验收将以下结果写入同一 QA 目录。
-
-| 验收记录 | 来源 |
-| --- | --- |
-| `macos-archives.json` | 只读挂载 DMG、另行解开 ZIP，两次都对照逐文件清单，校验包签名和随包 Node、录制核心的 entitlement。记录四项检查结果、文件数、两个归档名、大小及 SHA-256。 |
-| `macos-source-audit.json` | 将实际包内文件与构建提交比较，记录版本、修订、核心 SHA-256 与 CLI 版本中的提交、通过数量及不匹配列表。 |
-| `macos-native-window.json` | 用隔离的数据和导出目录启动同一 App，记录真实 bundle 路径、HTTP 就绪状态、退出码、后台退出和服务描述文件回收结果。汇总时保留受测 App 可读。 |
-
-两份测试日志的首行记录本次实际检出的提交。以下命令从仓库根运行，`qa` 和 `out` 分别是本轮 QA 和打包的绝对路径；先按开发环境说明准备好工具与依赖。
+在同一候选提交的干净工作树中按 [Mac 构建说明](MACOS.md) 生成 App、ZIP、DMG 与 `manifest.json`。用打包输出的绝对路径设置 `out`，用仓库外或已忽略的全新目录路径设置 `qa`，在仓库根目录执行下列命令。
 
 ```sh
-set -e
 source live-editor/scripts/dev-env.sh
-printf 'Source commit: %s\n' "$(git rev-parse HEAD)" > "$qa/node.log"
-(cd live-editor && npm test) >> "$qa/node.log" 2>&1
-printf 'Source commit: %s\n' "$(git rev-parse HEAD)" > "$qa/core.log"
-dotnet test test/BililiveRecorder.Core.UnitTests/BililiveRecorder.Core.UnitTests.csproj -c Release -f net8.0 --logger 'trx;LogFileName=core.trx' --results-directory "$qa" >> "$qa/core.log" 2>&1
-python3 live-editor/scripts/create-macos-build-report.py "$out" "$qa" "$out/manifest.json" "$qa/node.log" "$qa/core.log" "$qa/core.trx" "$out/macos-build.json"
+dotnet restore test/BililiveRecorder.Core.UnitTests/BililiveRecorder.Core.UnitTests.csproj
+python3 live-editor/scripts/create-macos-build-report.py "$out" "$qa"
 ```
 
-汇总入口读取原生验收记录、Node 汇总和 .NET TRX，复算两个归档的 SHA-256，并对照受测 App、逐文件清单及 ZIP 中的桌面程序、核心和签名资源。已发布测试版的同构建晋升沿用原始两端报告及签名清单。
+此入口自行枚举编辑器全部测试文件，运行完整核心单元测试项目并保存原始日志和 TRX。它分别解开 ZIP、只读挂载 DMG，对两份 App 核对逐文件清单、签名与运行时授权，比较包内源码和构建提交，并从已验收的 ZIP 启动窗口，确认页面和服务就绪、隔离路径正确以及退出后服务已关闭。验收完毕后从 `$qa/macos-build.json` 上传报告原件，保留同目录的测试及原生检查记录。
 
 ## 更新清单与版本号
 
@@ -126,7 +114,7 @@ node live-editor/scripts/create-update-manifest.mjs release.json windows-build.j
 
 脚本将 Release 的 `target_commitish` 与两端的构建提交核对，并要求 GitHub 上两份安装包的文件名、大小和 SHA-256 与各自原生报告的 `assets[文件名].bytes`、`sha256` 一致。Windows 报告包含原生桌面检查和便携包回放结果。Mac 报告分别核对编辑器和录制核心测试的源码提交，并包含原生窗口启停、DMG/ZIP 校验、签名与运行时权限校验及包内源码核对的结果。
 
-同一构建转正时，生成和签名两步都传入原测试版的 `caibao-update.json` 作为最后一个参数。原先没有安装包摘要字段的 Windows 报告可在这种情况下沿用，脚本会逐项核对已签名的测试清单。新构建直接发布时需提供该构建自己的原生报告和安装包摘要。
+同一构建转正时，生成和签名两步都传入原测试版的 `caibao-update.json` 作为最后一个参数。新签名清单同时绑定两份已上传原生报告的大小及 SHA-256。旧测试清单只记录安装包时，还需提供原测试版发布后的 GitHub Release JSON，作为两个命令的最后一个参数（紧接测试版签名清单）。历史归档的默认位置为测试版签名清单旁的 `qa/github-public.json`，其标签、提交、两份安装包与原始报告均须一致。新构建直接发布时需提供该构建自己的原生报告和安装包摘要。
 
 4. **最后上传 `update-manifest.json`**，核对清单中的安装包大小/哈希与 GitHub 附件一致，再公开 Release 并设为最新。不可在公开发布中逐个替换附件，让用户取得混合版本。
 5. 从公开地址测试清单和两端安装包。已安装相同构建的设备确认其渠道，较高的产品版本或同版本更高的构建号可触发更新。0.2.3 起客户端优先使用下述菜包签名渠道。

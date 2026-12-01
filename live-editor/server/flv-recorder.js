@@ -146,11 +146,8 @@ export class FlvRecorder {
           const capturingRoom = room.actualRoom || room.openingRoomId;
           if(!metadata.streaming||capturingRoom&&capturingRoom!==metadata.roomId){await this.finish(room);}
           if(this.policy?.blocked(this.platform,metadata.ownerId)){
-            if(!this.policyPending(room)&&!room.followOnly){
-              await this.removeRoom(room.webRid,true);
-              this.policy.removed(room.name);
-              continue;
-            }
+            if(!this.policyPending(room)&&!room.followOnly&&await this.policy.removeIfBlocked(this.platform,metadata.ownerId,room.name,
+              ()=>this.removeRoom(room.webRid,true)))continue;
           }else await this.onRoomMetadata?.(room,metadata);
           if(this.closed||version!==this.credentialVersion)continue;
           this.maybeRecord(room);
@@ -293,8 +290,8 @@ export class FlvRecorder {
       }
     }
   }
-  async startRoom(key){this.assertOpen();const room=this.room(key);if(this.policy?.blocked(this.platform,room.metadata?.ownerId))this.policy.assertAllowed(this.platform,room.metadata.ownerId);room.followOnly=false;room.enabled=true;room.blocked=false;room.error='';room.recoveryFailures=0;room.recoveryReason='';clearTimeout(room.recoveryTimer);room.recoveryTimer=null;room.retryAt=0;room.nextPoll=0;this.save();await this.poll();this.maybeRecord(room);}
-  async setAuto(key,enabled){this.assertOpen();const room=this.room(key);if(enabled&&this.policy?.blocked(this.platform,room.metadata?.ownerId))this.policy.assertAllowed(this.platform,room.metadata.ownerId);room.followOnly=false;room.autoRecord=!!enabled;if(enabled){room.enabled=true;room.blocked=false;room.retryAt=0;room.nextPoll=0;}else if(!room.active){room.enabled=false;if(!this.wanted(room))await this.finish(room);}this.save();await this.poll();}
+  async startRoom(key){this.assertOpen();const room=this.room(key);this.policy?.assertAllowed(this.platform,room.metadata?.ownerId,{requireIdentity:false});room.followOnly=false;room.enabled=true;room.blocked=false;room.error='';room.recoveryFailures=0;room.recoveryReason='';clearTimeout(room.recoveryTimer);room.recoveryTimer=null;room.retryAt=0;room.nextPoll=0;this.save();await this.poll();this.maybeRecord(room);}
+  async setAuto(key,enabled){this.assertOpen();const room=this.room(key);if(enabled)this.policy?.assertAllowed(this.platform,room.metadata?.ownerId,{requireIdentity:false});room.followOnly=false;room.autoRecord=!!enabled;if(enabled){room.enabled=true;room.blocked=false;room.retryAt=0;room.nextPoll=0;}else if(!room.active){room.enabled=false;if(!this.wanted(room))await this.finish(room);}this.save();await this.poll();}
   async finish(room){
     room.routePass=0;
     clearTimeout(room.recoveryTimer);room.recoveryTimer=null;room.recoveryReason='';room.recoveryFailures=0;

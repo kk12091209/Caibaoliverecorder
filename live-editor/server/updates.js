@@ -196,14 +196,15 @@ export class Updates {
   start(){if(this.started||this.closed)return;this.started=true;this.startTimer=setTimeout(()=>{this.autoCheck({startup:true});void this.cleanupRetiredDownloads();},5000);this.startTimer.unref?.();this.timer=setInterval(()=>{this.autoCheck();void this.cleanupRetiredDownloads();},3600000);this.timer.unref?.();}
   autoCheck({startup=false}={}){if(!this.closed&&this.snapshot().enabled&&(startup||this.now()-this.checkedAt>=DAY))return this.check().catch(()=>{});}
   setEnabled(enabled){if(typeof enabled!=='boolean')fail('更新检查设置无效。');const previous=this.snapshot().enabled;this.store.setting('update-enabled',enabled);if(enabled&&!previous&&this.started)void this.autoCheck({startup:true});return this.snapshot();}
-  async setBetaEnabled(enabled){
+  async setBetaEnabled(enabled, coordinateChange){
     if(typeof enabled!=='boolean')fail('测试版本设置无效。');
     if(this.closed||this.changingChannel||this.applying||this.installTask||this.clearingCache)fail('更新任务正在进行，请稍后切换。');
     if(enabled===this.betaEnabled)return this.snapshot();
     if(this.downloadTask&&!this.candidate?.prerelease)fail('请等待正式版下载完成后切换。');
     this.changingChannel=true;
     try{
-      this.store.setting('update-beta-enabled',enabled);
+      const commit=()=>this.store.setting('update-beta-enabled',enabled);
+      if(coordinateChange)await coordinateChange(commit);else commit();
       this.checkController?.abort();
       const autoInstall=this.store.setting('update-auto-install');
       const saved=this.store.setting('update-download');

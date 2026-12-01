@@ -270,9 +270,11 @@ test('下载无进展会结束并清理临时文件；启动恢复只清理已�
 
 function nativeReleaseEvidence(version, buildRevision, sourceRevision) {
   const windows={version,buildRevision,sourceRevision,assets:{}};
+  windows.previousUpgrade={version:'0.1.5',buildRevision:1,changedFiles:5,verifiedFiles:100};
   for(const key of ['nodeTests','coreTests','coreLifecycle','portableZip','portable7z','installerUpgradeUninstall','nativeDesktopUI','packagedRecoveryReplay'])windows[key]='passed';
   const mac={version,buildRevision,applicationSourceRevision:sourceRevision,releaseRevision:sourceRevision,
     nodeTests:{passed:1,failed:0,sourceRevision},coreTests:{passed:1,failed:0,sourceRevision},localChecks:{},assets:{}};
+  mac.fullRegression={sourceRevision,editorFiles:4,coreProject:'BililiveRecorder.Core.UnitTests',editorLogSha256:'b'.repeat(64),coreTrxSha256:'c'.repeat(64)};
   for(const key of ['dmgManifest','zipManifest','signatureVerification','runtimeEntitlements','nativeWindowStartupShutdown','packagedSourceAudit'])mac.localChecks[key]='passed';
   const assets=[windows,mac].map((report,i)=>{
     const platform=i?'darwin-arm64':'win32-x64',published=publication(platform,buildRevision,version);
@@ -280,6 +282,10 @@ function nativeReleaseEvidence(version, buildRevision, sourceRevision) {
     report.assets[asset.name]={bytes:published.bytes.length,sha256:sha(published.bytes)};
     return asset;
   });
+  for(const [name,report] of [['windows-build.json',windows],['macos-build.json',mac]]){
+    const bytes=Buffer.from(JSON.stringify(report));
+    assets.push({name,state:'uploaded',size:bytes.length,digest:'sha256:'+sha(bytes)});
+  }
   return {windows,mac,assets};
 }
 
@@ -296,6 +302,7 @@ test('发布清单要求两端版本、修订、源码和真实验证结果一�
   for(const mutate of [x=>x[1].buildRevision++,x=>x[2].applicationSourceRevision='b'.repeat(40),x=>x[1].portable7z='failed',
     x=>x[1].nativeDesktopUI='failed',x=>delete x[1].packagedRecoveryReplay,x=>delete x[2].nodeTests.passed,
     x=>x[2].nodeTests.sourceRevision='b'.repeat(40),x=>x[2].coreTests.failed=1,x=>x[2].coreTests.sourceRevision='b'.repeat(40),x=>delete x[2].coreTests.sourceRevision,
+    x=>delete x[2].fullRegression,x=>delete x[1].previousUpgrade,x=>x[1].previousUpgrade.changedFiles=0,
     x=>x[2].localChecks.nativeWindowStartupShutdown='failed',x=>delete x[2].localChecks.packagedSourceAudit,
     x=>x[0].assets[0].digest='sha256:'+'d'.repeat(64),x=>x[0].assets[1].size++,x=>delete x[1].assets,x=>delete x[2].assets,
     x=>x[0].assets[0].digest=null,x=>x[0].assets.push(x[0].assets[0])]){
@@ -411,9 +418,15 @@ test('转正清单接受相同安装包，任一平台重新打包都拒绝',asy
   assert.throws(()=>createUpdateManifest(replaced,windows,otherMac,['正式'],preview),/Promotion changed/);
   const oldWindows={...windows};delete oldWindows.assets;delete oldWindows.packagedRecoveryReplay;
   const oldMac=structuredClone(mac);delete oldMac.coreTests.sourceRevision;
-  assert.equal(createUpdateManifest(stable,oldWindows,oldMac,['正式'],preview).buildId,buildId);
+  const oldPreview={...preview};delete oldPreview.reports;
+  const oldRelease={...release,draft:false};
+  assert.equal(createUpdateManifest(stable,oldWindows,oldMac,['正式'],oldPreview,oldRelease).buildId,buildId);
+  assert.throws(()=>createUpdateManifest(stable,oldWindows,oldMac,['正式'],oldPreview),/original signed preview/);
+  const changedReport=structuredClone(stable);changedReport.assets[3].size++;
+  assert.throws(()=>createUpdateManifest(changedReport,oldWindows,oldMac,['正式'],oldPreview,oldRelease),/changed the native build report/);
+  assert.throws(()=>createUpdateManifest(changedReport,windows,mac,['正式'],preview),/changed the native build report/);
   const wrongWindows=structuredClone(stable);wrongWindows.assets[0].size++;
-  assert.throws(()=>createUpdateManifest(wrongWindows,oldWindows,mac,['正式'],preview),/Promotion changed/);
+  assert.throws(()=>createUpdateManifest(wrongWindows,oldWindows,mac,['正式'],oldPreview,oldRelease),/Promotion changed/);
   assert.throws(()=>createUpdateManifest(stable,oldWindows,mac,['正式']),/packagedRecoveryReplay/);
   assert.throws(()=>createUpdateManifest(stable,{...oldWindows,packagedRecoveryReplay:'failed'},mac,['正式'],preview),/packagedRecoveryReplay/);
 });
@@ -433,6 +446,36 @@ test('签名前重新生成并比较待签清单，拒绝在两步之间更换�
   }
   windows.nativeDesktopUI='failed';
   assert.throws(()=>verifyManifestForSigning(good,evidence,notes),/nativeDesktopUI/);
+});
+
+test('发布入口使用已上传两份原生报告的原始字节，拒绝另一份抽样报告', async t=>{
+  const {readReleaseReports}=await import('../scripts/create-update-manifest.mjs');
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-release-reports-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const {windows,mac,assets}=nativeReleaseEvidence('0.4.11',4,'a'.repeat(40));
+  const releaseFile=path.join(dir,'release.json'),winFile=path.join(dir,'windows-build.json'),macFile=path.join(dir,'macos-build.json');
+  const winBytes=Buffer.from('\uFEFF'+JSON.stringify(windows)+'\r\n');
+  Object.assign(assets.find(a=>a.name==='windows-build.json'),{size:winBytes.length,digest:'sha256:'+sha(winBytes)});
+  await Promise.all([fs.writeFile(winFile,winBytes),fs.writeFile(macFile,JSON.stringify(mac)),fs.writeFile(releaseFile,JSON.stringify({assets}))]);
+  assert.deepEqual((await readReleaseReports(releaseFile,winFile,macFile)).mac,mac);
+  const sample={...mac};delete sample.fullRegression;
+  await fs.writeFile(macFile,JSON.stringify(sample));
+  await assert.rejects(readReleaseReports(releaseFile,winFile,macFile),/differs from the uploaded file: macos-build/);
+  await fs.writeFile(macFile,JSON.stringify(mac));await fs.writeFile(winFile,JSON.stringify(windows));
+  await assert.rejects(readReleaseReports(releaseFile,winFile,macFile),/differs from the uploaded file: windows-build/);
+});
+
+test('从目录别名运行发布工具也会执行入口并报告缺少参数', async t=>{
+  const {spawnSync}=await import('node:child_process');
+  const {fileURLToPath}=await import('node:url');
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-release-cli-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const alias=path.join(dir,'scripts');
+  await fs.symlink(fileURLToPath(new URL('../scripts/',import.meta.url)),alias,process.platform==='win32'?'junction':'dir');
+  for(const script of ['create-update-manifest.mjs','create-caibao-update.mjs']){
+    const result=spawnSync(process.execPath,[path.join(alias,script)],{encoding:'utf8'});
+    assert.equal(result.status,1);assert.match(result.stderr,/Usage:/);
+  }
 });
 
 test('disabling during a beta check discards a response that arrives after the channel changes',async t=>{

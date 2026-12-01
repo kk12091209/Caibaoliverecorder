@@ -68,7 +68,12 @@ foreach ($launch in @('first','reopened')) {
     node @probeArgs
     if ($LASTEXITCODE -ne 0) { throw "Packaged Windows desktop UI failed: $launch" }
 }
-& (Join-Path $PSScriptRoot 'test-installer.ps1') -ProjectRoot $root -Stage (Join-Path $output $name) -ToolsRoot $tools -Version $version
+$installerReport=Join-Path $qa 'installer-upgrade.json'
+& (Join-Path $PSScriptRoot 'test-installer.ps1') -ProjectRoot $root -Stage (Join-Path $output $name) -ToolsRoot $tools -Version $version -RequirePrevious -ReportPath $installerReport
+$install=Get-Content -LiteralPath $installerReport -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($install.result -ne 'passed' -or $null -eq $install.previousUpgrade -or $install.previousUpgrade.changedFiles -lt 1 -or $install.previousUpgrade.verifiedFiles -lt $install.previousUpgrade.changedFiles) {
+    throw 'Missing verified upgrade from a previous Windows installation.'
+}
 $packagedRuntime = Join-Path $verifiedZip.componentRoot 'runtime'
 python test/recovery-replay/verify.py --cli (Join-Path $packagedRuntime 'recorder/BililiveRecorder.Cli.exe') --ffmpeg (Join-Path $packagedRuntime 'ffmpeg/ffmpeg.exe') --ffprobe (Join-Path $packagedRuntime 'ffmpeg/ffprobe.exe') --output (Join-Path $qa 'recovery-replay')
 if ($LASTEXITCODE -ne 0) { throw 'Packaged recording recovery replay failed.' }
@@ -85,6 +90,7 @@ if ($built.version -cne $version -or $built.installer -cne $setupName -or $built
 $metadata = [ordered]@{version=$version;sourceRevision=$revision;sourceUrl=$sourceUrl;runtimeNode=$pinned.node.version;runtimeNodeSha256=$pinned.node.sha256;runtimeFFmpeg=$pinned.ffmpeg.version;runtimeFFmpegManifestSha256=(Get-FileHash -LiteralPath (Join-Path $media 'component.json') -Algorithm SHA256).Hash.ToLowerInvariant();workflowRun=$env:GITHUB_RUN_ID;nodeTests='passed';coreTests='passed';coreLifecycle='passed';portableZip='passed';portable7z='passed';installerUpgradeUninstall='passed';nativeDesktopUI='passed'}
 $metadata.buildRevision=[int]$buildRevision
 $metadata.packagedRecoveryReplay = 'passed'
+$metadata.previousUpgrade = $install.previousUpgrade
 $metadata.assets = @{ $setupName = @{ bytes = $setup.Length; sha256 = $setupSha256 } }
 if ($version -cnotmatch '-beta\.') { $metadata.buildId="$version-r$buildRevision" }
 $metadata | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $output 'windows-build.json') -Encoding UTF8

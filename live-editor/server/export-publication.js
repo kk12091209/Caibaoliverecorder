@@ -146,16 +146,19 @@ export class ExportPublication {
         const after = await plainFile(source); if (!matches(after, identity(stat)) || after.nlink !== 1n) throw failure('SOURCE_CHANGED', '已编码视频在校验期间发生变化，已停止保存。');
         files.push({ temporary: result.temporary, kind: job.mode === 'danmaku' || result.temporary === 'final-danmaku.mp4' ? 'danmaku' : 'video', ...identity(stat) });
       }
-      const manifest = { format: FORMAT, jobId: job.id, session: job.session, directory: path.basename(workDir), mode: job.mode, scope: job.scope || 'clips', outputRoot: job.outputRoot, output: job.output, files, publishedFiles: [], state: 'ready', created: new Date().toISOString() };
-      const targets = resultPaths(manifest);
-      if (results.some((result, index) => !same(absolute(result.file), targets.paths[index].path))) throw failure('INVALID_PATH', '成片输出路径与任务记录不一致。');
-      await this.temporary.retain(workDir, job.id);
-      try {
-        manifest.token = JSON.parse(await fs.readFile(path.join(workDir, OWNER), 'utf8')).token;
-        await this.write(workDir, manifest);
-      } catch (error) { throw pending(error, workDir); }
-      return { directory: workDir, jobId: job.id, state: manifest.state };
+      return this.recordStage(job,workDir,results,files);
     });
+  }
+  async recordStage(job,workDir,results,files){
+    const manifest = { format: FORMAT, jobId: job.id, session: job.session, directory: path.basename(workDir), mode: job.mode, scope: job.scope || 'clips', outputRoot: job.outputRoot, output: job.output, files, publishedFiles: [], state: 'ready', created: new Date().toISOString() };
+    const targets = resultPaths(manifest);
+    if (results.some((result, index) => !same(absolute(result.file), targets.paths[index].path))) throw failure('INVALID_PATH', '成片输出路径与任务记录不一致。');
+    await this.temporary.retain(workDir, job.id);
+    try {
+      manifest.token = JSON.parse(await fs.readFile(path.join(workDir, OWNER), 'utf8')).token;
+      await this.write(workDir, manifest);
+    } catch (error) { throw pending(error, workDir); }
+    return { directory: workDir, jobId: job.id, state: manifest.state };
   }
   async recoveryIntent(workDir,jobId){
     await this.checkDirectory(workDir);
@@ -169,7 +172,7 @@ export class ExportPublication {
     return intent;
   }
   async recoverStage(job){
-    const existing=await this.discover(job.id);if(existing)return existing;
+    const existing=await this.discover(job.id,job.replacedStages);if(existing)return existing;
     const candidates=[];
     for(const directory of new Set([job.pendingPublication?.directory,job.processingRecovery?.directory].filter(Boolean))){
       let intent;try{intent=await this.recoveryIntent(directory,job.id);}catch(error){if(error.code==='ENOENT')continue;throw error;}
@@ -181,14 +184,24 @@ export class ExportPublication {
     if(intent.phase!=='staging')throw failure('RECOVERY_REVIEW','保存记录损坏且可能已有输出，已保留文件，请检查暂存和目标目录。');
     if(intent.mode!==job.mode||(intent.scope||'clips')!==(job.scope||'clips')||intent.session!==job.session)throw failure('INVALID_MANIFEST','暂存恢复意图与原任务不一致，未操作视频。');
     await this.temporary.adoptRetained(directory,job.id);
-    return this.stage({...job,outputRoot:intent.outputRoot,output:intent.output},directory,intent.results,{recover:true});
+    const originalJob={...job,outputRoot:intent.outputRoot,output:intent.output};
+    try{return await this.stage(originalJob,directory,intent.results,{recover:true});}
+    catch(error){
+      // The disk can fail between fsync of the videos and the manifest write.
+      // Once all source receipts were captured they can still describe a
+      // partial set after restart. Never invent an identity for an unsealed file.
+      if(error.code!=='SOURCE_MISSING'||!intent.results.every(result=>intent.files.some(file=>file.temporary===result.temporary)))throw error;
+      const files=intent.results.map(result=>intent.files.find(file=>file.temporary===result.temporary));
+      return this.exclusive(directory,()=>this.recordStage(originalJob,directory,intent.results,files));
+    }
   }
-  async discover(jobId) {
+  async discover(jobId, replacedStages = []) {
     if (!ID.test(jobId || '')) throw failure('INVALID_MANIFEST', '导出任务编号无效。');
     let names; try { names = await fs.readdir(this.root); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
     const found = [];
     for (const name of names.filter(name => DIRECTORY.test(name))) {
       const workDir = path.join(this.root, name);
+      if (replacedStages.includes(workDir)) continue;
       try { const manifest = await this.read(workDir, jobId); found.push({ directory: workDir, jobId, state: manifest.state, created: manifest.created }); }
       catch (error) { if (!['ENOENT', 'INVALID_MANIFEST', 'UNSAFE_PATH'].includes(error.code)) throw error; }
     }
@@ -304,13 +317,39 @@ export class ExportPublication {
     if (['EACCES', 'EPERM', 'EROFS', 'ENOENT', 'ENOTDIR'].includes(error.code)) return failure('DESTINATION_UNAVAILABLE', `目标目录无法写入或已被移走，已编码的视频已保留：${destination}`, error);
     return error;
   }
-  async stageFilesMissing(job, pending) {
+  async stagedFiles(job, pending) {
     const manifest=await this.read(pending.directory,job.id);
-    if(manifest.publishedFiles.length)return false;
+    // Publication may already have moved the only copy to its target. Let
+    // the existing receipt/rollback recovery finish before any new encode.
+    if(manifest.publishedFiles.length===manifest.files.length&&
+      (await Promise.all(manifest.publishedFiles.map(file=>this.existing(file)))).every(Boolean))return 'publishing';
+    let remaining=0,linked=false;
     for(const file of manifest.files){
-      if(await plainFile(path.join(pending.directory,file.temporary),{missing:true}))return false;
+      const stat=await plainFile(path.join(pending.directory,file.temporary),{missing:true});
+      if(!stat)continue;
+      if(!matches(stat,file))return 'changed';
+      remaining++;
+      if(stat.nlink!==1n)linked=true;
     }
-    return true;
+    if(linked&&remaining===manifest.files.length)return 'publishing';
+    return remaining===manifest.files.length?'complete':remaining?'partial':'missing';
+  }
+  async releaseReplacedStage(job, directory) {
+    await this.checkDirectory(directory);
+    await this.temporary.adoptRetained(directory,job.id);
+    const state=await this.stagedFiles(job,{directory});
+    if(state==='publishing'||state==='changed')throw failure('RECOVERY_REVIEW','旧暂存的文件状态已变化，已保留。');
+    const manifest=await this.read(directory,job.id);
+    for(const file of manifest.files){
+      const source=path.join(directory,file.temporary),stat=await plainFile(source,{missing:true});
+      if(!stat||stat.nlink===1n)continue;
+      const receipt=manifest.publishedFiles.find(r=>r.temporary===file.temporary&&r.method==='link');
+      if(!receipt||stat.nlink!==2n||!matches(stat,file)||!await this.existing(receipt))throw failure('RECOVERY_REVIEW','旧暂存仍有未确认的共享文件，已保留。');
+      // Remove our own link only. Its original destination stays untouched.
+      await fs.unlink(source);
+    }
+    await this.temporary.release(directory,job.id);
+    await this.temporary.finish(directory);
   }
   async assertRecoveryStorage(job) {
     await directory(path.dirname(this.root));

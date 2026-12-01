@@ -1,8 +1,10 @@
 // Run only after both platform installers have been uploaded and verified.
 // Publish this file last, together with the release becoming public.
 import fs from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { isPrerelease, packageName, publicationTag } from '../server/updates.js';
+import { isPrerelease, newerRelease, packageName, publicationTag } from '../server/updates.js';
 import { readSignedManifest } from '../server/update-trust.js';
 
 function requireChecks(report, keys, platform) {
@@ -18,7 +20,31 @@ function requireTestRun(tests, name) {
   }
 }
 
-export function createUpdateManifest(release, windows, mac, notes, preview) {
+const reportNames = ['windows-build.json', 'macos-build.json'];
+function uploadedReport(release, name) {
+  const matches = release.assets.filter(asset => asset.name === name);
+  const asset = matches[0];
+  if (matches.length !== 1 || asset.state !== 'uploaded' || !Number.isSafeInteger(asset.size) ||
+      asset.size < 1 || !/^sha256:[a-f0-9]{64}$/.test(asset.digest)) throw new Error(`Missing uploaded native report: ${name}`);
+  return {size:asset.size,sha256:asset.digest.slice(7)};
+}
+
+function requireFullAcceptance(windows, mac, version, revision) {
+  const run = mac.fullRegression;
+  if (run?.sourceRevision !== windows.sourceRevision || run.coreProject !== 'BililiveRecorder.Core.UnitTests' ||
+      !Number.isSafeInteger(run.editorFiles) || run.editorFiles < 1 ||
+      !/^[a-f0-9]{64}$/.test(run.editorLogSha256) || !/^[a-f0-9]{64}$/.test(run.coreTrxSha256))
+    throw new Error('Missing full Mac release test run.');
+  const old = windows.previousUpgrade;
+  if (!old || !Number.isSafeInteger(old.buildRevision) || old.buildRevision < 1 ||
+      !Number.isSafeInteger(old.changedFiles) || old.changedFiles < 1 ||
+      !Number.isSafeInteger(old.verifiedFiles) || old.verifiedFiles < old.changedFiles ||
+      !newerRelease({version,revision,buildId:windows.buildId},{version:old.version,revision:old.buildRevision})) {
+    throw new Error('Missing verified previous Windows upgrade.');
+  }
+}
+
+export function createUpdateManifest(release, windows, mac, notes, preview, previewRelease) {
   const version=windows.version,revision=windows.buildRevision??1;
   const build=windows.buildId===undefined?{}:{buildId:windows.buildId,channel:release.prerelease?'beta':'stable'};
   const tag=publicationTag({version,revision,...build});
@@ -30,6 +56,7 @@ export function createUpdateManifest(release, windows, mac, notes, preview) {
   // promotion can reuse the package already identified in its signed preview.
   const legacyPromotion=!!preview && windows.assets===undefined && windows.packagedRecoveryReplay===undefined;
   if(!legacyPromotion)requireChecks(windows,['packagedRecoveryReplay'],'Windows');
+  if(!preview || preview.reports)requireFullAcceptance(windows,mac,version,revision);
   requireTestRun(mac.nodeTests,'editor');
   requireTestRun(mac.coreTests,'recorder');
   const legacyMacTests=legacyPromotion && mac.coreTests.sourceRevision===undefined;
@@ -51,12 +78,13 @@ export function createUpdateManifest(release, windows, mac, notes, preview) {
     platforms[platform]={name,size:asset.size,sha256:asset.digest.slice(7)};
   }
   // Keep the legacy wire field so installed 0.1.6 updaters accept this release.
-  const manifest={schema:1,version,revision,...build,sourceRevision:windows.sourceRevision,notes,platforms};
-  if(preview)verifyPromotion(preview,manifest);
+  const reports=Object.fromEntries(reportNames.map(name=>[name,uploadedReport(release,name)]));
+  const manifest={schema:1,version,revision,...build,sourceRevision:windows.sourceRevision,notes,platforms,reports};
+  if(preview)verifyPromotion(preview,manifest,previewRelease);
   return manifest;
 }
 
-export function verifyPromotion(preview, stable) {
+export function verifyPromotion(preview, stable, previewRelease) {
   if(preview.channel!=='beta'||stable.channel!=='stable'||!preview.buildId||preview.buildId!==stable.buildId||
     preview.version!==stable.version||preview.revision!==stable.revision||preview.sourceRevision!==stable.sourceRevision)
     throw new Error('The stable release must use the same tested build.');
@@ -65,24 +93,51 @@ export function verifyPromotion(preview, stable) {
     if(!before||!after||before.name!==after.name||before.size!==after.size||before.sha256!==after.sha256)
       throw new Error(`Promotion changed the tested installer: ${platform}`);
   }
+  // Older signed manifests identified only the installers. Recover the exact
+  // report receipts from the published preview with those same two installers.
+  let reports=preview.reports;
+  if(!reports){
+    if(!previewRelease || previewRelease.draft!==false || previewRelease.prerelease!==true ||
+       previewRelease.tag_name!==publicationTag(preview) || previewRelease.target_commitish!==preview.sourceRevision)
+      throw new Error('Provide the published GitHub metadata for the original signed preview.');
+    for(const original of Object.values(preview.platforms)){
+      const asset=uploadedReport(previewRelease,original.name);
+      if(asset.sha256!==original.sha256 || asset.size!==original.size)throw new Error('Wrong original preview release assets.');
+    }
+    reports=Object.fromEntries(reportNames.map(name=>[name,uploadedReport(previewRelease,name)]));
+  }
+  for(const name of reportNames){
+    if(reports[name]?.size!==stable.reports[name].size || reports[name]?.sha256!==stable.reports[name].sha256)
+      throw new Error(`Promotion changed the native build report: ${name}`);
+  }
 }
-export async function readReleaseReports(releaseFile,windowsFile,macFile,previewFile) {
-  const [release,windows,mac,preview]=await Promise.all([
-    readJson(releaseFile),readJson(windowsFile),readJson(macFile),
+export async function readReleaseReports(releaseFile,windowsFile,macFile,previewFile,previewReleaseFile) {
+  const [release,windowsBytes,macBytes,preview]=await Promise.all([
+    readJson(releaseFile),fs.readFile(windowsFile),fs.readFile(macFile),
     previewFile?readJson(previewFile).then(envelope=>readSignedManifest(envelope)):undefined
   ]);
-  return {release,windows,mac,preview};
+  const [windows,mac]=[windowsBytes,macBytes].map((bytes,index)=>{
+    const expected=uploadedReport(release,reportNames[index]);
+    if(expected.size!==bytes.length || expected.sha256!==createHash('sha256').update(bytes).digest('hex'))
+      throw new Error(`Local native report differs from the uploaded file: ${reportNames[index]}`);
+    return parseJson(bytes);
+  });
+  const previewRelease=preview && !preview.reports
+    ? await readJson(previewReleaseFile || path.join(path.dirname(previewFile),'qa','github-public.json'))
+    : undefined;
+  return {release,windows,mac,preview,previewRelease};
 }
 
+const parseJson=bytes=>JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/,''));
 export async function readJson(file) {
-  return JSON.parse((await fs.readFile(file,'utf8')).replace(/^\uFEFF/,''));
+  return parseJson(await fs.readFile(file));
 }
 
-if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
-  const [releaseFile,windowsFile,macFile,notesFile,output,previewFile]=process.argv.slice(2);
-  if(!output)throw new Error('Usage: node create-update-manifest.mjs release.json windows-build.json macos-build.json notes.json output.json [signed-preview.json]');
-  const {release,windows,mac,preview}=await readReleaseReports(releaseFile,windowsFile,macFile,previewFile);
-  const manifest=createUpdateManifest(release,windows,mac,await readJson(notesFile),preview);
+if(import.meta.main ?? (process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)){
+  const [releaseFile,windowsFile,macFile,notesFile,output,previewFile,previewReleaseFile]=process.argv.slice(2);
+  if(!output)throw new Error('Usage: create-update-manifest.mjs release.json windows-build.json macos-build.json notes.json output.json [signed-preview.json [original-preview-release.json]]');
+  const {release,windows,mac,preview,previewRelease}=await readReleaseReports(releaseFile,windowsFile,macFile,previewFile,previewReleaseFile);
+  const manifest=createUpdateManifest(release,windows,mac,await readJson(notesFile),preview,previewRelease);
   await fs.writeFile(output,JSON.stringify(manifest,null,2)+'\n');
   console.log(`Created update manifest: ${manifest.version}`);
 }

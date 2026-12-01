@@ -16,8 +16,9 @@ export async function handleSystemRoutes({req,res,url,p},{updates,credentials,re
     return json(res,updates.ignoreVersion(input.key));
   }
   if(p==='/api/updates/channel'&&req.method==='POST'){
-    const input=await body(req), result=await updates.setBetaEnabled(input?.betaEnabled);
-    void recorder.policy?.check({force:true});return json(res,result);
+    const input=await body(req), policy=recorder.policy;
+    const coordinateChange=policy ? commit=>policy.changeChannel(input.betaEnabled?'beta':'stable',commit) : undefined;
+    return json(res,await updates.setBetaEnabled(input?.betaEnabled,coordinateChange));
   }
   if(p==='/api/updates/settings'&&req.method==='POST'){const input=await body(req);return json(res,updates.setEnabled(input.enabled));}
   if(p==='/api/recording-policy/check'&&req.method==='POST'){

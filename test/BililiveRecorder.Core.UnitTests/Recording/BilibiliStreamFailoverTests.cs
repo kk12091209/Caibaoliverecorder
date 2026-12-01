@@ -400,8 +400,8 @@ namespace BililiveRecorder.Core.UnitTests.Recording
                 Assert.Contains(sink.Events, entry => entry.MessageTemplate.Text.StartsWith("录制主线已补发音视频", StringComparison.Ordinal));
                 Assert.Empty(sink.Adopted);
                 Assert.Equal(1, primary.Requests);
-                Assert.Equal(hasUnavailableBackups ? 1 : 0, backup.Requests);
-                Assert.Equal(hasUnavailableBackups ? 1 : 0, third.Requests);
+                Assert.Equal(hasUnavailableBackups ? 2 : 0, backup.Requests);
+                Assert.Equal(hasUnavailableBackups ? 2 : 0, third.Requests);
             }
             finally
             {
@@ -414,19 +414,43 @@ namespace BililiveRecorder.Core.UnitTests.Recording
             }
         }
 
+        private const string Transient = "503 Service Unavailable";
+        private const string Deferred = "503 Service Unavailable\r\nRetry-After: 30";
+        private const string DeferredTwoSeconds = "503 Service Unavailable\r\nRetry-After: 2";
+
         [Theory]
-        [InlineData("503 Service Unavailable", false, true, false)]
-        [InlineData("503 Service Unavailable", false, false, true)]
-        [InlineData("503 Service Unavailable", true, true, false)]
-        [InlineData("403 Forbidden", false, false, false)]
-        [InlineData("503 Service Unavailable\r\nRetry-After: 30", false, false, false)]
-        public async Task TwoTemporaryBackupFailuresAllowOnlyOneEarlyRetryAsync(string firstStatus, bool secondFails, bool shouldRetry, bool stopDuringDelay)
+        [InlineData(Transient, Transient, "none", 2, 2)]
+        [InlineData(Transient, Transient, "C", 2, 2)]
+        // A null status leaves a successful HTTP connection open with only the FLV file header.
+        [InlineData(null, Transient, "C", 1, 2)]
+        [InlineData(Transient, null, "B", 2, 1)]
+        [InlineData(Transient, Deferred, "B", 2, 1)]
+        [InlineData(Deferred, Transient, "C", 1, 2)]
+        [InlineData(DeferredTwoSeconds, Deferred, "B", 2, 1)]
+        [InlineData(DeferredTwoSeconds, Transient, "C", 1, 2)]
+        [InlineData(Deferred, Deferred, "none", 1, 1)]
+        [InlineData("403 Forbidden", Transient, "none", 1, 2)]
+        [InlineData(Transient, Deferred, "cached B", 2, 1)]
+        [InlineData(Transient, Transient, "stop", 1, 1)]
+        public async Task OnlyEligibleBackupsGetOneRetryInsideTheSameProbeAsync(string? bStatus, string? cStatus,
+            string outcome, int bRequests, int cRequests)
         {
             var fixture = ReadPublicFlvFixture();
+            var (initial, delayed) = SplitAtMediaWithMetadata(fixture, 4000);
+            async Task ContinueMediaAsync(NetworkStream stream, CancellationToken token)
+            {
+                // Give the probe two distinct network reads with advancing audio and video.
+                await Task.Delay(150, token);
+                await stream.WriteAsync(delayed, 0, delayed.Length, token);
+            }
+
             var directory = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "caibo-warm-retry-" + Guid.NewGuid().ToString("N")));
             await using var primary = new LocalStream(fixture);
-            await using var preferred = new LocalStream(secondFails ? null : fixture, firstFailure: firstStatus);
-            await using var other = new LocalStream(null);
+            var header = fixture.Take(13).ToArray();
+            await using var preferred = bStatus == null ? new LocalStream(header) : new LocalStream(
+                outcome == "B" ? initial : outcome == "cached B" ? fixture : null, outcome == "B" ? ContinueMediaAsync : null, bStatus);
+            await using var other = cStatus == null ? new LocalStream(header) : new LocalStream(
+                outcome == "C" ? initial : null, outcome == "C" ? ContinueMediaAsync : null, cStatus);
             using var api = new FixtureApi(primary, preferred, other);
             var config = new ConfigV3 { DisableConfigSave = true };
             config.Global.WorkDirectory = directory.FullName;
@@ -442,29 +466,47 @@ namespace BililiveRecorder.Core.UnitTests.Recording
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             try
             {
-                await UntilAsync(() => sink.WarmFailures.Count >= 2, timeout.Token);
-                if (stopDuringDelay) room.StopRecord();
-                // The cold reconnect happens later; keep this assertion inside the original
-                // primary's catch-up window so it cannot accidentally satisfy the test.
-                await Task.Delay(1750, timeout.Token);
-                var retries = sink.Events.Where(e => e.MessageTemplate.Text.StartsWith("备线首轮均返回", StringComparison.Ordinal)).ToArray();
-                Assert.Equal(shouldRetry ? 1 : 0, retries.Length);
-                Assert.Equal(shouldRetry ? 2 : 1, preferred.Requests);
-                Assert.Equal(1, other.Requests);
-                Assert.Equal(2, api.StreamFetches);
-                if (shouldRetry)
+                if (bStatus == null || cStatus == null)
                 {
-                    var retry = Assert.Single(retries);
-                    Assert.EndsWith(new Uri(preferred.Origin).Authority, Property(retry, "Route"));
-                    Assert.Equal(sink.WarmFailures.First().Properties["RecordingTaskId"], retry.Properties["RecordingTaskId"]);
-                    Assert.Equal(secondFails ? 3 : 2, sink.WarmFailures.Count);
-                    if (!secondFails)
+                    // The header-only peer stays open. The other route must deliver media before the cold request.
+                    await UntilAsync(() => api.StreamFetches > 2 || sink.Events.Any(e =>
+                        e.MessageTemplate.Text.StartsWith("录制备线已就绪", StringComparison.Ordinal)), timeout.Token);
+                    Assert.Equal(1, primary.Requests);
+                }
+                else
+                {
+                    await UntilAsync(() => sink.WarmFailures.Count >= 2, timeout.Token);
+                    if (outcome == "stop") room.StopRecord();
+                    // Observe both attempts within the warm probe budget, before a cold reconnect.
+                    await Task.Delay(2800, timeout.Token);
+                }
+                Assert.Equal(bRequests, preferred.Requests);
+                Assert.Equal(cRequests, other.Requests);
+                if (bStatus == DeferredTwoSeconds)
+                {
+                    var bRequestTimes = preferred.RequestTimes.ToArray();
+                    if (outcome == "B")
                     {
-                        // This fixture returns a cached FLV burst and leaves the socket open
-                        // without sending further live audio or video.
-                        Assert.Contains(sink.Events, e => e.MessageTemplate.Text.StartsWith("备线补试尚未确认", StringComparison.Ordinal));
-                        Assert.DoesNotContain(sink.Events, e => e.MessageTemplate.Text.StartsWith("录制备线已就绪", StringComparison.Ordinal));
+                        // The later request must respect B's explicit deadline, yet fit inside this probe.
+                        Assert.InRange((bRequestTimes[1] - bRequestTimes[0]) / (double)Stopwatch.Frequency, 2.0, 3.0);
                     }
+                    else
+                    {
+                        var cRequest = other.RequestTimes.Last();
+                        Assert.True((cRequest - bRequestTimes[0]) / (double)Stopwatch.Frequency < 2.0);
+                    }
+                }
+                Assert.Equal(2, api.StreamFetches);
+                var ready = sink.Events.Where(e => e.MessageTemplate.Text.StartsWith("录制备线已就绪", StringComparison.Ordinal));
+                if (outcome is "B" or "C")
+                {
+                    var winner = Assert.Single(ready);
+                    Assert.EndsWith(new Uri(outcome == "B" ? preferred.Origin : other.Origin).Authority, Property(winner, "Route"));
+                    Assert.Equal(sink.WarmFailures.First().Properties["RecordingTaskId"], winner.Properties["RecordingTaskId"]);
+                }
+                else
+                {
+                    Assert.Empty(ready);
                 }
             }
             finally
@@ -756,7 +798,6 @@ namespace BililiveRecorder.Core.UnitTests.Recording
         {
             private readonly TcpListener listener = new(IPAddress.Loopback, 0);
             private readonly CancellationTokenSource stop = new();
-            private int requests;
 
             internal LocalStream(byte[]? video, Func<NetworkStream, CancellationToken, Task>? afterInitialVideo = null,
                 string? firstFailure = null)
@@ -767,7 +808,8 @@ namespace BililiveRecorder.Core.UnitTests.Recording
             }
 
             internal string Origin { get; }
-            internal int Requests => Volatile.Read(ref this.requests);
+            internal ConcurrentQueue<long> RequestTimes { get; } = new();
+            internal int Requests => this.RequestTimes.Count;
             private Task Serving { get; }
 
             private async Task ServeAsync(byte[]? video, Func<NetworkStream, CancellationToken, Task>? afterInitialVideo, string? firstFailure)
@@ -775,7 +817,9 @@ namespace BililiveRecorder.Core.UnitTests.Recording
                 try
                 {
                     if (firstFailure != null) await ServeConnectionAsync(null, firstFailure);
-                    await ServeConnectionAsync(video, "503 Service Temporarily Unavailable");
+                    // Keep accepting failures so excess retry attempts are visible to the test.
+                    do { await ServeConnectionAsync(video, "503 Service Temporarily Unavailable"); }
+                    while (video == null && !this.stop.IsCancellationRequested);
                 }
                 catch (Exception) when (this.stop.IsCancellationRequested) { }
 
@@ -787,7 +831,7 @@ namespace BililiveRecorder.Core.UnitTests.Recording
                     using var reader = new StreamReader(network);
                     string? line;
                     do { line = await reader.ReadLineAsync(); } while (!string.IsNullOrEmpty(line));
-                    Interlocked.Increment(ref this.requests);
+                    this.RequestTimes.Enqueue(Stopwatch.GetTimestamp());
                     var header = Encoding.ASCII.GetBytes(content == null
                         ? $"HTTP/1.1 {failure}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         : "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nConnection: close\r\n\r\n");

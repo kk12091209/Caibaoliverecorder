@@ -84,9 +84,8 @@ export class DouyinUserFollow{
       (room.recording||this.recorder.continuesBroadcast(room));
   }
   async removeRestricted(target){
-    if(!this.recorder.policy?.blocked('douyin',target.uid)||this.targets.get(target.uid)!==target)return;
-    await this.remove(target.uid,true);
-    this.recorder.policy.removed(target.name);
+    if(this.targets.get(target.uid)===target)await this.recorder.policy?.removeIfBlocked('douyin',target.uid,target.name,
+      ()=>this.remove(target.uid,true));
   }
   attachMaterial(target){
     if(!target.active)return;const room=this.recorder.entries.get(target.active.webRid);

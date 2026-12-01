@@ -5,6 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import {execFileSync} from 'node:child_process';
 import {DouyinRecorder,chatXml} from '../server/douyin-recorder.js';
+import {RecordingPolicy} from '../server/recording-policy.js';
 import {DouyinFlv} from '../server/douyin-flv.js';
 import {Store} from '../server/store.js';
 import {Ingestor,FLV_HEADER,tags,timestamp} from '../server/ingest.js';
@@ -41,13 +42,13 @@ test('FLV normalization changes timestamps only, preserving every compressed pac
 test('规则更新保留正在写入的抖音录制，下播收尾后只移除监控',async t=>{
  const f=await fixture(t);
  f.state.metadata.ownerId='900';
- let restricted=false;
- f.recorder.policy={blocked:(_platform,uid)=>restricted&&uid==='900',
-   assertAllowed(_platform,uid){if(this.blocked(_platform,uid))throw Error('限制录制');},removed(){}};
+ f.recorder.policy=new RecordingPolicy(f.store,{channel:()=>'beta'});
+ await f.recorder.policy.restore();
  f.recorder.start();await f.recorder.add({webRid:'123'},true);
  await until(()=>f.recorder.rooms[0]?.recording);
  const session=f.store.sessions()[0],source=f.store.sources(session.id)[0];
- restricted=true;await f.recorder.poll(true);
+ await f.recorder.policy.apply('beta',{revision:2,entries:[{platform:'douyin',uid:'900'}]});
+ await f.recorder.poll(true);
  assert.equal(f.recorder.rooms[0]?.policyPending,true);
  assert.equal(f.recorder.rooms[0]?.recording,true);
  assert.equal(f.state.streams,1);

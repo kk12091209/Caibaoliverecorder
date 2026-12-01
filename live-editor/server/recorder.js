@@ -220,9 +220,9 @@ export class Recorder {
       if (!this.policy.blocked('bilibili', confirmedOwner(room))) kept.push(room);
       else if (room.recording || room.recordingPolicyContinuation) {
         kept.push({...room, policyPending:true});
-      } else {
-        await this.removeRoom(room.roomId, true);
-        this.policy.removed(room.name || String(room.roomId));
+      } else if (!await this.policy.removeIfBlocked('bilibili', confirmedOwner(room), room.name || String(room.roomId),
+        () => this.removeRoom(room.roomId, true))) {
+        kept.push(room);
       }
     }
     return kept;
@@ -343,19 +343,27 @@ export class Recorder {
       this.roomState.set(result?.roomId||id,{autoRecord:automatic,enabled:automatic});return result;
     });await this.poll();return result;
   }
+  async ownerForManualStart(id) {
+    if (this.policy?.hasRules('bilibili')) return confirmedOwner(await this.api(`room/${id}`));
+  }
   async startRoom(id){return this.roomState.serial(id,async()=>{
-    if(this.policy?.hasRules('bilibili'))this.policy.assertAllowed('bilibili',confirmedOwner(await this.api(`room/${id}`)));
+    const room=await this.roomControl(id);
+    const owner=await this.ownerForManualStart(id);
+    this.policy?.assertAllowed('bilibili',owner);
     this.recovery.forget(id);
-    const room=await this.roomControl(id);this.roomState.set(id,{enabled:true});
-    await this.api(`room/${id}/config`,{autoRecord:room.autoRecord});await this.api(`room/${id}/start`,{});this.assertOpen();
+    this.roomState.set(id,{enabled:true});
+    await this.api(`room/${id}/config`,{autoRecord:room.autoRecord});
+    this.policy?.assertAllowed('bilibili',owner);
+    await this.api(`room/${id}/start`,{});this.assertOpen();
   });}
   async setAuto(id,enabled){return this.roomState.serial(id,async()=>{
-    if (enabled && this.policy?.hasRules('bilibili')) this.policy.assertAllowed('bilibili',confirmedOwner(await this.api(`room/${id}`)));
-    if(enabled)this.recovery.forget(id);
-    await this.roomControl(id);const current=this.rooms.find(room=>room.roomId===id);
+    await this.roomControl(id);
+    const owner=enabled?await this.ownerForManualStart(id):undefined;
+    if(enabled){this.policy?.assertAllowed('bilibili',owner);this.recovery.forget(id);}
+    const current=this.rooms.find(room=>room.roomId===id);
     const room=this.roomState.set(id,{autoRecord:!!enabled,...(enabled?{enabled:true}:current?.recording?{}:{enabled:false})});
     await this.api(`room/${id}/config`,{autoRecord:room.enabled&&room.autoRecord});
-    if(enabled)await this.api(`room/${id}/start`,{});this.assertOpen();
+    if(enabled){this.policy?.assertAllowed('bilibili',owner);await this.api(`room/${id}/start`,{});}this.assertOpen();
   });}
   async stopRoom(id,{remember=true}={}){return this.roomState.serial(id,async()=>{
     this.recovery.forget(id);
