@@ -72,7 +72,7 @@ test('确认后立即受理并阻止新读取，资源卡住时界面可继续�
   }finally{hold.resolve();app.waveform.cancelSession=previous;}
 });
 
-test('断开或重复提交不取消已确认任务，不启动重叠删除',async t=>{
+test('断开或重复提交不取消已确认任务，不启动重叠删除',{timeout:15000},async t=>{
   const app=await application(t),f=await material(app),hold=deferred();
   const previous=app.waveform.cancelSession.bind(app.waveform);let calls=0;
   app.waveform.cancelSession=()=>{calls++;return hold.promise;};
@@ -80,9 +80,15 @@ test('断开或重复提交不取消已确认任务，不启动重叠删除',asy
     const task=app.deletingSessions.start(f.session.id);
     assert.equal(app.deletingSessions.start(f.session.id),task);
     assert.equal(calls,1);
-    await delay(180);assert.equal(app.deletingSessions.has(f.session.id),true);
+    const {signal}=task.control;
+    if(!signal.aborted)await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
+    assert.equal(app.deletingSessions.has(f.session.id),true);
+    // Only the stalled first attempt uses the short test deadline.
+    app.deletingSessions.idleMs=5000;
     assert.ok(await fs.stat(f.original));hold.resolve();
-    await until(()=>!app.store.get('SELECT id FROM sessions WHERE id=?',f.session.id));
+    assert.equal((await task.done).ok,true);
+    assert.equal(task.attempt,2);
+    assert.equal(app.store.get('SELECT id FROM sessions WHERE id=?',f.session.id),undefined);
     assert.equal(app.store.pendingCleanup().length,0);
   }finally{hold.resolve();app.waveform.cancelSession=previous;}
 });
