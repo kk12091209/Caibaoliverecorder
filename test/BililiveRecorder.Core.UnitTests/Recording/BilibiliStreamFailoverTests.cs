@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -411,6 +412,8 @@ namespace BililiveRecorder.Core.UnitTests.Recording
                 Assert.All(new[] { primary, unavailable, backup, unavailableAgain, secondBackup }, origin => Assert.Equal(1, origin.Requests));
                 var switches = prewarm ? sink.WarmFailures.ToArray() : sink.Switches.ToArray();
                 var recoveries = sink.Restored.ToArray();
+                var prepared = sink.Events.Where(e => e.MessageTemplate.Text.StartsWith("录制备线已就绪", StringComparison.Ordinal)).ToArray();
+                Assert.Equal(prewarm ? 2 : 0, prepared.Length);
                 Assert.Equal(2, switches.Length);
                 Assert.Equal(prewarm ? 2 : 0, sink.Adopted.Count);
                 Assert.Equal(2, sink.Events.Count(entry => entry.RenderMessage().Contains("未收到直播数据")));
@@ -432,7 +435,24 @@ namespace BililiveRecorder.Core.UnitTests.Recording
                     Assert.EndsWith(new Uri(target.Origin).Authority, Property(recoveries[index], "Route"));
                     Assert.True(closedFiles[index].FileCloseTime <= opened.ToArray()[index + 1].FileOpenTime);
                     var firstWriteSeconds = (recoveries[index].Timestamp - switches[index].Timestamp).TotalSeconds;
-                    Assert.InRange(firstWriteSeconds, 0, 5.5);
+                    if (prewarm)
+                    {
+                        // An early probe can see a 503 while the original connection still has time to catch up.
+                        // Bound preparation, handoff and the actual output gap independently.
+                        Assert.EndsWith(new Uri(target.Origin).Authority, Property(prepared[index], "Route"));
+                        var preparationSeconds = (prepared[index].Timestamp - switches[index].Timestamp).TotalSeconds;
+                        var handoffSeconds = (double)((ScalarValue)recoveries[index].Properties["Seconds"]).Value!;
+                        var writeGapSeconds = double.Parse(Property(recoveries[index], "Gap"), CultureInfo.InvariantCulture);
+                        this.output.WriteLine("Cycle {0}: 503 to ready {1:F3}s, stall to write {2:F3}s, write gap {3:F3}s",
+                            index + 1, preparationSeconds, handoffSeconds, writeGapSeconds);
+                        Assert.InRange(preparationSeconds, 0, 1.5);
+                        Assert.InRange(handoffSeconds, 0, 3.5);
+                        Assert.InRange(writeGapSeconds, 0, 11.5);
+                    }
+                    else
+                    {
+                        Assert.InRange(firstWriteSeconds, 0, 5.5);
+                    }
                     this.output.WriteLine("Cycle {0}: 503 to first effective write {1:F3}s; {2}",
                         index + 1, firstWriteSeconds, recoveries[index].RenderMessage());
                 }
