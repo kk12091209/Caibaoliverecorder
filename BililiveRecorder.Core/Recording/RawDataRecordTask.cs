@@ -58,7 +58,6 @@ namespace BililiveRecorder.Core.Recording
             try
             {
                 var buffer = new byte[1024 * 8];
-                this.timer.Start();
 
                 while (!this.ct.IsCancellationRequested)
                 {
@@ -68,9 +67,13 @@ namespace BililiveRecorder.Core.Recording
                     var bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length, this.ct).ConfigureAwait(false);
 #endif
                     if (bytesRead == 0)
+                    {
+                        if (this.room.Streaming)
+                            this.MarkStreamRouteFailed();
                         break;
+                    }
 
-                    Interlocked.Add(ref this.ioNetworkDownloadedBytes, bytesRead);
+                    this.NetworkBytesReceived(bytesRead);
 
                     this.ioDiskStopwatch.Restart();
 
@@ -81,7 +84,7 @@ namespace BililiveRecorder.Core.Recording
 #endif
 
                     this.ioDiskStopwatch.Stop();
-                    this.progressWatchdog.Written(this.progressClock.Elapsed.TotalMilliseconds, bytesRead);
+                    this.MediaWritten(bytesRead);
 
                     lock (this.ioDiskStatsLock)
                     {
@@ -105,7 +108,7 @@ namespace BililiveRecorder.Core.Recording
             }
             finally
             {
-                this.timer.Stop();
+                this.StopTimers();
                 this.RequestStop();
 
                 RecordFileClosedEventArgs? recordFileClosedEvent;

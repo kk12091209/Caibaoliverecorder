@@ -14,6 +14,7 @@ using BililiveRecorder.Core.Config;
 using BililiveRecorder.Core.Event;
 using BililiveRecorder.Core.Scripting;
 using BililiveRecorder.Core.Templating;
+using Nerdbank.Streams;
 using Serilog;
 using Timer = System.Timers.Timer;
 
@@ -26,8 +27,8 @@ namespace BililiveRecorder.Core.Recording
         private const string HttpHeaderReferer = Api.Http.HttpApiClient.HttpHeaderReferer;
         private const string HttpHeaderUserAgent = Api.Http.HttpApiClient.HttpHeaderUserAgent;
 
-        private const int timer_inverval = 2;
-        protected readonly Timer timer = new Timer(1000 * timer_inverval);
+        private readonly Timer statsTimer = new(2000);
+        private readonly Timer watchdogTimer = new(500);
         protected readonly Random random = new Random();
         protected readonly CancellationTokenSource cts = new CancellationTokenSource();
         protected readonly CancellationToken ct;
@@ -37,17 +38,22 @@ namespace BililiveRecorder.Core.Recording
         protected readonly IApiClient apiClient;
         private readonly FileNameGenerator fileNameGenerator;
         private readonly UserScriptRunner userScriptRunner;
+        private readonly RecordingRouteRecovery recovery;
+        private readonly object backupLock = new();
+        private BilibiliRecordingSource? activeSource;
+        private BilibiliBackupProbe? backupProbe;
 
         private int partIndex = 0;
 
         protected string? streamHost;
         protected string? streamHostFull;
         protected bool started = false;
-        protected bool timeoutTriggered = false;
+        private int timeoutTriggered;
+        private int timersStopped;
         protected int qn;
 
         private readonly object ioStatsLock = new();
-        protected int ioNetworkDownloadedBytes;
+        private int ioNetworkDownloadedBytes;
 
         protected Stopwatch ioDiskStopwatch = new();
         protected object ioDiskStatsLock = new();
@@ -58,6 +64,12 @@ namespace BililiveRecorder.Core.Recording
         protected readonly Stopwatch progressClock = new();
         protected readonly RecordingProgressWatchdog progressWatchdog = new();
         protected virtual bool TracksMediaProgress => false;
+        protected bool SupportsBilibiliPrewarm => this.room is Room && this.TracksMediaProgress &&
+            this.activeSource is { IsHls: false, Route.Length: > 0, CurrentQn: > 0, Requested.Codec: StreamCodec.AVC } &&
+            string.IsNullOrWhiteSpace(this.room.RoomConfig.UserScript);
+
+        protected virtual void OnUnusedBackup(PreparedFlvBackup backup) { }
+        protected virtual bool TryFinishForBackup(BilibiliBackupProbe backup) => false;
 
         protected RecordTaskBase(IRoom room, ILogger logger, IApiClient apiClient, UserScriptRunner userScriptRunner)
         {
@@ -65,11 +77,13 @@ namespace BililiveRecorder.Core.Recording
             this.logger = logger ?? throw new ArgumentNullException(nameof(logger));
             this.apiClient = apiClient ?? throw new ArgumentNullException(nameof(apiClient));
             this.userScriptRunner = userScriptRunner ?? throw new ArgumentNullException(nameof(userScriptRunner));
+            this.recovery = (room as Room)?.RouteRecovery ?? new RecordingRouteRecovery();
 
             this.fileNameGenerator = new FileNameGenerator(room.RoomConfig, logger);
             this.ct = this.cts.Token;
 
-            this.timer.Elapsed += this.Timer_Elapsed_TriggerIOStats;
+            this.statsTimer.Elapsed += this.Timer_Elapsed_TriggerIOStats;
+            this.watchdogTimer.Elapsed += this.CheckProgress;
         }
 
         public Guid SessionId { get; } = Guid.NewGuid();
@@ -93,7 +107,11 @@ namespace BililiveRecorder.Core.Recording
 
         #endregion
 
-        public virtual void RequestStop() => this.cts.Cancel();
+        public virtual void RequestStop()
+        {
+            this.cts.Cancel();
+            this.CancelLocalBackup();
+        }
 
         public virtual void SplitOutput() { }
 
@@ -106,33 +124,17 @@ namespace BililiveRecorder.Core.Recording
             var token = Environment.GetEnvironmentVariable("BREC_HLS_TOKEN");
             var relay = BilibiliHlsRelay.ResolveEndpoint(Environment.GetEnvironmentVariable("BREC_HLS_ENDPOINT"),
                 token, this.room.RoomConfig.WebHookUrlsV2);
-            var source = await this.FetchStreamUrlAsync(this.room.RoomConfig.RoomId, relay != null).ConfigureAwait(false);
-            this.ct.ThrowIfCancellationRequested();
-            var fullUrl = source.Url;
+            var (source, stream) = await this.OpenRecordingInputAsync(relay, token).ConfigureAwait(false);
             var codecQn = source.Requested with { Qn = source.CurrentQn };
             this.selectedRouteHost = source.Route;
+            this.activeSource = source;
 
             this.qn = codecQn.Qn;
-            this.streamHost = new Uri(fullUrl).Host;
+            this.streamHost = new Uri(source.Url).Host;
+            this.streamHostFull ??= this.streamHost;
             var qnDesc = StreamQualityNumber.MapToString(codecQn.Qn);
 
             this.logger.Information("连接直播服务器 {Host} 录制画质 {Qn} ({QnDescription})", this.streamHost, codecQn, qnDesc);
-
-            Stream stream;
-            try
-            {
-                var timeout = (int)this.room.RoomConfig.TimingStreamConnect;
-                if (source.IsHls)
-                {
-                    this.logger.Information("使用 HLS 线路录制，保留原始音视频编码");
-                    this.streamHostFull = this.streamHost;
-                    stream = await BilibiliHlsRelay.OpenAsync(relay!, token!, this.room.RoomConfig.RoomId, fullUrl,
-                        Math.Max(30000, timeout), this.ct).ConfigureAwait(false);
-                }
-                else
-                    stream = await this.GetStreamAsync(fullUrl, timeout).ConfigureAwait(false);
-            }
-            catch (Exception) when (!this.ct.IsCancellationRequested) { this.MarkStreamRouteFailed(); throw; }
 
             this.ioStatsLastTrigger = DateTimeOffset.UtcNow;
             this.progressClock.Restart();
@@ -160,17 +162,266 @@ namespace BililiveRecorder.Core.Recording
                 { }
             }), state: new WeakReference<Stream>(stream), useSynchronizationContext: false);
 
-            this.StartRecordingLoop(stream);
+            try
+            {
+                this.ct.ThrowIfCancellationRequested();
+                this.statsTimer.Start();
+                this.watchdogTimer.Start();
+                this.StartRecordingLoop(stream);
+            }
+            catch
+            {
+                this.StopTimers();
+                stream.Dispose();
+                throw;
+            }
         }
 
         protected void MarkStreamRouteFailed()
         {
             if (!this.ct.IsCancellationRequested && this.selectedRouteHost is { Length: > 0 } host)
+            {
                 StreamRouteHealth.Shared.Failed(this.room.RoomConfig.RoomId, host, DateTimeOffset.UtcNow);
+                this.recovery.Failed(host, this.SessionId);
+            }
         }
         private string? selectedRouteHost;
 
+        private async Task<(BilibiliRecordingSource Source, Stream Input)> OpenRecordingInputAsync(string? relay, string? token)
+        {
+            using (var pending = this.recovery.TakeBackup())
+            {
+                if (pending != null && this.TracksMediaProgress && this.room.Streaming &&
+                    string.IsNullOrWhiteSpace(this.room.RoomConfig.UserScript) &&
+                    await pending.ClaimAsync(this.ct).ConfigureAwait(false) is { } prepared)
+                {
+                    this.logger.Information("录制备线接管：{Route}；预收 {Bytes} 字节", prepared.Source.Route, prepared.Input.BufferedBytes);
+                    return (prepared.Source, prepared.Input);
+                }
+            }
+
+            this.ct.ThrowIfCancellationRequested();
+            var sources = await this.FetchStreamSourcesAsync(this.room.RoomConfig.RoomId, relay != null).ConfigureAwait(false);
+            return await this.OpenSourcesAsync(sources, relay, token).ConfigureAwait(false);
+        }
+
+        protected void MediaWritten(int bytes, int videoTimestamp = -1, int audioTimestamp = -1)
+        {
+            if (!this.progressWatchdog.Written(this.progressClock.Elapsed.TotalMilliseconds, bytes, videoTimestamp, audioTimestamp) ||
+                this.ct.IsCancellationRequested ||
+                this.recovery.Written(this.selectedRouteHost, this.SessionId) is not { } restored)
+                return;
+
+            var gap = restored.WriteGapSeconds?.ToString("F3", System.Globalization.CultureInfo.InvariantCulture) ?? "未知";
+            this.logger.Information("录制线路已恢复：{PreviousRoute} → {Route}；实际画质 {Quality}；故障检测至写入 {Seconds:F3} 秒；有效写入间隔 {Gap} 秒",
+                restored.Route, this.selectedRouteHost, this.qn, restored.RecoverySeconds, gap);
+        }
+
+        private async Task<(BilibiliRecordingSource Source, Stream Stream)> OpenSourcesAsync(
+            IReadOnlyList<BilibiliRecordingSource> sources, string? relay, string? token)
+        {
+            const int maxAttempts = 3;
+            var attempts = Math.Min(sources.Count, maxAttempts);
+            for (var index = 0; index < attempts; index++)
+            {
+                this.ct.ThrowIfCancellationRequested();
+                var source = sources[index];
+                this.selectedRouteHost = source.Route;
+                try
+                {
+                    return (source, await this.OpenSourceAsync(source, relay, token).ConfigureAwait(false));
+                }
+                catch (Exception error) when (!this.ct.IsCancellationRequested)
+                {
+                    this.MarkStreamRouteFailed();
+                    if (index + 1 >= attempts || !CanSwitchRoute(error))
+                        throw;
+                    var reason = error is StreamHttpException http ? $"HTTP {(int)http.StatusCode}"
+                        : error is OperationCanceledException ? "连接超时" : "连接错误";
+                    this.logger.Warning("录制线路切换：{Route} → {NextRoute}；原因 {Reason}；本轮尝试 {Attempt}/{Total}",
+                        source.Route, sources[index + 1].Route, reason, index + 2, attempts);
+                }
+            }
+            throw new NoMatchingQnValueException();
+        }
+
+        private static bool CanSwitchRoute(Exception error) => error is StreamHttpException http
+            ? http.StatusCode == HttpStatusCode.RequestTimeout || (int)http.StatusCode >= 500 && (int)http.StatusCode <= 599
+            : error is IOException or HttpRequestException or OperationCanceledException;
+
+        private async Task<Stream> OpenSourceAsync(BilibiliRecordingSource source, string? relay, string? token)
+        {
+            var timeout = (int)this.room.RoomConfig.TimingStreamConnect;
+            if (source.IsHls)
+            {
+                this.logger.Information("使用 HLS 线路录制，保留原始音视频编码");
+                this.streamHostFull = new Uri(source.Url).Host;
+                return await BilibiliHlsRelay.OpenAsync(relay!, token!, this.room.RoomConfig.RoomId, source.Url,
+                    Math.Max(30000, timeout), this.ct).ConfigureAwait(false);
+            }
+
+            return await this.OpenDirectInputAsync(source.Url, this.ct, logRecording: true).ConfigureAwait(false);
+        }
+
+        private async Task<Stream> OpenDirectInputAsync(string url, CancellationToken token, bool logRecording)
+        {
+            var client = this.CreateHttpClient();
+            try
+            {
+                return await this.GetStreamAsync(client, url, (int)this.room.RoomConfig.TimingStreamConnect, token, logRecording)
+                    .ConfigureAwait(false);
+            }
+            catch { client.Dispose(); throw; }
+        }
+
         protected abstract void StartRecordingLoop(Stream stream);
+
+        protected void NetworkBytesReceived(int bytes)
+        {
+            BilibiliBackupProbe? recovered;
+            lock (this.backupLock)
+            {
+                this.progressWatchdog.Received(this.progressClock.Elapsed.TotalMilliseconds);
+                recovered = this.backupProbe;
+                this.backupProbe = null;
+            }
+            if (recovered != null)
+            {
+                if (recovered.Ready is { } ready)
+                    this.OnUnusedBackup(ready);
+                recovered.Dispose();
+                this.logger.Debug("主线路恢复，释放备线预连");
+            }
+            Interlocked.Add(ref this.ioNetworkDownloadedBytes, bytes);
+        }
+
+        private void CancelLocalBackup()
+        {
+            BilibiliBackupProbe? backup;
+            lock (this.backupLock)
+            {
+                backup = this.backupProbe;
+                this.backupProbe = null;
+            }
+            backup?.Dispose();
+        }
+
+        protected void StopTimers()
+        {
+            if (Interlocked.Exchange(ref this.timersStopped, 1) != 0) return;
+            this.watchdogTimer.Dispose();
+            this.statsTimer.Dispose();
+        }
+
+        private void CheckProgress(object? sender, ElapsedEventArgs e)
+        {
+            BilibiliBackupProbe? promote = null;
+            string? stalled;
+            lock (this.backupLock)
+            {
+                if (this.ct.IsCancellationRequested || Volatile.Read(ref this.timersStopped) != 0 ||
+                    Volatile.Read(ref this.timeoutTriggered) != 0) return;
+
+                var active = this.activeSource;
+                var canWarm = this.SupportsBilibiliPrewarm;
+                var timeout = canWarm && !this.room.RoomConfig.HasExplicitWatchdogTimeout ? 8000u : this.room.RoomConfig.TimingWatchdogTimeout;
+                var now = this.progressClock.Elapsed.TotalMilliseconds;
+                var silence = this.progressWatchdog.NetworkSilence(now);
+                stalled = this.progressWatchdog.Check(now, timeout);
+                if (stalled == null)
+                {
+                    var startAfter = Math.Max(BilibiliBackupProbe.StartAfterMs, (double)timeout - 3000);
+                    if (canWarm && silence >= startAfter && this.HasRecordedOutput && this.room.Streaming && this.room.AutoRecordForThisSession)
+                        this.backupProbe ??= new BilibiliBackupProbe(ct => this.PrepareBackupAsync(active!, ct));
+                    return;
+                }
+
+                Volatile.Write(ref this.timeoutTriggered, 1);
+                if (silence >= Math.Max(1000, timeout))
+                {
+                    promote = this.backupProbe;
+                    this.backupProbe = null;
+                }
+            }
+
+            this.MarkStreamRouteFailed();
+            this.logger.Warning("录制进度异常：{Reason}；主动断开以重新连接", stalled);
+            if (promote != null && this.TryFinishForBackup(promote))
+                return;
+            this.StageBackup(promote);
+            this.RequestStop();
+        }
+
+        protected void RecordingInputFailed()
+        {
+            this.MarkStreamRouteFailed();
+            BilibiliBackupProbe? backup;
+            lock (this.backupLock)
+            {
+                backup = this.backupProbe;
+                this.backupProbe = null;
+            }
+            this.StageBackup(backup);
+        }
+
+        protected bool StageBackup(BilibiliBackupProbe? backup)
+        {
+            if (backup == null) return false;
+            if (!this.ct.IsCancellationRequested && this.room is Room room && room.TryStageBackup(this, backup))
+                return true;
+            backup.Dispose();
+            return false;
+        }
+
+        private async Task<PreparedFlvBackup?> PrepareBackupAsync(BilibiliRecordingSource active, CancellationToken token)
+        {
+            var roomId = this.room.RoomConfig.RoomId;
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                this.logger.Information("录制备线预连：主线路 {Route}", active.Route);
+                var response = await this.apiClient.GetStreamUrlAsync(roomId, active.CurrentQn).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                if (response.Data?.LiveStatus != 1) return null;
+
+                var streams = response.Data.PlayurlInfo?.Playurl?.Streams ?? Array.Empty<Api.Model.RoomPlayInfo.StreamItem>();
+                var sources = BilibiliRecordingSource.Plan(streams, new[] { active.Requested with { Qn = active.CurrentQn } },
+                    false, StreamRouteHealth.Shared, roomId, DateTimeOffset.UtcNow);
+                foreach (var source in sources.Where(x => x.Route != active.Route && x.CurrentQn == active.CurrentQn).Take(2))
+                {
+                    token.ThrowIfCancellationRequested();
+                    Stream? input = null;
+                    try
+                    {
+                        var stream = input = await this.OpenDirectInputAsync(source.Url, token, logRecording: false).ConfigureAwait(false);
+                        FlvBackupPrefix prefix;
+                        using (token.Register(stream.Dispose))
+                            prefix = await FlvBackupPrefix.ReadAsync(stream, token).ConfigureAwait(false);
+                        token.ThrowIfCancellationRequested();
+                        this.logger.Information("录制备线已就绪：{Route}；预收 {Bytes} 字节", source.Route, prefix.BufferedBytes);
+                        input = null;
+                        return new(source, prefix);
+                    }
+                    catch (Exception error) when (!token.IsCancellationRequested &&
+                        (CanSwitchRoute(error) || error is InvalidDataException))
+                    {
+                        StreamRouteHealth.Shared.Failed(roomId, source.Route, DateTimeOffset.UtcNow);
+                        var reason = error is StreamHttpException http ? $"HTTP {(int)http.StatusCode}" : error.GetType().Name;
+                        this.logger.Warning("录制备线预连失败：{Route}；原因 {Reason}", source.Route, reason);
+                    }
+                    finally
+                    {
+                        input?.Dispose();
+                    }
+                }
+            }
+            catch (Exception error)
+            {
+                if (!token.IsCancellationRequested)
+                    this.logger.Debug("录制备线预连跳过：{Reason}", error.GetType().Name);
+            }
+            return null;
+        }
 
         private void Timer_Elapsed_TriggerIOStats(object? sender, ElapsedEventArgs e)
         {
@@ -201,15 +452,6 @@ namespace BililiveRecorder.Core.Recording
 
             var netMbps = networkDownloadBytes * (8d / 1024d / 1024d) / durationDiff.TotalSeconds;
             var diskMBps = diskWriteBytes / (1024d * 1024d) / diskWriteDuration.TotalSeconds;
-
-            var stalled = this.progressWatchdog.Check(this.progressClock.Elapsed.TotalMilliseconds, networkDownloadBytes, this.room.RoomConfig.TimingWatchdogTimeout);
-            if (!this.timeoutTriggered && stalled is not null)
-            {
-                this.timeoutTriggered = true;
-                this.MarkStreamRouteFailed();
-                this.logger.Warning("录制进度异常：{Reason}；主动断开以重新连接", stalled);
-                this.RequestStop();
-            }
 
             this.OnIOStats(new IOStatsEventArgs
             {
@@ -320,49 +562,64 @@ namespace BililiveRecorder.Core.Recording
             return qns;
         }
 
-        private async Task<BilibiliRecordingSource> FetchStreamUrlAsync(int roomId, bool allowHls)
+        private async Task<IReadOnlyList<BilibiliRecordingSource>> FetchStreamSourcesAsync(int roomId, bool allowHls)
         {
             var qualities = ParseAllowedQn(this.room.RoomConfig.RecordingQuality);
 
             if (this.userScriptRunner.CallOnFetchStreamUrl(this.logger, roomId, qualities) is { } urlFromScript)
             {
                 this.logger.Information("使用用户脚本返回的直播流地址");
-                return new(urlFromScript, string.Empty, false, new StreamCodecQn { Codec = StreamCodec.AVC, Qn = -1 }, -1);
+                return new[] { new BilibiliRecordingSource(urlFromScript, string.Empty, false,
+                    new StreamCodecQn { Codec = StreamCodec.AVC, Qn = -1 }, -1) };
             }
 
             const int defaultQn = 10000;
-            async Task<BilibiliRecordingSource> SelectAsync(int qn)
+            async Task<IReadOnlyList<BilibiliRecordingSource>> SelectAsync(int qn)
             {
                 var response = await this.apiClient.GetStreamUrlAsync(roomId, qn).ConfigureAwait(false);
                 var streams = response.Data?.PlayurlInfo?.Playurl?.Streams ?? Array.Empty<Api.Model.RoomPlayInfo.StreamItem>();
-                var source = BilibiliRecordingSource.Select(streams, qualities, allowHls, StreamRouteHealth.Shared, roomId, DateTimeOffset.UtcNow);
-                if (source != null) return source;
+                var plan = BilibiliRecordingSource.Plan(streams, qualities, allowHls, StreamRouteHealth.Shared, roomId, DateTimeOffset.UtcNow);
+                if (plan.Count > 0) return plan;
 
                 this.logger.Warning("已开播，当前没有与录制设置兼容的直播线路；稍后重新检查。设置画质 {QnSettings}", qualities);
                 throw new NoMatchingQnValueException();
             }
 
-            var selected = await SelectAsync(defaultQn).ConfigureAwait(false);
+            var sources = await SelectAsync(defaultQn).ConfigureAwait(false);
+            var selected = sources[0];
             if (selected.Requested.Qn != defaultQn && selected.CurrentQn != selected.Requested.Qn)
-                selected = await SelectAsync(selected.Requested.Qn).ConfigureAwait(false);
+            {
+                sources = await SelectAsync(selected.Requested.Qn).ConfigureAwait(false);
+                selected = sources[0];
+            }
             if (selected.CurrentQn != selected.Requested.Qn)
                 this.logger.Information("平台提供画质 {CurrentQn}，请求画质 {SelectedQn}；继续录制平台实际提供的画质，不因此重启", selected.CurrentQn, selected.Requested);
-            return selected;
+            return sources;
         }
 
-        protected async Task<Stream> GetStreamAsync(string fullUrl, int timeout)
+        private sealed class StreamHttpException : IOException
         {
-            var client = this.CreateHttpClient();
+            internal StreamHttpException(HttpStatusCode statusCode, string? reasonPhrase)
+                : base($"尝试下载直播流时服务器返回了 ({statusCode}){reasonPhrase}")
+                => this.StatusCode = statusCode;
 
+            internal HttpStatusCode StatusCode { get; }
+        }
+
+        private async Task<Stream> GetStreamAsync(HttpClient client, string fullUrl, int timeout,
+            CancellationToken cancellationToken, bool logRecording)
+        {
+            using var startup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            startup.CancelAfter(timeout);
             var streamHostInfoBuilder = new StringBuilder();
 
-            while (true)
+            for (var redirects = 0; redirects <= 5; redirects++)
             {
                 var allowedAddressFamily = this.room.RoomConfig.NetworkTransportAllowedAddressFamily;
                 HttpRequestMessage request;
                 Uri originalUri;
 
-                if (this.userScriptRunner.CallOnTransformStreamUrl(this.logger, fullUrl) is { } scriptResult)
+                if (logRecording && this.userScriptRunner.CallOnTransformStreamUrl(this.logger, fullUrl) is { } scriptResult)
                 {
                     var (scriptUrl, scriptIp) = scriptResult;
 
@@ -442,33 +699,43 @@ namespace BililiveRecorder.Core.Recording
 
             sendRequest:
 
-                var resp = await client.SendAsync(request,
-                     HttpCompletionOption.ResponseHeadersRead,
-                     new CancellationTokenSource(timeout).Token)
+                using var sentRequest = request;
+                var resp = await client.SendAsync(sentRequest, HttpCompletionOption.ResponseHeadersRead, startup.Token)
                      .ConfigureAwait(false);
 
                 switch (resp.StatusCode)
                 {
                     case HttpStatusCode.OK:
                         {
-                            this.logger.Information("开始接收直播流");
-                            this.streamHostFull = streamHostInfoBuilder.ToString();
-                            var stream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false);
-                            return stream;
+                            if (logRecording)
+                            {
+                                this.logger.Information("开始接收直播流");
+                                this.streamHostFull = streamHostInfoBuilder.ToString();
+                            }
+                            try
+                            {
+                                var stream = new MonitoringStream(await resp.Content.ReadAsStreamAsync().ConfigureAwait(false));
+                                stream.Disposed += (_, _) => { resp.Dispose(); client.Dispose(); };
+                                return stream;
+                            }
+                            catch { resp.Dispose(); throw; }
                         }
                     case HttpStatusCode.Moved:
                     case HttpStatusCode.Redirect:
                         {
-                            fullUrl = new Uri(originalUri, resp.Headers.Location!).ToString();
-                            this.logger.Debug("跳转到 {Url}, 原文本 {Location}", fullUrl, resp.Headers.Location!.OriginalString);
-                            resp.Dispose();
+                            using (resp)
+                            {
+                                fullUrl = new Uri(originalUri, resp.Headers.Location!).ToString();
+                                this.logger.Debug("跳转到 {Url}, 原文本 {Location}", fullUrl, resp.Headers.Location!.OriginalString);
+                            }
                             streamHostInfoBuilder.Append('\n');
                             break;
                         }
                     default:
-                        throw new Exception(string.Format("尝试下载直播流时服务器返回了 ({0}){1}", resp.StatusCode, resp.ReasonPhrase));
+                        using (resp) throw new StreamHttpException(resp.StatusCode, resp.ReasonPhrase);
                 }
             }
+            throw new IOException("直播线路跳转次数过多");
         }
         #endregion
     }

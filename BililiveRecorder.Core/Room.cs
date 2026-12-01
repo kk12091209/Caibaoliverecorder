@@ -62,6 +62,19 @@ namespace BililiveRecorder.Core
         private string? liveTime;
         private string? recordingLiveTime;
         private string? lastRecordedLiveTime;
+        internal RecordingRouteRecovery RouteRecovery { get; } = new();
+
+        internal bool TryStageBackup(IRecordTask recording, BilibiliBackupProbe backup)
+        {
+            lock (this.recordStartLock)
+            {
+                if (this.disposedValue || !this.Streaming || !this.AutoRecordForThisSession ||
+                    !ReferenceEquals(this.recordTask, recording) || this.recordingLiveTime != this.liveTime)
+                    return false;
+                this.RouteRecovery.StageBackup(backup);
+                return true;
+            }
+        }
         private DateTimeOffset danmakuClientConnectTime;
         private int danmakuFailures;
         private DateTimeOffset danmakuRetryAfter;
@@ -186,6 +199,7 @@ namespace BililiveRecorder.Core
             {
                 this.AutoRecordForThisSession = false;
                 this.lastRecordedLiveTime = null;
+                this.RouteRecovery.Reset();
 
                 if (this.recordTask == null)
                     return;
@@ -231,8 +245,11 @@ namespace BililiveRecorder.Core
                 this.AreaNameParent = room.Room.ParentAreaName;
                 this.AreaNameChild = room.Room.AreaName;
                 var liveStart = room.RawBilibiliApiJsonData?["room_info"]?["live_time"]?.ToString();
+                var previousLiveTime = this.liveTime;
                 this.liveTime = room.Room.LiveStatus == 1 && !string.IsNullOrEmpty(liveStart) && liveStart != "0"
                     ? liveStart : null;
+                if (room.Room.LiveStatus != 1 || previousLiveTime != null && this.liveTime != null && previousLiveTime != this.liveTime)
+                    this.RouteRecovery.Reset();
                 if (this.lastRecordedLiveTime != this.liveTime)
                     this.lastRecordedLiveTime = null;
                 this.Streaming = room.Room.LiveStatus == 1;
@@ -667,6 +684,7 @@ namespace BililiveRecorder.Core
                     this.logger.Debug("推送直播结束");
                     this.liveTime = null;
                     this.lastRecordedLiveTime = null;
+                    this.RouteRecovery.Reset();
                     this.Streaming = false;
                     break;
                 case Api.Danmaku.DanmakuMsgType.RoomChange:
@@ -817,6 +835,7 @@ namespace BililiveRecorder.Core
                     this.cts.Cancel();
                     this.cts.Dispose();
                     this.recordTask?.RequestStop();
+                    this.RouteRecovery.Reset();
                     this.basicDanmakuWriter.Disable();
                     this.scope.Dispose();
                 }

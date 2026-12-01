@@ -32,11 +32,12 @@ namespace BililiveRecorder.Core.Recording
         }
 
         // Call only after the write has completed, not when a frame is parsed.
-        public void Written(double now, int bytes, int videoTimestamp = -1, int audioTimestamp = -1)
+        public bool Written(double now, int bytes, int videoTimestamp = -1, int audioTimestamp = -1)
         {
-            if (bytes <= 0) return;
+            if (bytes <= 0) return false;
             lock (this.sync)
             {
+                var advanced = !this.checkMedia || videoTimestamp > this.videoTimestamp || audioTimestamp > this.audioTimestamp;
                 this.disk = now;
                 this.wrote = true;
                 if (videoTimestamp >= 0 && videoTimestamp > this.videoTimestamp)
@@ -47,6 +48,7 @@ namespace BililiveRecorder.Core.Recording
                 {
                     this.audio = now; this.sawAudio = true; this.audioTimestamp = audioTimestamp;
                 }
+                return advanced;
             }
         }
 
@@ -60,11 +62,20 @@ namespace BililiveRecorder.Core.Recording
             lock (this.sync) this.inputEnded = true;
         }
 
-        public string? Check(double now, int receivedBytes, uint networkTimeout)
+        public void Received(double now)
+        {
+            lock (this.sync) this.network = Math.Max(this.network, now);
+        }
+
+        internal double NetworkSilence(double now)
+        {
+            lock (this.sync) return this.inputEnded ? 0 : now - this.network;
+        }
+
+        public string? Check(double now, uint networkTimeout)
         {
             lock (this.sync)
             {
-                if (receivedBytes > 0) this.network = now;
                 string? reason = null;
                 if (!this.inputEnded && now - this.network >= Math.Max(1000, networkTimeout)) reason = "未收到直播数据";
                 else if (now - this.disk >= (this.wrote ? ProgressTimeout : StartupTimeout)) reason = "录制文件停止写入";
