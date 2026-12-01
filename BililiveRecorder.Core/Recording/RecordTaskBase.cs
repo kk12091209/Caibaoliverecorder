@@ -69,12 +69,15 @@ namespace BililiveRecorder.Core.Recording
             this.activeSource is { IsHls: false, Route.Length: > 0, CurrentQn: > 0, Requested.Codec: StreamCodec.AVC } &&
             string.IsNullOrWhiteSpace(this.room.RoomConfig.UserScript);
 
+        private uint BackupWarmupMs => this.room.RoomConfig.HasExplicitWatchdogTimeout
+            ? BilibiliBackupProbe.ConfiguredStartAfterMs : BilibiliBackupProbe.DefaultStartAfterMs;
+
         protected FlvPacketMark[]? GetWrittenTail() => this.recovery.GetWrittenTail();
 
         protected void RememberWrittenTail(FlvOverlap overlap) => this.recovery.RememberWrittenTail(this.SessionId, overlap);
 
         protected virtual void OnUnusedBackup(PreparedFlvBackup backup) { }
-        protected virtual bool TryFinishForBackup(BilibiliBackupProbe backup, long observedAt) => false;
+        protected virtual bool TryFinishForBackup(BilibiliBackupProbe? backup, long observedAt, RecordingProgressWatchdog.MediaPosition origin) => false;
 
         protected RecordTaskBase(IRoom room, ILogger logger, IApiClient apiClient, UserScriptRunner userScriptRunner)
         {
@@ -297,7 +300,7 @@ namespace BililiveRecorder.Core.Recording
             {
                 var now = this.progressClock.Elapsed.TotalMilliseconds;
                 if (!this.progressWatchdog.MediaReceived(now, tag.Type, tag.Timestamp) ||
-                    this.backupProbe == null || this.progressWatchdog.MediaSilence(now) >= BilibiliBackupProbe.StartAfterMs)
+                    this.backupProbe == null || this.progressWatchdog.MediaSilence(now) >= this.BackupWarmupMs)
                     return;
 
                 recovered = this.backupProbe;
@@ -342,6 +345,8 @@ namespace BililiveRecorder.Core.Recording
         private void CheckProgress(object? sender, ElapsedEventArgs e)
         {
             BilibiliBackupProbe? promote = null;
+            var checkHandoff = false;
+            RecordingProgressWatchdog.MediaPosition origin = default;
             string? stalled;
             long observedAt;
             lock (this.backupLock)
@@ -351,18 +356,20 @@ namespace BililiveRecorder.Core.Recording
 
                 var active = this.activeSource;
                 var canWarm = this.SupportsBilibiliPrewarm;
-                var timeout = canWarm && !this.room.RoomConfig.HasExplicitWatchdogTimeout ? 8000u : this.room.RoomConfig.TimingWatchdogTimeout;
+                var defaultWarmup = canWarm && !this.room.RoomConfig.HasExplicitWatchdogTimeout;
+                var timeout = defaultWarmup ? 8000u : this.room.RoomConfig.TimingWatchdogTimeout;
                 var now = this.progressClock.Elapsed.TotalMilliseconds;
                 var silence = this.progressWatchdog.NetworkSilence(now);
-                var mediaStalled = canWarm && silence < BilibiliBackupProbe.StartAfterMs &&
-                    this.progressWatchdog.MediaSilence(now) >= BilibiliBackupProbe.StartAfterMs;
+                var warmupMs = this.BackupWarmupMs;
+                var mediaStalled = canWarm && silence < warmupMs &&
+                    this.progressWatchdog.MediaSilence(now) >= warmupMs;
                 stalled = this.progressWatchdog.Check(now, timeout);
-                if (stalled == null && mediaStalled && !this.room.RoomConfig.HasExplicitWatchdogTimeout &&
+                if (stalled == null && mediaStalled && defaultWarmup &&
                     this.backupProbe?.Ready != null && this.progressWatchdog.BothInputTracksStalled(now, timeout))
                     stalled = "输入视频和音频停止推进，备线已就绪";
                 if (stalled == null)
                 {
-                    var startAfter = Math.Max(BilibiliBackupProbe.StartAfterMs, (double)timeout - 3000);
+                    var startAfter = defaultWarmup ? warmupMs : Math.Max(warmupMs, (double)timeout - 3000);
                     if (canWarm && (silence >= startAfter || mediaStalled) &&
                         this.HasRecordedOutput && this.room.Streaming && this.room.AutoRecordForThisSession)
                         this.backupProbe ??= new BilibiliBackupProbe(ct => this.PrepareBackupAsync(active!, ct));
@@ -375,11 +382,15 @@ namespace BililiveRecorder.Core.Recording
                 {
                     promote = this.backupProbe;
                     this.backupProbe = null;
+                    checkHandoff = promote != null || (defaultWarmup && this.HasRecordedOutput &&
+                        this.room.Streaming && this.room.AutoRecordForThisSession &&
+                        (silence >= timeout || this.progressWatchdog.BothInputTracksStalled(now, timeout)));
+                    if (checkHandoff) origin = this.CaptureInputProgress();
                 }
             }
 
-            this.logger.Warning("录制进度异常：{Reason}；{Action}", stalled, promote != null ? "检查备线" : "主动断开以重新连接");
-            if (promote != null && this.TryFinishForBackup(promote, observedAt))
+            this.logger.Warning("录制进度异常：{Reason}；{Action}", stalled, checkHandoff ? "核对主线恢复及可用备线" : "主动断开以重新连接");
+            if (checkHandoff && this.TryFinishForBackup(promote, observedAt, origin))
                 return;
             this.MarkStreamRouteFailed(observedAt);
             this.StageBackup(promote);
@@ -414,40 +425,49 @@ namespace BililiveRecorder.Core.Recording
             {
                 token.ThrowIfCancellationRequested();
                 this.logger.Information("录制备线预连：主线路 {Route}", active.Route);
-                var response = await this.apiClient.GetStreamUrlAsync(roomId, active.CurrentQn).ConfigureAwait(false);
+                var response = await this.apiClient.GetStreamUrlAsync(roomId, active.CurrentQn, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 if (response.Data?.LiveStatus != 1) return null;
 
                 var streams = response.Data.PlayurlInfo?.Playurl?.Streams ?? Array.Empty<Api.Model.RoomPlayInfo.StreamItem>();
                 var sources = BilibiliRecordingSource.Plan(streams, new[] { active.Requested with { Qn = active.CurrentQn } },
-                    false, StreamRouteHealth.Shared, roomId, DateTimeOffset.UtcNow);
-                foreach (var source in sources.Where(x => x.Route != active.Route && x.CurrentQn == active.CurrentQn).Take(2))
+                    false, StreamRouteHealth.Shared, roomId, DateTimeOffset.UtcNow, retryCoolingRoutes: true);
+                var candidates = sources.Where(x => x.Route != active.Route && x.CurrentQn == active.CurrentQn).Take(2).ToArray();
+                var requireAudio = this.CaptureInputProgress().Audio.Timestamp.HasValue;
+
+                async Task<PreparedFlvBackup?> OpenBackupAsync(BilibiliRecordingSource source, CancellationToken attempt)
                 {
-                    token.ThrowIfCancellationRequested();
                     Stream? input = null;
                     try
                     {
-                        var stream = input = await this.OpenDirectInputAsync(source.Url, token, logRecording: false).ConfigureAwait(false);
+                        attempt.ThrowIfCancellationRequested();
+                        this.logger.Debug("开始预收录制备线：{Route}", source.Route);
+                        var stream = input = await this.OpenDirectInputAsync(source.Url, attempt, logRecording: false).ConfigureAwait(false);
                         FlvBackupPrefix prefix;
-                        using (token.Register(stream.Dispose))
-                            prefix = await FlvBackupPrefix.ReadAsync(stream, token).ConfigureAwait(false);
-                        token.ThrowIfCancellationRequested();
-                        this.logger.Information("录制备线已就绪：{Route}；预收 {Bytes} 字节", source.Route, prefix.BufferedBytes);
+                        using (attempt.Register(stream.Dispose))
+                            prefix = await FlvBackupPrefix.ReadAsync(stream, attempt, requireAudio).ConfigureAwait(false);
+                        attempt.ThrowIfCancellationRequested();
                         input = null;
                         return new(source, prefix);
                     }
-                    catch (Exception error) when (!token.IsCancellationRequested &&
-                        (CanSwitchRoute(error) || error is InvalidDataException))
+                    catch (Exception error) when (!attempt.IsCancellationRequested)
                     {
-                        StreamRouteHealth.Shared.Failed(roomId, source.Route, DateTimeOffset.UtcNow);
+                        if (CanSwitchRoute(error) || error is InvalidDataException)
+                            StreamRouteHealth.Shared.Failed(roomId, source.Route, DateTimeOffset.UtcNow);
                         var reason = error is StreamHttpException http ? $"HTTP {(int)http.StatusCode}" : error.GetType().Name;
                         this.logger.Warning("录制备线预连失败：{Route}；原因 {Reason}", source.Route, reason);
+                        return null;
                     }
                     finally
                     {
                         input?.Dispose();
                     }
                 }
+
+                var ready = await FlvBackupRace.PrepareAsync(candidates, OpenBackupAsync, token).ConfigureAwait(false);
+                if (ready != null)
+                    this.logger.Information("录制备线已就绪：{Route}；预收 {Bytes} 字节", ready.Source.Route, ready.Input.BufferedBytes);
+                return ready;
             }
             catch (Exception error)
             {
@@ -610,7 +630,7 @@ namespace BililiveRecorder.Core.Recording
             const int defaultQn = 10000;
             async Task<IReadOnlyList<BilibiliRecordingSource>> SelectAsync(int qn)
             {
-                var response = await this.apiClient.GetStreamUrlAsync(roomId, qn).ConfigureAwait(false);
+                var response = await this.apiClient.GetStreamUrlAsync(roomId, qn, this.ct).ConfigureAwait(false);
                 var streams = response.Data?.PlayurlInfo?.Playurl?.Streams ?? Array.Empty<Api.Model.RoomPlayInfo.StreamItem>();
                 var plan = BilibiliRecordingSource.Plan(streams, qualities, allowHls, StreamRouteHealth.Shared, roomId, DateTimeOffset.UtcNow,
                     retryCoolingRoutes: this.recovery.IsRecovering);
@@ -699,7 +719,23 @@ namespace BililiveRecorder.Core.Recording
                 }
                 else
                 {
-                    var ips = await Dns.GetHostAddressesAsync(originalUri.DnsSafeHost);
+                    startup.Token.ThrowIfCancellationRequested();
+#if NET8_0_OR_GREATER
+                    var lookup = Dns.GetHostAddressesAsync(originalUri.DnsSafeHost, startup.Token);
+#else
+                    var lookup = Dns.GetHostAddressesAsync(originalUri.DnsSafeHost);
+#endif
+                    // Native resolution may outlive the request on some platforms.
+                    // Stop waiting when this route is cancelled and observe late errors.
+                    if (!lookup.IsCompleted &&
+                        await Task.WhenAny(lookup, Task.Delay(Timeout.Infinite, startup.Token)).ConfigureAwait(false) != lookup)
+                    {
+                        _ = lookup.ContinueWith(failed => { _ = failed.Exception; }, CancellationToken.None,
+                            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                        startup.Token.ThrowIfCancellationRequested();
+                    }
+                    var ips = await lookup.ConfigureAwait(false);
+                    startup.Token.ThrowIfCancellationRequested();
 
                     var filtered = ips.Where(x => allowedAddressFamily switch
                     {
@@ -709,7 +745,11 @@ namespace BililiveRecorder.Core.Recording
                         _ => false
                     }).ToArray();
 
-                    var selected = filtered[this.random.Next(filtered.Length)];
+                    if (filtered.Length == 0)
+                        throw new IOException("DNS 没有返回符合要求的 IP 地址");
+
+                    IPAddress selected;
+                    lock (this.random) selected = filtered[this.random.Next(filtered.Length)];
 
                     this.logger.Debug("指定直播服务器地址 {DnsHost}: {SelectedIp}, Allowed: {AllowedAddressFamily}, {IPAddresses}", originalUri.DnsSafeHost, selected, allowedAddressFamily, ips);
 
@@ -717,11 +757,6 @@ namespace BililiveRecorder.Core.Recording
                     streamHostInfoBuilder.Append(" [");
                     streamHostInfoBuilder.Append(selected);
                     streamHostInfoBuilder.Append(']');
-
-                    if (selected is null)
-                    {
-                        throw new Exception("DNS 没有返回符合要求的 IP 地址");
-                    }
 
                     var builder = new UriBuilder(originalUri)
                     {

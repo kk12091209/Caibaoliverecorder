@@ -31,6 +31,214 @@ namespace BililiveRecorder.Core.UnitTests.Recording
 
         public BilibiliStreamFailoverTests(ITestOutputHelper output) => this.output = output;
 
+        private static BilibiliRecordingSource BackupCandidate(string route) => new("http://" + route + "/live.flv", route,
+            false, new StreamCodecQn { Codec = StreamCodec.AVC, Qn = 10000 }, 10000);
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task QuickBackupResponseAvoidsTheStaggerAsync(bool firstSucceeds)
+        {
+            var b = BackupCandidate("b.example");
+            var c = BackupCandidate("c.example");
+            using var prefix = await FlvBackupPrefix.ReadAsync(new MemoryStream(ReadPublicFlvFixture()), CancellationToken.None);
+            var calls = new ConcurrentQueue<string>();
+            var race = FlvBackupRace.PrepareAsync(new[] { b, c }, (source, _) =>
+            {
+                calls.Enqueue(source.Route);
+                return Task.FromResult<PreparedFlvBackup?>(source == b && !firstSucceeds ? null : new(source, prefix));
+            }, CancellationToken.None);
+            // Both a ready B and an immediate B failure should complete without waiting for the hedge timer.
+            Assert.True(race.IsCompleted);
+            Assert.Equal(firstSucceeds ? b : c, (await race)!.Source);
+            Assert.Equal(firstSucceeds ? new[] { b.Route } : new[] { b.Route, c.Route }, calls.ToArray());
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task SlowBackupKeepsCompetingAndLateUnusedPrefixIsReleasedAsync(bool cSucceeds)
+        {
+            var b = BackupCandidate("b.example");
+            var c = BackupCandidate("c.example");
+            var bytes = ReadPublicFlvFixture();
+            var stopped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var bResult = new TaskCompletionSource<PreparedFlvBackup?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var slowStream = new ObservedMemoryStream(bytes);
+            using var slowPrefix = await FlvBackupPrefix.ReadAsync(slowStream, CancellationToken.None);
+            using var fastPrefix = await FlvBackupPrefix.ReadAsync(new MemoryStream(bytes), CancellationToken.None);
+            using var deadline = new CancellationTokenSource(10000);
+            async Task<PreparedFlvBackup?> OpenAsync(BilibiliRecordingSource source, CancellationToken attempt)
+            {
+                if (source == b)
+                {
+                    using var registration = attempt.Register(() => stopped.TrySetResult(true));
+                    return await bResult.Task;
+                }
+                cStarted.TrySetResult(true);
+                return cSucceeds ? new(c, fastPrefix) : null;
+            }
+
+            var race = FlvBackupRace.PrepareAsync(new[] { b, c }, OpenAsync, deadline.Token);
+            var timeout = Task.Delay(Timeout.Infinite, deadline.Token);
+            try
+            {
+                Assert.False(cStarted.Task.IsCompleted);
+                Assert.Same(cStarted.Task, await Task.WhenAny(cStarted.Task, timeout));
+                if (!cSucceeds)
+                {
+                    Assert.False(stopped.Task.IsCompleted);
+                    bResult.SetResult(new(b, slowPrefix));
+                    Assert.Same(slowPrefix, (await race)!.Input);
+                    Assert.True(slowStream.CanRead);
+                    return;
+                }
+
+                Assert.Same(fastPrefix, (await race)!.Input);
+                Assert.Same(stopped.Task, await Task.WhenAny(stopped.Task, timeout));
+                bResult.SetResult(new(b, slowPrefix));
+                Assert.Same(slowStream.Closed.Task, await Task.WhenAny(slowStream.Closed.Task, timeout));
+                deadline.Cancel();
+                Assert.True(fastPrefix.CanRead);
+                Assert.Equal((int)'F', fastPrefix.ReadByte());
+            }
+            finally
+            {
+                bResult.TrySetResult(null);
+            }
+        }
+
+        [Fact]
+        public async Task PrimaryRecoveryAbandonsBothProbesAndReleasesLateResponsesAsync()
+        {
+            var b = BackupCandidate("b.example");
+            var c = BackupCandidate("c.example");
+            var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var bResult = new TaskCompletionSource<PreparedFlvBackup?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cResult = new TaskCompletionSource<PreparedFlvBackup?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var stream = new ObservedMemoryStream(ReadPublicFlvFixture());
+            using var prefix = await FlvBackupPrefix.ReadAsync(stream, CancellationToken.None);
+            using var stop = new CancellationTokenSource();
+            using var limit = new CancellationTokenSource(10000);
+            var timeout = Task.Delay(Timeout.Infinite, limit.Token);
+            var race = FlvBackupRace.PrepareAsync(new[] { b, c }, (source, _) =>
+            {
+                if (source == b) return bResult.Task;
+                started.TrySetResult(true);
+                return cResult.Task;
+            }, stop.Token);
+            try
+            {
+                Assert.Same(started.Task, await Task.WhenAny(started.Task, timeout));
+                stop.Cancel();
+                Assert.Same(race, await Task.WhenAny(race, timeout));
+                Assert.Null(await race);
+                cResult.SetResult(new(c, prefix));
+                // Cleaning up the ready C must not wait for an unresponsive B.
+                Assert.Same(stream.Closed.Task, await Task.WhenAny(stream.Closed.Task, timeout));
+            }
+            finally
+            {
+                bResult.TrySetResult(null);
+                cResult.TrySetResult(null);
+            }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task PrimaryMediaReaderDoesNotWaitForAbandonedProbeDisposalAsync(bool blockStreamClose)
+        {
+            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var release = new ManualResetEventSlim();
+            void Block()
+            {
+                entered.TrySetResult(true);
+                release.Wait(TimeSpan.FromSeconds(15));
+            }
+            using var source = new ObservedMemoryStream(ReadPublicFlvFixture(), blockStreamClose ? Block : null);
+            using var prefix = await FlvBackupPrefix.ReadAsync(source, CancellationToken.None);
+            var main = BackupCandidate("main.example");
+            var attempt = CancellationToken.None;
+            using var probe = new BilibiliBackupProbe(token =>
+            {
+                attempt = token;
+                return Task.FromResult<PreparedFlvBackup?>(new(main, prefix));
+            });
+            Assert.NotNull(await probe.WaitForReadyAsync(CancellationToken.None));
+            using var callback = !blockStreamClose ? attempt.Register(Block) : default;
+            var disposed = Task.Run(probe.Dispose);
+            try
+            {
+                Assert.Same(entered.Task, await Task.WhenAny(entered.Task, Task.Delay(5000)));
+                Assert.Same(disposed, await Task.WhenAny(disposed, Task.Delay(3000)));
+                Assert.Null(await probe.ClaimAsync(CancellationToken.None));
+            }
+            finally
+            {
+                release.Set();
+                await disposed;
+                Assert.Same(source.Closed.Task, await Task.WhenAny(source.Closed.Task, Task.Delay(5000)));
+            }
+        }
+
+        private sealed class ObservedMemoryStream : MemoryStream
+        {
+            internal readonly TaskCompletionSource<bool> Closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private readonly Action? onClosing;
+            internal ObservedMemoryStream(byte[] data, Action? onClosing = null) : base(data) => this.onClosing = onClosing;
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing && !this.Closed.Task.IsCompleted) this.onClosing?.Invoke();
+                base.Dispose(disposing);
+                if (disposing) this.Closed.TrySetResult(true);
+            }
+        }
+
+        [Fact]
+        public async Task EofClaimCanUseAReadyPrefixAfterTheFirstSecondAsync()
+        {
+            using var prefix = await FlvBackupPrefix.ReadAsync(new MemoryStream(ReadPublicFlvFixture()), CancellationToken.None);
+            var ready = new PreparedFlvBackup(BackupCandidate("c.example"), prefix);
+            var preparing = new TaskCompletionSource<PreparedFlvBackup?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var probe = new BilibiliBackupProbe(_ => preparing.Task);
+            var claim = probe.ClaimAsync(CancellationToken.None);
+            await Task.Delay(1250);
+            preparing.SetResult(ready);
+            Assert.Same(ready, await claim);
+            Assert.Null(await probe.ClaimAsync(CancellationToken.None));
+        }
+
+        [Fact]
+        public async Task LateEofClaimUsesOnlyRemainingBudgetAndCanStillTakeAnAlreadyReadyPrefixAsync()
+        {
+            using var prefix = await FlvBackupPrefix.ReadAsync(new MemoryStream(ReadPublicFlvFixture()), CancellationToken.None);
+            var ready = new PreparedFlvBackup(BackupCandidate("c.example"), prefix);
+            var preparing = new TaskCompletionSource<PreparedFlvBackup?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var expired = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var readyProbe = new BilibiliBackupProbe(_ => Task.FromResult<PreparedFlvBackup?>(ready));
+            using var stuckProbe = new BilibiliBackupProbe(async token =>
+            {
+                using var registration = token.Register(() => expired.TrySetResult(true));
+                return await preparing.Task;
+            });
+            try
+            {
+                await Task.Delay(5250);
+                var claim = stuckProbe.ClaimAsync(CancellationToken.None);
+                Assert.Same(expired.Task, await Task.WhenAny(expired.Task, Task.Delay(2500)));
+                Assert.Same(claim, await Task.WhenAny(claim, Task.Delay(400)));
+                Assert.Null(await claim);
+                Assert.True(stuckProbe.ClaimAsync(CancellationToken.None).IsCompleted);
+                Assert.Same(ready, await readyProbe.ClaimAsync(CancellationToken.None));
+            }
+            finally
+            {
+                preparing.TrySetResult(null);
+            }
+        }
+
         [Fact]
         public async Task WaitingBeforeCloseCanBeCancelledAndDoesNotClaimTheBackupAsync()
         {
@@ -74,6 +282,80 @@ namespace BililiveRecorder.Core.UnitTests.Recording
             using var invalid = new MemoryStream(tooLarge);
             await Assert.ThrowsAsync<InvalidDataException>(() => FlvBackupPrefix.ReadAsync(invalid, CancellationToken.None));
             Assert.Equal(tooLarge.Length, invalid.Position);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task PrimaryResumesBehindMetadataWhenNoBackupIsReadyAsync(bool hasUnavailableBackups)
+        {
+            var fixture = ReadPublicFlvFixture();
+            var (initial, delayed) = SplitAtMediaWithMetadata(fixture, 9400);
+            var resume = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var primary = new LocalStream(initial, async (network, token) =>
+            {
+                using var cancellation = token.Register(() => resume.TrySetCanceled());
+                await resume.Task.ConfigureAwait(false);
+                await network.WriteAsync(delayed, 0, delayed.Length, token).ConfigureAwait(false);
+            });
+            await using var backup = new LocalStream(null);
+            await using var third = new LocalStream(null);
+            using var api = hasUnavailableBackups ? new FixtureApi(primary, backup, third) : new FixtureApi(primary);
+            var directory = Path.Combine(Path.GetTempPath(), "caibo-bili-catchup-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(directory);
+            var config = new ConfigV3 { DisableConfigSave = true };
+            config.Global.WorkDirectory = directory;
+            config.Global.RecordDanmaku = false;
+            config.Global.SaveStreamCover = false;
+            config.Global.RecordingQuality = "avc10000,avc*";
+            var sink = new EventLog();
+            using var logger = new LoggerConfiguration().WriteTo.Sink(sink).CreateLogger();
+            using var services = new ServiceCollection()
+                .AddSingleton<ILogger>(logger)
+                .AddRecorderConfig(config)
+                .AddRecorder()
+                .AddFlv()
+                .AddSingleton<IApiClient>(api)
+                .AddScoped<IDanmakuClient>(_ => new IdleDanmaku())
+                .BuildServiceProvider();
+            using var recorder = services.GetRequiredService<IRecorder>();
+            var roomId = BitConverter.ToInt32(Guid.NewGuid().ToByteArray(), 0) & int.MaxValue;
+            var room = recorder.AddRoom(Math.Max(1, roomId), true);
+            var closed = new ConcurrentQueue<RecordFileClosedEventArgs>();
+            var fileMaxTimestamp = 0;
+            room.RecordFileClosed += (_, args) => closed.Enqueue(args);
+            room.RecordingStats += (_, args) =>
+            {
+                if (args.FileMaxTimestamp > Volatile.Read(ref fileMaxTimestamp))
+                    Volatile.Write(ref fileMaxTimestamp, args.FileMaxTimestamp);
+            };
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(24));
+            try
+            {
+                await UntilAsync(() => sink.Events.Any(entry => entry.MessageTemplate.Text.StartsWith("录制进度异常", StringComparison.Ordinal)),
+                    deadline.Token);
+                resume.SetResult(true);
+                await UntilAsync(() => Volatile.Read(ref fileMaxTimestamp) > 10000, deadline.Token);
+                room.StopRecord();
+                await UntilAsync(() => !room.Recording && closed.Count >= 1, deadline.Token);
+
+                var recording = Assert.Single(closed);
+                Assert.Equal(CountMediaTags(fixture), CountMediaTags(File.ReadAllBytes(recording.FullPath)));
+                Assert.Contains(sink.Events, entry => entry.MessageTemplate.Text.StartsWith("录制主线已补发音视频", StringComparison.Ordinal));
+                Assert.Empty(sink.Adopted);
+                Assert.Equal(1, primary.Requests);
+                Assert.Equal(hasUnavailableBackups ? 1 : 0, backup.Requests);
+                Assert.Equal(hasUnavailableBackups ? 1 : 0, third.Requests);
+            }
+            finally
+            {
+                room.StopRecord();
+                using var closing = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                try { await UntilAsync(() => !room.Recording, closing.Token); }
+                catch (OperationCanceledException) { }
+                recorder.RemoveRoom(room);
+                Directory.Delete(directory, recursive: true);
+            }
         }
 
         [Theory]
@@ -209,6 +491,41 @@ namespace BililiveRecorder.Core.UnitTests.Recording
             return count;
         }
 
+        private static (byte[] Initial, byte[] Delayed) SplitAtMediaWithMetadata(byte[] fixture, int splitTimestamp)
+        {
+            byte[]? metadata = null;
+            for (var offset = 13; offset + 15 <= fixture.Length;)
+            {
+                var type = fixture[offset];
+                var payload = (fixture[offset + 1] << 16) | (fixture[offset + 2] << 8) | fixture[offset + 3];
+                var length = 15 + payload;
+                if (type == 18 && metadata == null)
+                    metadata = fixture.Skip(offset).Take(length).ToArray();
+                var timestamp = (fixture[offset + 7] << 24) | (fixture[offset + 4] << 16) |
+                    (fixture[offset + 5] << 8) | fixture[offset + 6];
+                if (type is 8 or 9 && timestamp >= splitTimestamp && metadata != null)
+                    return (fixture.Take(offset).ToArray(), metadata.Concat(fixture.Skip(offset)).Concat(metadata).ToArray());
+                offset += length;
+            }
+            throw new InvalidDataException("FLV sample has no metadata followed by enough media.");
+        }
+
+        private static (int Video, int Audio) CountMediaTags(byte[] data)
+        {
+            int video = 0, audio = 0;
+            for (var offset = 13; offset + 15 <= data.Length;)
+            {
+                var payload = (data[offset + 1] << 16) | (data[offset + 2] << 8) | data[offset + 3];
+                if (payload > 2 && data[offset + 12] == 1)
+                {
+                    if (data[offset] == 8) audio++;
+                    if (data[offset] == 9) video++;
+                }
+                offset += 15 + payload;
+            }
+            return (video, audio);
+        }
+
         private sealed class EventLog : ILogEventSink
         {
             internal ConcurrentQueue<LogEvent> Events { get; } = new();
@@ -269,8 +586,9 @@ namespace BililiveRecorder.Core.UnitTests.Recording
             }
 
             internal int StreamFetches => Volatile.Read(ref this.streamFetches);
-            public Task<BilibiliApiResponse<RoomPlayInfo>> GetStreamUrlAsync(int roomid, int qn)
+            public Task<BilibiliApiResponse<RoomPlayInfo>> GetStreamUrlAsync(int roomid, int qn, CancellationToken cancellationToken = default)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 Interlocked.Increment(ref this.streamFetches);
                 return Task.FromResult(new BilibiliApiResponse<RoomPlayInfo> { Code = 0, Data = this.streams });
             }
@@ -304,18 +622,18 @@ namespace BililiveRecorder.Core.UnitTests.Recording
             private readonly CancellationTokenSource stop = new();
             private int requests;
 
-            internal LocalStream(byte[]? video)
+            internal LocalStream(byte[]? video, Func<NetworkStream, CancellationToken, Task>? afterInitialVideo = null)
             {
                 this.listener.Start();
                 this.Origin = "http://127.0.0.1:" + ((IPEndPoint)this.listener.LocalEndpoint).Port;
-                this.Serving = this.ServeAsync(video);
+                this.Serving = this.ServeAsync(video, afterInitialVideo);
             }
 
             internal string Origin { get; }
             internal int Requests => Volatile.Read(ref this.requests);
             private Task Serving { get; }
 
-            private async Task ServeAsync(byte[]? video)
+            private async Task ServeAsync(byte[]? video, Func<NetworkStream, CancellationToken, Task>? afterInitialVideo)
             {
                 try
                 {
@@ -332,6 +650,7 @@ namespace BililiveRecorder.Core.UnitTests.Recording
                     await network.WriteAsync(header, 0, header.Length, this.stop.Token);
                     if (video == null) return;
                     await network.WriteAsync(video, 0, video.Length, this.stop.Token);
+                    if (afterInitialVideo != null) await afterInitialVideo(network, this.stop.Token);
                     // The socket remains open after the last bytes just as it
                     // did during the logged outage. The production watchdog
                     // detects the loss of incoming data.

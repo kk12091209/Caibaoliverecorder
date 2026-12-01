@@ -25,11 +25,22 @@ namespace BililiveRecorder.Core.Recording
                 this.previous = (backup.Source, timeline, Stopwatch.GetTimestamp());
         }
 
-        internal bool BackupCoversWrittenTail(PreparedFlvBackup backup) =>
-            this.continuous &&
-            this.submittedVideo is long video && this.submittedAudio is long audio &&
-            this.TryGetBoundary(backup, out var nextVideo, out var nextAudio) &&
-            nextVideo <= video + 1 && nextAudio <= audio + 1;
+        internal bool BackupCoversWrittenTail(PreparedFlvBackup backup, IReadOnlyList<FlvPacketMark> written)
+        {
+            if (!this.continuous || this.submittedVideo is not long video || this.submittedAudio is not long audio ||
+                !this.TryGetBoundary(backup, out var nextVideo, out var nextAudio))
+                return false;
+
+            var writtenVideo = written.Where(mark => mark.IsVideo).Max(mark => (long?)mark.Pts);
+            var writtenAudio = written.Where(mark => !mark.IsVideo).Max(mark => (long?)mark.Pts);
+            var timeline = backup.Input.Timeline;
+            // A prefix that starts earlier may also end earlier. It must reach
+            // both written tails and cover any group already submitted to disk.
+            return writtenVideo is long lastWrittenVideo && writtenAudio is long lastWrittenAudio &&
+                nextVideo <= lastWrittenVideo + 1 && nextAudio <= lastWrittenAudio + 1 &&
+                nextVideo + (timeline.LastVideo!.Value - timeline.FirstVideo!.Value) >= video &&
+                nextAudio + (timeline.LastAudio!.Value - timeline.FirstAudio!.Value) >= audio;
+        }
 
         internal bool Observe(PipelineDataAction data, PreparedFlvBackup? backup, out (int Video, int Audio, bool Aligned) kept)
         {

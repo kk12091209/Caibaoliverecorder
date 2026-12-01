@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Pipelines;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using BililiveRecorder.Core.Api;
@@ -25,6 +27,8 @@ namespace BililiveRecorder.Core.Recording
     internal class StandardRecordTask : RecordTaskBase
     {
         private const int PrimaryCatchUpWindowMs = 2300;
+        private const int HandoffReadAheadGroups = 12;
+        private const long HandoffReadAheadBytes = 4 * 1024 * 1024;
         private readonly IFlvTagReaderFactory flvTagReaderFactory;
         private readonly ITagGroupReaderFactory tagGroupReaderFactory;
         private readonly IFlvProcessingContextWriterFactory writerFactory;
@@ -48,6 +52,7 @@ namespace BililiveRecorder.Core.Recording
         private PreparedFlvBackup? drainBackup;
         private volatile Task? tailHandoff;
         private volatile bool primaryInputEnded;
+        private Task? PendingHandoff => this.tailHandoff is { IsCompleted: false } waiting ? waiting : null;
 
         public StandardRecordTask(IRoom room,
                           ILogger logger,
@@ -113,11 +118,11 @@ namespace BililiveRecorder.Core.Recording
             lock (this.seamLock) this.tailJoin?.Remember(backup);
         }
 
-        protected override bool TryFinishForBackup(BilibiliBackupProbe backup, long observedAt)
+        protected override bool TryFinishForBackup(BilibiliBackupProbe? backup, long observedAt,
+            RecordingProgressWatchdog.MediaPosition origin)
         {
             if (this.ct.IsCancellationRequested) return false;
             var settled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var origin = this.CaptureInputProgress();
             lock (this.seamLock)
             {
                 if (this.tailJoin == null) return false;
@@ -127,23 +132,20 @@ namespace BililiveRecorder.Core.Recording
             return true;
         }
 
-        private async Task FinishForBackupAsync(BilibiliBackupProbe backup, RecordingProgressWatchdog.MediaPosition origin, long observedAt,
+        private async Task FinishForBackupAsync(BilibiliBackupProbe? backup, RecordingProgressWatchdog.MediaPosition origin, long observedAt,
             TaskCompletionSource<bool> settled)
         {
             bool staged = false, drain = false, primaryRecovered = false;
             try
             {
-                var deadline = this.progressClock.Elapsed.TotalMilliseconds + PrimaryCatchUpWindowMs;
-                var ready = await backup.WaitForReadyAsync(this.ct).ConfigureAwait(false);
-                bool backupCoversTail;
-                lock (this.seamLock)
-                    backupCoversTail = ready != null && this.tailJoin!.BackupCoversWrittenTail(ready);
-                while (!backupCoversTail && !this.primaryInputEnded)
+                PreparedFlvBackup? ready;
+                PreparedFlvBackup? checkedBackup = null;
+                while (true)
                 {
-                    // The backup has buffered a decodable start. Keep one writer
-                    // and give the old connection a short chance to fill the seam.
                     this.ct.ThrowIfCancellationRequested();
-                    if (this.HasInputCaughtUp(origin, minimumAdvanceMs: 400, freshnessMs: 750))
+                    ready = backup?.Ready;
+                    var inputEnded = this.primaryInputEnded;
+                    if (!inputEnded && this.HasInputCaughtUp(origin, minimumAdvanceMs: 400, freshnessMs: 750))
                     {
                         this.ContinueAfterBackupProbe(ready);
                         primaryRecovered = true;
@@ -151,21 +153,30 @@ namespace BililiveRecorder.Core.Recording
                         return;
                     }
 
-                    var remaining = deadline - this.progressClock.Elapsed.TotalMilliseconds;
-                    if (ready == null || remaining <= 0) break;
+                    if (ready != null && !ReferenceEquals(ready, checkedBackup))
+                    {
+                        checkedBackup = ready;
+                        lock (this.seamLock)
+                            if (this.tailJoin!.BackupCoversWrittenTail(ready, this.overlap!.GetWrittenMarks())) break;
+                    }
+
+                    // A live connection can deliver packets even if every probe
+                    // has already failed. EOF removes that chance but preserves
+                    // the remaining time for a backup that is still preparing.
+                    var remaining = PrimaryCatchUpWindowMs - (Stopwatch.GetTimestamp() - observedAt) * 1000d / Stopwatch.Frequency;
+                    if (remaining <= 0 || inputEnded && (ready != null || backup == null || backup.Completion.IsCompleted)) break;
                     await Task.Delay((int)Math.Min(50, remaining + 1), this.ct).ConfigureAwait(false);
                 }
 
                 this.MarkStreamRouteFailed(observedAt);
-                if (ready == null)
-                {
+                staged = ready != null && backup != null && this.StageBackup(backup);
+                if (this.ct.IsCancellationRequested) return;
+                if (staged && ready!.Input.Timeline.HasBoundary)
+                    lock (this.seamLock) this.drainBackup = ready;
+                else if (!staged)
                     this.logger.Debug("录制备线未就绪，按原方式收尾");
-                    return;
-                }
 
-                staged = this.StageBackup(backup);
-                if (!staged || !ready.Input.Timeline.HasBoundary || this.ct.IsCancellationRequested) return;
-                lock (this.seamLock) this.drainBackup = ready;
+                // With no usable backup, preserve the old groups we already have.
                 this.cts.CancelAfter(1500);
                 this.stopInput.Cancel();
                 drain = true;
@@ -183,14 +194,8 @@ namespace BililiveRecorder.Core.Recording
                 }
                 finally
                 {
-                    try
-                    {
-                        if (!staged) backup.Dispose();
-                    }
-                    finally
-                    {
-                        settled.TrySetResult(drain);
-                    }
+                    settled.TrySetResult(drain);
+                    if (!staged) backup?.Dispose();
                 }
             }
         }
@@ -289,6 +294,11 @@ namespace BililiveRecorder.Core.Recording
         private async Task RecordingLoopAsync()
         {
             var stage = "读取直播流";
+            var deferred = new Queue<(RecordingGroup Group, long TagBytes)>();
+            long deferredBytes = 0;
+            Task<PipelineAction?>? pendingRead = null;
+            ExceptionDispatchInfo? readFailure = null;
+            var parserEnded = false;
             try
             {
                 if (this.reader is null) return;
@@ -297,26 +307,82 @@ namespace BililiveRecorder.Core.Recording
                 while (!this.ct.IsCancellationRequested)
                 {
                     stage = "读取直播流";
-                    var group = await this.reader.ReadGroupAsync(this.ct).ConfigureAwait(false);
-
-                    if (group is null)
+                    var handoff = this.PendingHandoff;
+                    RecordingGroup? next = null;
+                    if (deferred.Count > 0)
                     {
-                        if (this.tailHandoff is { } handoff) await handoff.ConfigureAwait(false);
-                        if (!this.ct.IsCancellationRequested && this.sourceReachedEof &&
-                            !this.stopInput.IsCancellationRequested && this.room.Streaming)
-                            this.RecordingInputFailed();
-                        break;
+                        lock (this.seamLock)
+                        {
+                            handoff = this.PendingHandoff;
+                            if (handoff == null)
+                            {
+                                var held = deferred.Dequeue();
+                                deferredBytes -= held.TagBytes;
+                                next = held.Group;
+                                if (!this.KeepGroupForWrite(held.Group)) continue;
+                            }
+                        }
                     }
 
-                    if (group is PipelineDataAction candidate && this.overlap != null &&
-                        this.overlap.TrySkip(candidate, this.reader is TagGroupReader groups && groups.NextTagIsVideoKeyframe(), out var duplicated))
+                    if (next == null)
                     {
-                        this.logger.Information("录制换线跳过已写入的 {Video} 帧画面和 {Audio} 个音频包", duplicated.Video, duplicated.Audio);
-                        DiscardGroup(group);
-                        continue;
+                        if (handoff != null && (parserEnded || deferred.Count >= HandoffReadAheadGroups || deferredBytes >= HandoffReadAheadBytes))
+                        {
+                            await handoff.ConfigureAwait(false);
+                            continue;
+                        }
+                        if (parserEnded)
+                        {
+                            readFailure?.Throw();
+                            if (!this.ct.IsCancellationRequested && this.sourceReachedEof &&
+                                !this.stopInput.IsCancellationRequested && this.room.Streaming)
+                                this.RecordingInputFailed();
+                            break;
+                        }
+
+                        // Keep parsing across metadata or short GOP boundaries during
+                        // handoff. There is still a single writer, with at most one
+                        // pending parser read in addition to the bounded queue.
+                        pendingRead ??= this.reader.ReadGroupAsync(this.ct);
+                        if (handoff != null && deferred.Count > 0 &&
+                            await Task.WhenAny(pendingRead, handoff).ConfigureAwait(false) == handoff)
+                            continue;
+                        try
+                        {
+                            if (await pendingRead.ConfigureAwait(false) is { } action)
+                            {
+                                var parsed = new RecordingGroup(action, this.reader is TagGroupReader reader && reader.NextTagIsVideoKeyframe());
+                                lock (this.seamLock)
+                                {
+                                    if (deferred.Count == 0 && this.PendingHandoff == null)
+                                    {
+                                        if (!this.KeepGroupForWrite(parsed)) continue;
+                                        next = parsed;
+                                    }
+                                    else
+                                    {
+                                        var bytes = GetTagBytes(parsed.Action);
+                                        deferred.Enqueue((parsed, bytes));
+                                        deferredBytes += bytes;
+                                    }
+                                }
+                            }
+                            else
+                                parserEnded = true;
+                        }
+                        catch (IOException error)
+                        {
+                            parserEnded = true;
+                            readFailure = ExceptionDispatchInfo.Capture(error);
+                        }
+                        finally
+                        {
+                            pendingRead = null;
+                        }
+                        if (next == null) continue;
                     }
 
-                    if (!await this.KeepGroupAsync(group).ConfigureAwait(false)) continue;
+                    var group = next.Value.Action;
                     var inputMarks = group is PipelineDataAction input ? this.overlap?.ReadInput(input) : null;
                     this.context.Reset(group, this.session);
 
@@ -343,7 +409,7 @@ namespace BililiveRecorder.Core.Recording
                     var bytesWritten = await this.writer.WriteAsync(this.context).ConfigureAwait(false);
                     this.ioDiskStopwatch.Stop();
                     if (bytesWritten > 0 && inputMarks != null)
-                        this.overlap!.RememberWritten(inputMarks, this.context.Actions);
+                        lock (this.seamLock) this.overlap!.RememberWritten(inputMarks, this.context.Actions);
                     var stats = this.pendingStats;
                     this.MediaWritten(bytesWritten, videoTimestamp, audioTimestamp);
                     if (stats is not null) this.OnRecordingStats(stats);
@@ -385,6 +451,18 @@ namespace BililiveRecorder.Core.Recording
             {
                 this.RequestStop();
                 this.StopTimers();
+                foreach (var pending in deferred) DiscardGroup(pending.Group.Action);
+                if (pendingRead != null)
+                {
+                    try
+                    {
+                        if (await pendingRead.ConfigureAwait(false) is { } abandoned) DiscardGroup(abandoned);
+                    }
+                    catch (Exception error)
+                    {
+                        this.logger.Debug(error, "停止录制时放弃待处理的直播数据");
+                    }
+                }
                 this.reader?.Dispose();
                 this.reader = null;
                 this.writer?.Dispose();
@@ -396,29 +474,32 @@ namespace BililiveRecorder.Core.Recording
             }
         }
 
-        private async Task<bool> KeepGroupAsync(PipelineAction group)
-        {
-            while (true)
-            {
-                Task? handoff;
-                lock (this.seamLock)
-                {
-                    if (this.ct.IsCancellationRequested)
-                    {
-                        DiscardGroup(group);
-                        return false;
-                    }
-                    handoff = this.tailHandoff;
-                    if (handoff == null || handoff.IsCompleted) return this.KeepGroup(group);
-                }
-                // Parsed media can prove the primary recovered. Wait before
-                // writing this group so a partial burst cannot overlap the backup.
-                await handoff.ConfigureAwait(false);
-            }
-        }
+        private readonly record struct RecordingGroup(PipelineAction Action, bool FollowedByKeyframe);
 
-        private bool KeepGroup(PipelineAction group)
+        private static long GetTagBytes(PipelineAction action) => action switch
         {
+            PipelineDataAction data => data.Tags.Sum(tag => (long)tag.Size),
+            PipelineHeaderAction header => header.AllTags.Sum(tag => (long)tag.Size),
+            PipelineScriptAction script => script.Tag.Size,
+            PipelineEndAction end => end.Tag.Size,
+            _ => 0,
+        };
+
+        private bool KeepGroupForWrite(RecordingGroup queued)
+        {
+            var group = queued.Action;
+            if (this.ct.IsCancellationRequested)
+            {
+                DiscardGroup(group);
+                return false;
+            }
+            if (group is PipelineDataAction candidate && this.overlap != null &&
+                this.overlap.TrySkip(candidate, queued.FollowedByKeyframe, out var duplicated))
+            {
+                this.logger.Information("录制换线跳过已写入的 {Video} 帧画面和 {Audio} 个音频包", duplicated.Video, duplicated.Audio);
+                DiscardGroup(group);
+                return false;
+            }
             if (this.tailJoin == null) return true;
             if (group is PipelineDataAction data)
             {

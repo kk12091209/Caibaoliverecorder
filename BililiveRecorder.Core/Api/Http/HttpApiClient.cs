@@ -156,9 +156,9 @@ namespace BililiveRecorder.Core.Api.Http
             }
         }
 
-        private async Task<string> FetchAsTextAsync(string url)
+        private async Task<string> FetchAsTextAsync(string url, CancellationToken cancellationToken = default)
         {
-            var resp = await this.client.GetAsync(url).ConfigureAwait(false);
+            using var resp = await this.client.GetAsync(url, cancellationToken).ConfigureAwait(false);
 
             if (resp.StatusCode == (HttpStatusCode)412)
                 throw new Http412Exception("Got HTTP Status 412 when requesting " + url);
@@ -168,9 +168,10 @@ namespace BililiveRecorder.Core.Api.Http
             return await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
         }
 
-        private async Task<BilibiliApiResponse<T>> FetchAsync<T>(string url) where T : class
+        private async Task<BilibiliApiResponse<T>> FetchAsync<T>(string url, CancellationToken cancellationToken = default) where T : class
         {
-            var text = await this.FetchAsTextAsync(url).ConfigureAwait(false);
+            var text = await this.FetchAsTextAsync(url, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
             var obj = JsonConvert.DeserializeObject<BilibiliApiResponse<T>>(text);
             return obj?.Code != 0 ? throw new BilibiliApiResponseCodeNotZeroException(obj?.Code, text) : obj;
         }
@@ -203,10 +204,11 @@ namespace BililiveRecorder.Core.Api.Http
             return obj;
         }
 
-        public Task<BilibiliApiResponse<RoomPlayInfo>> GetStreamUrlAsync(int roomid, int qn)
+        public Task<BilibiliApiResponse<RoomPlayInfo>> GetStreamUrlAsync(int roomid, int qn, CancellationToken cancellationToken = default)
         {
             if (this.disposedValue)
                 throw new ObjectDisposedException(nameof(HttpApiClient));
+            cancellationToken.ThrowIfCancellationRequested();
 
             Url url = $@"{this.ApiHost}/xlive/web-room/v2/index/getRoomPlayInfo?room_id=0&no_playurl=0&mask=1&qn=0&platform=web&protocol=0,1&format=0,1,2&codec=0,1,2&dolby=5&panorama=1&hdr_type=0,1&web_location=444.8";
             var q = url.QueryParams;
@@ -218,7 +220,7 @@ namespace BililiveRecorder.Core.Api.Http
             q.AddOrReplace(Wbi.W_RID, sign.sign);
             q.AddOrReplace(Wbi.WTS, sign.ts);
 
-            return this.FetchAsync<RoomPlayInfo>(url);
+            return this.FetchAsync<RoomPlayInfo>(url, cancellationToken);
         }
 
         public async Task<(bool, string)> TestCookieAsync()

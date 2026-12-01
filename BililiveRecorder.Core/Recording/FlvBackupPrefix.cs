@@ -28,7 +28,7 @@ namespace BililiveRecorder.Core.Recording
         internal int BufferedBytes => this.length;
         internal FlvSeamTimeline Timeline { get; }
 
-        internal static async Task<FlvBackupPrefix> ReadAsync(Stream input, CancellationToken token)
+        internal static async Task<FlvBackupPrefix> ReadAsync(Stream input, CancellationToken token, bool requireAudio = false)
         {
             var data = new byte[ReadBlock];
             var length = 0;
@@ -69,7 +69,6 @@ namespace BililiveRecorder.Core.Recording
                     if (BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(end, 4)) != size + 11)
                         throw new InvalidDataException("备线 FLV 标签长度无效");
 
-                    var ready = false;
                     var dts = (uint)data[offset + 7] << 24 | (uint)data[offset + 4] << 16 |
                         (uint)data[offset + 5] << 8 | data[offset + 6];
                     timeline.Observe((TagType)data[offset], data, payload, size, dts);
@@ -78,14 +77,17 @@ namespace BililiveRecorder.Core.Recording
                         if (data[payload + 1] == 0) hasAvcHeader = true;
                         // The next keyframe lets the normal writer finish its first group.
                         if (hasAvcHeader && (data[payload] >> 4) == 1 && data[payload + 1] == 1)
-                            ready = ++keyframes == 2;
+                            keyframes++;
                     }
-                    if (ready) return new FlvBackupPrefix(input, data, length, timeline);
+                    if (keyframes >= 2 && (!requireAudio || timeline.FirstAudio.HasValue))
+                        return new FlvBackupPrefix(input, data, length, timeline);
                     offset = end + 4;
                 }
             }
 
-            throw new InvalidDataException("备线未能在预收上限内提供有效关键帧");
+            throw new InvalidDataException(requireAudio && keyframes >= 2
+                ? "备线未能在预收上限内提供有效音频"
+                : "备线未能在预收上限内提供有效关键帧");
         }
 
         public override bool CanRead => this.input.CanRead;

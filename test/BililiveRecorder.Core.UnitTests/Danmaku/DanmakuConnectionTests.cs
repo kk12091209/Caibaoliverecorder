@@ -32,7 +32,7 @@ namespace BililiveRecorder.Core.UnitTests.Danmaku
             internal Exception? Failure;
             internal int Requests;
             public Task<BilibiliApiResponse<RoomInfo>> GetRoomInfoAsync(int roomid) => throw new NotSupportedException();
-            public Task<BilibiliApiResponse<RoomPlayInfo>> GetStreamUrlAsync(int roomid, int quality) => throw new NotSupportedException();
+            public Task<BilibiliApiResponse<RoomPlayInfo>> GetStreamUrlAsync(int roomid, int quality, CancellationToken cancellationToken = default) => throw new NotSupportedException();
             public long GetUid() => 123;
             public string GetBuvid3() => "synthetic-device-secret";
             public Task<BilibiliApiResponse<DanmuInfo>> GetDanmakuServerAsync(int roomid)
