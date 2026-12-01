@@ -383,6 +383,8 @@ for (const replaced of [false, true]) {
       for (const directory of f.temporary) await fs.access(directory);
       if (f.job.output.reservation) await missing(f.job.output.reservation);
       await f.media.recoverPendingSaves();
+      const pending=f.store.get('SELECT status,data FROM jobs WHERE id=?',f.job.id);
+      assert.equal(pending.status,'save_failed');assert.equal(JSON.parse(pending.data).canRetrySave,true);
       f.media.process = () => { throw new Error('save retry must not encode again'); };
       await f.media.retrySave(f.job.id);
       await f.media.waitForSaves();
@@ -392,6 +394,12 @@ for (const replaced of [false, true]) {
         assert.equal(await fs.readFile(f.job.output.file, 'utf8'), 'replacement must survive rollback');
         assert.deepEqual(await fs.readFile(f.job.output.file + '.retained'), minimalMp4);
         for (const directory of f.temporary) await fs.access(directory);
+        await fs.rename(f.job.output.file,f.job.output.file+'.user-file');
+        await fs.rename(f.job.output.file+'.retained',f.job.output.file);
+        await f.media.retrySave(f.job.id);await f.media.waitForSaves();
+        assert.equal(f.store.get('SELECT status FROM jobs WHERE id=?',f.job.id).status,'done');
+        assert.equal(await fs.readFile(f.job.output.file+'.user-file','utf8'),'replacement must survive rollback');
+        for(const directory of f.temporary)await missing(directory);
       } else {
         assert.equal(JSON.parse(retried.data).publishedFiles.length, 2);
         for (const directory of f.temporary) await missing(directory);

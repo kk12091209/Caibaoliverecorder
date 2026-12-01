@@ -321,8 +321,16 @@ export class ExportPublication {
     const manifest=await this.read(pending.directory,job.id);
     // Publication may already have moved the only copy to its target. Let
     // the existing receipt/rollback recovery finish before any new encode.
-    if(manifest.publishedFiles.length===manifest.files.length&&
-      (await Promise.all(manifest.publishedFiles.map(file=>this.existing(file)))).every(Boolean))return 'publishing';
+    if(manifest.publishedFiles.length===manifest.files.length){
+      try{
+        if((await Promise.all(manifest.publishedFiles.map(file=>this.existing(file)))).every(Boolean))return 'publishing';
+      }catch(error){
+        // A replaced public file still has a durable receipt. Keep the save
+        // pending so publish() reports the conflict without touching that file.
+        if(error.code==='DESTINATION_CHANGED')return 'publishing';
+        throw error;
+      }
+    }
     let remaining=0,linked=false;
     for(const file of manifest.files){
       const stat=await plainFile(path.join(pending.directory,file.temporary),{missing:true});

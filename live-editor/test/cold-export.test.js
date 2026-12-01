@@ -142,6 +142,11 @@ test('a short clip does not wait for the unrelated remainder of a long prepared 
   const job=await f.media.enqueue(f.session.id,{scope:'clips',mode:'dual',ranges:[{start:1,end:2}],exportDirectory:path.join(f.root,'exports')});
   await held.work;assert.equal(active.controller.signal.aborted,true);assert.equal(f.media.preparationHandoffs.size,0);
   await f.media.exportJob(job);assert.equal(job.preparationHandoff,undefined);
+  const clean=job.output.file,baked=job.output.danmakuFile;
+  const streams=await Promise.all([clean,baked].map(file=>f.media.probe(file)));
+  assert.deepEqual(streams.map(({fps,frames,audioStreams})=>[fps,frames,audioStreams]),[[30,30,1],[60,60,1]]);
+  const audio=file=>run(ffprobe,['-v','error','-select_streams','a:0','-show_packets','-show_entries','packet=pts_time,data_hash','-show_data_hash','sha256','-of','csv',file]);
+  assert.equal(audio(clean),audio(baked));
 });
 
 test('a large zero-cache CPU export retains its regular full-source path rather than waiting for the first background block',async t=>{

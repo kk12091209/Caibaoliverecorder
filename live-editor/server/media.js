@@ -999,7 +999,9 @@ export class Media {
     const sources=this.store.sources(job.session), excluded=new Set(job.excluded), parts=[];
     const sourcePlan=prepared.sourcePlan??await sourceExportPlan(this,job,sources);
     const {segments,cleanFps}=sourcePlan;
-    const connected=this.connectedCleanClip(job,sources,segments,sourcePlan.entries[0]?.info);
+    // One source can supply both outputs in the ordinary split filter below,
+    // including B-frame preroll. Only a join needs a separate clean decoder.
+    const connected=job.mode==='dual'&&segments.length===1?null:this.connectedCleanClip(job,sources,segments,sourcePlan.entries[0]?.info);
     const connectedDual=!!connected&&job.mode==='dual';
     // When the clean clip has its own continuous decoder, render only the
     // overlay segments in the ordinary loop. Both files use the same audio.
@@ -1142,6 +1144,7 @@ export class Media {
           }
           throw error;
         }
+        if(exactClean&&end-start<2/sourceInfo.fps)await this.probe(path.join(workDir,out));
       };
       const renderWhole=()=>renderRange({from,to,out,bakedOut,videoOnly:joined,stem:`part-${number}`});
       const renderWithAudioFallback=async()=>{
