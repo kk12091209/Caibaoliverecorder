@@ -62,7 +62,7 @@ export async function handleSettingsRoutes({req,res,p,url},{store,media,stylePre
         if(font!==undefined)store.setting('danmaku-font',font);
       });
       if('danmakuPerSecond' in input)for(const platform of recorder.platforms.values())platform.setChatRateLimit?.(input.danmakuPerSecond);
-      if(changed)for(const {session} of store.all('SELECT session FROM preparation_jobs'))await preparation.invalidate(session);
+      if(changed)await preparation.invalidateTargets();
       return json(res,{ok:true,...settingsSnapshot()});
     }finally{media.fonts.changing=false;}
   }

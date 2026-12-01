@@ -22,7 +22,7 @@ test('HTTP auto-detects Douyin; namespaced actions preserve numeric Bilibili roo
  assert.equal((await request('rooms/douyin:837518741716/stop',{})).status,200);snapshot=app.snapshot();assert.equal(snapshot.rooms[1].recordingEnabled,false);assert.equal(snapshot.rooms[0].roomId,1016);
  assert.equal((await request('rooms/douyin:837518741716/remove',{confirmed:false})).status,400);assert.equal((await request('rooms/douyin:837518741716/remove',{confirmed:true})).status,200);assert.equal(app.snapshot().rooms.length,1);
 });
-test('finished Douyin recording enters existing background preparation without automatically exporting a clean video',async t=>{
+test('finished Douyin recording prepares saved selections without automatically exporting a clean video',async t=>{
  const root=await fs.mkdtemp(path.join(os.tmpdir(),'douyin-prep-test-')),prepared=[];
  t.mock.method(Media.prototype,'prepareNext',async function(id){prepared.push(id);return {done:true,preparedSeconds:2,totalSeconds:2,bytes:0};});
  const app=await createApp({noRecorder:true,compact:false,data:path.join(root,'data'),port:0,ffmpeg:'not-executed',ffprobe:'not-executed',preparationOptions:{pollMs:10,idleGraceMs:0}});
@@ -32,6 +32,15 @@ test('finished Douyin recording enters existing background preparation without a
  const source=app.store.addSource(session.id,original);await app.preparation.tick();assert.equal(prepared.length,0);
  app.store.run('UPDATE sources SET closed=1 WHERE id=?',source.id);app.store.run("UPDATE sessions SET status='finishing' WHERE id=?",session.id);await app.preparation.tick();assert.equal(prepared.length,0);
  app.ingestor.stop();while(app.ingestor.busy)await new Promise(resolve=>setTimeout(resolve,5));await new Ingestor(app.store).tick();
+ const finishDeadline=Date.now()+4000;
+ while(app.store.session(session.id).status!=='finished'&&Date.now()<finishDeadline)await new Promise(resolve=>setTimeout(resolve,20));
+ assert.equal(app.store.session(session.id).status,'finished');
+ await app.preparation.tick();
+ assert.deepEqual(prepared,[]);
+ const saved=await fetch(`http://127.0.0.1:${app.port}/api/sessions/${session.id}/edit`,{
+   method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:0,ranges:[{start:0,end:1}]})
+ });
+ assert.equal(saved.status,200);
  const deadline=Date.now()+4000;while(!prepared.includes(session.id)&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,20));
  assert.equal(app.store.session(session.id).status,'finished');assert.ok(prepared.includes(session.id));assert.equal(app.store.get('SELECT count(*) n FROM jobs').n,0);
 });

@@ -754,6 +754,23 @@ export class Media {
     this.exportEncoder??=this.exportAcceleration==='software'?Promise.resolve(softwareEncoder()):detectExportEncoder((args,options)=>this.process(args,options));
     return this.exportEncoder;
   }
+  selectedExportPreparation(job) {
+    const preparation = this.preparation;
+    if (!preparation?.enabled || this.isRecording?.() || job.autoPost || job.processingRecovery ||
+        job.scope !== 'clips' || job.mode === 'clean' || job.gifts?.length) return null;
+    const target = preparation.row(job.session);
+    if (target?.scope !== 'selection' || target.paused) return null;
+    const edit = this.store.edit(job.session);
+    if (edit.revision !== job.revision || !job.ranges.every(part => edit.ranges.some(range =>
+      range.selected !== false && range.start <= part.start && range.end >= part.end))) return null;
+    // A queued export owns its snapshot, but may only publish new cache files
+    // while that material still wants these blocks.
+    return () => {
+      const current = preparation.row(job.session);
+      return preparation.enabled && !preparation.closed && !this.isRecording?.() &&
+        current?.scope === 'selection' && current.generation === target.generation && !current.paused;
+    };
+  }
   async performExportJob(job) {
     try {
     if(this.closed)throw new Error('视频服务已关闭。');
@@ -816,7 +833,8 @@ export class Media {
       return this.renderer.exportJob(job,encoder,plan,{cpuCheckpoints:true});
     };
     const immediateParallel=encoder.hardware&&selectedDuration>=60;
-    const prepared=!legacyRecovery&&!cleanOnly&&finished&&(immediateParallel||job.processingRecovery?.route==='prepared-v9'||await this.renderCache.hasReady(job.session));
+    const prepareSelected = finished && this.selectedExportPreparation(job);
+    const prepared=!legacyRecovery&&!cleanOnly&&finished&&(prepareSelected||immediateParallel||job.processingRecovery?.route==='prepared-v9'||await this.renderCache.hasReady(job.session));
     // Keep existing prepared blocks when available. A cold CPU export gets its
     // regular foreground budget and persists each minute independently instead
     // of silently returning to a whole-source encode after a failed block.
@@ -825,7 +843,7 @@ export class Media {
       try {
         job.output??=await this.reserveOutput(job,this.store.session(job.session),sources);
         Object.assign(job.output,{namingVersion:2,sidecars:false});
-        return await this.renderer.exportJob(job,encoder,sourcePlan);
+        return await this.renderer.exportJob(job,encoder,sourcePlan,{prepareSelected});
       }catch(error) {
         this.assertExportActive();
         if(error.savePending||this.closed||['action','temporary'].includes(mediaFailure(error)))throw error;

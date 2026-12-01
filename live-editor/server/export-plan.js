@@ -5,17 +5,27 @@ import {canCopyFullSource} from './export-encoding.js';
 import {codecHeaderSignature} from './source-range-identity.js';
 import {cameraLayout} from '../shared/recording-style.js';
 
-// One timeline is shared by original-picture and burned-in exports. A full
-// recording omits unavailable intervals; precise clips must never invent them.
+// On an overlapping recording timeline, the first available source owns
+// the frames through its end. Cache preparation uses the same source choice.
+export function* availableSegments(sources, range) {
+  let cursor=range.start;
+  for(const source of sources) {
+    const from=Math.max(cursor,source.start),to=Math.min(range.end,source.start+source.duration);
+    if(to<=from)continue;
+    yield {source,from,to};
+    cursor=to;
+  }
+}
+
+// A full recording omits unavailable intervals; precise clips must never
+// invent them.
 export function exportSegments(sources,ranges,scope) {
   const segments=[];
   for(const range of ranges){
     let cursor=range.start;
-    for(const source of sources.filter(s=>s.start<range.end&&s.start+s.duration>range.start)){
-      const from=Math.max(cursor,source.start),to=Math.min(range.end,source.start+source.duration);
-      if(to<=from)continue;
-      if(from-cursor>.15&&scope!=='full')throw new Error('选段跨越直播断流空缺，请分别添加空缺前后的选段，避免伪造缺失画面。');
-      segments.push({source,from,to});cursor=to;
+    for(const segment of availableSegments(sources,range)){
+      if(segment.from-cursor>.15&&scope!=='full')throw new Error('选段跨越直播断流空缺，请分别添加空缺前后的选段，避免伪造缺失画面。');
+      segments.push(segment);cursor=segment.to;
     }
     if(range.end-cursor>.15)throw new Error('选段末尾尚未完整写入，请稍后重新导出。');
   }

@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { sourceStream, seekBase } from './ingest.js';
-import {exportSegments,sourceExportPlan,copyOriginal} from './export-plan.js';
+import {availableSegments,exportSegments,sourceExportPlan,copyOriginal} from './export-plan.js';
 import {copyFullAudio,audioSourceStream} from './export-audio.js';
 import {cachedVideoIndex,splitCachedVideo} from './cached-video-slice.js';
 import {videoReadStart,sequenceEligible,renderRendezvous} from './render-sequence.js';
@@ -88,16 +88,34 @@ export function visibleComments(layout, snapshot, from, to) {
   return result;
 }
 
-export function renderBlocks(sources, seconds = 60, fps = 60) {
+export function renderBlocks(sources, seconds = 60, fps = 60, ranges) {
   const result = [];
+  const selected = ranges && Map.groupBy(
+    ranges.filter(r=>r.selected!==false).flatMap(r=>[...availableSegments(sources,r)]), segment=>segment.source.id);
   for (const source of sources) {
+    const segments = selected?.get(source.id);
+    if (selected && !segments) continue;
     const start = Math.round(source.start * 1000), end = Math.round((source.start + source.duration) * 1000);
     for (let from = start; from < end; from += seconds * 1000) {
       const to = Math.min(end, from + seconds * 1000);
+      if (segments && !segments.some(s => frameSpan(Math.max(s.from, from/1000), Math.min(s.to, to/1000), fps).frames)) continue;
       // Keep existing cache boundaries. A rounded zero-frame tail contributes
       // no output frames and must not become an impossible encoding task.
       if (frameSpan(from / 1000, to / 1000, fps).frames) result.push({ source, startMs: from, endMs: to });
     }
+  }
+  return result;
+}
+
+// Verify only the covered source intervals. Adjacent selected blocks share a
+// single audit, while a gap between selections never pulls in unrelated media.
+function preparationIntervals(plan, scoped) {
+  if (!scoped && !plan.live) return plan.sources.map(source => ({source, from:source.start, to:source.start+source.duration}));
+  const result = [];
+  for (const block of plan.blocks) {
+    const previous = result.at(-1), from = block.startMs / 1000, to = block.endMs / 1000;
+    if (previous?.source.id === block.source.id && previous.to === from) previous.to = to;
+    else result.push({source:block.source, from, to});
   }
   return result;
 }
@@ -212,7 +230,8 @@ export class RenderPipeline {
     else if(!session||!sources.length||sources.some(source=>source.error))return {waiting:'metadata',live:true,blocks:[]};
     canceled(options.signal);
     if(live&&!liveLayoutWithinBudget(this.store,id))return {waiting:'layout-budget',retryAfterMs:30000,live:true,blocks:[]};
-    const allBlocks=renderBlocks(sources,this.blockSeconds,savedDanmakuStyle(this.store).fps);
+    const danmakuStyle=(Object.hasOwn(snapshot,'danmakuStyle')||Object.hasOwn(snapshot,'mode'))?normalizedDanmakuStyle(snapshot.danmakuStyle):savedDanmakuStyle(this.store);
+    const allBlocks=renderBlocks(sources,this.blockSeconds,danmakuStyle.fps,options.ranges);
     let liveSelection;
     if(live){
       // The first implementation defers any source with multiple codec epochs
@@ -221,9 +240,10 @@ export class RenderPipeline {
         const headers=this.store.all('SELECT DISTINCT header FROM chunk_identities WHERE source=?',source.id);
         if(new Set(headers.map(row=>codecHeaderSignature(row.header))).size>1)return {waiting:'codec',live:true,blocks:[],allBlocks};
       }
-      liveSelection=liveRenderBlocks(sources,allBlocks,{...live,blockSeconds:this.blockSeconds,rangeStatus:(source,from,to)=>{const span=frameSpan(from,to,savedDanmakuStyle(this.store).fps);return stableSourceRangeStatus(this.store,source,span.from,span.to);}});
+      liveSelection=liveRenderBlocks(sources,allBlocks,{...live,blockSeconds:this.blockSeconds,rangeStatus:(source,from,to)=>{const span=frameSpan(from,to,danmakuStyle.fps);return stableSourceRangeStatus(this.store,source,span.from,span.to);}});
       if(!liveSelection.blocks.length)return {...liveSelection,live:true,allBlocks};
     }
+    if(options.ranges && !allBlocks.length)return {blocks:[]};
     const info=await this.media.probeSource(sources[0],sources[0].start,{...options,...(live?{fresh:true}:{})});
     const width=Math.max(2,Math.floor(info.width/2)*2),height=Math.max(2,Math.floor(info.height/2)*2);
     let selected=encoder||await this.encoder(options);
@@ -233,7 +253,6 @@ export class RenderPipeline {
     const font=selectedFont?.id?await this.media.fonts.selection(selectedFont.id):selectedFont;
     // Queued jobs own their style. Older jobs keep the previous default;
     // background preparation follows the current settings.
-    const danmakuStyle=(Object.hasOwn(snapshot,'danmakuStyle')||Object.hasOwn(snapshot,'mode'))?normalizedDanmakuStyle(snapshot.danmakuStyle):savedDanmakuStyle(this.store);
     const highlightStyle=Object.hasOwn(snapshot,'mode')?normalizedHighlightStyle(snapshot.highlightStyle):savedHighlightStyle(this.store),highlighted=snapshot.highlighted||[],messageEdits=snapshot.messageEdits||{};
     const danmakuPerSecond=validateChatRate(snapshot.danmakuPerSecond??chatRate(this.store));
     if(!live&&!Object.hasOwn(snapshot,'linkmicEvents'))await this.store.linkmic?.ensure(id);
@@ -243,7 +262,7 @@ export class RenderPipeline {
     const cameraEvents=recordingStyle.cameraPosition==='original'?[]:structuredClone(snapshot.cameraEvents??(Object.hasOwn(snapshot,'mode')?[]:this.store.linkmic?.cameraEvents?.(id)??[]));
     const profile={font:font?.id||null,assFontScale:danmakuAssSize(1,font),danmakuStyle,highlightStyle,danmakuPerSecond,version:RENDER_VERSION,width,height,fps:danmakuStyle.fps,encoder:selected,arguments:options.cpuCheckpoints?checkpointEncoderArguments(selected):preparedEncoderArguments(selected,this.media.idlePolicy?.threads||2),...(options.cpuCheckpoints?{checkpointSeconds:CPU_CHECKPOINT_SECONDS,cleanClock:'output-v1'}:{})};
     if(cameraEvents.length)profile.recordingStyle=recordingStyle;
-    return {id,session,sources,info,font,profile,profileHash:hashRender(profile),linkmicEvents,recordingStyle,cameraEvents,automatic:!!snapshot.autoPost,cpuCheckpoints:!!options.cpuCheckpoints,layout:snapshot.mode==='clean'?[]:await this.layout(id,options.signal,danmakuPerSecond,{width,height,style:danmakuStyle,font,highlightStyle,highlighted,messageEdits}),snapshot:{excluded:new Set(snapshot.excluded||[]),filterLottery:snapshot.filterLottery!==false},blocks:live?liveSelection.blocks:renderBlocks(sources,this.blockSeconds,danmakuStyle.fps),...(live?{live,allBlocks,waiting:liveSelection.waiting,nextEligibleAt:liveSelection.nextEligibleAt,retryAfterMs:liveSelection.retryAfterMs}:{})};
+    return {id,session,sources,info,font,profile,profileHash:hashRender(profile),linkmicEvents,recordingStyle,cameraEvents,automatic:!!snapshot.autoPost,cpuCheckpoints:!!options.cpuCheckpoints,layout:snapshot.mode==='clean'?[]:await this.layout(id,options.signal,danmakuPerSecond,{width,height,style:danmakuStyle,font,highlightStyle,highlighted,messageEdits}),snapshot:{excluded:new Set(snapshot.excluded||[]),filterLottery:snapshot.filterLottery!==false},blocks:live?liveSelection.blocks:allBlocks,...(live?{live,allBlocks,waiting:liveSelection.waiting,nextEligibleAt:liveSelection.nextEligibleAt,retryAfterMs:liveSelection.retryAfterMs}:{})};
   }
   async sourceFingerprint(source,from,to) {
     const stable=await stableSourceFingerprint(this.store,source,from,to);
@@ -367,12 +386,13 @@ export class RenderPipeline {
       blockLinkmicEvents(this.store.linkmic?.events(id)||[],block.source.id,block.startMs/1000,to),savedRecordingStyle(this.store),
       blockCameraEvents(this.store.linkmic?.cameraEvents?.(id)||[],block.source.id,block.startMs/1000,to)]);
   }
-  async acquire(plan,block,options={}) {
-    const spec=await this.spec(plan,block),cache=this.media.renderCache,span=frameSpan(block.startMs/1000,block.endMs/1000,plan.profile?.fps);
+  async acquire(plan,block,options={},knownSpec) {
+    const spec=knownSpec??await this.spec(plan,block),cache=this.media.renderCache,span=frameSpan(block.startMs/1000,block.endMs/1000,plan.profile?.fps);
     let lease=await cache.acquire(spec);if(lease)return {...lease,spec};
     lease=await cache.build(spec,options.render|| (async(file,{signal}={})=>this.renderVideo(plan,block.source,block.startMs/1000,block.endMs/1000,file,{...options,signal:signal||options.signal})),
       {signal:options.signal,estimatedBytes:Math.ceil((block.endMs-block.startMs)/1000*2*1024*1024),verifySource:async()=>{
         if(await this.sourceFingerprint(block.source,span.from,span.to)!==spec.sourceFingerprint)return false;
+        if(options.canPublish && !options.canPublish())return false;
         if(!plan.preparing)return true;
         // Verify against the canonical layout. Ordinary appends can extend its
         // checkpoint; late arrivals and rule changes force a full rebuild.
@@ -384,11 +404,17 @@ export class RenderPipeline {
       }});
     return {...lease,spec};
   }
-  async prepareNext(id,{signal,onProgress,live,automatic}={}) {
+  async prepareNext(id,{signal,onProgress,live,automatic,ranges}={}) {
+    canceled(signal);
+    const empty={done:true,preparedSeconds:0,totalSeconds:0,bytes:0};
+    if(ranges && !ranges.some(range=>range.selected!==false)){
+      this.preparationPlans.delete(id);return empty;
+    }
     const operation={sessionId:id},leases=[];this.operations.add(operation);
     try {
-      const plan=await this.describe(id,this.store.edit(id),null,{signal,background:true,live});
+      const plan=await this.describe(id,this.store.edit(id),null,{signal,background:true,live,ranges});
       if(!plan.profile&&plan.waiting)return {done:false,preparedSeconds:0,totalSeconds:(plan.allBlocks||[]).reduce((sum,b)=>sum+(b.endMs-b.startMs)/1000,0),bytes:0,waiting:plan.waiting,live:true,retryAfterMs:plan.retryAfterMs||10000,...(plan.waiting==='tail'&&plan.nextEligibleAt!==undefined?{nextEligibleAt:plan.nextEligibleAt}:{})};
+      if(ranges && !plan.blocks.length){this.preparationPlans.delete(id);return empty;}
       plan.preparing=true;operation.plan=plan;
       const seconds=block=>frameSpan(block.startMs/1000,block.endMs/1000,plan.profile?.fps).duration;
       const totalSeconds=(plan.allBlocks||plan.blocks).reduce((sum,b)=>sum+seconds(b),0);
@@ -398,18 +424,17 @@ export class RenderPipeline {
       // one final proof. Each newly encoded range still verifies its own source,
       // layout and cache lease before publication.
       const incremental=!live&&cache.maxBytes===Infinity;
+      const intervals=preparationIntervals(plan,!!ranges);
+      const scope=ranges?hashRender(intervals.map(({source,from,to})=>[source.id,from,to])):null;
       const sourceShape=incremental?hashRender(plan.sources.map(s=>[s.id,s.path,s.start,s.duration,s.pos,s.closed,s.header])):null;
-      const resume=incremental&&state?.missing.length&&state.sourceShape===sourceShape&&state.layout===plan.layout&&state.revision===cache.revision;
+      const resume=incremental&&state?.missing.length&&state.scope===scope&&state.sourceShape===sourceShape&&state.layout===plan.layout&&state.revision===cache.revision;
       const fingerprints=resume?state.fingerprints:[],liveComments=live?[]:null,liveLabels=live?[]:null,liveCameras=live?[]:null;
-      if(!resume)for(const source of plan.sources){
+      if(!resume)for(const {source,from,to} of intervals){
         canceled(signal);
-        const selected=live?plan.blocks.filter(block=>block.source.id===source.id):null;
-        if(live&&!selected.length)continue;
-        const from=live?selected[0].startMs/1000:source.start,to=live?selected.at(-1).endMs/1000:source.start+source.duration;
         fingerprints.push(await this.sourceFingerprint(source,from,to));
         if(live){liveComments.push(commentSignature(visibleComments(plan.layout,plan.snapshot,from,to)));liveLabels.push(blockLinkmicEvents(plan.linkmicEvents,source.id,from,to));liveCameras.push(blockCameraEvents(plan.cameraEvents,source.id,from,to));}
       }
-      const signature=hashRender([plan.profileHash,[...plan.snapshot.excluded].sort(),plan.snapshot.filterLottery,live?liveLabels:plan.linkmicEvents,fingerprints,liveComments,this.blockSeconds,live?liveCameras:plan.cameraEvents]);
+      const signature=hashRender([scope,plan.profileHash,[...plan.snapshot.excluded].sort(),plan.snapshot.filterLottery,live?liveLabels:plan.linkmicEvents,fingerprints,liveComments,this.blockSeconds,live?liveCameras:plan.cameraEvents]);
       const pinReady=async entries=>{
         const unavailable=new Set();
         for(const ready of entries) {
@@ -424,7 +449,7 @@ export class RenderPipeline {
       };
       let deferredReady;
       if(!state||state.signature!==signature||state.sourceShape!==sourceShape||(!live&&state.layout!==plan.layout)||state.revision!==cache.revision) {
-        state={signature,sourceShape,fingerprints,layout:plan.layout,preparedSeconds:0,totalSeconds,bytes:0,missing:[],ready:[]};
+        state={signature,scope,sourceShape,fingerprints,layout:plan.layout,preparedSeconds:0,totalSeconds,bytes:0,missing:[],ready:[]};
         for(const block of plan.blocks) {
           canceled(signal);const spec=await this.spec(plan,block),lease=await cache.acquire(spec);
           if(lease){state.preparedSeconds+=seconds(block);state.bytes+=lease.bytes;leases.push(lease);state.ready.push({block,spec,bytes:lease.bytes});}
@@ -498,9 +523,9 @@ export class RenderPipeline {
         if(incremental&&!state.missing.length&&state.revision===cache.revision){
           // Files/sidecars can also change outside the process, without a cache
           // revision. Audit the complete source and released leases before ready.
-          for(const [i,source] of plan.sources.entries()){
+          for(const [i,{source,from,to}] of intervals.entries()){
             canceled(signal);
-            if(await this.sourceFingerprint(source,source.start,source.start+source.duration)!==fingerprints[i]){
+            if(await this.sourceFingerprint(source,from,to)!==fingerprints[i]){
               this.preparationPlans.delete(id);return {done:false,preparedSeconds:0,totalSeconds,bytes:0};
             }
           }
@@ -513,14 +538,34 @@ export class RenderPipeline {
       throw error;
     }finally{try{for(const lease of leases)await lease.release();}finally{this.operations.delete(operation);}}
   }
-  async foregroundParts(plan,segments,leases) {
+  async foregroundParts(plan,segments,leases,prepareSelected) {
     if(plan.cpuCheckpoints)return segments.flatMap(segment=>checkpointSpans(segment.from,segment.to,plan.profile.fps).map(span=>({...span,source:segment.source})));
     const result=[];
+    let currentPreparation;
     for(const segment of segments) {
       const partition=splitForCache(segment,plan.blocks);let hits=0;
       for(let i=0;i<partition.length;i++) {
         const part=partition[i];if(!frameSpan(part.from,part.to,plan.profile?.fps).frames)continue;
-        const lease=await this.media.renderCache.acquire(await this.spec(plan,part));
+        const spec = await this.spec(plan,part);
+        let lease = await this.media.renderCache.acquire(spec);
+        if (!lease && prepareSelected?.()) {
+          try {
+            const signal = this.media.exportSignal();
+            // An export can carry older styles or a clip-only camera snapshot.
+            // Persist a whole block only when the saved material agrees.
+            currentPreparation ??= await this.describe(plan.id,this.store.edit(plan.id),plan.profile.encoder,{signal});
+            currentPreparation.preparing = true;
+            const currentSpec = await this.spec(currentPreparation,part);
+            if (hashRender(currentSpec) === hashRender(spec) && prepareSelected())
+              lease = await this.acquire(currentPreparation,part,{signal,canPublish:prepareSelected},currentSpec);
+          } catch (error) {
+            this.media.assertExportActive();
+            if (this.media.closed || !['PREP_SPACE','PREP_STALE','PREP_PATH','PREP_PENDING'].includes(error.code)) throw error;
+            // This optional block cannot be saved. Continue the requested
+            // export with available cached parts and ordinary foreground work.
+            prepareSelected = null;
+          }
+        }
         if(!lease)continue;
         if(part.complete){leases.push(lease);part.file=lease.file;part.cached=true;hits++;continue;}
         let retained=false;
@@ -713,7 +758,7 @@ export class RenderPipeline {
     const duration=files.reduce((sum,item)=>sum+item.duration,0);
     await this.media.process(['-copyts',...videoInput,...(audio?['-i',audio]:[]),'-map','0:v:0',...(audio?['-map','1:a:0']:['-an']),'-c','copy','-t',String(duration),'-movie_timescale','60000','-movflags','+faststart','-y',name],{cwd:workDir,stage:'mux'});
   }
-  async exportJob(job,encoder,sourcePlan,{cpuCheckpoints=false}={}) {
+  async exportJob(job,encoder,sourcePlan,{cpuCheckpoints=false,prepareSelected}={}) {
     const m=this.media,plan=await this.describe(job.session,job,encoder,{cpuCheckpoints}),segments=exportSegments(plan.sources,job.ranges,job.scope);
     sourcePlan??=await sourceExportPlan(m,job,plan.sources,plan.info);
     plan.sourceExport=sourcePlan;
@@ -721,7 +766,7 @@ export class RenderPipeline {
     try {
       const total=segments.reduce((sum,item)=>sum+frameSpan(item.from,item.to,plan.profile?.fps).duration,0);
       const cleanOnly=job.mode==='clean';
-      const parts=cleanOnly?[]:await this.foregroundParts(plan,segments,leases);
+      const parts=cleanOnly?[]:await this.foregroundParts(plan,segments,leases,prepareSelected);
       if(!cleanOnly&&!parts.length)throw new Error('选段中没有完整视频帧。');
       // A cache may exist for a different style/selection. Only actual matches
       // justify the preparation profile; never discard a persisted route.

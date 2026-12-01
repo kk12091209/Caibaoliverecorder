@@ -120,6 +120,58 @@ test('前台只 acquire 已有缓存，不调用 build 或申请额度，并保�
   assert.equal(result.files[0].file, cached.file); assert.equal(result.reused, 1);
 });
 
+test('only the current checked clip may populate canonical cache blocks during a manual export', () => {
+  const target = {scope:'selection',paused:0,generation:1};
+  const edit = {revision:7,ranges:[{start:29,end:67},{start:76,end:88,selected:false}]};
+  const job = {session:'s',scope:'clips',mode:'dual',revision:7,ranges:[{start:60,end:66}]};
+  let row = target, recording = false;
+  const media = {preparation:{enabled:true,row:()=>row},isRecording:()=>recording,store:{edit:()=>edit}};
+  const policy = changes => Media.prototype.selectedExportPreparation.call(media,{...job,...changes});
+  const active = policy();
+  assert.equal(active(),true);
+  for (const changes of [{autoPost:true},{processingRecovery:{}},{scope:'full'},{mode:'clean'},{gifts:[{}]},
+    {revision:6},{ranges:[{start:62,end:68}]},{ranges:[{start:76,end:88}]}]) assert.equal(policy(changes),null);
+  media.preparation.enabled = false;assert.equal(active(),false);assert.equal(policy(),null);
+  media.preparation.enabled = true;recording = true;assert.equal(active(),false);assert.equal(policy(),null);
+  recording = false;
+  row = {...target,paused:1};assert.equal(active(),false);assert.equal(policy(),null);
+  row = {...target,scope:'full'};assert.equal(active(),false);assert.equal(policy(),null);
+  row = {...target,generation:2};assert.equal(active(),false);
+  row = null;assert.equal(active(),false);assert.equal(policy(),null);
+});
+
+test('selected cold export acquires just the covering block and retains the original cut', async () => {
+  const {pipeline,media,plan,source} = fixture(software);
+  const signal = new AbortController().signal, starts = [], leases = [];
+  media.exportSignal = () => signal;
+  media.store.edit = () => ({});
+  pipeline.describe = async () => ({...plan});
+  const full = {file:'selected-minute.mp4',release:async()=>{}};
+  pipeline.acquire = async (_plan,block,options) => {
+    starts.push([block.startMs,block.endMs]);assert.equal(options.signal,signal);
+    assert.equal(options.canPublish(),true);return full;
+  };
+  const parts = await pipeline.foregroundParts(plan,[{source,from:60,to:120}],leases,()=>true);
+  assert.deepEqual(starts,[[60000,120000]]);assert.deepEqual(leases,[full]);
+  assert.deepEqual(parts.map(p=>[p.from,p.to,p.file]),[[60,120,full.file]]);
+  pipeline.describe = async () => ({...plan,fresh:true});
+  pipeline.spec = async p => ({assHash:p.fresh?'whole-block-labels':'frozen-clip-labels'});
+  const changed = await pipeline.foregroundParts(plan,[{source,from:63,to:71}],[],()=>true);
+  assert.equal(starts.length,1);assert.ok(changed.every(p=>!p.cached));
+});
+
+test('a cache space refusal falls back without repeated reservations or hiding export cancellation', async () => {
+  const {pipeline,media,plan,source} = fixture(software);
+  media.exportSignal = () => undefined;media.assertExportActive = () => {};
+  media.store.edit = () => ({});pipeline.describe = async () => ({...plan});
+  let attempts = 0;
+  pipeline.acquire = async () => { attempts++;throw Object.assign(new Error('reserved for recording'),{code:'PREP_SPACE'}); };
+  const parts = await pipeline.foregroundParts(plan,[{source,from:50,to:125}],[],()=>true);
+  assert.equal(attempts,1);assert.ok(parts.every(p=>!p.cached));assert.equal(parts[0].from,50);assert.equal(parts.at(-1).to,125);
+  media.assertExportActive = () => { throw Object.assign(new Error('cancelled'),{code:'EXPORT_CANCELLED'}); };
+  await assert.rejects(pipeline.foregroundParts(plan,[{source,from:60,to:120}],[],()=>true),{code:'EXPORT_CANCELLED'});
+});
+
 test('冷缓存 65 秒均分为两段 32.5 秒，非整秒边界仍严格按 60 帧对齐', async () => {
   const { pipeline, plan, source } = fixture(hardware, 100), leases = [];
   const parts = await pipeline.foregroundParts(plan, [{ source, from: 0, to: 65 }], leases);

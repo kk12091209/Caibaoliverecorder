@@ -9,6 +9,13 @@ import {validateSenderFilter} from '../shared/sender-filter.js';
 import {messageEditsKey} from '../shared/message-edits.js';
 import { lotteryMessages, lotteryRecord, saveLotteryNote } from './lottery-records.js';
 
+function selectedIntervals(edit) {
+  return JSON.stringify(edit.ranges
+    .filter(range => range.selected !== false)
+    .sort((a, b) => a.start - b.start || a.end - b.end)
+    .map(({start, end}) => [start, end]));
+}
+
 // A matched route returns true after sending its response. Unmatched requests
 // continue through the existing authenticated request pipeline.
 export async function handleMaterialRoutes({req,res,url,p},{store,media,preparation,deletingSessions,deleteMaterial,recorder,jobDeletion,waveform,density,linkmic}) {
@@ -49,9 +56,11 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
     return json(res,{events:linkmic.events(session.id,from,to),cameraEvents:linkmic.cameraEvents(session.id,from,to)});
   }
   if((match=/^\/api\/sessions\/([\w-]+)\/edit$/.exec(p))&&req.method==='POST'){
-    const id=match[1],previous=store.edit(id),saved=store.saveEdit(id,await body(req));
+    const id=match[1],input=await body(req);
+    const previous=store.edit(id),saved=store.saveEdit(id,input);
     const visibility=edit=>JSON.stringify([edit.filterLottery!==false,[...edit.excluded].sort(),[...(edit.highlighted||[])].sort(),messageEditsKey(edit.messageEdits)]);
     if(visibility(previous)!==visibility(saved))await preparation.invalidate(id);
+    else if(selectedIntervals(previous)!==selectedIntervals(saved))await preparation.selectionChanged(id);
     return json(res,saved);
   }
   if((match=/^\/api\/sessions\/([\w-]+)\/cleanup-result$/.exec(p))&&req.method==='GET'){

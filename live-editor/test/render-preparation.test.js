@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { Store } from '../server/store.js';
 import { Ingestor } from '../server/ingest.js';
 import { Media, assText } from '../server/media.js';
-import { RenderPipeline,layoutComments,visibleComments,commentSignature,frameSpan } from '../server/render-plan.js';
+import { RenderPipeline,renderBlocks,layoutComments,visibleComments,commentSignature,frameSpan } from '../server/render-plan.js';
 import { clipFile } from '../server/output-names.js';
 import { DANMAKU_STYLE_SETTING, normalizedDanmakuStyle } from '../shared/danmaku-style.js';
 
@@ -16,6 +16,19 @@ const ffmpeg=process.env.FFMPEG_PATH||path.join(runtime,'ffmpeg.exe'),ffprobe=pr
 const run=(tool,args,encoding)=>execFileSync(tool,args,{windowsHide:true,maxBuffer:64*1024*1024,...(encoding?{encoding}:{})});
 const inspect=file=>JSON.parse(run(ffprobe,['-v','error','-count_frames','-show_entries','stream=codec_type,r_frame_rate,nb_read_frames,start_time,duration:format=duration','-of','json',file],'utf8'));
 const message=(id,time,text='EDGE')=>({id,time,text,type:'d',color:'16777215'});
+
+test('selected ranges reuse the source-local grid across boundaries, gaps and overlapping selections',()=>{
+  const sources=[{id:'a',start:0,duration:120},{id:'b',start:124.25,duration:130}];
+  const ranges=[{start:0,end:60,selected:false},{start:80,end:124.25},{start:185,end:194},{start:60,end:90}];
+  const selected=renderBlocks(sources,60,60,ranges);
+  assert.deepEqual(selected,renderBlocks(sources).filter(b=>b.startMs===60000||b.startMs===184250));
+  assert.deepEqual(renderBlocks(sources,60,60,[{start:119,end:125}]).map(b=>b.startMs),[60000,124250]);
+  assert.deepEqual(renderBlocks(sources,60,60,[{start:120,end:124.25}]),[]);
+  assert.deepEqual(renderBlocks(sources,60,60,[{start:55,end:60.001}]).map(b=>b.startMs),[0]);
+  const overlap=[sources[0],{id:'b',start:90,duration:120}];
+  assert.deepEqual(renderBlocks(overlap,60,60,[{start:91,end:95}]).map(b=>b.source.id),['a']);
+  assert.deepEqual(renderBlocks(overlap,60,60,[{start:119,end:121}]).map(b=>b.startMs),[60000,90000]);
+});
 
 test('preparation holds every current-plan ready block through a budget failure and releases all leases',async()=>{
   const held=new Set(),blocks=[0,60000,120000].map(startMs=>({startMs,endMs:startMs+60000}));
@@ -100,6 +113,29 @@ test('unbounded closed preparation repairs an externally replaced manifest befor
   const full=await exported(f,{scope:'full'});
   assert.equal(full.job.preparedBlocks,4);
   assert.equal(videoRenders(f.calls),5);
+});
+
+test('changing saved selections keeps canonical blocks and never schedules a previous selection from a partial scan',async t=>{
+  const f=await fixture(t,{maxBytes:Infinity});
+  f.media.sequenceRendering=false;
+  f.media.idlePolicy.mode='single';
+  const step=ranges=>f.media.prepareNext(f.session.id,{ranges});
+  const empty=await step([]);assert.equal(empty.done,true);assert.equal(empty.totalSeconds,0);
+  assert.equal(f.calls.length,0,'no ffprobe or ffmpeg for an empty selection');
+  let result=await step([{start:0,end:4}]);
+  assert.equal(result.done,false);assert.equal(result.totalSeconds,4);assert.equal(result.preparedSeconds,2);
+  result=await step([{start:4.1,end:5}]);
+  assert.equal(result.done,true);assert.equal(result.preparedSeconds,2);assert.equal(result.totalSeconds,2);
+  const entries=[...f.media.renderCache.entries.values()];
+  assert.deepEqual(entries.map(e=>e.spec.startMs).sort((a,b)=>a-b),[0,4000]);
+  assert.equal(result.bytes,entries.find(e=>e.spec.startMs===4000).bytes);
+  assert.equal(videoRenders(f.calls),2);
+  f.media=await f.restart();
+  result=await step([{start:4.5,end:5.75},{start:4.75,end:5.25}]);
+  assert.equal(result.done,true);assert.equal(result.totalSeconds,2);
+  assert.equal(videoRenders(f.calls),2);
+  const selected=await exported(f,{ranges:[{start:4,end:6}]});
+  assert.equal(selected.job.preparedBlocks,1);
 });
 
 test('30/60 fps ordinary and cached exports preserve slow motion, clipped tails and continuous audio',async t=>{

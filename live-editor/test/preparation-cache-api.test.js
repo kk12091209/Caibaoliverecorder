@@ -56,6 +56,67 @@ test('提醒确认 API 仅确认当前轮次，清理后再次超值会重新提
  assert.equal(app.media.renderCache.maxBytes,Infinity);
 });
 
+test('清理首块生成中的缓存及等待校验的块会暂停对应场次，清理期间不启动其他任务', {timeout:10000}, async t=>{
+ const root=await fs.mkdtemp(path.join(os.tmpdir(),'preparation-clear-first-block-'));
+ const app=await createApp({data:path.join(root,'data'),projectRoot:root,port:0,noRecorder:true,preparation:false,compact:false,automaticClean:false,ffmpeg:'must-not-launch',ffprobe:'must-not-launch',preparationOptions:{idleGraceMs:0}});
+ t.after(async()=>{await app.close();await fs.rm(root,{recursive:true,force:true});});
+ await app.startupRecovery;app.ingestor.stop();
+ const {store,preparation}=app,cache=app.media.renderCache;
+ t.mock.method(preparation,'busyReason',()=> '');
+ cache.statfs=async()=>({bavail:1024**4,bsize:1});
+ function material(id) {
+   store.createSession({id,status:'finished'});
+   const source=store.addSource(id,path.join(root,id+'.flv'));
+   store.run('UPDATE sources SET duration=120,closed=2 WHERE id=?',source.id);
+   store.run('UPDATE sessions SET duration=120 WHERE id=?',id);
+   store.saveEdit(id,{revision:0,ranges:[{start:10,end:12}]});
+   return {version:1,sessionId:id,sourceId:source.id,startMs:0,endMs:60000,sourceFingerprint:'src',profileHash:'profile',assHash:'ass'};
+ }
+ const first=material('first');
+ await preparation.selectionChanged('first');
+ const entered=Promise.withResolvers(),calls=[];
+ t.mock.method(app.media,'prepareNext',async(id,{signal})=>{
+   calls.push(id);
+   if(id==='first'){
+     const lease=await cache.build(first,async(_file,{signal:writer})=>{
+       entered.resolve();
+       await new Promise((_,reject)=>writer.addEventListener('abort',()=>reject(writer.reason),{once:true}));
+     },{signal,estimatedBytes:minimalMp4.length});
+     lease.release();
+   }
+   return {done:true,preparedSeconds:60,totalSeconds:60,bytes:0};
+ });
+ const active=preparation.tick();
+ await entered.promise;
+ const pending=material('pending');
+ await assert.rejects(cache.build(pending,file=>fs.writeFile(file,minimalMp4),{verifySource:()=>({pending:true})}),{code:'PREP_PENDING'});
+ const exporting=material('exporting'),started=Promise.withResolvers(),finish=Promise.withResolvers();
+ const foreground=cache.build(exporting,async file=>{
+   started.resolve();await finish.promise;await fs.writeFile(file,minimalMp4);
+ });
+ await started.promise;
+ const prune=cache.prune.bind(cache);
+ t.mock.method(cache,'prune',async options=>{
+   material('next');
+   await preparation.selectionChanged('next');
+   await preparation.tick();
+   assert.deepEqual(calls,['first']);
+   return prune(options);
+ });
+ try {
+   const response=await fetch(app.runtime.origin+'/api/preparation/cache/clear',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+   assert.equal(response.status,200);await active;
+   assert.equal(cache.pending.size,0);
+   for(const id of ['first','pending','exporting'])assert.equal(preparation.status(id).status,'paused');
+ } finally { finish.resolve(); }
+ const inUse=await foreground;
+ try { assert.deepEqual(await fs.readFile(inUse.file),minimalMp4); }
+ finally { inUse.release(); }
+ assert.equal(cache.reserved,0);
+ await preparation.tick();
+ assert.deepEqual(calls,['first','next']);
+});
+
 test('旧缓存上限仅迁移为提醒大小，旧容量等待自动解除，磁盘不足与用户暂停仍保留',async t=>{
  const root=await fs.mkdtemp(path.join(os.tmpdir(),'preparation-cache-upgrade-')),data=path.join(root,'data');
  const seed=new Store(data);seed.setting('preparationCacheGiB',25);seed.close();

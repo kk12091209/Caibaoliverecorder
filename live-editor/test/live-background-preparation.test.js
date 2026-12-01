@@ -14,11 +14,12 @@ const deferred=()=>{let resolve;return {promise:new Promise(r=>{resolve=r;}),res
 const turn=()=>new Promise(resolve=>setImmediate(resolve));
 async function until(check){for(let i=0;i<100;i++){if(check())return;await turn();}throw Error('condition not reached');}
 const complete={done:true,preparedSeconds:60,totalSeconds:180,bytes:100};
-async function fixture(t,{enabled=true}={}){
+async function fixture(t,{enabled=true,selected=true}={}){
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'caibao-live-background-')),store=new Store(root);
   const state={now:100000,busy:'recording',calls:[],decisions:{allowed:true,tailSeconds:90},context:{sessionId:'live',recordingIdentity:'run',recordingCount:1,recordingHealthy:true,sourceReady:true,hardwareAvailable:true},finishes:[],started:[],foreground:false};
   const add=(id,status='recording')=>{const session=store.createSession({id,title:id,status});const source=store.addSource(id,path.join(root,id+'.flv'),0,session.created,status==='finished');store.run('UPDATE sources SET duration=180,closed=? WHERE id=?',status==='finished'?2:0,source.id);store.run('UPDATE sessions SET duration=180 WHERE id=?',id);return session;};
   add('live');add('finished','finished');
+  if(selected)store.saveEdit('live',{revision:0,ranges:[{start:4,end:10}]});
   const policy={async evaluate(context){state.contexts??=[];state.contexts.push(context);return state.decisions;},start(id){state.started.push(id);return {id};},finish(token,outcome){state.finishes.push({token,...outcome});}};
   const media={hasForegroundWork:()=>state.foreground,async prepareNext(id,options){state.calls.push({id,options});return state.prepare ? state.prepare(id,options) : complete;}};
   const scheduler=new BackgroundPreparation(store,media,{now:()=>state.now,busyReason:()=>state.busy,idleGraceMs:0,pollMs:10,liveOptions:{context:()=>state.context,policy,enabled}});
@@ -204,4 +205,16 @@ test('Media shutdown cancels a live encoder probe and awaits child cleanup befor
     const pending=media.liveHardwareAvailable();await until(()=>media.children.size===1);assert.equal([...media.scheduler.active][0].kind,'live-background');
     media.close();assert.equal(await pending,false);assert.equal(media.children.size,0);assert.equal(media.backgroundChildren.size,0);assert.equal(media.scheduler.active.size,0);
   }finally{media.close();}
+});
+
+test('enabling live preparation with an empty selection stays idle, and selected live work receives only saved ranges',async t=>{
+  const {scheduler,state,store}=await fixture(t,{selected:false});
+  await scheduler.tick();await scheduler.tick();
+  assert.deepEqual(state.calls,[]);assert.deepEqual(state.started,[]);assert.equal(state.contexts,undefined);
+  assert.equal(scheduler.status('live').reason,'selection');
+  store.saveEdit('live',{revision:0,ranges:[{start:10,end:16},{start:120,end:140,selected:false}]});
+  await scheduler.selectionChanged('live');await scheduler.tick();
+  assert.deepEqual(state.calls[0].options.ranges,[{start:10,end:16}]);
+  await scheduler.setScope('live','full');await scheduler.tick();
+  assert.equal(state.calls[1].options.ranges,undefined);
 });

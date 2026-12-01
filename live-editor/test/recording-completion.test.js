@@ -132,7 +132,7 @@ test('删除 blocked 素材释放原片/过渡片段/缓存/临时文件和 DB�
   await missing(bakedRow.file);await fs.stat(clean.file);
 });
 
-test('正式服务完成录制和重启均不自动导出；弹幕仍能登记预处理',async t=>{
+test('完成录制后等待保存选段，重启后仍不自动导出或准备全场',async t=>{
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'bili-manual-export-'));
   const options={port:0,data:path.join(root,'data'),projectRoot:root,noRecorder:true,compact:false,preparation:false,ffmpeg,ffprobe};
   let app=await createApp(options);
@@ -144,9 +144,9 @@ test('正式服务完成录制和重启均不自动导出；弹幕仍能登记�
   assert.equal(app.store.session(session.id).status,'finished');
   assert.equal(app.store.sources(session.id)[0].closed,2);
   assert.equal(app.store.all('SELECT * FROM jobs').length,0);
-  app.preparation.discover();assert.equal(app.preparation.row(session.id).status,'queued');
+  app.preparation.discover();assert.equal(app.preparation.status(session.id).reason,'selection');
   await app.close();app=await createApp(options);app.media.work=async()=>{};
   await new Promise(resolve=>setTimeout(resolve,1100));
   assert.equal(app.store.all('SELECT * FROM jobs').length,0);
-  assert.equal(app.preparation.row(session.id).status,'queued');
+  assert.equal(app.preparation.status(session.id).reason,'selection');
 });

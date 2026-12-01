@@ -86,6 +86,21 @@ test('live runs one full block, remains unfinished at the tail, and closed expor
   for(let i=0;i<2;i++)assert.equal(hashRender(await f.renderer.spec(final,final.blocks[i])),previous[i]);
 });
 
+test('live selected preparation waits for the selected tail without warming earlier unselected blocks',async t=>{
+  const f=await fixture(t),ranges=[{start:67,end:73},{start:193,end:203}];
+  const result=await f.renderer.prepareNext(f.session.id,{live:{tailSeconds:90},ranges});
+  assert.equal(result.done,false);assert.equal(result.waiting,'tail');
+  assert.equal(result.preparedSeconds,60);assert.equal(result.totalSeconds,120);
+  assert.deepEqual([...f.cache.values()].map(spec=>spec.startMs),[60000]);
+  await finish(f);
+  f.media.idlePolicy.choose=async()=>({concurrency:1,reason:'last-block'});
+  const ready=await f.renderer.prepareNext(f.session.id,{ranges});
+  assert.equal(ready.done,true);assert.equal(ready.preparedSeconds,120);
+  assert.deepEqual([...f.cache.values()].map(spec=>spec.startMs),[60000,180000]);
+  const all=await plan(f,false);
+  for(const spec of f.cache.values())assert.deepEqual(spec,await f.renderer.spec(all,all.blocks.find(b=>b.startMs===spec.startMs)));
+});
+
 test('future link-mic end extension preserves old blocks while nickname and avatar changes invalidate them',async t=>{
   const f=await fixture(t),source=f.source.id;
   f.events=[{source,time:1,end:130,participants:[{name:'before',id:'1',avatar:'a'.repeat(64),audioOnly:true}]}];

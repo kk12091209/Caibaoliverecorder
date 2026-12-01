@@ -102,6 +102,7 @@ test('three recordings hand off independently, reusing an export after recording
   const stage = id => auto.snapshot().jobs.find(row => row.id === id)?.stage;
 
   await finish(a);
+  await preparation.setScope(a.id, 'full');
   await auto.tick();
   assert.equal(stage(a.id), 'waiting-idle');
   assert.equal(job(a.id), undefined);
@@ -118,6 +119,7 @@ test('three recordings hand off independently, reusing an export after recording
   assert.equal(store.session(b.id).status, 'recording');
 
   await finish(b);
+  await preparation.setScope(b.id, 'full');
   await auto.tick();
   const before = store.session(c.id).duration;
   const preparing = preparation.tick();
@@ -165,10 +167,13 @@ test('three recordings hand off independently, reusing an export after recording
   await fs.writeFile(rebuilt, Buffer.concat(parts));
   execFileSync(ffmpeg, ['-v','error','-xerror','-i',rebuilt,'-map','0:v:0','-map','0:a:0','-f','null','-']);
   await auto.tick();
+  assert.ok(job(c.id), 'automatic posting enqueues its full export without waiting for selected clips');
+  assert.equal(preparation.status(c.id).scope, 'selection');
   await preparation.tick();
   await auto.tick();
   await waitFor(() => ['done', 'failed'].includes(job(c.id)?.status));
   assert.equal(job(c.id).status, 'done', job(c.id).error);
+  assert.ok(![...media.renderCache.entries.values()].some(entry => entry.spec.sessionId === c.id));
   await auto.tick();
   assert.equal(uploads.size, 3);
   assert.equal(store.all('SELECT id FROM jobs').length, 3);

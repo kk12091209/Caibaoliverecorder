@@ -49,7 +49,7 @@ import RecordingTimePicker from './components/RecordingTimePicker.vue';
 import TimelineScrubber from './components/TimelineScrubber.vue';
 import { signalWindow, viewWindow, windowPercent, visibleRange, panWindow, zoomWindow,followWindow,signalFetchWindow } from './timeline-signals.js';
 import { recordingCoverage } from './recording-coverage.js';
-import { livePreparationView } from './preparation-state.js';
+import { hasPreparationWork, livePreparationView, preparationAction, preparationStatus } from './preparation-state.js';
 import DismissibleNotice from './components/DismissibleNotice.vue';
 import appIcon from './assets/app-icon.png';
 import { formatVideoTime as format, formatFrameTime, formatFrameDuration, videoFrameRate } from './video-time.js';
@@ -201,6 +201,9 @@ const preparationEnabled=computed(()=>state.value.preparation?.enabled!==false);
 const livePreparationEnabled=computed(()=>state.value.preparation?.liveEnabled===true);
 const selectedPreparation=computed(()=>preparationFor(selected.value));
 const selectedLivePreparation=computed(()=>livePreparationView(activeSession.value,state.value.preparation,selectedPreparation.value));
+const menuPreparation=computed(()=>preparationFor(sessionMenu.value?.session.id));
+const menuPreparationAction=computed(()=>preparationAction(menuPreparation.value));
+const menuScopeAction=computed(()=>menuPreparation.value?.scope==='full'?'selection':'full');
 const selectedPreparationAction=computed(()=>preparationAction(selectedPreparation.value));
 const selectedPreparationBlock=computed(()=>preparationActionBlock(activeSession.value));
 const preparationExpanded=computed(()=>selectedLivePreparation.value?.active||['queued','preparing','waiting','paused','error'].includes(selectedPreparation.value?.status)||!!preparationErrors.value[selected.value]||!!selectedPreparation.value?.error);
@@ -356,9 +359,11 @@ function formatBytes(bytes,base=1024){const size=Math.max(0,Number(bytes)||0);if
 function closeModal(){if(modalBusy.value)return;if(['danmaku-style','recording-style','cookie-management'].includes(modal.value)){const selector=modal.value==='cookie-management'?'.open-cookie-management':modal.value==='danmaku-style'?'.open-danmaku-style':'.open-recording-style';modal.value='settings';void nextTick(()=>document.querySelector(selector)?.focus());return;}const kind=modal.value,messageId=kind==='edit-message'?messageEditTarget.value?.message.id:kind==='lottery'?lotteryTarget.value?.record.id:null,jobId=kind==='delete-job'?jobDeleteTarget.value?.id:kind==='retry-save'?retrySaveTarget.value?.id:kind==='quick-publish'?quickPublishTarget.value:null;modal.value='';if(kind==='quick-publish')quickPublishTarget.value=null;if(kind==='auto-post'){autoPostAnchor.value=null;restoreAnchorFocus();}if(kind==='remove-room')restoreAnchorFocus();if(kind==='choose-room'){roomChoice.value=null;roomChoicePlatform.value='';roomChoiceError.value='';void nextTick(()=>document.querySelector('.room-form input')?.focus());}if(kind==='delete-job'){jobPreviewRequest++;jobPreviewLoading.value=false;jobDeleteTarget.value=null;jobDeletePreview.value=null;}if(kind==='retry-save'){retrySaveTarget.value=null;retrySaveError.value='';}if(kind==='lottery'){lotteryDetailRequest++;lotteryLoading.value=false;lotteryTarget.value=null;lotteryError.value='';if(messageId)void nextTick(()=>document.getElementById('danmaku-'+messageId)?.querySelector('.lottery-open')?.focus());}if(kind==='edit-message'){messageEditTarget.value=null;if(messageId)void nextTick(()=>document.getElementById('danmaku-'+messageId)?.querySelector('.message-more')?.focus());}if(jobId)void nextTick(()=>focusJob(jobId));}
 function dismissModalFromBackdrop(event){if(modalBackdropClick.click(event))closeModal();}
 function preparationFor(id){return state.value.preparation?.items?.find(item=>item.session===id);}
-function preparationStatus(entry){return ({queued:ui.workbench.等待预处理,preparing:ui.workbench.正在后台预处理,waiting:ui.workbench.暂缓预处理,paused:ui.workbench.预处理已暂停,ready:ui.workbench.预处理已完成,exported:ui.workbench.完整弹幕版已导出,error:ui.workbench.预处理未完成})[entry?.status]||ui.workbench.尚未预处理;}
-function preparationAction(entry){if(['space','disk','capacity','space-check'].includes(entry?.reason))return 'resume';return ['queued','preparing','waiting'].includes(entry?.status)?'pause':['ready','exported'].includes(entry?.status)?null:['paused','error'].includes(entry?.status)?'resume':'start';}
-function preparationActionLabel(entry,context=false){const action=preparationAction(entry);return action==='pause'?(context?ui.workbench.暂停后台预处理:ui.workbench.暂停):action==='resume'?(entry?.status==='error'?(context?ui.workbench.重试后台预处理:ui.workbench.重试):(context?ui.workbench.继续后台预处理:ui.workbench.继续)):action==='start'?ui.workbench.开始后台预处理:ui.workbench.后台预处理已完成;}
+function preparationActionLabel(entry,context=false){
+  if(preparationAction(entry)==='pause')return context?ui.workbench.暂停后台预处理:ui.workbench.暂停;
+  if(entry?.status==='error')return context?ui.workbench.重试后台预处理:ui.workbench.重试;
+  return context?ui.workbench.继续后台预处理:ui.workbench.继续;
+}
 function preparationProgress(entry){const total=Number(entry?.totalSeconds)||0;return total>0?Math.max(0,Math.min(1,(Number(entry?.preparedSeconds)||0)/total)):entry?.status==='ready'?1:0;}
 function preparationReason(entry){
   if(entry?.status==='exported')return ui.workbench.整场已导出说明;
@@ -370,12 +375,15 @@ function preparationReason(entry){
   const reasons={recording:ui.workbench.正在录制空闲后继续,connection:ui.workbench.等待录制核心连接,preview:ui.workbench.播放优先预览结束后继续,export:ui.workbench.正在导出完成后继续,indexing:ui.workbench.素材正在整理完成后继续,compaction:ui.workbench.素材正在整理完成后继续,source:ui.workbench.素材尚未准备好稍后继续,space:ui.workbench.磁盘可用空间不足腾出空间后继续,disabled:ui.workbench.自动预处理已关闭请在设置中开启,foreground:ui.workbench.当前操作优先空闲后继续,idle:ui.workbench.等待空闲后开始,user:ui.workbench.已手动暂停可随时继续};
   return reasons[entry?.reason]||(['queued','waiting'].includes(entry?.status)?ui.workbench.等待后台空闲:entry?.status==='paused'?ui.workbench.已手动暂停可随时继续:'');
 }
-function preparationActionBlock(session){
-  const current=materialSessions.value.find(item=>item.id===session?.id);if(!current)return ui.workbench.素材已被删除;
-  if(current.status!=='finished')return ui.workbench.录制或整理完成后可开始后台预处理;if(!(current.duration>0))return ui.workbench.这份素材暂时没有可预处理的画面;
+function preparationActionBlock(session,action=preparationAction(preparationFor(session?.id))){
+  const current=materialSessions.value.find(item=>item.id===session?.id);
+  if(!current)return ui.workbench.素材已被删除;
   if(preparationSettingsBusy.value||preparationBusyIds.value.includes(current.id))return ui.workbench.正在更新预处理状态;
-  const action=preparationAction(preparationFor(current.id));if(!action)return ui.workbench.后台预处理已完成后台预处理已完成;
-  return action!=='pause'&&!preparationEnabled.value?ui.workbench.请在设置中开启后台预处理:'';
+  if(action==='selection')return '';
+  if(action!=='pause'&&!preparationEnabled.value)return ui.workbench.请在设置中开启后台预处理;
+  if(action==='full')return '';
+  if(current.status!=='finished')return ui.workbench.录制或整理完成后可开始后台预处理;
+  return current.duration>0?'':ui.workbench.这份素材暂时没有可预处理的画面;
 }
 function applyPreparation(value){if(value&&typeof value.enabled==='boolean'&&Array.isArray(value.items))state.value.preparation=value;}
 async function updatePreparationSettings(values){
@@ -435,9 +443,12 @@ async function clearPreparationCache(){
 }
 function setPreparationEnabled(enabled){return updatePreparationSettings({enabled});}
 function setLivePreparationEnabled(liveEnabled){return updatePreparationSettings({liveEnabled});}
-async function actPreparation(session){
-  const id=session?.id,current=materialSessions.value.find(item=>item.id===id),blocked=preparationActionBlock(current);if(blocked){tell(blocked);return;}
-  const action=preparationAction(preparationFor(id));if(!action)return;closeContext();preparationBusyIds.value.push(id);delete preparationErrors.value[id];
+async function actPreparation(session,action=preparationAction(preparationFor(session?.id))){
+  if(!action)return;
+  const blocked=preparationActionBlock(session,action);
+  if(blocked){tell(blocked);return;}
+  const id=session.id;
+  closeContext();preparationBusyIds.value.push(id);delete preparationErrors.value[id];
   try{const result=await api(`sessions/${encodeURIComponent(id)}/preparation`,{action});if(disposing)return;applyPreparation(result);await refresh();}
   catch(e){if(!disposing){preparationErrors.value[id]=e.message;tell(e.message);}}
   finally{preparationBusyIds.value=preparationBusyIds.value.filter(value=>value!==id);}
@@ -1008,7 +1019,7 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
           </div>
         </section>
         <div v-if="activeSession" class="archive-line"><button class="text-button" :title="ui.workbench.打开完整素材导出目录" @click="openFolder({kind:'full'})"><FolderOpen :size="16"/>{{ ui.workbench.完整素材 }}</button></div>
-        <section v-if="activeSession" class="preparation-panel" :class="{'is-expanded':preparationExpanded}" :aria-label="ui.workbench.后台预处理" :data-preparation-status="selectedPreparation?.status||'none'">
+        <section v-if="activeSession&&(hasPreparationWork(selectedPreparation)||preparationErrors[activeSession.id])" class="preparation-panel" :class="{'is-expanded':preparationExpanded}" :aria-label="ui.workbench.后台预处理" :data-preparation-status="selectedPreparation?.status||'none'">
           <div class="preparation-summary"><span class="preparation-state" role="status"><LoaderCircle v-if="selectedLivePreparation?.active||activeSession.status==='finished'&&selectedPreparation?.status==='preparing'" class="spin" :size="14"/><Check v-else-if="selectedPreparation?.status==='ready'" :size="14"/><span>{{ selectedLivePreparation?.label||(activeSession.status==='finished'?preparationStatus(selectedPreparation):ui.workbench.录制完成后可预处理) }}</span></span><span v-if="preparationExpanded&&selectedPreparation?.totalSeconds>0&&selectedPreparation?.status!=='exported'" class="preparation-duration">{{ format(Math.min(selectedPreparation.preparedSeconds||0,selectedPreparation.totalSeconds)) }} / {{ format(selectedPreparation.totalSeconds) }}</span><span v-if="preparationExpanded&&selectedPreparation?.bytes>0" class="preparation-space">{{ ui.workbench.缓存 }} {{ formatBytes(selectedPreparation.bytes) }}</span><div v-if="preparationExpanded&&selectedPreparationAction&&activeSession.status==='finished'" class="preparation-actions" @keydown.stop><button class="text-button" :disabled="!!selectedPreparationBlock" :title="selectedPreparationBlock" @click="actPreparation(activeSession)"><LoaderCircle v-if="preparationBusyIds.includes(activeSession.id)" class="spin" :size="14"/><Pause v-else-if="selectedPreparationAction==='pause'" :size="14"/><RotateCcw v-else-if="selectedPreparation?.status==='error'" :size="14"/><Play v-else :size="14"/>{{ preparationActionLabel(selectedPreparation) }}</button></div></div>
           <progress v-if="preparationExpanded&&selectedPreparation&&selectedPreparation.totalSeconds>0&&!['ready','exported'].includes(selectedPreparation.status)" :aria-label="ui.workbench.后台预处理进度" :value="preparationProgress(selectedPreparation)" max="1"/>
           <p v-if="preparationErrors[activeSession.id]||selectedPreparation?.error" class="preparation-note preparation-error" role="alert">{{ preparationErrors[activeSession.id]||selectedPreparation.error }}</p><p v-else-if="preparationExpanded&&activeSession.status==='finished'&&preparationReason(selectedPreparation)" class="preparation-note" :class="{'preparation-error':selectedPreparation?.status==='error'}">{{ preparationReason(selectedPreparation) }}</p>
@@ -1146,7 +1157,18 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
       ><Trash2 :size="16" aria-hidden="true"/>{{ ui.anchors.移除监控操作 }}</button>
     </div>
     <div v-if="messageMenu" class="session-context message-context" role="menu" :aria-label="ui.workbench.记录操作" :style="{left:messageMenu.x+'px',top:messageMenu.y+'px'}" @pointerdown.stop @keydown.up.prevent="messageMenuKey" @keydown.down.prevent="messageMenuKey"><template v-if="messageMenu.message.type==='lottery'"><button role="menuitem" @click="openLottery(messageMenu.message)"><Trophy :size="16"/>{{ ui.workbench.查看中奖名单 }}</button><button role="menuitem" @click="openLottery(messageMenu.message,true)"><Pencil :size="16"/>{{ ui.workbench.编辑奖品备注 }}</button></template><template v-else><template v-if="messageMenu.message.type==='d'"><button role="menuitem" :disabled="!senderFilterFor(messageMenu.message)" :title="senderFilterFor(messageMenu.message)?'':ui.workbench.这条弹幕没有可区分的发送者信息" @click="filterSender(messageMenu.message)"><Search :size="16"/>{{ ui.workbench.只看此人弹幕 }}</button><button role="menuitem" :disabled="saving" @click="openMessageEditor(messageMenu.message)"><Pencil :size="16"/>{{ ui.workbench.编辑文本 }}</button><button role="menuitem" :disabled="saving" @click="toggleHighlight(messageMenu.message)"><span aria-hidden="true">✦</span>{{ highlighted.has(messageMenu.message.id)?ui.workbench.取消突出显示:ui.workbench.突出显示此条弹幕 }}</button></template><button role="menuitem" :disabled="saving" @click="toggleMessage(messageMenu.message);closeContext()"><Trash2 :size="16"/>{{ excluded.has(messageMenu.message.id)?ui.workbench.恢复此条弹幕:ui.workbench.从剪辑中排除此条 }}</button></template></div>
-    <div v-if="sessionMenu" class="session-context" role="menu" :aria-label="ui.workbench.素材操作" :style="{left:sessionMenu.x+'px',top:sessionMenu.y+'px'}" @pointerdown.stop><button role="menuitem" :disabled="!!fullExportBlock(sessionMenu.session)" :title="fullExportBlock(sessionMenu.session)" @click="openFullExport(sessionMenu.session)"><Download :size="16"/>{{ ui.workbench.导出完整素材 }}</button><p v-if="fullExportBlock(sessionMenu.session)" class="context-hint">{{ fullExportBlock(sessionMenu.session) }}</p><button role="menuitem" :disabled="!!preparationActionBlock(sessionMenu.session)" :title="preparationActionBlock(sessionMenu.session)" @click="actPreparation(sessionMenu.session)"><Pause v-if="preparationAction(preparationFor(sessionMenu.session.id))==='pause'" :size="16"/><Check v-else-if="preparationFor(sessionMenu.session.id)?.status==='ready'" :size="16"/><Play v-else :size="16"/>{{ preparationActionLabel(preparationFor(sessionMenu.session.id),true) }}</button><p v-if="!preparationEnabled&&preparationAction(preparationFor(sessionMenu.session.id))!=='pause'" class="context-hint">{{ ui.workbench.请在设置中开启后台预处理 }}</p><button role="menuitem" class="context-danger" @click="requestDelete(sessionMenu.session)"><Trash2 :size="16"/>{{ ui.workbench.删除素材 }}</button></div>
+    <div v-if="sessionMenu" class="session-context" role="menu" :aria-label="ui.workbench.素材操作" :style="{left:sessionMenu.x+'px',top:sessionMenu.y+'px'}" @pointerdown.stop>
+      <button role="menuitem" :disabled="!!fullExportBlock(sessionMenu.session)" :title="fullExportBlock(sessionMenu.session)" @click="openFullExport(sessionMenu.session)"><Download :size="16"/>{{ ui.workbench.导出完整素材 }}</button>
+      <p v-if="fullExportBlock(sessionMenu.session)" class="context-hint">{{ fullExportBlock(sessionMenu.session) }}</p>
+      <button role="menuitem" :disabled="!!preparationActionBlock(sessionMenu.session,menuScopeAction)" :title="preparationActionBlock(sessionMenu.session,menuScopeAction)" @click="actPreparation(sessionMenu.session,menuScopeAction)">
+        <Scissors v-if="menuScopeAction==='selection'" :size="16"/><Film v-else :size="16"/>{{ menuScopeAction==='selection'?ui.preparation.仅预处理已选片段:ui.preparation.整场预处理 }}
+      </button>
+      <button v-if="menuPreparationAction" role="menuitem" :disabled="!!preparationActionBlock(sessionMenu.session,menuPreparationAction)" :title="preparationActionBlock(sessionMenu.session,menuPreparationAction)" @click="actPreparation(sessionMenu.session,menuPreparationAction)">
+        <Pause v-if="menuPreparationAction==='pause'" :size="16"/><Play v-else :size="16"/>{{ preparationActionLabel(menuPreparation,true) }}
+      </button>
+      <p v-if="!preparationEnabled&&menuScopeAction==='full'" class="context-hint">{{ ui.workbench.请在设置中开启后台预处理 }}</p>
+      <button role="menuitem" class="context-danger" @click="requestDelete(sessionMenu.session)"><Trash2 :size="16"/>{{ ui.workbench.删除素材 }}</button>
+    </div>
     <div v-if="jobMenu" class="session-context job-context" role="menu" :aria-label="ui.workbench.导出任务操作" tabindex="-1" :style="{left:jobMenu.x+'px',top:jobMenu.y+'px'}" @pointerdown.stop @keydown.up.prevent="messageMenuKey" @keydown.down.prevent="messageMenuKey">
       <button v-if="canQuickPublish(jobMenuTarget)" type="button" role="menuitem" @click="openQuickPublish(jobMenuTarget)"><PlatformBadge platform="bilibili" compact decorative/>{{ ui.autoPost.快速投稿 }}</button>
       <button v-if="jobMenuTarget?.status==='done'" type="button" role="menuitem" @click="openFolder({jobId:jobMenuTarget.id});closeContext()"><FolderOpen :size="16" aria-hidden="true"/>{{ ui.workbench.打开文件夹 }}</button>

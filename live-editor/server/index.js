@@ -220,7 +220,7 @@ async function createManagedApp(options,runtime) {
           if(req.headers['content-type']==='application/octet-stream'){
             const chunks=[];let length=0;for await(const chunk of req){length+=chunk.length;if(length>MAX_FONT_BYTES)throw new Error('字体超过 32 MB。');chunks.push(chunk);}imported=await media.fonts.import(Buffer.concat(chunks),{select:!draft});
           }else{if(draft)throw new Error('草稿字体请上传字体文件。');const input=await body(req);if(input.reset!==true)throw new Error('字体设置无效。');media.fonts.reset();}
-          if(!draft)for(const {session} of store.all('SELECT session FROM preparation_jobs'))await preparation.invalidate(session);
+          if(!draft)await preparation.invalidateTargets();
           return json(res,{font:draft?imported:media.fonts.snapshot()});
         }finally{media.fonts.changing=false;}
       }
@@ -288,14 +288,21 @@ async function createManagedApp(options,runtime) {
         return json(res,preparation.snapshot());
       }
       if(p==='/api/preparation/cache/clear'&&req.method==='POST'){
-        await preparation.yieldForForeground();
-        await media.discardPendingPreparation();await media.renderCache.loadAll();
-        const sessions=new Set([...media.renderCache.entries.values()].map(entry=>entry.spec.sessionId));
-        const result=await media.renderCache.prune({targetBytes:0});
-        for(const id of sessions){
-          await preparation.pause(id);
-          store.run("UPDATE preparation_jobs SET prepared_seconds=0,bytes=0 WHERE session=?",id);
-        }
+        // An interrupted first block may never have reached the disk inventory.
+        const sessions=new Set();
+        if(preparation.active)sessions.add(preparation.active.id);
+        const cache=media.renderCache;
+        for(const entry of cache.pending.values())sessions.add(entry.spec.sessionId);
+        const result=await preparation.yieldForForeground(async()=>{
+          await cache.loadAll();
+          for(const work of cache.building.values())sessions.add(work.spec.sessionId);
+          for(const entry of cache.entries.values())sessions.add(entry.spec.sessionId);
+          for(const id of sessions)if(store.session(id))await preparation.pause(id);
+          await media.discardPendingPreparation();
+          const cleanup=await cache.prune({targetBytes:0});
+          for(const id of sessions)store.run('UPDATE preparation_jobs SET prepared_seconds=0,bytes=0 WHERE session=?',id);
+          return cleanup;
+        });
         diagnostics.record('预处理缓存','清理可重建缓存；已保留使用中及无法确认归属的文件');
         return json(res,{...preparation.snapshot(),cleanup:result});
       }
@@ -307,8 +314,9 @@ async function createManagedApp(options,runtime) {
       if((match=/^\/api\/sessions\/([\w-]+)\/preparation$/.exec(p))&&req.method==='POST'){
         const input=await body(req),id=match[1];if(!store.session(id))throw new Error('素材不存在或已删除。');
         if(deletingSessions.has(id)||store.deletions?.has(id))throw new Error('素材正在删除，请稍后再试。');
-        if(!['start','pause','resume'].includes(input.action))throw new Error('请选择有效的预处理操作。');
-        if(input.action==='pause')await preparation.pause(id);
+        if(!['selection','full','start','pause','resume'].includes(input?.action))throw new Error('请选择有效的预处理操作。');
+        if(input.action==='selection'||input.action==='full')await preparation.setScope(id,input.action);
+        else if(input.action==='pause')await preparation.pause(id);
         else {
           const session=store.session(id),sources=store.sources(id);
           if(session.status!=='finished'||!sources.length||sources.some(source=>source.closed!==2))throw new Error('请等待录制结束和素材整理完成后再开始预处理。');

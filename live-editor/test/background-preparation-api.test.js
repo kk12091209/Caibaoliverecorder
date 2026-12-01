@@ -76,6 +76,12 @@ async function appFor(t, name, prepare = async () => complete) {
 const preparation = (app, id) => app.snapshot().preparation.items.find(item => item.session === id);
 const ready = (app, id) => eventually(() => preparation(app, id)?.status === 'ready', `${id} did not become ready: ${JSON.stringify(app.snapshot().preparation)}`);
 const action = (app, id, value) => app.request(`sessions/${id}/preparation`, { action: value });
+async function saveRanges(app, id, ranges) {
+  const detail = await app.request(`sessions/${id}`);
+  assert.equal(detail.status, 200);
+  const response = await app.request(`sessions/${id}/edit`, { ...detail.body.edit, ranges });
+  assert.equal(response.status, 200, response.body.error);
+}
 function heldProducer() {
   const entered = deferred(), aborted = deferred(), release = deferred(); let first = true, wasAborted = false;
   return { entered, aborted, release, get wasAborted() { return wasAborted; }, async prepare(id, { signal }) {
@@ -92,7 +98,7 @@ function heldProducer() {
   } };
 }
 
-test('首次启动不批量处理旧素材，只自动处理观察到完成及后来新增的素材', async t => {
+test('录制完成、导入或仅打开素材均不预处理全场，保存选段后才排队', async t => {
   await seedDatabase('automatic', async store => { await seedSource(store, 'old-finished'); await seedSource(store, 'live-at-start', 'recording'); });
   const app = await appFor(t, 'automatic');
   const state = await app.request('state');
@@ -101,12 +107,66 @@ test('首次启动不批量处理旧素材，只自动处理观察到完成及�
   assert.equal(app.calls.length, 0);
   app.store.run("UPDATE sessions SET status='finished' WHERE id='live-at-start'");
   app.store.run("UPDATE sources SET closed=2 WHERE session='live-at-start'");
-  app.preparation.wake(); await ready(app, 'live-at-start');
-  await seedSource(app.store, 'imported-after-start'); app.preparation.wake(); await ready(app, 'imported-after-start');
+  await seedSource(app.store, 'imported-after-start');
+  assert.equal((await app.request('sessions/live-at-start')).status, 200);
+  await delay(80);
+  assert.deepEqual(app.calls, []);
+  for (const id of ['live-at-start', 'imported-after-start']) {
+    await saveRanges(app, id, [{start: 62, end: 70}]);
+    await ready(app, id);
+    assert.equal(preparation(app, id).scope, 'selection');
+  }
   assert.deepEqual(new Set(app.calls), new Set(['live-at-start', 'imported-after-start']));
   assert.equal(preparation(app, 'old-finished'), undefined);
   assert.equal(app.store.all('SELECT * FROM jobs').length, 0, 'preparation must not create user exports');
   assert.deepEqual(await fs.readFile(path.join(app.store.root, 'originals', 'old-finished.flv')), FLV_HEADER);
+});
+
+test('旧素材首次保存选段、取消勾选和按场切换预处理范围都经过工作台接口', async t => {
+  await seedDatabase('scopes', async store => {
+    await seedSource(store, 'edited-old');
+    await seedSource(store, 'untouched-old');
+  });
+  const selections = [];
+  const app = await appFor(t, 'scopes', async (id, {ranges}) => {
+    assert.equal(id, 'edited-old');
+    selections.push(ranges?.filter(r => r.selected !== false).map(r => [r.start, r.end]));
+    return complete;
+  });
+  const first = {start: 2, end: 8}, second = {start: 61, end: 69};
+  await saveRanges(app, 'edited-old', [{...first, selected: false}, second]);
+  await ready(app, 'edited-old');
+  assert.deepEqual(selections, [[[61, 69]]]);
+
+  await saveRanges(app, 'edited-old', [{...first, selected: false}, {...second, selected: false}]);
+  await delay(80);
+  assert.equal(selections.length, 1);
+  assert.equal((await action(app, 'edited-old', 'full')).status, 200);
+  await ready(app, 'edited-old');
+  assert.deepEqual(selections, [[[61, 69]], undefined]);
+  assert.equal(preparation(app, 'edited-old').scope, 'full');
+
+  assert.equal((await action(app, 'edited-old', 'selection')).status, 200);
+  await saveRanges(app, 'edited-old', []);
+  await delay(80);
+  assert.equal(selections.length, 2);
+  await saveRanges(app, 'edited-old', [first]);
+  await ready(app, 'edited-old');
+  assert.deepEqual(selections.at(-1), [[2, 8]]);
+  assert.equal(preparation(app, 'edited-old').scope, 'selection');
+  assert.ok(!app.calls.includes('untouched-old'));
+  assert.equal(app.store.all('SELECT id FROM jobs').length, 0);
+  await action(app, 'edited-old', 'pause');
+  await app.close();
+  const restarted = await appFor(t, 'scopes', async (_id, {ranges}) => {
+    assert.deepEqual(ranges.map(r => [r.start, r.end]), [[2, 8]]);
+    return complete;
+  });
+  assert.equal(preparation(restarted, 'edited-old').scope, 'selection');
+  assert.equal(preparation(restarted, 'edited-old').status, 'paused');
+  assert.equal((await action(restarted, 'edited-old', 'resume')).status, 200);
+  await ready(restarted, 'edited-old');
+  assert.deepEqual(restarted.calls, ['edited-old']);
 });
 
 test('HTTP 全局开关、显式开始和暂停/继续相互独立，非法或跨站请求不改变状态', async t => {
@@ -127,8 +187,29 @@ test('HTTP 全局开关、显式开始和暂停/继续相互独立，非法或�
   assert.equal(preparation(app, 'explicit-pause').status, 'paused'); assert.ok(!app.calls.includes('explicit-pause'));
   await action(app, 'explicit-pause', 'resume'); await ready(app, 'explicit-pause');
   const snapshot = (await app.request('state')).body.preparation;
+  assert.ok(snapshot.items.every(item => item.scope === 'full'));
   for (const item of snapshot.items) for (const field of ['session', 'status', 'preparedSeconds', 'totalSeconds', 'bytes', 'reason', 'error']) assert.ok(Object.hasOwn(item, field), field);
   assert.equal(app.media.children.size, 0);
+});
+
+test('清空选段时等待旧后台编码退出，迟到完成不会再次触发整场编码', async t => {
+  await seedDatabase('remove-selection', store => seedSource(store, 'cut'));
+  const held = heldProducer();
+  t.after(() => held.release.resolve());
+  const app = await appFor(t, 'remove-selection', held.prepare);
+  await saveRanges(app, 'cut', [{start: 62, end: 68}]);
+  await waitFor(held.entered.promise, '未开始准备选段');
+  const remove = saveRanges(app, 'cut', []);
+  try {
+    await waitFor(held.aborted.promise, '清空选段没有取消旧任务');
+  } finally {
+    held.release.resolve();
+  }
+  await remove;
+  await eventually(() => preparation(app, 'cut')?.reason === 'selection', '空选段没有回到等待状态');
+  await delay(80);
+  assert.deepEqual(app.calls, ['cut']);
+  assert.equal(preparation(app, 'cut').preparedSeconds, 0);
 });
 
 test('HTTP 保存弹幕编辑会使已就绪素材重新准备，显式暂停时编辑保持暂停且不触碰导出任务', async t => {

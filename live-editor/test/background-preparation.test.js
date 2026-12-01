@@ -44,11 +44,11 @@ async function fixture(t, { existing = [], schedulerOptions = {} } = {}) {
 
 test('首次已完成历史不自动压制，已见活跃、新出现会话和显式历史请求可登记', async t => {
   const { scheduler, store, state, add } = await fixture(t, { existing: [['history', 'finished'], ['active', 'recording']] });
-  assert.equal(scheduler.status('history'), null); assert.equal(scheduler.status('active').reason, 'source');
+  assert.equal(scheduler.status('history'), null); assert.equal(scheduler.status('active').reason, 'selection');
   await scheduler.tick(); assert.deepEqual(state.calls, []);
   store.run("UPDATE sessions SET status='finished' WHERE id='active'"); store.run("UPDATE sources SET closed=2 WHERE session='active'");
-  await scheduler.tick(); assert.equal(scheduler.status('active').status, 'ready');
-  add('new-import'); await scheduler.tick(); assert.equal(scheduler.status('new-import').status, 'ready');
+  await scheduler.tick(); assert.equal(scheduler.status('active').reason, 'selection');
+  add('new-import'); await scheduler.tick(); assert.equal(scheduler.status('new-import').reason, 'selection'); assert.deepEqual(state.calls, []);
   scheduler.enqueue('history'); await scheduler.tick(); assert.equal(scheduler.status('history').status, 'ready');
   assert.equal(scheduler.snapshot().items.length, 3);
 });
@@ -56,7 +56,7 @@ test('首次已完成历史不自动压制，已见活跃、新出现会话和�
 test('seen 基线跨重启保留；离线期间新增的完成素材可发现，旧历史仍不自动开始', async t => {
   const { scheduler, state, add, restart } = await fixture(t, { existing: [['history', 'finished']] });
   await scheduler.close(); add('offline-new'); const next = await restart();
-  await next.tick(); assert.deepEqual(state.calls, ['offline-new']); assert.equal(next.status('history'), null);
+  await next.tick(); assert.deepEqual(state.calls, []); assert.equal(next.status('offline-new').reason,'selection'); assert.equal(next.status('history'), null);
 });
 
 test('重复 tick/wake 单 worker，prepareNext 每次只推进一块，准备进度持久', async t => {
@@ -388,7 +388,9 @@ test('historical reconciliation is bounded and unchanged paused history has no p
   const id='history-20',file=path.join(f.root,'changed.mp4');await fs.writeFile(file,'saved');
   f.store.run('INSERT INTO jobs(id,session,status,file,mode,data) VALUES(?,?,?,?,?,?)','changed',id,'done',file,'danmaku',JSON.stringify({scope:'full',ranges:[{start:0,end:120}],excluded:[],output:{file,danmakuFile:file}}));
   await f.scheduler.tick();assert.equal(f.scheduler.status(id).status,'exported');
-  f.store.run("DELETE FROM jobs WHERE id='changed'");await f.scheduler.tick();assert.equal(f.scheduler.status(id).status,'queued');
+  assert.equal(f.scheduler.row(id).paused,1);
+  f.store.run("DELETE FROM jobs WHERE id='changed'");await f.scheduler.tick();assert.equal(f.scheduler.status(id).status,'paused');
+  await f.scheduler.setEnabled(true);await f.scheduler.tick();assert.deepEqual(f.state.calls,[]);
 });
 
 test('pending history cannot cause a queued full export to be redundantly rendered',async t=>{
@@ -427,4 +429,91 @@ test('highlighting a message invalidates the status from an earlier full export'
   const next=await f.restart();await next.tick();assert.equal(next.status('exported').status,'exported');assert.deepEqual(f.state.calls,[]);
   const edit=f.store.edit('exported');f.store.saveEdit('exported',{...edit,highlighted:['different-comment']});
   await next.invalidate('exported');await next.tick();assert.equal(next.status('exported').status,'ready');assert.deepEqual(f.state.calls,['exported']);
+});
+
+test('saving, unchecking and clearing selections cancel obsolete work and leave empty sessions idle', async t => {
+  const {scheduler,store,state,add,restart}=await fixture(t);
+  add('a');
+  const apply = async ranges => {
+    const edit=store.edit('a');
+    store.saveEdit('a',{...edit,ranges});
+    await scheduler.selectionChanged('a');
+  };
+  await scheduler.tick();
+  assert.equal(scheduler.status('a').scope,'selection');
+  assert.equal(scheduler.status('a').reason,'selection');
+  assert.deepEqual(state.calls,[]);
+  await apply([{start:4,end:11},{start:20,end:25,selected:false}]);
+  const block=deferred();
+  let options;
+  state.prepare=async (_,input)=>{options=input;await block.promise;input.onProgress(done);return done;};
+  const running=scheduler.tick();
+  await until(()=>options);
+  assert.deepEqual(options.ranges,[{start:4,end:11}]);
+  const cleared=apply([{start:4,end:11,selected:false}]);
+  assert.equal(options.signal.aborted,true);
+  block.resolve();await Promise.all([cleared,running]);
+  assert.equal(scheduler.status('a').preparedSeconds,0);
+  assert.equal(scheduler.status('a').bytes,0);
+  assert.equal(scheduler.status('a').reason,'selection');
+  state.busy='export';await scheduler.tick();await scheduler.setEnabled(false);await scheduler.tick();
+  assert.equal(scheduler.status('a').reason,'selection');
+  state.busy='';await scheduler.setEnabled(true);
+  const next=await restart();await next.tick();await next.tick();
+  assert.deepEqual(state.calls,['a']);assert.equal(next.status('a').reason,'selection');
+});
+
+test('legacy automatic full-session rows adopt saved selections, preserving pauses and existing files',async t=>{
+  const {scheduler,store,state,add,restart,root}=await fixture(t);
+  for(const id of ['chosen','paused','empty']){add(id);scheduler.enqueue(id);}
+  await scheduler.pause('paused');await scheduler.close();
+  for(const id of ['chosen','paused']){
+    const edit={ranges:[null,{start:-5,end:20},{start:14,end:22},{start:48,end:59,selected:false}],excluded:[],undo:[]};
+    store.run('INSERT INTO edits VALUES(?,?,?)',id,1,JSON.stringify(edit));
+  }
+  const cached=path.join(root,'existing-cache-marker');
+  await fs.writeFile(cached,'previously prepared');
+  store.db.exec(`ALTER TABLE preparation_jobs DROP COLUMN scope;
+    ALTER TABLE preparation_jobs DROP COLUMN selection_revision;
+    UPDATE preparation_jobs SET status=CASE WHEN paused=1 THEN 'paused' ELSE 'ready' END,
+      prepared_seconds=120,total_seconds=120,bytes=400;`);
+  const next=await restart(),inputs=[];
+  state.prepare=async(id,options)=>{inputs.push([id,options.ranges]);return done;};
+  assert.equal(next.status('empty').reason,'selection');
+  assert.equal(next.status('empty').totalSeconds,0);
+  assert.equal(next.status('paused').status,'paused');
+  assert.equal(next.status('chosen').scope,'selection');
+  await next.tick();await next.tick();
+  assert.deepEqual(inputs,[['chosen',[{start:14,end:22}]]]);
+  assert.equal(await fs.readFile(cached,'utf8'),'previously prepared');
+});
+
+test('saved ranges recover after a restart between committing the edit and notifying the scheduler',async t=>{
+  const {scheduler,store,state,add,restart}=await fixture(t,{existing:[['old','finished']]});
+  add('new');await scheduler.tick();assert.equal(scheduler.status('old'),null);
+  await scheduler.close();
+  for(const id of ['old','new'])store.saveEdit(id,{revision:0,ranges:[{start:61,end:65}]});
+  const next=await restart(),inputs=[];
+  state.prepare=async(id,options)=>{inputs.push([id,options.ranges]);return done;};
+  await next.tick();await next.tick();
+  assert.deepEqual(inputs.sort(),[['new',[{start:61,end:65}]],['old',[{start:61,end:65}]]]);
+});
+
+test('only an explicit full-session job accelerates automatic publication and scopes survive pause and restart',async t=>{
+  const {scheduler,store,state,add,restart}=await fixture(t);add('a');add('other');
+  await scheduler.tick();t.mock.method(scheduler,'wake',()=>{});scheduler.start();
+  assert.equal(scheduler.prioritizeAutomaticExport('a'),false);
+  store.saveEdit('a',{revision:0,ranges:[{start:2,end:8}]});
+  await scheduler.selectionChanged('a');
+  assert.equal(scheduler.prioritizeAutomaticExport('a'),false);
+  await scheduler.setScope('a','full');
+  assert.equal(scheduler.prioritizeAutomaticExport('a'),true);
+  assert.equal(scheduler.prioritizeAutomaticExport('other'),false);
+  const next=await restart();assert.equal(next.status('a').scope,'full');
+  state.prepare=async(_,options)=>{assert.equal(options.ranges,undefined);return done;};
+  await next.tick();
+  await next.pause('a');await next.setScope('a','selection');
+  assert.equal(next.status('a').status,'paused');next.resume('a');
+  state.prepare=async(_,options)=>{assert.deepEqual(options.ranges,[{start:2,end:8}]);return done;};
+  await next.tick();assert.equal(next.status('a').scope,'selection');
 });

@@ -310,6 +310,10 @@ export class Store {
       const data=JSON.parse(row.data);
       if(data&&typeof data==='object'&&!Array.isArray(data)){data.ranges??=[];data.excluded??=[];data.undo??=[];}
       if(!data||!Array.isArray(data.ranges)||!Array.isArray(data.excluded)||!Array.isArray(data.undo))throw new SyntaxError('Invalid edit');
+      // A malformed interval in an old edit must not hide its other clips or
+      // prevent the background queue from reopening the library.
+      data.ranges = data.ranges.filter(range =>
+        Number.isFinite(range?.start) && Number.isFinite(range.end) && range.start >= 0 && range.end > range.start);
       return {revision:row.revision,...data,filterLottery:true};
     }catch(error){if(!(error instanceof SyntaxError))throw error;this.recoverRecord('edits',id,row,()=>this.run('DELETE FROM edits WHERE session=?',id));}
     return {revision:0,ranges:[],excluded:[],undo:[],filterLottery:true};

@@ -28,8 +28,8 @@ export class PreparationReconciliation {
     db.exec(`CREATE TEMP TABLE IF NOT EXISTS preparation_export_dirty(session TEXT PRIMARY KEY,generation INTEGER NOT NULL DEFAULT 0,priority INTEGER NOT NULL DEFAULT 1);
       CREATE INDEX IF NOT EXISTS temp.preparation_export_priority ON preparation_export_dirty(priority DESC);
       DELETE FROM preparation_export_dirty;
-      INSERT INTO preparation_export_dirty(session,priority) SELECT session,0 FROM preparation_jobs;`);
-    const mark=value=>`INSERT INTO preparation_export_dirty(session) SELECT ${value} WHERE ${value} IS NOT NULL ON CONFLICT(session) DO UPDATE SET generation=generation+1,priority=1;`;
+      INSERT INTO preparation_export_dirty(session,priority) SELECT session,0 FROM preparation_jobs WHERE scope='full';`);
+    const mark=value=>`INSERT INTO preparation_export_dirty(session) SELECT ${value} WHERE EXISTS(SELECT 1 FROM main.preparation_jobs WHERE session=${value} AND scope='full') ON CONFLICT(session) DO UPDATE SET generation=generation+1,priority=1;`;
     const done=value=>`${value}.status='done' AND ${value}.mode IN ('danmaku','dual')`;
     const triggers={
       job_insert:`AFTER INSERT ON main.jobs WHEN ${done('NEW')} BEGIN ${mark('NEW.session')} END`,
@@ -62,7 +62,7 @@ export class PreparationReconciliation {
   }
   async drain(){
     const key=JSON.stringify(this.currentSettings());
-    if(key!==this.styleKey){this.styleKey=key;this.store.run('INSERT OR IGNORE INTO preparation_export_dirty(session) SELECT session FROM preparation_jobs');}
+    if(key!==this.styleKey){this.styleKey=key;this.store.run("INSERT OR IGNORE INTO preparation_export_dirty(session) SELECT session FROM preparation_jobs WHERE scope='full'");}
     // External deletion of an exported file has no database event. Recheck a
     // bounded page per tick, with a quiet interval between complete passes.
     if(this.cursor!==null||this.owner.now()>=this.nextSweep){
@@ -82,7 +82,8 @@ export class PreparationReconciliation {
     // A finished full baked export fulfils the user's need, even when its
     // missing parts were rendered directly rather than added to render-cache.
     const owner=this.owner;
-    if(owner.closed||!owner.row(id))return;
+    const target=owner.row(id);
+    if(owner.closed||target?.scope!=='full')return;
     if(!owner.available(id)){if(this.store.session(id))this.mark(id);return;}
     if(this.store.session(id).status!=='finished')return;
     {
@@ -96,16 +97,18 @@ export class PreparationReconciliation {
         if(renderingKey(data)!==currentKey)continue;
         const file=exportedJobFile(job,'danmaku');if(!file)continue;
         try {const stat=await fs.stat(file);if(!stat.isFile()||stat.size<=0)continue;} catch {continue;}
-        if(this.owner.closed||!this.owner.available(id))return;
+        if(this.owner.closed||!this.owner.available(id)||this.owner.row(id)?.generation!==target.generation)return;
         // Recheck after I/O: deletion/editing may have changed the evidence.
         const currentJob=this.store.get('SELECT status,data FROM jobs WHERE id=?',job.id);
         if(currentJob?.status!=='done'||currentJob.data!==job.data||this.currentKey(id,session.duration)!==currentKey)continue;
         await this.owner.interrupt('exported',id);
-        if(this.owner.closed||!this.owner.available(id)||this.currentKey(id,session.duration)!==currentKey)return;
-        this.store.run("UPDATE preparation_jobs SET status='exported',reason='',error='',paused=0,next_retry=0,updated=? WHERE session=? AND status!='exported'",this.owner.stamp(),id);
+        if(this.owner.closed||!this.owner.available(id)||this.owner.row(id)?.generation!==target.generation||this.currentKey(id,session.duration)!==currentKey)return;
+        this.store.run("UPDATE preparation_jobs SET status='exported',reason='',error='',next_retry=0,updated=? WHERE session=? AND status!='exported'",this.owner.stamp(),id);
         matched=true;break;
       }
-      if(!matched&&this.owner.row(id)?.status==='exported')this.store.run("UPDATE preparation_jobs SET status='queued',reason='',updated=? WHERE session=?",this.owner.stamp(),id);
+      if(!matched)this.store.run(`UPDATE preparation_jobs SET status=CASE WHEN paused=1 THEN 'paused' ELSE 'queued' END,
+        reason=CASE WHEN paused=1 THEN 'user' ELSE '' END,updated=? WHERE session=? AND status='exported' AND generation=?`,
+        this.owner.stamp(),id,target.generation);
     }
   }
   async close(){

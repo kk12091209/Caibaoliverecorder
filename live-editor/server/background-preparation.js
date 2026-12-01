@@ -3,6 +3,7 @@ import {LivePreparationPolicy} from './live-preparation-policy.js';
 import {cacheWarningSnapshot} from './preparation-cache-warning.js';
 
 const ACTIVE = new Set(['recording', 'waiting', 'finishing', 'importing']);
+const checkedRange = range => range.selected !== false;
 const interrupted = error => ['AbortError', 'PREP_CANCELLED', 'ABORT_ERR'].includes(error?.name) || ['PREP_CANCELLED', 'ABORT_ERR'].includes(error?.code);
 const finite = (value, fallback = 0) => Number.isFinite(value) && value >= 0 ? value : fallback;
 
@@ -29,11 +30,18 @@ export class BackgroundPreparation {
       prepared_seconds REAL NOT NULL DEFAULT 0,total_seconds REAL NOT NULL DEFAULT 0,bytes REAL NOT NULL DEFAULT 0,
       reason TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '',updated TEXT NOT NULL DEFAULT '',
       paused INTEGER NOT NULL DEFAULT 0,next_retry REAL NOT NULL DEFAULT 0,generation INTEGER NOT NULL DEFAULT 0,
-      live_next_source_seconds REAL);
+      live_next_source_seconds REAL, scope TEXT NOT NULL DEFAULT 'selection', selection_revision INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS preparation_status_session ON preparation_jobs(status,session);`);
     // NULL is ordinary idle scheduling; zero is a live metadata wait; a
     // positive value is the media-time boundary of the next useful live check.
-    if(!store.all('PRAGMA table_info(preparation_jobs)').some(column=>column.name==='live_next_source_seconds'))store.db.exec('ALTER TABLE preparation_jobs ADD COLUMN live_next_source_seconds REAL');
+    const columns = new Set(store.all('PRAGMA table_info(preparation_jobs)').map(column => column.name));
+    store.transaction(() => {
+      if (!columns.has('live_next_source_seconds')) store.db.exec('ALTER TABLE preparation_jobs ADD COLUMN live_next_source_seconds REAL');
+      if (!columns.has('scope')) store.db.exec("ALTER TABLE preparation_jobs ADD COLUMN scope TEXT NOT NULL DEFAULT 'selection'");
+      // Legacy jobs have no persisted full-session opt-in. Re-evaluate their
+      // saved selections once, without deleting any previously rendered blocks.
+      if (!columns.has('selection_revision')) store.db.exec('ALTER TABLE preparation_jobs ADD COLUMN selection_revision INTEGER NOT NULL DEFAULT -1');
+    });
     const saved = store.setting('backgroundPreparationEnabled');
     this.enabled = typeof saved === 'boolean' ? saved : enabled !== false;
     if (typeof saved !== 'boolean') store.setting('backgroundPreparationEnabled', this.enabled);
@@ -46,6 +54,15 @@ export class BackgroundPreparation {
     const first = store.setting('backgroundPreparationBaselineEstablished') !== true;
     store.transaction(() => {
       this.discover(first);
+      const staleSelections = store.all(`SELECT s.id,p.session AS job FROM sessions s
+        LEFT JOIN preparation_jobs p ON p.session=s.id LEFT JOIN edits e ON e.session=s.id
+        WHERE s.deleted_at='' AND ((p.session IS NULL AND CASE WHEN json_valid(e.data)
+          THEN json_array_length(e.data,'$.ranges')>0 ELSE 0 END) OR
+          (p.scope='selection' AND p.selection_revision!=COALESCE(e.revision,0)))`);
+      for (const {id,job} of staleSelections) {
+        const edit = store.edit(id);
+        if (job || edit.ranges.some(checkedRange)) this.writeTarget(id, 'selection', {edit, reset:true});
+      }
       if (first) store.setting('backgroundPreparationBaselineEstablished', true);
     });
     this.reconciliation=new PreparationReconciliation(this,reconciliationOptions);
@@ -55,7 +72,7 @@ export class BackgroundPreparation {
   session(id) { const session = this.store.session(id); if (!session) throw new Error('素材不存在或已经删除。'); return session; }
   snapshot() { return this.status(); }
   status(id) {
-    const columns = 'p.session,p.status,p.prepared_seconds AS preparedSeconds,p.total_seconds AS totalSeconds,p.bytes,p.reason,p.error';
+    const columns = 'p.session,p.scope,p.status,p.prepared_seconds AS preparedSeconds,p.total_seconds AS totalSeconds,p.bytes,p.reason,p.error';
     if (id !== undefined) return this.store.get(`SELECT ${columns} FROM preparation_jobs p JOIN sessions s ON s.id=p.session WHERE p.session=? AND s.deleted_at=''`, id) || null;
     const items = this.store.all(`SELECT ${columns} FROM preparation_jobs p JOIN sessions s ON s.id=p.session WHERE s.deleted_at='' ORDER BY s.created DESC,p.session`);
     const item = items.find(row => row.session === this.continuing?.id && row.status === 'queued');
@@ -71,8 +88,7 @@ export class BackgroundPreparation {
       const eligible = ACTIVE.has(session.status) || (seen ? !!session.eligible : !first);
       if (session.eligible === null || session.eligible === undefined) this.store.run('INSERT OR IGNORE INTO preparation_seen(session,eligible) VALUES(?,?)', session.id, +eligible);
       else if (ACTIVE.has(session.status) && !session.eligible) this.store.run('UPDATE preparation_seen SET eligible=1 WHERE session=?', session.id);
-      if (eligible || ACTIVE.has(session.status)) this.store.run("INSERT OR IGNORE INTO preparation_jobs(session,status,total_seconds,reason,updated) VALUES(?,?,?,?,?)", session.id,
-        session.status === 'finished' ? (this.enabled ? 'queued' : 'waiting') : 'waiting', finite(session.duration), session.status === 'finished' ? (this.enabled ? '' : 'disabled') : 'source', this.stamp());
+      if (eligible && !this.row(session.id)) this.writeTarget(session.id, 'selection');
     }
   }
   start() {
@@ -106,9 +122,10 @@ export class BackgroundPreparation {
     if (!this.started || !this.enabled || !this.available(id)) return false;
     const sources = this.store.sources(id);
     if (!sources.length || sources.some(source => source.error)) return false;
-    if (!this.row(id)) this.enqueue(id);
     const row = this.row(id);
-    if (!row || row.paused || !['queued', 'waiting', 'preparing'].includes(row.status) ||
+    // Automatic publication can export directly. Only a full-session job
+    // requested for this material can accelerate the entire export.
+    if (row?.scope !== 'full' || row.paused || !['queued', 'waiting', 'preparing'].includes(row.status) ||
       (row.next_retry > this.now() && row.live_next_source_seconds === null)) return false;
     this.automaticExportPriority = id;
     this.wake();
@@ -117,7 +134,7 @@ export class BackgroundPreparation {
   reconcileExports() { return this.reconciliation.tick(); }
   available(id) { return !this.closed && !this.blocked.has(id) && !this.changing.has(id) && !this.store.deletions?.has(id) && !!this.store.session(id); }
   waitRows(reason, preserveActive = false) {
-    this.store.run("UPDATE preparation_jobs SET status='waiting',reason=?,updated=? WHERE paused=0 AND status IN ('queued','preparing','waiting') AND reason NOT IN ('capacity','disk','space','space-check') AND (status!='waiting' OR reason!=?) AND session!=?", reason, this.stamp(), reason, preserveActive ? this.active?.id || '' : '');
+    this.store.run("UPDATE preparation_jobs SET status='waiting',reason=?,updated=? WHERE paused=0 AND status IN ('queued','preparing','waiting') AND reason NOT IN ('selection','capacity','disk','space','space-check') AND (status!='waiting' OR reason!=?) AND session!=?", reason, this.stamp(), reason, preserveActive ? this.active?.id || '' : '');
   }
   interrupt(reason, id) {
     const active = this.active;
@@ -143,7 +160,10 @@ export class BackgroundPreparation {
     // admission path. Ordinary idle preparation retains its original gate.
     const automatic = ['recording', 'indexing'].includes(reason) && this.automaticExportPriority &&
       this.media.canStartAutomaticMedia?.() ? this.automaticExportPriority : null;
-    if (reason === 'recording' && this.liveEnabled && !automatic) return this.tickLive();
+    if (reason === 'recording' && this.liveEnabled && !automatic &&
+        this.store.get(`SELECT 1 FROM preparation_jobs p JOIN sessions s ON s.id=p.session
+          WHERE s.status='recording' AND s.deleted_at='' AND p.paused=0 AND p.reason!='selection'
+            AND p.status IN ('queued','waiting','preparing') LIMIT 1`)) return this.tickLive();
     if (automatic && this.active && (this.active.id !== automatic || this.active.parallelWhileIdle)) {
       return this.interrupt('recording');
     }
@@ -175,7 +195,7 @@ export class BackgroundPreparation {
     // preference survives restarts and avoids alternating large plans evicting
     // each other's blocks under the shared cache budget. Paused/backoff rows
     // remain excluded, so they never prevent other materials from progressing.
-    const candidates = this.store.all(`SELECT * FROM preparation_jobs WHERE paused=0 AND status IN ('queued','waiting')
+    const candidates = this.store.all(`SELECT * FROM preparation_jobs WHERE paused=0 AND reason!='selection' AND status IN ('queued','waiting')
       AND (next_retry<=? OR live_next_source_seconds IS NOT NULL)
       ORDER BY CASE WHEN session=? THEN 0 ELSE 1 END,prepared_seconds DESC,updated,session`,
     now, this.automaticExportPriority ?? '');
@@ -190,7 +210,9 @@ export class BackgroundPreparation {
       const currentGate=this.gate();
       if(this.closed||this.active||currentGate&&!(automatic===this.automaticExportPriority&&
         ['recording','indexing'].includes(currentGate)&&this.media.canStartAutomaticMedia?.()))return this.active?.done;
-      if(!this.available(row.session)||!['queued','waiting'].includes(this.row(row.session)?.status))continue;
+      const current = this.row(row.session);
+      if (!this.available(row.session) || current?.generation !== row.generation || current.reason === 'selection' ||
+          !['queued','waiting'].includes(current.status)) continue;
       const active = { id: row.session, automatic: row.session===this.automaticExportPriority, generation: row.generation, controller: new AbortController(), reason: '', done: null };
       if (this.interruption?.id === active.id) {
         const {reason,at} = this.interruption;
@@ -252,7 +274,7 @@ export class BackgroundPreparation {
     if(this.now()<this.notBefore){this.liveState.reason='foreground';this.waitRows('foreground');return;}
     const row=this.row(id);
     const currentSession=this.store.session(id);
-    if(!this.available(id)||currentSession?.status!=='recording'||!row||row.paused||!['queued','waiting'].includes(row.status)||row.next_retry>this.now()||finite(row.live_next_source_seconds)>finite(currentSession.duration))return;
+    if(!this.available(id)||currentSession?.status!=='recording'||!row||row.paused||row.reason==='selection'||!['queued','waiting'].includes(row.status)||row.next_retry>this.now()||finite(row.live_next_source_seconds)>finite(currentSession.duration))return;
     const token=this.livePolicy.start(context.recordingIdentity);
     if(!token)return;
     const active={id,generation:row.generation,controller:new AbortController(),reason:'',done:null,
@@ -281,8 +303,14 @@ export class BackgroundPreparation {
   async perform(active) {
     let outcome='interrupted';
     try {
-      if (active.controller.signal.aborted || !this.current(active)) return;
-      const result = await this.media.prepareNext(active.id, { signal: active.controller.signal, automatic: active.automatic, ...(active.live ? {live:active.live} : {}), onProgress: value => this.progress(active, value) });
+      const target = this.current(active);
+      if (active.controller.signal.aborted || !target) return;
+      const ranges = target.scope === 'full' ? undefined : this.store.edit(active.id).ranges.filter(checkedRange).map(({start,end}) => ({start,end}));
+      if (ranges?.length === 0) {
+        this.writeTarget(active.id, 'selection', {reset:true});
+        return;
+      }
+      const result = await this.media.prepareNext(active.id, { signal: active.controller.signal, automatic: active.automatic, ranges, ...(active.live ? {live:active.live} : {}), onProgress: value => this.progress(active, value) });
       if (active.controller.signal.aborted) throw Object.assign(new Error('后台预处理已让出资源。'), { code: 'PREP_CANCELLED' });
       const row = this.current(active); if (!row || row.paused) return;
       if (!result || typeof result.done !== 'boolean') throw new Error('后台预处理没有返回有效状态。');
@@ -324,21 +352,56 @@ export class BackgroundPreparation {
       if(active.live)this.livePolicy.finish(active.token,{outcome,elapsedMs:Math.max(0,this.now()-active.startedAt)});
     }
   }
-  enqueue(id) {
-    this.ensureOpen(); const session = this.session(id);
-    this.store.run('INSERT INTO preparation_seen(session,eligible) VALUES(?,1) ON CONFLICT(session) DO UPDATE SET eligible=1', id);
-    if (this.active?.id === id && !this.row(id)?.paused) return this.status(id);
-    this.store.run("INSERT INTO preparation_jobs(session,total_seconds,updated) VALUES(?,?,?) ON CONFLICT(session) DO NOTHING", id, finite(session.duration), this.stamp());
-    this.store.run('UPDATE preparation_jobs SET paused=0,status=?,reason=?,error=?,next_retry=0,live_next_source_seconds=NULL,updated=? WHERE session=?', this.enabled ? 'queued' : 'waiting', this.enabled ? '' : 'disabled', '', this.stamp(), id);
-    this.reconciliation.mark(id);this.wake(); return this.status(id);
+  writeTarget(id, scope, {resume=false, reset=false, preserveCapacity=false, edit}={}) {
+    const session = this.session(id), row = this.row(id);
+    const selection = scope === 'selection' ? edit || this.store.edit(id) : null;
+    const paused = !resume && !!row?.paused;
+    const empty = selection && !selection.ranges.some(checkedRange);
+    const capacity = preserveCapacity && row?.next_retry === Number.MAX_SAFE_INTEGER &&
+      (!selection || selection.revision === row.selection_revision);
+    let reason = '';
+    if (paused) reason = 'user';
+    else if (empty) reason = 'selection';
+    else if (capacity) reason = 'capacity';
+    else if (!this.enabled) reason = 'disabled';
+    else if (session.status !== 'finished') reason = 'source';
+    const status = paused ? 'paused' : reason ? 'waiting' : 'queued';
+    const keepProgress = row && !reset && !empty;
+    this.store.run(`INSERT INTO preparation_jobs(session,scope,selection_revision,paused,status,reason,error,
+        prepared_seconds,total_seconds,bytes,next_retry,live_next_source_seconds,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL,?)
+      ON CONFLICT(session) DO UPDATE SET scope=excluded.scope,selection_revision=excluded.selection_revision,
+        paused=excluded.paused,status=excluded.status,reason=excluded.reason,error=excluded.error,prepared_seconds=excluded.prepared_seconds,
+        total_seconds=excluded.total_seconds,bytes=excluded.bytes,next_retry=excluded.next_retry,
+        live_next_source_seconds=NULL,updated=excluded.updated,generation=generation+1`,
+    id,scope,selection?.revision ?? 0,+paused,status,reason,capacity ? row.error : '',
+    keepProgress ? row.prepared_seconds : 0,keepProgress ? row.total_seconds : scope==='full' ? finite(session.duration) : 0,
+    keepProgress ? row.bytes : 0,capacity && !empty ? Number.MAX_SAFE_INTEGER : 0,this.stamp());
+  }
+  enqueue(id, scope='full') {
+    this.ensureOpen(); this.session(id);
+    const row = this.row(id);
+    if (row && row.scope !== scope) return this.resetTarget(id, scope, {resume:true});
+    if (this.active?.id === id && !row?.paused) return this.status(id);
+    this.writeTarget(id,scope,{resume:true});
+    this.reconciliation.mark(id);this.wake();return this.status(id);
+  }
+  async setScope(id, scope) {
+    this.ensureOpen();this.session(id);
+    if (scope !== 'selection' && scope !== 'full') throw new Error('预处理范围无效。');
+    if (this.row(id)?.scope === scope) return this.status(id);
+    return this.resetTarget(id, scope);
+  }
+  async selectionChanged(id) {
+    if (this.closed || !this.store.session(id) || this.row(id)?.scope === 'full') return;
+    return this.resetTarget(id, 'selection');
   }
   async pause(id) {
     this.ensureOpen(); this.session(id);
-    if (!this.row(id)) this.enqueue(id);
+    if (!this.row(id)) this.writeTarget(id,'selection');
     this.store.run("UPDATE preparation_jobs SET paused=1,status='paused',reason='user',updated=? WHERE session=?", this.stamp(), id);
     await this.interrupt('user', id); await this.media.discardPendingPreparation?.(id); return this.status(id);
   }
-  resume(id) { return this.enqueue(id); }
+  resume(id) { return this.enqueue(id, this.row(id)?.scope || 'selection'); }
   async setEnabled(value) {
     this.ensureOpen(); if (typeof value !== 'boolean') throw new Error('后台预处理开关必须为布尔值。');
     this.enabled = value; this.store.setting('backgroundPreparationEnabled', value); this.idleSince = null;
@@ -355,10 +418,13 @@ export class BackgroundPreparation {
     if(value)this.wake();
     return this.snapshot();
   }
-  async yieldForForeground() {
+  async yieldForForeground(work) {
     if (this.closed) return;
     this.foregroundHolds++; this.idleSince = null; this.notBefore = this.now() + this.idleGraceMs;
-    try { await this.interrupt('foreground'); }
+    try {
+      await this.interrupt('foreground');
+      if (work) return await work();
+    }
     finally { this.foregroundHolds--; this.idleSince = null; this.notBefore = this.now() + this.idleGraceMs; }
   }
   async yieldForExport(id,jobs){
@@ -379,20 +445,32 @@ export class BackgroundPreparation {
     }
     await this.yieldForForeground();return null;
   }
-  async invalidate(id) {
+  async invalidateTargets() {
+    const rows = this.store.all("SELECT session FROM preparation_jobs WHERE reason!='selection'");
+    for (const {session} of rows) await this.invalidate(session);
+  }
+  invalidate(id) {
     if (this.closed || !this.store.session(id)) return;
-    this.reconciliation.mark(id);
+    const row = this.row(id);
+    if (!row && !this.store.edit(id).ranges.some(checkedRange)) return;
+    return this.resetTarget(id,row?.scope || 'selection',{preserveCapacity:true});
+  }
+  async resetTarget(id, scope, options={}) {
     this.changing.set(id, (this.changing.get(id) || 0) + 1);
     try {
-      const capacity = this.row(id)?.next_retry === Number.MAX_SAFE_INTEGER;
-      this.store.run("UPDATE preparation_jobs SET generation=generation+1,status=CASE WHEN paused=1 THEN 'paused' ELSE ? END,prepared_seconds=0,bytes=0,reason=CASE WHEN paused=1 THEN 'user' ELSE ? END,error=CASE WHEN ? THEN error ELSE '' END,next_retry=?,live_next_source_seconds=NULL,updated=? WHERE session=?",
-        capacity ? 'waiting' : 'queued', capacity ? 'capacity' : '', +capacity, capacity ? Number.MAX_SAFE_INTEGER : 0, this.stamp(), id);
+      this.writeTarget(id,scope,{...options,reset:true});
+      if (scope === 'full') this.reconciliation.mark(id);
+      if (scope === 'selection' && this.automaticExportPriority === id) this.automaticExportPriority = null;
       await this.interrupt('foreground', id);
-      if (!this.closed && this.store.session(id)) await this.media.invalidatePreparation?.(id);
+      if (!this.closed && this.store.session(id)) {
+        await this.media.invalidatePreparation?.(id);
+        await this.media.discardPendingPreparation?.(id);
+      }
     } finally {
       const count = this.changing.get(id) || 0; if (count > 1) this.changing.set(id, count - 1); else this.changing.delete(id);
       this.wake();
     }
+    return this.status(id);
   }
   async cancelSession(id) {
     this.blocked.set(id, (this.blocked.get(id) || 0) + 1);
