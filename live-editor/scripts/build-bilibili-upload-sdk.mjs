@@ -44,6 +44,42 @@ const secureUploadTransport = {
         throw new Error('Pinned Bilibili SDK upload source differs from the reviewed version');
       }
       let contents = bytes.toString('utf8');
+      // Report the operation that is about to run. Upstream progress payloads
+      // can include authorization and session data, so never pass those on.
+      for (const [indent, statement, stage] of [
+        [12, 'this.size = this.getFileSizeSync', 'file'],
+        [12, 'const line = await retry', 'line'],
+        [8, 'const data = await retry', 'preupload'],
+        [12, 'const uploadInfo = await this.getUploadInfo', 'session'],
+        [12, 'const status = await this.uploadChunk', 'chunk'],
+        [12, 'const res = await retry(() => this.mergeVideoApi', 'merge'],
+      ]) {
+        const start = ' '.repeat(indent) + statement;
+        contents = replaceExpected(contents, start,
+          ' '.repeat(indent) + `this.options.onUploadStage?.("${stage}");\n` + start);
+      }
+      // Upload preparation uses raw HTTP responses. A platform rejection can
+      // arrive with HTTP 200 and must keep its business code for retry policy.
+      contents = replaceExpected(contents, 'import { CancelError }', 'import { BiliResponseError, CancelError }');
+      contents = replaceExpected(contents, 'const BCUT_BUILD =', `function uploadResponse(res) {
+    const data = res.data;
+    if (data?.OK !== 1 && Number.isSafeInteger(data?.code) && data.code !== 0)
+        throw new BiliResponseError("Upload rejected", { statusCode: res.status, code: data.code });
+    return data;
+}
+const BCUT_BUILD =`);
+      contents = replaceExpected(contents, 'if (res.data.OK !== 1)', 'if (uploadResponse(res).OK !== 1)');
+      contents = replaceExpected(contents, 'return res.data;', 'return uploadResponse(res);', 3);
+      // Range math needs a number: start + "5" would concatenate the offset.
+      contents = replaceExpected(contents, 'const { url, biz_id, chunk_size, auth } = await this.preupload();',
+        `const { url, biz_id, chunk_size: rawSize, auth } = await this.preupload();
+            const chunk_size = typeof rawSize === "string" && /^[0-9]+$/.test(rawSize) ? Number(rawSize) : rawSize;
+            if (!Number.isSafeInteger(chunk_size) || chunk_size <= 0)
+                throw new Error("Invalid preupload chunk size");`);
+      contents = replaceExpected(contents, '            this.options.onUploadStage?.("chunk");',
+        `            if (!uploadInfo?.upload_id || typeof uploadInfo.key !== "string" || !uploadInfo.key)
+                throw new Error("Invalid upload session");
+            this.options.onUploadStage?.("chunk");`);
       contents = replaceExpected(contents, 'rejectUnauthorized: false', 'rejectUnauthorized: true', 2);
       contents = replaceExpected(contents, '                    Cookie: this?.auth?.cookie,\n', '');
       contents = replaceExpected(contents, 'import fs from "node:fs";', 'import fs from "node:fs";\nimport { Readable } from "node:stream";');

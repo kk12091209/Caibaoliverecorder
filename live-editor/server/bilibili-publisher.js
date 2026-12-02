@@ -5,6 +5,7 @@ import path from 'node:path';
 import { checkedFile, fingerprint, inside, pathKey } from './storage-files.js';
 import { normalizePublicationTags } from '../shared/publication-tags.js';
 import { MiB, PublicationBandwidth } from './publication-bandwidth.js';
+import { publicationNetworkOnline } from './publication-network.js';
 
 function uploadConfig(input) {
   const title = typeof input?.title === 'string' ? input.title.trim() : '';
@@ -56,19 +57,33 @@ const validId = value => typeof value === 'string' && /^[a-z0-9-]{1,128}$/i.test
 const numericId = value => /^[1-9]\d*$/.test(String(value)) && Number.isSafeInteger(Number(value));
 const categoryLifetime = 15 * 60 * 1000;
 const receiptMaxAge = 15 * 60 * 1000;
+const retryDelays = [5000, 30000, 120000];
+const uploadStages = new Map(Object.entries({
+  file:'读取成片信息', line:'获取上传线路', preupload:'申请预上传', session:'创建上传会话',
+  chunk:'读取或发送分块', merge:'合并分块',
+}));
 function validPartReceipt(value) {
   return numericId(value?.cid) && typeof value.filename === 'string' && /^[\w-]{1,256}$/.test(value.filename);
 }
-const networkCodes = new Set(['ECONNABORTED','ECONNRESET','ETIMEDOUT','EPIPE','EAI_AGAIN','ENETUNREACH','ECONNREFUSED','ENOTFOUND']);
+function reusableReceipt(receipt, now) {
+  return validPartReceipt(receipt) && Number.isSafeInteger(receipt.at) &&
+    now >= receipt.at && now - receipt.at < receiptMaxAge;
+}
+const networkCodes = new Set(['ECONNABORTED','ECONNRESET','ETIMEDOUT','EPIPE','EAI_AGAIN','ENETDOWN',
+  'ENETUNREACH','EHOSTUNREACH','ECONNREFUSED','ENOTFOUND','ERR_NETWORK']);
+const fileErrors = new Set(['ENOENT','EACCES','EPERM','EISDIR','ENOTDIR','EIO','EBUSY']);
 function uploadFailure(error, sdk) {
-  const networkCode = error?.cause?.code ?? error?.code;
+  if (error instanceof PublicationError && error.cause) error = error.cause;
+  const networkCode = error?.name === 'TimeoutError' ? 'ETIMEDOUT' : error?.cause?.code ?? error?.code;
   const isPlatform = typeof sdk?.BiliResponseError === 'function' && error instanceof sdk.BiliResponseError;
   const status = Number(error?.statusCode ?? error?.response?.status);
   const http = Number.isInteger(status) && status >= 100 && status <= 599 ? status : null;
   const platformCode = isPlatform && Number.isSafeInteger(error.code) ? error.code : null;
   const network = networkCodes.has(networkCode) ? networkCode : null;
-  return {code:network || (platformCode !== null ? 'B站 '+platformCode : http !== null ? 'HTTP '+http : ''),
-    transient:!!network || http === 408 || http === 429 || http >= 500};
+  return {code:network || (fileErrors.has(networkCode) ? networkCode : platformCode !== null ? 'B站 '+platformCode : http !== null ? 'HTTP '+http : ''),
+    fileError:fileErrors.has(networkCode),
+    transient:!!network || http === 408 || http === 429 || http >= 500,
+    unknown:!networkCode && !http && !isPlatform};
 }
 const categoryUnavailable = '暂时无法读取 B站投稿分区，请检查网络后重试。';
 
@@ -142,8 +157,9 @@ export class BilibiliPublisher {
   #categoryCatalog;
   #closed = false;
 
-  constructor(store, credentials, { loadSdk = loadBundledSdk, bandwidth = new PublicationBandwidth() } = {}) {
-    Object.assign(this, { store, credentials, loadSdk, bandwidth });
+  constructor(store, credentials, { loadSdk = loadBundledSdk, bandwidth = new PublicationBandwidth(),
+    now = Date.now, isOnline = publicationNetworkOnline } = {}) {
+    Object.assign(this, { store, credentials, loadSdk, bandwidth, now, isOnline });
   }
 
   async initialize() {
@@ -215,7 +231,7 @@ export class BilibiliPublisher {
       const categories = archiveCategories(await untilAbort(signal, () => platform.getArchivePre()));
       if (categories.length) return categories;
     } catch (error) {
-      throw new PublicationError(definiteRejection(error, this.#sdk) || categoryUnavailable);
+      throw new PublicationError(definiteRejection(error, this.#sdk) || categoryUnavailable, {cause:error});
     }
     throw new PublicationError(categoryUnavailable);
   }
@@ -253,7 +269,9 @@ export class BilibiliPublisher {
       }
       Object.assign(part, receipt);
     }
-    await this.assertCategory(metadata.tid, account.uid);
+    // An unattended export may finish while offline. Its remote checks belong
+    // to the durable upload job, so they can resume along with the transfer.
+    if (owner.kind !== 'auto') await this.assertCategory(metadata.tid, account.uid);
     const current = this.snapshot();
     if (!current.configured || current.accountUid !== account.uid) throw new PublicationError('B站投稿账号已改变，请重新核对。');
     if (this.#closed) throw new PublicationError('程序正在退出，请稍后重试。');
@@ -277,15 +295,16 @@ export class BilibiliPublisher {
   async task(taskId, target) {
     if (!validId(taskId) || (target && target !== embeddedTarget)) throw this.taskMissing();
     if (!this.#closed) this.store.run("UPDATE bilibili_publisher_jobs SET status='queued' WHERE id=? AND status='staged'", taskId);
-    const row = this.store.get('SELECT status,error,aid,bvid,can_retry FROM bilibili_publisher_jobs WHERE id=?', taskId);
+    const row = this.store.get('SELECT status,error,aid,bvid,can_retry,checkpoint FROM bilibili_publisher_jobs WHERE id=?', taskId);
     if (!row) throw this.taskMissing();
     const active = this.#active?.id === taskId ? this.#active : null;
     const transfer = ['queued','uploading'].includes(row.status) ? this.transferStatus(taskId) : undefined;
+    const retry = this.retryStatus(taskId, row);
     return {
       status: row.status === 'staged' ? 'queued' : row.status,
       progress: row.status === 'submitted' ? 1 : active?.progress ?? 0, ...(transfer ? {transfer} : {}),
       ...(row.error ? { error: row.error } : {}), ...(row.aid ? { aid: row.aid } : {}),
-      ...(row.bvid ? { bvid: row.bvid } : {}), canRetry: row.can_retry === 1,
+      ...(row.bvid ? { bvid: row.bvid } : {}), canRetry: row.can_retry === 1, ...(retry ? {retry} : {}),
     };
   }
 
@@ -293,9 +312,27 @@ export class BilibiliPublisher {
     return Object.assign(new Error('在本机找不到这条投稿任务。'), { taskMissing: true });
   }
 
+  cancelQueuedAuto(taskId, sessionId) {
+    return this.store.run(`UPDATE bilibili_publisher_jobs SET status='cancelled',error=?,can_retry=0
+      WHERE id=? AND owner_kind='auto' AND owner_id=? AND status IN ('queued','staged')`,
+      denied.message, taskId, sessionId).changes === 1;
+  }
+
   hasWork() {
     return !this.#closed && !!(this.#active || this.store.get(
       "SELECT 1 FROM bilibili_publisher_jobs WHERE status IN ('queued','uploading','submitting') LIMIT 1"));
+  }
+
+  retryStatus(taskId, row) {
+    if (!taskId) return;
+    row ??= this.store.get("SELECT status,checkpoint FROM bilibili_publisher_jobs WHERE id=? AND status='queued'", taskId);
+    if (row?.status !== 'queued') return;
+    const {retry, parts} = JSON.parse(row.checkpoint);
+    if (!retry) return;
+    let completedParts = 0;
+    const now = this.now();
+    while (completedParts < retry.part - 1 && reusableReceipt(parts?.[completedParts], now)) completedParts++;
+    return {...retry, maxAttempts:retryDelays.length, offline:!this.isOnline(), completedParts};
   }
 
   transferStatus(taskId) {
@@ -327,7 +364,10 @@ export class BilibiliPublisher {
     if (this.#closed) return;
     if (this.#active) return this.#active.done;
     if (this.bandwidth.rate === 0) return;
-    const row = this.store.get("SELECT * FROM bilibili_publisher_jobs WHERE status='queued' AND (? OR owner_kind<>'auto') ORDER BY rowid LIMIT 1", +automaticAllowed);
+    // A sleeping retry must not hold the slot needed by other ready exports.
+    const row = this.store.get(`SELECT * FROM bilibili_publisher_jobs WHERE status='queued'
+      AND (owner_kind<>'auto' OR (? AND COALESCE(json_extract(checkpoint,'$.retry.retryAt'),0)<=?))
+      ORDER BY rowid LIMIT 1`, +(automaticAllowed && this.isOnline()), this.now());
     if (!row) return;
     const controller = new AbortController();
     const active = { id: row.id, row, controller, progress: 0, cancelUpload: null, committing: false, automatic: row.owner_kind === 'auto',
@@ -355,7 +395,7 @@ export class BilibiliPublisher {
     try {
       info = await untilAbort(signal, () => user.getMyInfo());
     } catch (error) {
-      throw new PublicationError(definiteRejection(error, sdk) || '暂时无法核对 B站账号，请检查网络和 Cookie。');
+      throw new PublicationError(definiteRejection(error, sdk) || '暂时无法核对 B站账号，请检查网络和 Cookie。', {cause:error});
     }
     if (!numericId(info?.profile?.mid) || String(info.profile.mid) !== row.uid || raw !== this.credentials.get('bilibili')) {
       throw new PublicationError('B站返回的账号与当前投稿账号不同，请检查 Cookie。');
@@ -385,6 +425,23 @@ export class BilibiliPublisher {
       {level, important});
   }
 
+  queueRetry(row, checkpoint, part, detail) {
+    const attempts = checkpoint.attempts ??= {};
+    const previous = attempts[part] ?? 0;
+    const online = this.isOnline();
+    const attempt = online ? previous + 1 : Math.max(previous, 1);
+    if (attempt > retryDelays.length) return false;
+    attempts[part] = attempt;
+    const delay = online ? retryDelays[attempt - 1] : 0;
+    checkpoint.retry = {part, attempt, retryAt:this.now() + delay};
+    // Make the wake-up time, retry budget and receipts visible together,
+    // including to a service restarted between attempts.
+    this.store.run(`UPDATE bilibili_publisher_jobs SET status='queued',can_retry=0,error='',checkpoint=?
+      WHERE id=?`, JSON.stringify(checkpoint), row.id);
+    this.log(row, `${detail}；${online ? delay / 1000 + ' 秒后' : '联网后'}自动重试 P${part}（${attempt}/${retryDelays.length}）`, '警告', true);
+    return true;
+  }
+
   async run(row, active, authorize) {
     const signal = active.controller.signal;
     const guard = () => {
@@ -392,10 +449,12 @@ export class BilibiliPublisher {
       if (authorize?.({ kind: row.owner_kind, id: row.owner_id }, row.uid, row.id) !== true) throw denied;
     };
     const checkpoint = JSON.parse(row.checkpoint || '{}');
-    const receipts = checkpoint.parts || [];
+    const receipts = checkpoint.parts ??= [];
     const persistReceipts = () => this.store.run('UPDATE bilibili_publisher_jobs SET checkpoint=? WHERE id=?',
-      JSON.stringify({...checkpoint, parts:receipts}), row.id);
+      JSON.stringify(checkpoint), row.id);
     let stage = '检查成片';
+    let partNumber = checkpoint.retry?.part ?? 1;
+    let sdkStage = '', uploading = false, emittedBytes = 0;
     const start = Date.now();
     try {
       guard();
@@ -404,22 +463,33 @@ export class BilibiliPublisher {
       const parts = JSON.parse(row.parts);
       const config = JSON.parse(row.config);
       await this.checkFiles(parts);
+      if (active.automatic) {
+        stage = '核对投稿分区';
+        await this.assertCategory(config.tid, row.uid);
+        guard();
+      }
       stage = '核对投稿账号';
       let verified = await this.verifyAccount(row, signal);
       const completed = [];
       let uploadedBytes = 0;
       const total = parts.reduce((sum, part) => sum + part.bytes, 0);
       for (const [index, part] of parts.entries()) {
-        stage = `上传 P${index+1}`;
+        partNumber = index + 1;
+        stage = `上传 P${partNumber}`;
+        sdkStage = '';
+        emittedBytes = 0;
         await this.checkFiles([part]);
-        if (verified.raw !== this.credentials.get('bilibili')) verified = await this.verifyAccount(row, signal);
+        if (verified.raw !== this.credentials.get('bilibili')) {
+          stage = '分 P 上传前核对账号';
+          verified = await this.verifyAccount(row, signal);
+          stage = `上传 P${partNumber}`;
+        }
         guard();
         if (verified.raw !== this.credentials.get('bilibili') || !this.snapshot().configured) {
           throw new PublicationError('B站 Cookie 或投稿账号已改变，请在设置中检查。');
         }
         const cached = receipts[index];
-        if (validPartReceipt(cached) && Number.isSafeInteger(cached.at) && Date.now() >= cached.at &&
-            Date.now()-cached.at < receiptMaxAge) {
+        if (reusableReceipt(cached, this.now())) {
           completed.push({cid:cached.cid,filename:cached.filename,title:part.title});
           uploadedBytes += part.bytes;
           active.progress = uploadedBytes / total * 0.99;
@@ -431,6 +501,7 @@ export class BilibiliPublisher {
         const transfer = this.bandwidth.transfer();
         Object.assign(active, { transfer, part: index + 1, parts: parts.length });
         const upload = new this.#sdk.WebVideoUploader({ path: part.path, title: part.title }, verified.client.auth, {
+          onUploadStage: value => { if (uploadStages.has(value)) sdkStage = value; },
           concurrency: active.automatic ? 1 : 2, bandwidth: {
             ...transfer,
             confirm: (chunk, bytes) => {
@@ -445,10 +516,13 @@ export class BilibiliPublisher {
         upload.on('error', () => {});
         let result;
         try {
+          uploading = true;
           result = await untilAbort(signal, () => upload.upload());
+          uploading = false;
         } finally {
           const elapsed = Date.now() - partStart;
           const { emitted, repeated, pausedMs } = transfer.metrics();
+          emittedBytes = emitted;
           this.log(row, `P${index+1} 发送 ${emitted} 字节；均速 ${(emitted*1000/Math.max(1,elapsed)/MiB).toFixed(2)} MiB/s；重传 ${repeated} 字节；保护等待 ${pausedMs} ms`);
           active.transfer = null;
         }
@@ -457,8 +531,10 @@ export class BilibiliPublisher {
         if (!validPartReceipt(result)) {
           throw new PublicationError('B站未返回有效的分 P 上传结果，请重试。');
         }
-        const receipt = {cid:Number(result.cid), filename:result.filename, at:Date.now()};
+        const receipt = {cid:Number(result.cid), filename:result.filename, at:this.now()};
         receipts[index] = receipt;
+        if (checkpoint.attempts) delete checkpoint.attempts[partNumber];
+        if (checkpoint.retry?.part === partNumber) delete checkpoint.retry;
         persistReceipts();
         active.progress = (uploadedBytes + part.bytes) / total * .99;
         this.log(row, `P${index+1} 上传完成；${part.bytes} 字节；耗时 ${Date.now()-partStart} ms`);
@@ -466,6 +542,8 @@ export class BilibiliPublisher {
         uploadedBytes += part.bytes;
         active.progress = uploadedBytes / total * 0.99;
       }
+      sdkStage = '';
+      stage = '检查成片';
       await this.checkFiles(parts);
       // Renew the account check after a potentially long transfer. Re-select
       // the current saved credentials and never finalize under a changed UID.
@@ -493,8 +571,20 @@ export class BilibiliPublisher {
       }
     } catch (error) {
       const failure = uploadFailure(error, this.#sdk);
-      const detail = `${stage}${failure.code ? '（'+failure.code+'）' : ''}`;
-      if (active.committing || (!signal.aborted && !failure.transient && !stage.startsWith('核对'))) {
+      const detail = [stage, uploadStages.get(sdkStage)].filter(Boolean).join(' · ') +
+        (failure.code ? '（'+failure.code+'）' : '');
+      const rejection = definiteRejection(error instanceof PublicationError ? error.cause : error, this.#sdk);
+      const accountCheck = ['核对投稿分区','核对投稿账号','分 P 上传前核对账号','提交前核对账号'].includes(stage);
+      const unknownTransferError = uploading && sdkStage !== 'file' && failure.unknown && !(error instanceof PublicationError);
+      const retryable = active.automatic && !active.committing && !signal.aborted && !rejection && (
+        (failure.transient && (uploading || accountCheck)) ||
+        (accountCheck && error instanceof PublicationError && error.cause && failure.unknown && !this.isOnline()) ||
+        (unknownTransferError && (emittedBytes === 0 || !this.isOnline()))
+      );
+      if (retryable && this.queueRetry(row, checkpoint, partNumber, detail)) return;
+      // Manual retries of an automatic job still verify the UID, both file
+      // fingerprints and receipt age before reusing any completed part.
+      if (active.committing || (!active.automatic && !signal.aborted && !failure.transient && !stage.startsWith('核对'))) {
         receipts.length = 0;
         persistReceipts();
       }
@@ -506,8 +596,11 @@ export class BilibiliPublisher {
       else if (active.cancelReason) this.save(row.id, 'failed', active.cancelReason.message, true);
       else if (signal.aborted) this.save(row.id, 'queued');
       else if (error === denied) this.save(row.id, 'cancelled', error.message);
-      else this.save(row.id, 'failed', `${detail}：${error instanceof PublicationError ? error.message :
-        definiteRejection(error, this.#sdk) || 'B站视频上传失败，成片已保留，可重试。'}`, true);
+      else {
+        const reason = error instanceof PublicationError ? error.message : rejection ||
+          (failure.fileError ? '无法读取投稿成片，请检查文件位置和读取权限。' : 'B站视频上传失败，成片已保留，可重试。');
+        this.save(row.id, 'failed', `${detail}：${reason}${retryable ? ' 已用完三次自动重试。' : ''}`, true);
+      }
       const outcome = this.store.get('SELECT status,error FROM bilibili_publisher_jobs WHERE id=?', row.id);
       this.log(row, `${detail}；${outcome.status}${outcome.error ? '；'+outcome.error : '；已让位'}；耗时 ${Date.now()-start} ms`,
         outcome.status === 'queued' ? '信息' : '警告', true);

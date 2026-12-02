@@ -57,7 +57,7 @@ import { toRecordingInput } from './recording-time.js';
 import { overlayWindow as makeOverlayWindow, containsOverlay } from './message-window.js';
 import { isDesktop, isMacDesktop, openAuthorPage, openStudioPage, pickExportFolder } from './desktop.js';
 import { api } from './api.js';
-import { publicationStatus, publicationTransferLabel } from './bilibili-publication.js';
+import { publicationRetryLabel, publicationStatus, publicationTransferLabel } from './bilibili-publication.js';
 import { roomAvailable } from './room-status.js';
 import { stateSync } from './state-sync.js';
 import { createBackdropClickGuard } from './backdrop-click.js';
@@ -246,6 +246,14 @@ const visibleJobs=computed(()=>{
 });
 const myJobs=computed(()=>visibleJobs.value.filter(job=>job.session===selected.value).sort((a,b)=>String(b.created||'').localeCompare(String(a.created||''))));
 const autoPostJobs=computed(()=>selected.value?(state.value.autoPost?.jobs||[]).filter(job=>job.session===selected.value):[]);
+const retryClock = ref(Date.now());
+watch(() => autoPostJobs.value.some(job => job.retry && !job.retry.offline && job.transfer?.state !== 'paused'),
+  (counting, _, onCleanup) => {
+    if (!counting) return;
+    retryClock.value = Date.now();
+    const timer = setInterval(() => { retryClock.value = Date.now(); }, 1000);
+    onCleanup(() => clearInterval(timer));
+  }, { immediate:true });
 const retryAutoPostIds=ref([]);
 const quickPublications=computed(()=>new Map((state.value.quickPublish||[]).map(posting=>[posting.exportJobId,posting])));
 
@@ -1002,12 +1010,13 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
           <div v-for="posting in autoPostJobs" :key="posting.id" class="job-row" :data-auto-post-status="posting.status">
             <div>
               <strong>{{ posting.title }}</strong>
-              <small role="status">{{ posting.transfer ? publicationTransferLabel(posting.transfer) : publicationStatus(posting.stage || posting.status) }}</small>
+              <small v-if="posting.retry">{{ publicationRetryLabel(posting.retry, retryClock, posting.transfer) }}</small>
+              <small v-else role="status">{{ posting.transfer ? publicationTransferLabel(posting.transfer) : publicationStatus(posting.stage || posting.status) }}</small>
             </div>
             <p v-if="posting.mode==='dual'" class="job-save-hint">
               {{ posting.parts?.length ? posting.parts.map((part,index)=>ui.autoPost.分P标题(index+1,part.title)).join(' · ') : ui.autoPost.分P预览 }}
             </p>
-            <progress v-if="posting.status==='uploading'&&Number.isFinite(posting.progress)" :value="posting.progress" max="1" :aria-label="ui.autoPost.上传中"/>
+            <progress v-if="posting.status==='uploading'&&!posting.retry&&Number.isFinite(posting.progress)" :value="posting.progress" max="1" :aria-label="ui.autoPost.上传中"/>
             <p v-if="posting.error" class="job-error">{{ posting.error }}</p>
             <p v-if="posting.bvid || posting.aid" class="job-save-hint">{{ ui.autoPost.稿件编号(posting.bvid || posting.aid) }}</p>
             <p v-if="posting.status==='uncertain'" class="job-save-hint">{{ ui.autoPost.请到创作中心确认 }}</p>

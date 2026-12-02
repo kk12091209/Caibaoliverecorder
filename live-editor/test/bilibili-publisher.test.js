@@ -14,11 +14,10 @@ const allow = () => true;
 const article = { title: '直播回放', desc: '直播内容', tag: ['直播', '回放'], tid: 171, copyright: 2,
   source: 'https://space.bilibili.com/999' };
 
-async function fixture(t) {
+async function fixture(t, overrides = {}) {
   const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'caibo-publisher-'));
-  const db = new DatabaseSync(':memory:');
-  const store = { root, db, run(sql, ...args) { return db.prepare(sql).run(...args); },
-    get(sql, ...args) { return db.prepare(sql).get(...args); } };
+  const store = { root, run(sql, ...args) { return this.db.prepare(sql).run(...args); },
+    get(sql, ...args) { return this.db.prepare(sql).get(...args); } };
   const files = [
     { path: path.join(root, '2026 - 弹幕版.mp4'), title: '弹幕版' },
     { path: path.join(root, '2026 - 纯净版.mp4'), title: '纯净版' },
@@ -81,31 +80,37 @@ async function fixture(t) {
       super();
       this.part = part;
       this.bandwidth = options.bandwidth;
+      this.onUploadStage = options.onUploadStage;
       this.request = { defaults: {} };
       requests.push(['uploader', part, auth.accountUid, options]);
     }
     async upload() {
       const signal=this.request.defaults.signal;
       await this.bandwidth.awaitOpen(signal);
+      const index = files.findIndex(file => file.path === this.part.path);
+      this.onUploadStage?.('session');
+      await state.beforeBody?.(this, index);
+      this.onUploadStage?.('chunk');
       const half = (await fs.stat(this.part.path)).size/2;
       this.bandwidth.sent(1,0,half);
       this.bandwidth.confirm(1,half);
-      const index = files.findIndex(file => file.path === this.part.path);
       await state.onPart?.(this, index);
       return { cid: 111 + index, filename: `video-${index}`, title: 'untrusted returned title' };
     }
     cancel() { state.cancelPart?.(); }
   }
 
-  const options = { loadSdk: async () => ({ Client, WebVideoUploader, BiliResponseError }) };
+  const options = { loadSdk: async () => ({ Client, WebVideoUploader, BiliResponseError }), ...overrides };
   let publisher;
   async function restart() {
     await publisher?.close();
+    store.db?.close();
+    store.db = new DatabaseSync(path.join(root, 'editor.sqlite'));
     publisher = await new BilibiliPublisher(store, credentials, options).initialize();
     return publisher;
   }
   await restart();
-  t.after(async () => { await publisher.close(); db.close(); await fs.rm(root, { recursive: true, force: true }); });
+  t.after(async () => { await publisher.close(); store.db.close(); await fs.rm(root, { recursive: true, force: true }); });
   return { publisher, restart, store, root, state, requests, files, BiliResponseError };
 }
 
@@ -397,4 +402,220 @@ test('P2 网络失败后跨重启重试沿用同一成片的 P1 回执，只提�
   assert.equal(commits.length,1);
   assert.deepEqual(commits[0][1].map(part => part.title),files.map(file => file.title));
   assert.equal((await next.task(retry.taskId)).status,'submitted');
+});
+
+async function unattendedFixture(t) {
+  const clock = { now: Date.UTC(2026, 11, 1), online: true };
+  const f = await fixture(t, { now: () => clock.now, isOnline: () => clock.online });
+  const {taskId} = await f.publisher.submit({...request(f.files), owner:{kind:'auto', id:'recording-123'}});
+  await f.publisher.task(taskId);
+  const uploads = () => f.requests.filter(row => row[0] === 'uploader')
+    .map(row => f.files.findIndex(file => file.path === row[1].path) + 1);
+  const commits = () => f.requests.filter(row => row[0] === 'commit').length;
+  return { ...f, clock, taskId, uploads, commits };
+}
+
+function failP2BeforeBody(_upload, index) {
+  if (index === 1) throw new Error('upload session setup failed');
+}
+
+test('自动投稿 P2 零字节失败，五秒后同一任务自行续传并只交一次稿', async t => {
+  const {publisher, state, clock, taskId, uploads, commits} = await unattendedFixture(t);
+  state.beforeBody = failP2BeforeBody;
+  await publisher.tick(allow);
+  const waiting = await publisher.task(taskId);
+  assert.equal(waiting.status, 'queued');
+  assert.equal(waiting.retry.part, 2);
+  assert.equal(waiting.retry.completedParts, 1);
+  assert.equal(waiting.retry.attempt, 1);
+  assert.equal(waiting.retry.maxAttempts, 3);
+  assert.equal(waiting.retry.retryAt, clock.now + 5000);
+  assert.deepEqual(uploads(), [1, 2]);
+  assert.equal(commits(), 0);
+
+  delete state.beforeBody;
+  clock.now += 4999;
+  await publisher.tick(allow);
+  assert.deepEqual(uploads(), [1, 2]);
+  clock.now++;
+  await Promise.all([publisher.tick(allow), publisher.tick(allow)]);
+  await publisher.tick(allow);
+  assert.equal((await publisher.task(taskId)).status, 'submitted');
+  assert.deepEqual(uploads(), [1, 2, 2]);
+  assert.equal(commits(), 1);
+});
+
+test('自动投稿落盘保存三次退避，到期前重启仍只重试失败分 P，到上限后停止', async t => {
+  const f = await unattendedFixture(t);
+  f.state.onPart = (_upload, index) => {
+    if (index === 1) throw Object.assign(new Error('connection lost after data'), {code:'ECONNRESET'});
+  };
+  let publisher = f.publisher;
+  await publisher.tick(allow);
+  for (const [index, delay] of [5000, 30_000, 120_000].entries()) {
+    const {retry} = await publisher.task(f.taskId);
+    assert.equal(retry.part, 2);
+    assert.equal(retry.attempt, index + 1);
+    assert.equal(retry.retryAt, f.clock.now + delay);
+    f.clock.now += delay - 1;
+    publisher = await f.restart();
+    assert.equal((await publisher.task(f.taskId)).retry.retryAt, retry.retryAt);
+    await publisher.tick(allow);
+    assert.equal(f.uploads().length, index + 2);
+    f.clock.now++;
+    await publisher.tick(allow);
+  }
+  const final = await publisher.task(f.taskId);
+  assert.equal(final.status, 'failed');
+  assert.equal(final.canRetry, true);
+  f.clock.now += 3_600_000;
+  await publisher.tick(allow);
+  assert.deepEqual(f.uploads(), [1, 2, 2, 2, 2]);
+  assert.equal(f.commits(), 0);
+});
+
+test('等待退避的自动投稿不会占住其他已经就绪的投稿任务', async t => {
+  const f = await unattendedFixture(t);
+  f.state.beforeBody = failP2BeforeBody;
+  await f.publisher.tick(allow);
+  const first = await f.publisher.task(f.taskId);
+  assert.equal(first.status, 'queued');
+  const other = await f.publisher.submit(request([f.files[0]]));
+  await f.publisher.task(other.taskId);
+  await f.publisher.tick(allow);
+  assert.equal((await f.publisher.task(other.taskId)).status, 'submitted');
+  assert.equal((await f.publisher.task(f.taskId)).retry.retryAt, first.retry.retryAt);
+  assert.deepEqual(f.uploads(), [1, 2, 1]);
+});
+
+test('离线等待不消耗重试次数，长时间离线后重新上传过期的 P1 回执对应成片', async t => {
+  const f = await unattendedFixture(t);
+  f.state.beforeBody = failP2BeforeBody;
+  await f.publisher.tick(allow);
+  f.clock.online = false;
+  delete f.state.beforeBody;
+  for (const elapsed of [5000, 30_000, 15 * 60_000]) {
+    f.clock.now += elapsed;
+    await f.publisher.tick(allow);
+    const {retry} = await f.publisher.task(f.taskId);
+    assert.equal(retry.offline, true);
+    assert.equal(retry.attempt, 1);
+    assert.deepEqual(f.uploads(), [1, 2]);
+  }
+  f.clock.online = true;
+  await f.publisher.tick(allow);
+  assert.equal((await f.publisher.task(f.taskId)).status, 'submitted');
+  assert.deepEqual(f.uploads(), [1, 2, 1, 2]);
+  assert.equal(f.commits(), 1);
+});
+
+test('离线取消等待重试的自动投稿会释放成片，恢复网络后也不再上传', async t => {
+  const f = await unattendedFixture(t);
+  f.state.beforeBody = failP2BeforeBody;
+  await f.publisher.tick(allow);
+  f.clock.online = false;
+  assert.equal(f.publisher.cancelQueuedAuto(f.taskId, 'different-recording'), false);
+  assert.equal(f.publisher.cancelQueuedAuto(f.taskId, 'recording-123'), true);
+  assert.equal((await f.publisher.task(f.taskId)).status, 'cancelled');
+  assert.equal(f.publisher.hasWork(), false);
+  f.clock.online = true;
+  f.clock.now += 120_000;
+  await f.publisher.tick(allow);
+  assert.deepEqual(f.uploads(), [1, 2]);
+  assert.equal(f.commits(), 0);
+});
+
+test('离线时先登记自动投稿，联网后分区和账号服务暂不可用时保留队列', async t => {
+  let online = false, now = Date.now();
+  const f = await fixture(t, { now:() => now, isOnline:() => online });
+  const {taskId} = await f.publisher.submit({...request(f.files), owner:{kind:'auto',id:'offline-export'}});
+  await f.publisher.task(taskId);
+  await f.publisher.tick(allow);
+  assert.equal((await f.publisher.task(taskId)).status, 'queued');
+  assert.deepEqual(f.requests, []);
+
+  online = true;
+  f.state.onCategories = () => { throw new DOMException('request timed out', 'TimeoutError'); };
+  await f.publisher.tick(allow);
+  const first = await f.publisher.task(taskId);
+  assert.equal(first.status, 'queued');
+  now = first.retry.retryAt;
+  delete f.state.onCategories;
+  f.state.onVerify = () => { throw Object.assign(new Error('service unavailable'), {statusCode:503}); };
+  await f.publisher.tick(allow);
+  const second = await f.publisher.task(taskId);
+  assert.equal(second.status, 'queued');
+  assert.equal(f.requests.filter(row => row[0] === 'uploader').length, 0);
+  now = second.retry.retryAt;
+  delete f.state.onVerify;
+  await f.publisher.tick(allow);
+  await f.publisher.tick(allow);
+  assert.equal((await f.publisher.task(taskId)).status, 'submitted');
+  assert.deepEqual(f.requests.filter(row => row[0] === 'uploader').map(row => row[1]), f.files);
+  assert.equal(f.requests.filter(row => row[0] === 'commit').length, 1);
+});
+
+test('重试前发现成片已替换即停下，已经发出提交但回执丢失时不再交稿', async t => {
+  const changed = await unattendedFixture(t);
+  changed.state.beforeBody = failP2BeforeBody;
+  await changed.publisher.tick(allow);
+  await fs.appendFile(changed.files[1].path, 'new export');
+  changed.clock.now += 5000;
+  await changed.publisher.tick(allow);
+  const failed = await changed.publisher.task(changed.taskId);
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.error, /成片.*变化/);
+  assert.deepEqual(changed.uploads(), [1, 2]);
+  assert.equal(changed.commits(), 0);
+
+  const uncertain = await unattendedFixture(t);
+  uncertain.state.commit = () => { throw Object.assign(new Error('reply lost'), {code:'ECONNRESET'}); };
+  await uncertain.publisher.tick(allow);
+  assert.equal((await uncertain.publisher.task(uncertain.taskId)).status, 'uncertain');
+  assert.equal(uncertain.publisher.cancelQueuedAuto(uncertain.taskId, 'recording-123'), false);
+  uncertain.clock.now += 3_600_000;
+  const restarted = await uncertain.restart();
+  await restarted.tick(allow);
+  assert.deepEqual(uncertain.uploads(), [1, 2]);
+  assert.equal(uncertain.commits(), 1);
+});
+
+test('B站明确拒绝分 P、不再授权或手动快速投稿失败时都不安排自动重传', async t => {
+  const rejected = await unattendedFixture(t);
+  rejected.state.beforeBody = () => { throw new rejected.BiliResponseError(-101); };
+  await rejected.publisher.tick(allow);
+  const failed = await rejected.publisher.task(rejected.taskId);
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.error, /Cookie/);
+  assert.equal(failed.retry, undefined);
+
+  const unreadable = await unattendedFixture(t);
+  unreadable.state.beforeBody = (_upload, index) => {
+    if (index === 1) throw Object.assign(new Error('permission denied'), {code:'EACCES'});
+  };
+  await unreadable.publisher.tick(allow);
+  const fileError = await unreadable.publisher.task(unreadable.taskId);
+  assert.equal(fileError.status, 'failed');
+  assert.match(fileError.error, /P2.*EACCES/);
+  assert.equal(fileError.retry, undefined);
+  unreadable.clock.now += 120_000;
+  await unreadable.publisher.tick(allow);
+  assert.deepEqual(unreadable.uploads(), [1, 2]);
+  assert.equal(unreadable.commits(), 0);
+
+  const revoked = await unattendedFixture(t);
+  revoked.state.beforeBody = failP2BeforeBody;
+  await revoked.publisher.tick(allow);
+  revoked.clock.now += 5000;
+  await revoked.publisher.tick(() => false);
+  assert.equal((await revoked.publisher.task(revoked.taskId)).status, 'cancelled');
+  assert.deepEqual(revoked.uploads(), [1, 2]);
+
+  const quick = await fixture(t);
+  quick.state.beforeBody = failP2BeforeBody;
+  const {taskId} = await quick.publisher.submit(request(quick.files));
+  await quick.publisher.task(taskId);
+  await quick.publisher.tick(allow);
+  assert.equal((await quick.publisher.task(taskId)).status, 'failed');
+  assert.equal((await quick.publisher.task(taskId)).retry, undefined);
 });

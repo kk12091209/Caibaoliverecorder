@@ -181,7 +181,7 @@ test('投稿到 B站需要其 Cookie，并且只为已有监控主播登记新�
 });
 
 test('封口后只建一个导出任务，恢复后继续同一任务并按指定顺序提交双版本投稿', async t => {
-  const { root, store, credentials, service, history, submitted, media } = await setup(t);
+  const { root, store, credentials, service, history, submitted, media, publisher } = await setup(t);
   credentials.configured = true;
   credentials.cookie = 'SESSDATA=synthetic; DedeUserID=123; bili_jct=mock-csrf';
   const autoPost = service();
@@ -230,8 +230,22 @@ test('封口后只建一个导出任务，恢复后继续同一任务并按指�
   assert.deepEqual(recovered.snapshot().jobs[0].parts, [{ title: '弹幕版' }, { title: '纯净版' }]);
   assert.equal(recovered.snapshot().jobs[0].status, 'uploading');
   assert.equal(recovered.isUploadingExport('job:' + session.id), true);
+  const retry = {part:2, completedParts:1, attempt:1, maxAttempts:3, retryAt:Date.now()+5000, offline:false};
+  const poll = t.mock.method(publisher,'task', async () => ({status:'queued', retry}));
+  publisher.retryStatus = id => { assert.equal(id,'fixture-task'); return retry; };
+  await recovered.tick();
+  const waiting = recovered.snapshot().jobs[0];
+  assert.equal(waiting.stage,'waiting-retry');
+  assert.deepEqual(waiting.retry,retry);
+  assert.equal(waiting.canRetry,false);
+  assert.throws(() => recovered.retry(session.id),/无法重试/);
+  assert.equal(recovered.authorizes(session.id,'123','fixture-task'),true);
+  assert.equal(submitted.length,1);
+  poll.mock.restore();
+  publisher.retryStatus = () => undefined;
   await recovered.tick();
   assert.equal(recovered.snapshot().jobs[0].status, 'submitted');
+  assert.equal(recovered.snapshot().jobs[0].retry, undefined);
   assert.equal(recovered.isUploadingExport('job:' + session.id), false);
   const { result } = store.get('SELECT result FROM auto_post_jobs WHERE session=?', session.id);
   assert.deepEqual(JSON.parse(result).parts.map(part => part.path), [danmaku, clean]);
@@ -479,3 +493,57 @@ test('关闭再开启不会补投已取消的成片，显式重开可登记正�
   ]);
   assert.deepEqual(history, []);
 });
+
+for (const action of ['关闭自动投稿', '移除主播', '重开旧库']) {
+  test(`${action}撤销待重试分 P，已发出的提交继续核对`, async t => {
+    const f = await setup(t);
+    f.credentials.configured = true;
+    f.credentials.cookie = 'SESSDATA=synthetic; DedeUserID=123; bili_jct=mock-csrf';
+    const recorder = {anchors:[{key}], recordingForAnchor:() => null};
+    let service = f.service(undefined,recorder);
+    await service.settings(key,settings);
+    const config = f.store.setting('bilibili-auto-post:123');
+    const children = new Map();
+    const parentStatus = session => service.snapshot().jobs.find(job => job.session === session)?.status;
+    for (const status of ['staged','queued','submitting','uncertain']) {
+      const session = f.store.createSession({id:status,room:123,status:'finished'});
+      const taskId = 'local-' + status;
+      f.store.run("INSERT INTO auto_post_jobs(session,room,config,status,export_job,result) VALUES(?,?,?,'uploading',?,?)",
+        session.id,'123',JSON.stringify(config),'export-'+status,JSON.stringify({taskId}));
+      children.set(taskId,status);
+    }
+    f.publisher.cancelQueuedAuto = (taskId,session) => {
+      assert.equal(taskId,'local-'+session);
+      if (!['staged','queued'].includes(children.get(taskId))) return false;
+      children.set(taskId,'cancelled');
+      return true;
+    };
+    f.publisher.task = async id => {
+      if (children.get(id) === 'staged') children.set(id,'queued');
+      return {status:children.get(id)};
+    };
+    if (action === '关闭自动投稿') await service.settings(key,{...settings,enabled:false});
+    if (action === '移除主播') service.remove(key);
+    if (action === '重开旧库') {
+      recorder.anchors = [];
+      await service.refreshUploads();
+      assert.equal(children.get('local-queued'),'queued');
+      assert.equal(parentStatus('queued'),'uploading');
+      f.store.setting('bilibili-auto-post:123',{...config,enabledAt:config.enabledAt+1});
+      f.reopen();
+      service = f.service(undefined,recorder);
+      await service.tick();
+    }
+    for (const status of ['staged','queued']) {
+      assert.equal(children.get('local-'+status),'cancelled');
+      assert.equal(parentStatus(status),'cancelled');
+      assert.equal(service.isUploadingExport('export-'+status),false);
+    }
+    await service.refreshUploads();
+    assert.equal(children.get('local-submitting'),'submitting');
+    assert.equal(parentStatus('submitting'),'uploading');
+    assert.equal(children.get('local-uncertain'),'uncertain');
+    assert.equal(parentStatus('uncertain'),'uncertain');
+    assert.equal(f.submitted.length,0);
+  });
+}

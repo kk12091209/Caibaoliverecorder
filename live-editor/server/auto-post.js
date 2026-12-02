@@ -14,6 +14,11 @@ const unknownSubmission = '无法确认稿件是否已提交，请在 B站创作
 const pausedBeforeSubmission = Symbol('paused before submission');
 const unfinishedSource = "EXISTS(SELECT 1 FROM sources WHERE session=s.id AND closed<>2)";
 
+function sameAuthorization(config, current) {
+  return config.live === true && current?.live === true && current.enabled &&
+    config.uid === current.uid && config.enabledAt === current.enabledAt;
+}
+
 function normalize(input) {
   if (!input || typeof input.enabled !== 'boolean' || !MODES.includes(input.mode)) {
     throw new Error('自动投稿设置无效。');
@@ -136,8 +141,18 @@ export class AutoPost {
   }
 
   cancelUnsubmitted(key) {
+    const room = storedAnchor(key);
+    for (const row of this.store.all("SELECT session,json_extract(result,'$.taskId') AS taskId FROM auto_post_jobs WHERE room=? AND status='uploading'", room)) {
+      this.cancelQueuedUpload(row.session, row.taskId);
+    }
     this.store.run(`UPDATE auto_post_jobs SET status='cancelled',error='' WHERE room=?
-      AND (status IN ('queued','exporting','blocked') OR (status='failed' AND json_extract(result,'$.taskId') IS NULL))`, storedAnchor(key));
+      AND (status IN ('queued','exporting','blocked') OR (status='failed' AND json_extract(result,'$.taskId') IS NULL))`, room);
+  }
+
+  cancelQueuedUpload(session, taskId) {
+    if (!taskId || !this.publisher.cancelQueuedAuto?.(taskId, session)) return false;
+    this.status(session, 'cancelled');
+    return true;
   }
 
   retry(session) {
@@ -166,8 +181,7 @@ export class AutoPost {
     if (!job || !this.store.session(session)) return false;
     const config = JSON.parse(job.config), key = sourceAnchor(job.room);
     const current = this.store.setting(settingsKey(key));
-    return current?.live === true && current.enabled && config.live === true && config.uid === uid && current.uid === uid &&
-      current.enabledAt === config.enabledAt && JSON.parse(job.result || '{}').taskId === taskId &&
+    return sameAuthorization(config, current) && config.uid === uid && JSON.parse(job.result || '{}').taskId === taskId &&
       this.hasAnchor(key);
   }
 
@@ -180,6 +194,8 @@ export class AutoPost {
       WHERE s.deleted_at='' ORDER BY s.created DESC LIMIT 200`).map(row => {
       const { title, mode, live } = JSON.parse(row.config);
       const result = row.result && JSON.parse(row.result);
+      const uploadTask = row.status === 'uploading' && result?.taskId;
+      const retry = uploadTask ? this.publisher.retryStatus?.(uploadTask) : undefined;
       let stage;
       if (row.status === 'queued') {
         if (row.recording_status !== 'finished' || row.source_pending) stage = 'waiting-source';
@@ -188,10 +204,11 @@ export class AutoPost {
           stage = preparation.active?.id === row.session ? 'preparing' : 'waiting-preparation';
         } else stage = 'waiting-media';
       } else if (row.status === 'exporting' && row.export_status === 'queued') stage = 'waiting-media';
-      else if (row.status === 'uploading' && result?.waitingUpload) stage = 'waiting-upload';
-      const transfer = row.status === 'uploading' ? this.publisher.transferStatus?.(result?.taskId) : undefined;
+      else if (retry) stage = 'waiting-retry';
+      else if (uploadTask && result.waitingUpload) stage = 'waiting-upload';
+      const transfer = uploadTask ? this.publisher.transferStatus?.(uploadTask) : undefined;
       return { id: row.session, session: row.session, room: sourceAnchor(row.room), exportJob: row.export_job,
-        title, mode, status: row.status, stage, error: row.error,
+        title, mode, status: row.status, stage, retry, error: row.error,
         parts: result?.parts?.map(part => ({ title: part.title })), progress: transfer?.progress ?? result?.progress, transfer,
         aid: result?.aid, bvid: result?.bvid, canRetry: live === true && row.status === 'failed' && !result?.taskId };
     });
@@ -325,11 +342,15 @@ export class AutoPost {
   async refreshUploads() {
     // Preserve submissions interrupted while creating the local task record.
     this.store.run("UPDATE auto_post_jobs SET status='uncertain',error=? WHERE status='submitting'", unknownSubmission);
-    const pending = this.store.all("SELECT session,result FROM auto_post_jobs WHERE status='uploading'");
+    const pending = this.store.all("SELECT session,room,config,result FROM auto_post_jobs WHERE status='uploading'");
     for (const row of pending) {
       if (this.closed) break;
       const result = JSON.parse(row.result);
       try {
+        // Recover a revoked queued upload from older builds. The recording core
+        // may still be populating its room list when the app first starts.
+        const currentSettings = this.store.setting(settingsKey(sourceAnchor(row.room)));
+        if (!sameAuthorization(JSON.parse(row.config), currentSettings) && this.cancelQueuedUpload(row.session, result.taskId)) continue;
         const current = await this.publisher.task(result.taskId);
         const status = ['queued', 'submitting'].includes(current.status) ? 'uploading' : current.status;
         const error = current.error || (status === 'uncertain' ? unknownSubmission : '');

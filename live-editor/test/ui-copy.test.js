@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import {ui} from '../shared/ui-copy.js';
 import {api} from '../src/api.js';
+import {publicationRetryLabel} from '../src/bilibili-publication.js';
 
 async function sourceFiles(directory){
   const files=[];
@@ -32,6 +33,16 @@ test('formatted copy preserves names, counters and all export summary fields',()
   assert.equal(ui.workbench.弹幕操作标签('删除','<script>示例</script>'),'删除弹幕：<script>示例</script>');
   assert.equal(ui.lottery.中奖名单待补全(2,5),'名单待补全：2 / 5 人');
   assert.match(ui.messageEditor.编辑文本限制('昵称',200),/昵称不能为空，最多 200 个字符/);
+});
+
+test('分 P 重试展示已传部分、倒计时及离线或让位状态', () => {
+  const retry = {part:2, completedParts:1, attempt:2, maxAttempts:3, retryAt:31000, offline:false};
+  assert.equal(publicationRetryLabel(retry,1000), 'P1 已上传，P2 30 秒后自动重试（第 2/3 次）');
+  assert.equal(publicationRetryLabel(retry,30999), 'P1 已上传，P2 1 秒后自动重试（第 2/3 次）');
+  assert.equal(publicationRetryLabel(retry,32000), 'P1 已上传，P2 等待自动重试（第 2/3 次）');
+  assert.equal(publicationRetryLabel({...retry,offline:true},1000), 'P1 已上传，等待网络恢复后自动重试 P2（第 2/3 次）');
+  assert.equal(publicationRetryLabel(retry,1000,{state:'paused'}), 'P1 已上传，等待录制保护结束后自动重试 P2（第 2/3 次）');
+  assert.equal(publicationRetryLabel({...retry,part:1,completedParts:0},1000), 'P1 30 秒后自动重试（第 2/3 次）');
 });
 
 test('local connection fallback and server error details remain visible',async t=>{

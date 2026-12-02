@@ -39,12 +39,24 @@ export function publicationTransferLabel(transfer) {
     transfer.limitBytesPerSecond ? '上限 ' + rate(transfer.limitBytesPerSecond) : ''].filter(Boolean).join(' · ');
 }
 
+export function publicationRetryLabel(retry, now, transfer) {
+  const { part, completedParts, attempt, maxAttempts, retryAt, offline } = retry;
+  const completed = completedParts ? (completedParts === 1 ? 'P1' : `P1–P${completedParts}`) + ' 已上传，' : '';
+  const count = `（第 ${attempt}/${maxAttempts} 次）`;
+  if (offline) return `${completed}等待网络恢复后自动重试 P${part}${count}`;
+  if (transfer?.state === 'paused') return `${completed}等待录制保护结束后自动重试 P${part}${count}`;
+  const seconds = Math.ceil((retryAt - now) / 1000);
+  const when = seconds > 0 ? `${seconds} 秒后自动重试` : '等待自动重试';
+  return `${completed}P${part} ${when}${count}`;
+}
+
 export function publicationStatus(status) {
   return ({
     queued: copy.等待导出,
     'waiting-source': copy.等待录制收尾,
     'waiting-media': copy.等待媒体任务,
     'waiting-upload': copy.等待上传,
+    'waiting-retry': '等待自动重试上传',
     'waiting-idle': copy.等待系统空闲,
     'waiting-preparation': copy.等待自动预处理,
     preparing: copy.正在自动预处理,
