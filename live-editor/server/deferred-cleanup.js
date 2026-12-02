@@ -5,7 +5,7 @@ import { checkedFile, inside, pathKey } from './storage-files.js';
 import { assertDeletable, deletionProtections, savedDataRoot } from './deletion.js';
 import { readCleanupVolume } from './cleanup-volume.js';
 import { recordRetainedLocations } from './storage-cleanup.js';
-import { sealedInventory, unownedRecorderNote } from './material-file-ownership.js';
+import { sealedInventory, unownedRecorderNote, verifySavedMaterialInventory } from './material-file-ownership.js';
 import { recordingLogMatches } from './recording-file-receipts.js';
 
 const same = (a,b) => pathKey(a) === pathKey(b);
@@ -137,7 +137,8 @@ async function oldOwner(root, ticket, cache) {
     const plan=row.purge_plan && row.purge_plan!=='new' ? JSON.parse(row.purge_plan) : null;
     // The library can be copied after confirmation but before its first
     // inventory. Only its own sealed producer receipts can fill that gap.
-    const files=!plan || plan.pending===true ? sealedInventory(owner,row,root) : plan.files??[];
+    const files=!plan || plan.pending===true ? sealedInventory(owner,row,root)
+      : verifySavedMaterialInventory(owner,row,root,plan.files??[]).verified;
     cache.manifest=new Map(files.map(entry=>[entry.file,entry]));
     cache.session=row;
   }
@@ -206,6 +207,10 @@ async function processFile(store,ticket,state,out,control) {
     const localSession=local && store.get('SELECT id,archive,deleted_at,purged_at,purge_started_at,status FROM sessions WHERE id=?',ticket.session);
     if (localSession && !originalTicket(localSession,ticket)) { retain('当前素材的删除确认已变化，已保留'); return; }
     if (!local && !remote) { retain('原目录无法确认属于这条素材清理任务，已保留'); return; }
+    if (local && entry.ownershipVerified!==true && !inside(path.join(root,'originals'),file) &&
+        (!localSession || !verifySavedMaterialInventory(store,localSession,root,[entry]).verified.length)) {
+      retain('缺少可核对的文件凭据，已保留。');return;
+    }
     if (log && localSession && unownedRecorderNote(root,entry,sealedLogs(store,localSession,root))) {
       retain('缺少原录制日志的创建凭据，已保留'); return;
     }

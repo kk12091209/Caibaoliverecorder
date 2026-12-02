@@ -178,6 +178,7 @@ export async function removeDeletionFiles(store, id, plan, { control, completedP
   let deletedFiles = 0, freedBytes = 0;
   const retained = new Map();
   const preservedLinks=new Set();
+  const reviewedFiles=new Set(fileWarnings.map(entry=>key(entry.path)));
   const originals=path.join(store.root,'originals');
   const archive=plan.archive && plan.files.find(entry=>entry.file===plan.archive);
   const retain = (file, reason) => retained.set(key(file), { path: file, reason });
@@ -208,6 +209,7 @@ export async function removeDeletionFiles(store, id, plan, { control, completedP
     if (!current) { markComplete(entry.file); return; }
     const keepChanged = () => {
       fileWarnings.push({path:entry.file,reason:'文件已被替换或发生变化，已保留'});
+      reviewedFiles.add(key(entry.file));
       if (archive && inside(originals,entry.file) && identityMatches(entry,archive,['dev','ino','birthtimeNs'])) preservedLinks.add(archive.file);
     };
     if (preservedLinks.has(entry.file)) {keepChanged();return;}
@@ -215,11 +217,7 @@ export async function removeDeletionFiles(store, id, plan, { control, completedP
     if (entry.ctimeNs!==undefined && String(current.ctimeNs)!==String(entry.ctimeNs)) {
       if (entry.contentProof) {
         if (!await matchesRecordingContent(entry,current,control)) {keepChanged();return;}
-      } else if (inside(originals,entry.file) && /\.flv$/i.test(entry.file)) {
-        // A saved plan from before content receipts cannot distinguish a tag
-        // from an edit made while waiting. Keep the recording and its archive.
-        keepChanged();return;
-      }
+      } else {keepChanged();return;}
     }
     if (entry.recordingLogToken || entry.interruptedRecording || entry.contentProof) {
       if (entry.recordingLogToken && !await recordingLogMatches(entry.file,current,entry.recordingLogToken)) {keepChanged();return;}
@@ -246,6 +244,12 @@ export async function removeDeletionFiles(store, id, plan, { control, completedP
       if (changed && referenceSignature(references(store,id))!==latestRefs.signature) {
         throw Object.assign(new Error('素材文件引用正在变化，请稍后重试删除。'),{code:'EAGAIN'});
       }
+    } else {
+      let final;
+      try { final=await fs.lstat(entry.file,{bigint:true}); }
+      catch (error) { if (error.code!=='ENOENT') throw error; }
+      if (!final) {markComplete(entry.file);return;}
+      if (!final.isFile() || !identityMatches(final,current) || final.ctimeNs!==current.ctimeNs) {keepChanged();return;}
     }
     control?.check();
     try { await fs.unlink(entry.file); }
@@ -274,7 +278,10 @@ export async function removeDeletionFiles(store, id, plan, { control, completedP
       if (['ENOTEMPTY','EEXIST'].includes(error.code)) {
         const protectedPaths=await deletionProtections(store,id,plan.protectionCache);
         const remaining=await fs.readdir(entry.file,{withFileTypes:true});
-        if(remaining.some(item=>!isDesktopMetadata(item)&&!protectedPaths.has(key(path.join(entry.file,item.name)))))retain(entry.file, '内部片段目录仍有其他文件，已保留');
+        if(remaining.some(item=>{
+          const name=key(path.join(entry.file,item.name));
+          return !isDesktopMetadata(item)&&!protectedPaths.has(name)&&!reviewedFiles.has(name);
+        }))retain(entry.file, '内部片段目录仍有其他文件，已保留');
         plan.preserved.set(key(entry.file), { path: entry.file, reason: '目录中仍有其他文件，已保留' }); continue;
       }
       throw error;

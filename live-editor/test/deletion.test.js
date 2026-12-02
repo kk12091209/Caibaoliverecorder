@@ -4,7 +4,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { Store } from '../server/store.js';
-import {writeRecordedSource} from './helpers/recorded-source.js';
+import {writeRecordedChunk,writeRecordedSource} from './helpers/recorded-source.js';
+import {SessionDeletion} from '../server/session-deletion.js';
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'bili-delete-test-'));
 const stores = [];
@@ -18,9 +19,8 @@ async function setup(name, { external = false, archive = true } = {}) {
   const xml=source.xml;
   store.run('UPDATE sources SET closed=2,duration=3 WHERE id=?', source.id);
   store.run('UPDATE sessions SET duration=3 WHERE id=?', session.id);
-  const chunk = await write(path.join(store.root, 'chunks', source.id, '00000000.flvpart'), 'indexed video');
+  const chunk = await writeRecordedChunk(store,source,0,path.join(store.root, 'chunks', source.id, '00000000.flvpart'), 'indexed video');
   const orphan = await write(path.join(store.root, 'chunks', source.id, '00000001.flvpart.tmp'), 'interrupted write');
-  store.run('INSERT INTO chunks VALUES(?,?,?,?,?,?)', source.id, 0, 0, 1, chunk, 13);
   store.run('INSERT INTO keyframes VALUES(?,?,?,?)', source.id, 0, 0, 0);
   store.run('INSERT INTO danmaku VALUES(?,?,?,?,?,?,?,?)', 'dm-' + name, session.id, source.id, 1, 'viewer', 'message', 'd', '16777215');
   store.saveEdit(session.id, { revision: 0, ranges: [{ start: 0, end: 1 }], excluded: ['dm-' + name], undo: [] });
@@ -35,7 +35,7 @@ async function setup(name, { external = false, archive = true } = {}) {
   return { store, session, source, original, xml, chunk, orphan, archivePath, archiveXml, manifest };
 }
 
-test('确认后释放自有原片、弹幕、内部片段和旧归档，保留成片但删除会话和源记录', async () => {
+test('确认后释放凭据可核对的原片、弹幕、分片和同一文件的旧归档链接，保留成片及无凭据文件', async () => {
   const f = await setup('owned');
   const exported = await write(path.join(f.store.root, 'exports', 'final.mp4'), 'finished export');
   const neighbor = await write(path.join(path.dirname(f.archivePath), 'another.flv'), 'another session');
@@ -43,11 +43,11 @@ test('确认后释放自有原片、弹幕、内部片段和旧归档，保留�
   const notes = await write(f.original.replace(/\.flv$/,'.txt'), '用户自己的时间点笔记');
   f.store.run('INSERT INTO jobs(id,session,status,mode,file,data) VALUES(?,?,?,?,?,?)', 'exported', f.session.id, 'done', 'clean', exported, '{}');
   await assert.rejects(f.store.deleteSession(f.session.id, false), /确认/); await fs.access(f.original);
-  const expectedBytes = (await Promise.all([f.original,f.xml,f.chunk,f.orphan,f.archiveXml,f.manifest].map(file => fs.stat(file)))).reduce((sum, stat) => sum + stat.size, 0);
+  const expectedBytes = (await Promise.all([f.original,f.xml,f.chunk].map(file => fs.stat(file)))).reduce((sum, stat) => sum + stat.size, 0);
   const result = await f.store.deleteSession(f.session.id, true);
-  assert.equal(result.ok, true); assert.equal(result.deletedFiles, 7); assert.equal(result.freedBytes, expectedBytes); assert.equal(result.externalFilesPreserved, 0);
-  for (const file of [f.original,f.xml,f.chunk,f.orphan,f.archivePath,f.archiveXml,f.manifest,path.dirname(f.chunk)]) await missing(file);
-  for (const file of [exported,neighbor,roomNeighbor,path.dirname(f.original),path.dirname(f.archivePath)]) await fs.access(file);
+  assert.equal(result.ok, true); assert.equal(result.deletedFiles, 4); assert.equal(result.freedBytes, expectedBytes); assert.equal(result.externalFilesPreserved, 0);
+  for (const file of [f.original,f.xml,f.chunk,f.archivePath]) await missing(file);
+  for (const file of [exported,neighbor,roomNeighbor,f.orphan,f.archiveXml,f.manifest,path.dirname(f.original),path.dirname(f.archivePath)]) await fs.access(file);
   assert.equal(await fs.readFile(notes,'utf8'),'用户自己的时间点笔记');
   assert.equal(f.store.session(f.session.id), undefined); assert.equal(f.store.pendingCleanup().length, 0); assert.equal(f.store.get('SELECT * FROM sessions WHERE id=?', f.session.id),undefined);
   assert.deepEqual(f.store.sources(f.session.id),[]);assert.equal(f.store.get('SELECT id FROM sources WHERE path=?',f.original),undefined);
@@ -62,7 +62,8 @@ test('外部导入原视频和弹幕不删除，本程序缓存被释放且返�
   const result = await f.store.deleteSession(f.session.id, true);
   assert.equal(result.externalFilesPreserved, 1); assert.match(result.message, /外部/);
   assert.equal(await fs.readFile(f.original, 'utf8'), 'original video bytes'); assert.equal(await fs.readFile(f.xml, 'utf8'), '<i>original chat</i>');
-  for (const file of [f.chunk,f.orphan,f.archivePath,f.archiveXml,f.manifest]) await missing(file);
+  await missing(f.chunk);
+  for (const file of [f.orphan,f.archivePath,f.archiveXml,f.manifest]) await fs.access(file);
   assert.equal(result.preserved.filter(file => file.reason.startsWith('外部')).length, 2);
 });
 
@@ -77,7 +78,7 @@ test('导出记录指向自有目录中的文件时也保护成片，共享原�
   f.store.run('INSERT INTO jobs(id,session,status,mode,file,data) VALUES(?,?,?,?,?,?)', 'protected-export', f.session.id, 'done', 'clean', f.original, '{}');
   const result = await f.store.deleteSession(f.session.id, true);
   for (const file of [f.original,f.xml,f.chunk,f.archivePath,f.archiveXml,f.manifest,otherOriginal]) await fs.access(file);
-  await missing(f.orphan); assert.ok(result.preserved.some(file => file.reason === '已导出的视频'));
+  await fs.access(f.orphan); assert.ok(result.preserved.some(file => file.reason === '已导出的视频'));
   assert.equal(f.store.get('SELECT COUNT(*) AS n FROM chunks WHERE source=?', otherSource.id).n, 1); assert.ok(f.store.session(other.id));
 });
 
@@ -111,7 +112,7 @@ test('本素材的外部原片同时被旧archive字段引用时，保留规则�
   f.store.run('UPDATE sources SET path=?,xml=? WHERE id=?', f.archivePath, f.archiveXml, f.source.id);
   const result = await f.store.deleteSession(f.session.id, true);
   assert.equal(result.externalFilesPreserved, 1); await fs.access(f.archivePath); await fs.access(f.archiveXml); await fs.access(f.original);
-  await missing(f.chunk); await missing(f.manifest);
+  await missing(f.chunk); await fs.access(f.manifest);
 });
 
 test('别的房间持续更新弹幕与进度不会触发无限引用重扫或阻止删除', async t => {
@@ -175,7 +176,72 @@ test('部分 unlink 失败保留可重试状态，禁止恢复；再次删除容
   assert.equal(f.store.session(f.session.id), undefined); assert.equal(f.store.pendingCleanup().length, 1)
   assert.equal(f.store.sources(f.session.id).length, 1); assert.equal(f.store.messages(f.session.id).length, 1);
   const result = await f.store.deleteSession(f.session.id, true); assert.equal(result.ok, true); assert.equal(f.store.pendingCleanup().length, 0);
-  for (const file of [f.original,f.xml,f.chunk,f.orphan,f.archivePath]) await missing(file);
+  for (const file of [f.original,f.xml,f.chunk,f.archivePath]) await missing(file);
+  await fs.access(f.orphan);
+});
+
+for (const mode of ['first confirmation','saved plan from before ownership verification']) {
+  test(`来源不明的分片和同名替代归档不删除，也不会让任务无限等待 (${mode})`,async t=>{
+    const f=await setup('unverified-'+mode,{archive:false});
+    const oldArchive=await write(path.join(f.store.root,'archives','legacy','full.mp4'),'replacement for old archive');
+    const oldXml=await write(path.join(path.dirname(oldArchive),'full.legacy.xml'),'user sidecar');
+    f.store.run("UPDATE sessions SET archive=?,archive_status='done' WHERE id=?",oldArchive,f.session.id);
+    const replacement=await writeRecordedChunk(f.store,f.source,2,path.join(path.dirname(f.chunk),'00000002.flvpart'));
+    await fs.rename(replacement,replacement+'.bak');
+    await fs.writeFile(replacement,'replacement for old chunk');
+    const unknown=await write(path.join(path.dirname(f.chunk),'01234567.flvpart'),'unregistered media');
+    const manual=await writeRecordedChunk(f.store,f.source,3,path.join(path.dirname(f.chunk),'00000003.flvpart'));
+    await fs.unlink(manual);
+    const output=await write(path.join(root,'exports',`final-${mode}.mp4`),'exported by app');
+    f.store.run("INSERT INTO jobs(id,session,status,mode,file,data) VALUES(?,?,'done','clean',?,'{}')",mode,f.session.id,output);
+    // Keep the replaced producer inode outside the managed chunk folder.
+    await fs.rename(replacement+'.bak',path.join(root,`original-${mode}.flvpart`));
+    const guarded=[replacement,unknown,oldArchive,oldXml,f.orphan],deletion=new SessionDeletion({store:f.store,density:{drop(){}}});
+    try {
+      if (mode!=='first confirmation') {
+        const locked=t.mock.method(fs,'unlink',async()=>{throw Object.assign(new Error('locked'),{code:'EBUSY'});});
+        try {await assert.rejects(deletion.start(f.session.id).done,{code:'EBUSY'});} finally {locked.mock.restore();}
+        const plan=JSON.parse(f.store.get('SELECT purge_plan FROM sessions WHERE id=?',f.session.id).purge_plan);
+        delete plan.fileWarnings;
+        for (const entry of plan.files) delete entry.ownershipVerified;
+        for (const file of guarded) {
+          const stat=await fs.stat(file,{bigint:true});
+          plan.files.push({file,root:file.startsWith(path.dirname(f.chunk)) ? path.dirname(f.chunk) : path.join(f.store.root,'archives'),
+            ...Object.fromEntries(['dev','ino','size','mtimeNs','ctimeNs','birthtimeNs'].map(field=>[field,String(stat[field])]))});
+        }
+        f.store.run('UPDATE sessions SET purge_plan=? WHERE id=?',JSON.stringify(plan),f.session.id);
+      }
+      const expected=await Promise.all([...guarded,output].map(file=>fs.readFile(file)));
+      const result=await deletion.start(f.session.id,{retry:mode!=='first confirmation'}).done;
+      assert.equal(result.pending,false);
+      assert.equal(result.ok,true);
+      await missing(f.chunk);
+      await missing(manual);
+      assert.deepEqual(await Promise.all([...guarded,output].map(file=>fs.readFile(file))),expected);
+      assert.equal(f.store.pendingCleanup().length,0);
+      assert.deepEqual(new Set(result.retained.map(entry=>entry.path)),new Set(guarded));
+    } finally {await deletion.close();}
+  });
+}
+
+test('分片核对路径期间被换成另一个文件时保留替换文件，并完成素材清理',async t=>{
+  const f=await setup('replace-during-final-realpath',{archive:false});
+  const realpath=fs.realpath.bind(fs),saved=path.join(root,'saved-producer.flvpart');let reads=0;
+  const mock=t.mock.method(fs,'realpath',async(file,...args)=>{
+    const checked=await realpath(file,...args);
+    if (file===f.chunk && ++reads===2) {
+      await fs.rename(file,saved);
+      await fs.writeFile(file,'different user file');
+    }
+    return checked;
+  });
+  try {
+    assert.equal((await f.store.deleteSession(f.session.id,true)).ok,true);
+    assert.ok(reads>=2);
+    assert.equal(await fs.readFile(saved,'utf8'),'indexed video');
+    assert.equal(await fs.readFile(f.chunk,'utf8'),'different user file');
+    assert.equal(f.store.pendingCleanup().length,0);
+  } finally {mock.mock.restore();}
 });
 
 test('预检期间新排队的整场导出会阻止删除，并发重复删除被拒绝', async t => {

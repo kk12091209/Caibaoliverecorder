@@ -138,6 +138,22 @@ test('本库已收起任务后，旧版布尔标记或没有录制器文件头�
   assert.equal(await fs.readFile(withoutHeader.file,'utf8'),'new.txt');
 });
 
+test('旧版本补清记录没有生产者凭据时，保留内部同名文件并结束记录',async t=>{
+  const {store,session}=await fixture(t);
+  const chunks=path.join(store.root,'chunks','old-source'),archives=path.join(store.root,'archives');
+  await fs.mkdir(chunks,{recursive:true});
+  await fs.mkdir(archives,{recursive:true});
+  const entries=[await original(chunks,'00000001.flvpart'),await original(archives,'full.mp4')];
+  saveDeferredCleanup(store,session.id,entries.map(entry=>ticketFor(store,session,entry)));
+  store.run('DELETE FROM sessions WHERE id=?',session.id);
+
+  const result=await retryDeferredCleanup(store);
+  assert.equal(result.deletedFiles,0);
+  assert.deepEqual(new Set(result.retained.map(entry=>entry.path)),new Set(entries.map(entry=>entry.file)));
+  assert.deepEqual(reasons(store),[]);
+  for (const entry of entries) assert.equal(await fs.readFile(entry.file,'utf8'),path.basename(entry.file));
+});
+
 test('核对期间停止补清，之后即使确认原盘也不会开始删除',async t=>{
   const {store,session,root}=await fixture(t);
   const entry=await original(root,'keep.flv');

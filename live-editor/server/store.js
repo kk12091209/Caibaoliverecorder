@@ -5,7 +5,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { assertDeletable, prepareDeletion, removeDeletionFiles, deletionStorageIdentity, matchesDeletionLocation, canSettleRelocatedPlan, savedDataRoot } from './deletion.js';
 import { checkedFile, sourceReaderCount } from './storage-files.js';
-import {unownedRecorderNote,savedLogReceipts,reconcileFirstInventory,legacyBatchFiles} from './material-file-ownership.js';
+import {verifySavedMaterialInventory,reconcileFirstInventory,legacyBatchFiles} from './material-file-ownership.js';
 import {recoverInterruptedFiles} from './interrupted-recording-receipts.js';
 import {initRecordingFileReceipts} from './recording-file-receipts.js';
 import {cancelPublicationCleanup,cleanupOrigin,requestPublicationCleanup,unfinishedPublications} from './publication-cleanup.js';
@@ -269,12 +269,10 @@ export class Store {
         const originalPaths=new Set(savedPlan.files.map(({file})=>sourcePathKey(file)));
         fileWarnings.push(...plan.files.filter(entry=>!originalPaths.has(sourcePathKey(entry.file)))
           .map(({file})=>({path:file,reason:'首次清理后出现的文件，已保留'})));
-        const logs=savedLogReceipts(this,session,savedPlan.files);
-        plan.files=savedPlan.files.filter(entry=>{
-          if (!unownedRecorderNote(this.root,entry,logs)) return true;
-          fileWarnings.push({path:entry.file,reason:'同名文本缺少录制器创建凭据，已保留。'});
-          return false;
-        });
+        const {verified,retained}=verifySavedMaterialInventory(this,session,this.root,savedPlan.files);
+        const observed=new Set(plan.files.map(({file})=>sourcePathKey(file)));
+        fileWarnings.push(...retained.filter(({path})=>observed.has(sourcePathKey(path))));
+        plan.files=verified;
         plan.directories=savedPlan.directories;
       }
       let serialized=session.purge_plan;
@@ -369,7 +367,9 @@ export class Store {
       }
       result.retained=remaining;
       await this.finishDeletionRecords(session, remaining, control,false,mounted?.deferred);
-      return {...result,ok:true,pending:false,deferredFiles:mounted?.deferred.length ?? 0,message:remaining.length?'素材清理已结束，已保留需核对的文件。':result.message};
+      const message=remaining.length ? (result.externalFilesPreserved ? result.message+' 另有需核对的文件已保留。'
+        : '素材清理已结束，已保留需核对的文件。') : result.message;
+      return {...result,ok:true,pending:false,deferredFiles:mounted?.deferred.length ?? 0,message};
     } catch(error) {
       if (batch) {
         error.deletedFiles=(error.deletedFiles??0)+reclaimed.deletedFiles;
@@ -388,11 +388,15 @@ export class Store {
     await this.checkCleanupDatabase();
     checkCleanupReaders(this,id);
     let plan=origin, missingFiles=0;
-    const retained=[];
+    const retained=[...(origin?.fileWarnings??[])];
     if (!origin || origin.pending) {
       const legacy=await legacyBatchFiles(this,session,control,origin && savedDataRoot(origin) || this.root);
       plan=origin ? {...origin,files:legacy.plan.files} : legacy.plan;
       missingFiles+=legacy.missingFiles;retained.push(...legacy.retained);
+    } else {
+      const {verified,retained:unverified}=verifySavedMaterialInventory(this,session,savedDataRoot(origin)||this.root,origin.files??[]);
+      plan={...origin,files:verified};
+      retained.push(...unverified);
     }
     const files=await inspectRelocatedFiles(this,session,plan,{control});
     reclaimed.deletedFiles+=files.deletedFiles;reclaimed.freedBytes+=files.freedBytes;

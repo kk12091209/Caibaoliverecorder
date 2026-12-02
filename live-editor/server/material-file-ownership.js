@@ -52,6 +52,32 @@ function registeredMedia(store,session,dataRoot=store.root,recovered) {
 const receiptFields=['dev','ino','size','mtimeNs','ctimeNs'];
 const validLogToken=token=>typeof token==='string' && /^[a-f0-9]{32}$/.test(token);
 const unchecked='缺少可核对的文件凭据，已保留。';
+const matchesReceipt=(entry,record)=>record && receiptFields.every(key=>String(entry[key])===record[key]);
+const sameFile=(a,b)=>['dev','ino','size','mtimeNs','ctimeNs','birthtimeNs'].every(key=>String(a[key])===String(b[key]));
+
+// Previous versions allowed chunks and archives into the inventory based on
+// their paths alone. An old snapshot of a filename cannot authorize a retry.
+export function verifySavedMaterialInventory(store,session,root,files) {
+  const receipts=new Map(sealedInventory(store,session,root).map(receipt=>[sourcePathKey(receipt.file),receipt]));
+  const originals=path.join(root,'originals'),verified=[],retained=[];
+  const archive=files.find(entry=>session.archive && sourcePathKey(entry.file)===sourcePathKey(session.archive));
+  const source=archive && files.find(entry=>inside(originals,entry.file) && sameFile(entry,archive) &&
+    (entry.ownershipVerified===true || matchesReceipt(entry,receipts.get(sourcePathKey(entry.file)))));
+  for (const entry of files) {
+    const receipt=receipts.get(sourcePathKey(entry.file));
+    const contentProof=entry.contentProof ?? receipt?.contentProof ?? (entry===archive && source
+      ? receipts.get(sourcePathKey(source.file))?.contentProof : undefined);
+    if (unownedRecorderNote(root,entry,receipts)) {
+      retained.push({path:entry.file,reason:'同名文本缺少录制器创建凭据，已保留。'});
+    } else if (entry.ownershipVerified===true || inside(originals,entry.file) || matchesReceipt(entry,receipt) ||
+        entry===archive && source && contentProof) {
+      verified.push({...entry,...(contentProof && {contentProof}),ownershipVerified:true});
+    } else {
+      retained.push({path:entry.file,reason:unchecked});
+    }
+  }
+  return {verified,retained};
+}
 
 function recordedEntry(row,started) {
   if (!row?.identity || !row.root || !inside(row.root,row.file) || started!==null && !Number.isFinite(started)) return null;
@@ -71,15 +97,9 @@ export function sealedInventory(store,session,dataRoot) {
   const files=[];
   for (const row of registeredMedia(store,session,dataRoot).values()) {
     const record=recordedEntry(row,started);
-    if (record) files.push(record);
+    if (record) files.push({...record,ownershipVerified:true});
   }
   return files;
-}
-
-export function savedLogReceipts(store,session,files) {
-  if (!files.some(entry=>entry.recordingLogToken)) return new Map();
-  const records=sealedInventory(store,session,store.root);
-  return new Map(records.filter(record=>record.recordingLogToken).map(record=>[sourcePathKey(record.file),record]));
 }
 
 export function unownedRecorderNote(root,entry,logs) {
@@ -93,45 +113,41 @@ export function unownedRecorderNote(root,entry,logs) {
 export async function reconcileFirstInventory(store,session,plan,requireReceipt,recovered,control) {
   const rows=registeredMedia(store,session,store.root,recovered),retained=[], files=[],observed=new Set(plan.preserved.keys());
   const started=session.purge_started_at ? Date.parse(session.purge_started_at) : null;
-  const originals=path.join(store.root,'originals');
   const archive=session.archive && inside(path.join(store.root,'archives'),session.archive)
     ? plan.files.find(entry=>sourcePathKey(entry.file)===sourcePathKey(session.archive)) : null;
-  let retainArchive=false;
+  let archiveProof;
   for (const entry of plan.files) {
     const key=sourcePathKey(entry.file),row=rows.get(key),record=recordedEntry(row,started);
     observed.add(key);
     const archivedOriginal=archive && row?.primary && entry.dev===archive.dev && entry.ino===archive.ino &&
       entry.birthtimeNs===archive.birthtimeNs;
-    let sameReceipt=record && receiptFields.every(k=>record[k]===String(entry[k]));
+    let sameReceipt=matchesReceipt(entry,record);
     if (record?.contentProof && record.dev===store.cleanupStorage[0]) {
       entry.contentProof=record.contentProof;
-      if (archivedOriginal) {
-        archive.contentProof=record.contentProof;
-      }
       if (!sameReceipt) sameReceipt=await matchesRecordingContent(record,entry,control);
+      if (archivedOriginal && sameReceipt) archiveProof=record.contentProof;
     }
     if (unownedRecorderNote(store.root,entry) && !record?.recordingLogToken) {
       retained.push({path:entry.file,reason:'同名文本缺少录制器创建凭据，已保留。'});
     } else if (record && record.dev!==store.cleanupStorage[0]) {
       // The original volume might already be detached with an unrelated
       // same-name file visible under its mount point. Keep the old identity.
-      files.push(record);
-    } else if (sameReceipt || !requireReceipt && !row?.identity && !inside(originals,entry.file)) {
+      files.push({...record,ownershipVerified:true});
+    } else if (sameReceipt || entry===archive && archiveProof) {
+      if (entry===archive) entry.contentProof=archiveProof;
       if (record?.recordingLogToken) {entry.recordingLog=true;entry.recordingLogToken=record.recordingLogToken;}
-      files.push(entry);
+      files.push({...entry,ownershipVerified:true});
     } else {
-      if (archivedOriginal) retainArchive=true;
       retained.push({path:entry.file,reason:record?'文件与录制时的记录不符，已保留。':unchecked});
     }
   }
   for (const [key,row] of rows) {
     if (observed.has(key) || !row.root || !inside(row.root,row.file)) continue;
     const receipt=recordedEntry(row,started);
-    if (receipt && receipt.dev!==store.cleanupStorage[0]) files.push(receipt);
+    if (receipt && receipt.dev!==store.cleanupStorage[0]) files.push({...receipt,ownershipVerified:true});
     else if (row.primary && !receipt) retained.push({path:row.file,reason:'原位置未找到文件，缺少原盘凭据，无法核实。'});
   }
-  if (retainArchive) retained.push({path:archive.file,reason:'归档与需保留的原片是同一文件，已保留。'});
-  plan.files=retainArchive ? files.filter(entry=>entry.file!==archive.file) : files;
+  plan.files=files;
   if (requireReceipt) plan.directories=[]; // A later directory at this path is not part of the old confirmation.
   return retained;
 }
@@ -150,7 +166,7 @@ export async function legacyBatchFiles(store,session,control,dataRoot) {
           record.ctimeNs=String(current.ctimeNs);
         }
       }
-      files.push(record);continue;
+      files.push({...record,ownershipVerified:true});continue;
     }
     if (row.root && inside(row.root,row.file)) {
       try {

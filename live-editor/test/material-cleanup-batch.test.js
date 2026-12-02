@@ -153,7 +153,8 @@ test('一批清理三条真实任务，原盘重连后只补清仍匹配且独�
     try { await assert.rejects(old.deleteSession(offline.id, true), {code:'EBUSY'}); }
     finally { lock.mock.restore(); }
     const plan = JSON.parse(old.get('SELECT purge_plan FROM sessions WHERE id=?', offline.id).purge_plan);
-    assert.deepEqual(plan.files.map(entry => entry.file).sort(), [offline.file,replaced,shared,archive].sort());
+    assert.deepEqual(plan.files.map(entry => entry.file).sort(), [offline.file,replaced,shared].sort());
+    assert.ok(plan.fileWarnings.some(entry=>entry.path===archive));
   } finally { old.close(); }
 
   await fs.mkdir(current);
@@ -196,8 +197,8 @@ test('一批清理三条真实任务，原盘重连后只补清仍匹配且独�
   assert.equal(byId.get(local.id).deletedFiles, 1);
   assert.equal(byId.get(manual.id).freedBytes, 0);
   assert.equal(byId.get(offline.id).freedBytes, 0);
-  assert.equal(byId.get(offline.id).deferredFiles, 4);
-  assert.equal(result.deferredFiles, 4);
+  assert.equal(byId.get(offline.id).deferredFiles, 3);
+  assert.equal(result.deferredFiles, 3);
   assert.deepEqual(await pendingIds(), [late.id]);
   await missing(local.file);
   assert.equal(await fs.readFile(late.file,'utf8'), 'another pending task');
@@ -217,7 +218,7 @@ test('一批清理三条真实任务，原盘重连后只补清仍匹配且独�
   const receipts = () => app.store.all('SELECT path FROM deferred_cleanup WHERE session=?', offline.id);
   const tick = async () => { app.deletionMaintenance.next = 0; await app.deletionMaintenance.tick(); };
   await tick();
-  assert.equal(receipts().length, 4);
+  assert.equal(receipts().length, 3);
   await disk.connect();
   await fs.rename(replaced, path.join(oldRoot,'previous-recording.flv'));
   await write(replaced, 'replacement recording');
