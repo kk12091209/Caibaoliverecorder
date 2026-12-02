@@ -124,8 +124,12 @@ test('删除 blocked 素材释放原片/过渡片段/缓存/临时文件和 DB�
   const other=await f.store.temporaryWorkspaces.create('bili-probe-','other-session');await write(path.join(other,'sample.flv'),'other data');
   const archive=await write(path.join(f.store.root,'archives','old.flv'),'old archive');
   f.store.run("UPDATE sessions SET archive=?,archive_status='done' WHERE id=?",archive,f.session.id);
-  await f.store.deleteSession(f.session.id,true);
-  for(const file of [f.file,f.source.xml,path.join(f.store.root,'chunks',f.source.id),cached.file,temporary,archive])await missing(file);
+  const cleanup=await f.store.deleteSession(f.session.id,true);
+  assert.equal(cleanup.ok,true);
+  for(const file of [f.file,f.source.xml,path.join(f.store.root,'chunks',f.source.id),cached.file,temporary])await missing(file);
+  // A legacy archive pathname alone does not prove that this recording created it.
+  assert.equal(await fs.readFile(archive,'utf8'),'old archive');
+  assert.ok(cleanup.retained.some(entry=>entry.path===archive));
   assert.deepEqual(await Promise.all([clean.file,bakedRow.file].map(checksum)),before);
   for(const file of [clean.file,bakedRow.file,path.dirname(clean.file),path.dirname(bakedRow.file),other])await fs.stat(file);
   for(const table of ['sessions','sources','chunks','source_storage','danmaku','edits','preparation_jobs','preparation_seen'])assert.equal(f.store.get(`SELECT COUNT(*) AS n FROM ${table}`).n,0,table);
