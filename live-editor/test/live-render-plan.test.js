@@ -121,6 +121,12 @@ test('small square sources use the portrait radio canvas only for confirmed sele
   const person={id:'guest',position:1,audioOnly:true};
   const stage={source:'square',time:.041,end:12,mode:'radio',layout:'douyin-radio',participants:[person]};
   assert.deepEqual(exportPictureSize(video,sources,[stage]),portrait);
+  const earlyRoster={...stage,time:0,end:.041,layout:undefined};
+  assert.deepEqual(exportPictureSize(video,sources,[earlyRoster,stage]),portrait);
+  assert.deepEqual(exportPictureSize(video,sources,[earlyRoster]),native);
+  assert.deepEqual(exportPictureSize(video,sources,[{...earlyRoster,end:.2},{...stage,time:.2}]),native);
+  assert.deepEqual(exportPictureSize(video,sources,[{...earlyRoster,participants:[{...person,audioOnly:false}]},stage]),native);
+  assert.deepEqual(exportPictureSize(video,sources,[{...earlyRoster,mode:'video'},stage]),native);
   assert.deepEqual(exportPictureSize(video,sources,[{...stage,layout:undefined}]),native,'room identity cannot prove a native video is a placeholder');
   assert.deepEqual(exportPictureSize(video,sources,[{...stage,layout:undefined,syntheticRadioVideo:true}]),portrait);
   const partlyRadio=[{...stage,end:5},{...stage,time:7}];

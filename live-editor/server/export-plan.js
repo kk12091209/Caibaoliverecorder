@@ -85,13 +85,21 @@ export function exportPictureSize(info,sources,events=[],ranges) {
   const bySource=Map.groupBy(events,event=>event.source);
   for(const {source,from,to} of segments){
     let through=from;
+    const firstFrame=from===source.start&&info.fps>0?Math.min(.1,Math.ceil(1000/info.fps)/1000):0;
     for(const event of bySource.get(source.id)||[]){
       if(event.end<=from||event.time>=to)continue;
       // On stream opening the layout's presentation timestamp can follow
       // the first decoding timestamp by one frame. Only the canvas changes
       // ahead of it; portraits and backdrops still use the exact event range.
-      const lead=through===from&&from===source.start&&info.fps>0?Math.min(.1,Math.ceil(1000/info.fps)/1000):0;
-      if(!isRadioStage(event)||event.time>through+lead+.000001)return original;
+      const lead=through===from?firstFrame:0;
+      if(!isRadioStage(event)){
+        // A voice roster can precede the first layout on that same source.
+        // It supplies no picture evidence, just like a missing startup event.
+        if(lead>0&&event.end<=from+lead+.000001&&event.mode==='radio'&&!event.layout&&
+          event.participants?.length&&event.participants.every(p=>p.audioOnly===true||p.empty===true))continue;
+        return original;
+      }
+      if(event.time>through+lead+.000001)return original;
       through=Math.max(through,event.end);
     }
     if(through<to-.000001)return original;
