@@ -79,10 +79,10 @@ namespace BililiveRecorder.Core.UnitTests.Recording
                         await Write(writer, Audio(1000));
                         if (scenario == "append")
                         {
-                            var before = File.ReadAllBytes(opened[0]);
+                            var before = ReadOpenRecording(opened[0]);
                             appendBlocked = true;
                             await Assert.ThrowsAsync<RecordingLowSpaceException>(() => Write(writer, Audio(2000)));
-                            Assert.Equal(before, File.ReadAllBytes(opened[0]));
+                            Assert.Equal(before, ReadOpenRecording(opened[0]));
                         }
                         else
                         {
@@ -105,6 +105,15 @@ namespace BililiveRecorder.Core.UnitTests.Recording
                 Assert.Equal(scenario != "both-open", task.OutputDiskFull);
             }
             finally { dir.Delete(true); }
+        }
+
+        private static byte[] ReadOpenRecording(string path)
+        {
+            // Windows requires the reader to share the current recorder's write access.
+            using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var bytes = new MemoryStream();
+            input.CopyTo(bytes);
+            return bytes.ToArray();
         }
 
         private static PipelineDataAction Audio(int time) => new(new[]
