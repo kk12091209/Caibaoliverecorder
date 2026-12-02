@@ -2,6 +2,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 export const pathKey=value=>process.platform==='win32'?path.resolve(value).toLowerCase():path.resolve(value);
+export const isDesktopMetadataName = name => name === '.DS_Store' || /^(?:desktop\.ini|thumbs\.db)$/i.test(name);
+export const isDesktopMetadata = entry => entry.isFile() && isDesktopMetadataName(entry.name);
 export function inside(root,file) {const relative=path.relative(pathKey(root),pathKey(file));return !!relative&&relative!=='..'&&!relative.startsWith('..'+path.sep)&&!path.isAbsolute(relative);}
 export function fingerprint(stat) {return JSON.stringify(Object.fromEntries(['dev','ino','size','mtimeNs','ctimeNs'].map(name=>[name,String(stat[name])])));}
 export async function checkedFile(root,file,{directory=false,missing=false}={}) {

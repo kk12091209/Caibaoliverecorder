@@ -29,4 +29,16 @@ test('设置拒绝已移除的登录与恢复功能；旧下载接口停用，�
   for(const route of [`/api/sessions/${s.id}/archive/video`,`/api/jobs/none/video`,`/api/jobs/none/xml`])assert.equal((await fetch(origin+route)).status,404);
   assert.equal((await post(`/api/sessions/${s.id}/delete`,{confirmed:true})).status,200);
   assert.deepEqual((await(await fetch(origin+'/api/state')).json()).pendingCleanup,[]);await assert.rejects(fs.stat(file),{code:'ENOENT'});
+
+  const directory=await app.media.temporaryDirectory('bili-export-',s.id);
+  const desktop=path.join(directory,'Desktop.ini'),generic=path.join(root,'data','temp','unrelated.tmp');
+  await fs.writeFile(desktop,'folder settings');await fs.writeFile(generic,'runtime data');
+  app.store.run('INSERT INTO cleanup_retained VALUES(?,?,?)',s.id,'旧素材',JSON.stringify([{path:desktop,reason:'待核实'}]));
+  const review=await post('/api/storage/cleanup/review?usage=if-retained',{});
+  assert.equal(review.status,200);
+  const snapshot=await review.json();
+  assert.deepEqual(snapshot.workspaces,[]);assert.equal(snapshot.usage,null);
+  assert.deepEqual((await(await fetch(origin+'/api/state')).json()).retainedCleanup,[]);
+  assert.equal(await fs.readFile(desktop,'utf8'),'folder settings');
+  assert.equal(await fs.readFile(generic,'utf8'),'runtime data');
 });

@@ -162,7 +162,19 @@ test('正常回收入口离线登记旧包，保留当前、活动、回滚、�
   for (const version of ['0.4.12', '0.4.11', '0.4.9', '0.4.7'])
     assert.equal(await fs.readFile(file(version), 'utf8'), contents[version]);
   assert.equal(await fs.readFile(stagingCopy, 'utf8'), contents['0.4.8']);
+  const [rollback] = values.get('update-retired-downloads');
+  const oldTime = new Date('2020-01-01T00:00:00Z');
+  await fs.utimes(file('0.4.9'), oldTime, oldTime);
   await updater.cleanupRetiredDownloads();
+  assert.equal(await fs.readFile(file('0.4.9'), 'utf8'), contents['0.4.9']);
   assert.deepEqual(values.get('update-retired-downloads').map(record => record.version), ['0.4.9']);
+  // Older clients could register the same path again after its timestamps changed.
+  values.set('update-retired-downloads', [rollback, { ...rollback, identity: undefined }]);
+  await updater.cleanupRetiredDownloads();
+  assert.equal(await fs.readFile(file('0.4.9'), 'utf8'), contents['0.4.9']);
+  values.set('update-retired-downloads', [rollback]);
+  await fs.unlink(file('0.4.9'));
+  await updater.cleanupRetiredDownloads();
+  assert.deepEqual(values.get('update-retired-downloads'), []);
   assert.equal(requests, 0);
 });

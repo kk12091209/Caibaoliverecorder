@@ -1,4 +1,4 @@
-import { fingerprint, pathKey as key } from './storage-files.js';
+import { fingerprint, isDesktopMetadata, isDesktopMetadataName, pathKey as key } from './storage-files.js';
 import fs from 'node:fs/promises';
 import sync from 'node:fs';
 import path from 'node:path';
@@ -15,6 +15,7 @@ const retainedValid = value => value && typeof value === 'object' && !Array.isAr
 const unrecognizedReason = '临时工作区有无法确认归属的文件，已保留。';
 const validName = name => typeof name === 'string' && !!name && !/[\\/:\x00-\x1f]/.test(name) && !/[. ]$/.test(name);
 const ordinary = stat => stat?.isFile() && !stat.isSymbolicLink() && stat.nlink === 1n;
+const workspacePayload = entry => entry.name !== MARKER && !isDesktopMetadata(entry);
 const statIfPresent = file => fs.lstat(file, { bigint: true }).catch(error => {
   if (error.code !== 'ENOENT') throw error;
   return null;
@@ -66,12 +67,12 @@ function readMarker(root, directory) {
 
 function allowedFile(directory, name) {
   if (name === MARKER) return true;
-  if(/^\.bili-temp-owner-[0-9a-f-]+\.tmp$/i.test(name))return true;
   const kind = NAME.exec(path.basename(directory))?.[1];
+  const atomic = /^\.bili-(temp-owner|export-checkpoint|export-publication)-([\da-f-]+)\.tmp$/i.exec(name);
+  if (atomic) return UUID.test(atomic[2]) && (atomic[1].toLowerCase() === 'temp-owner' || kind === 'export');
   if (kind === 'probe') return name === 'sample.flv';
-  if (kind === 'export' && (['.bili-export-checkpoint.json','.bili-export-checkpoint.previous.json'].includes(name) || /^\.bili-export-checkpoint-[0-9a-f-]+\.tmp$/i.test(name))) return true;
-  if (kind === 'export' && (name === '.bili-export-publication.json' || /^\.bili-export-publication-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/i.test(name))) return true;
-  if (kind === 'export' && /^(?:audio-\d+\.flac|audio-concat\.txt|video-concat(?:-danmaku)?\.txt|video(?:-danmaku)?\.mp4|audio\.m4a)$/.test(name)) return true;
+  if (kind === 'export' && ['.bili-export-checkpoint.json','.bili-export-checkpoint.previous.json','.bili-export-publication.json'].includes(name)) return true;
+  if (kind === 'export' && /^(?:audio-\d+\.flac|audio-concat\.txt|video-concat(?:-danmaku)?\.txt|video(?:-danmaku)?\.mp4|connected-clean-video\.mp4|audio\.m4a)$/.test(name)) return true;
   if (kind === 'export' && /^(?:original-\d+\.mp4|original-concat\.txt|audio-copy-\d+\.m4a|audio-copy-concat\.txt|(?:clean-)?names-\d+\.ass|names\.ass|sequence-\d+\.mp4)$/.test(name)) return true;
   if (kind === 'export' && /^(?:avatar-[a-f0-9]{64}|gift-(?:default-gift|default-guard|[a-f0-9]{64}))\.png$/.test(name)) return true;
   if (kind === 'export' && /^filter-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.txt$/.test(name)) return true;
@@ -221,7 +222,7 @@ export class TemporaryWorkspaces {
       if (!marker) return null;
       const result = { freedBytes: 0, deletedFiles: 0, retained: [], waiting: [], removed: false, kept: false };
       const keep = (name, reason = unrecognizedReason) => ({ path: path.join(directory, name), reason });
-      const names = (await fs.readdir(directory)).filter(name => name !== MARKER);
+      const names = (await fs.readdir(directory, { withFileTypes: true })).filter(workspacePayload).map(entry => entry.name);
       if (marker.cleanupKept && names.length) return { ...result, retained: names.map(name => keep(name)), kept: true };
 
       const markerFile = path.join(directory, MARKER);
@@ -240,7 +241,7 @@ export class TemporaryWorkspaces {
       if (plan.token !== marker.token || plan.directoryId !== directoryId) return null;
       if (!prior) this.journal.set(planKey, plan);
       for (const [name, stat] of entries) {
-        if (!Object.hasOwn(plan.files, name) || !ordinary(stat) || fingerprint(stat) !== plan.files[name]) continue;
+        if (!Object.hasOwn(plan.files, name) || !allowedFile(directory, name) || !ordinary(stat) || fingerprint(stat) !== plan.files[name]) continue;
         if (!currentOwner()) return null;
         const file = path.join(directory, name);
         const current = await statIfPresent(file);
@@ -257,7 +258,8 @@ export class TemporaryWorkspaces {
         }
       }
 
-      const remaining = (await fs.readdir(directory)).filter(name => name !== MARKER);
+      const contents = await fs.readdir(directory, { withFileTypes: true });
+      const remaining = contents.filter(workspacePayload).map(entry => entry.name);
       const owner = currentOwner();
       const currentMarker = await statIfPresent(markerFile);
       if (!owner || !ordinary(currentMarker) || fingerprint(currentMarker) !== fingerprint(markerStat)) return null;
@@ -273,21 +275,24 @@ export class TemporaryWorkspaces {
         this.waiting.set(directoryKey, new Set(result.waiting.map(file => path.basename(file.path))));
         return result;
       }
-      // Remove the ownership record after the payload. Keep the journal until
-      // the directory is gone, so an interrupted deletion can't adopt new files.
+      // Retire the marker after all material files are gone. A directory
+      // containing only desktop metadata belongs to the desktop from here on.
       try { await fs.unlink(markerFile); this.countRemoval(result, markerStat); }
       catch (error) {
         if (!retryable.has(error.code)) throw error;
         result.waiting.push({ ...keep(MARKER, '暂存记录仍在使用或无法写入，稍后自动重试。'), retryable: true });
         return result;
       }
+      // Once the marker is gone, only the journal can finish removing the
+      // empty directory. A Windows directory lock may postpone that step.
+      this.active.delete(directoryKey);
+      this.waiting.delete(directoryKey);
       ownedDirectory(this.root, directory);
       control?.check();
-      await fs.rmdir(directory);
+      if (contents.some(isDesktopMetadata)) result.kept = true;
+      else { await fs.rmdir(directory); result.removed = true; }
       this.journal.delete(planKey);
-      this.waiting.delete(directoryKey);
       control?.progress();
-      result.removed = true;
       return result;
     } finally {
       this.removing.delete(directoryKey);
@@ -394,8 +399,7 @@ export class TemporaryWorkspaces {
         const plan = this.journal.get(name);
         let bytes = 0;
         const files = [];
-        for (const file of await fs.readdir(directory)) {
-          if (file === MARKER) continue;
+        for (const { name: file } of (await fs.readdir(directory, { withFileTypes: true })).filter(workspacePayload)) {
           const stat = await statIfPresent(path.join(directory, file));
           if (!stat) continue;
           const size = stat.isFile() && !stat.isSymbolicLink() ? Number(stat.size) : null;
@@ -417,7 +421,8 @@ export class TemporaryWorkspaces {
     return workspaces.sort((a, b) => (b.bytes ?? -1) - (a.bytes ?? -1));
   }
   async removeReviewed({ directory: name, file, confirmation, confirmed } = {}) {
-    if (confirmed !== true || !NAME.test(name ?? '') || !validName(file) || file === MARKER ||
+    if (confirmed !== true || !NAME.test(name ?? '') || !validName(file) ||
+      file === MARKER || isDesktopMetadataName(file) ||
       typeof confirmation !== 'string' || !/^[a-f0-9]{64}$/.test(confirmation)) {
       throw new Error('请先检查并确认要移除的临时文件。');
     }
@@ -443,10 +448,10 @@ export class TemporaryWorkspaces {
     } finally { this.removing.delete(directoryKey); }
     // Close out the marker if this was the final payload. Newly appearing
     // files still require the normal ownership and cleanup-plan checks.
-    if ((await fs.readdir(directory)).every(file => file === MARKER)) {
+    if (!(await fs.readdir(directory, { withFileTypes: true })).some(workspacePayload)) {
       const state = this.active.get(directoryKey);
       const outcome = await this.removeOutcome(directory, marker, !!state, { checkReferences: true }).catch(() => null);
-      if (outcome?.removed) {
+      if (outcome?.removed || outcome?.kept) {
         this.active.delete(directoryKey);
         result.freedBytes += outcome.freedBytes;
         result.deletedFiles += outcome.deletedFiles;
@@ -466,16 +471,17 @@ export class TemporaryWorkspaces {
       if (!NAME.test(name)) continue;
       const directory = path.join(this.root, name);
       try {
-        if (this.active.has(key(directory))) { result.skipped++; continue; }
+        if (this.active.has(key(directory)) || this.removing.has(key(directory))) { result.skipped++; continue; }
         const marker = this.reviewMarker(directory);
         if (!marker) {
           const plan = this.journal.get(name);
           if (!plan || !this.checkRoot() || this.isReferenced(directory)) { result.skipped++; continue; }
           ownedDirectory(this.root, directory);
-          if (directoryIdentity(directory) === plan.directoryId && !(await fs.readdir(directory)).length) {
-            await fs.rmdir(directory);
+          if (directoryIdentity(directory) === plan.directoryId) {
+            const remaining = await fs.readdir(directory, { withFileTypes:true });
+            if (!remaining.every(isDesktopMetadata)) { result.skipped++; continue; }
+            if (!remaining.length) { await fs.rmdir(directory); result.removed++; }
             this.journal.delete(name);
-            result.removed++;
           }
         } else if (this.inactive(directory, marker) && !marker.retained &&
             (await this.removeOutcome(directory, marker, false, { checkReferences: true }))?.removed) {

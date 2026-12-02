@@ -56,8 +56,13 @@ export async function findHistoricalDownloadReceipts({
   } catch { return []; }
 
   const groups = new Map();
+  // A registered path belongs to normal receipt verification. Rediscovering
+  // it by signed bytes alone could claim a same-name replacement or add a
+  // second owner for the rollback file after a timestamp change.
+  const registered = new Set(existing.filter(record => record && record.folder === undefined &&
+    (!record.platform || record.platform === platform)).map(record => record.name));
   for (const item of candidates) {
-    if (!names.has(item.name) || protectedNames.has(item.name)) continue;
+    if (!names.has(item.name) || protectedNames.has(item.name) || registered.has(item.name)) continue;
     const group = groups.get(item.name) ?? [];
     group.push(item);
     groups.set(item.name, group);
@@ -73,9 +78,7 @@ export async function findHistoricalDownloadReceipts({
       const possible = group.filter(item => BigInt(item.size) === stat.size);
       if (!possible.length) continue;
       const identity = fingerprint(stat);
-      if (observed.get(name) === identity ||
-          existing.some(record => record?.name === name && record.identity === identity &&
-            possible.some(item => item.sha256 === record.sha256))) continue;
+      if (observed.get(name) === identity) continue;
       const digest = await hashSameFile(root, file, identity, directory, idle, checkFile);
       if (!digest) continue;
       const match = possible.find(item => item.sha256 === digest);

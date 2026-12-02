@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { checkedFile, fingerprint, pathKey } from './storage-files.js';
+import { checkedFile, fingerprint, isDesktopMetadata, pathKey } from './storage-files.js';
 
 const GiB = 1024 ** 3, ID = /^[\w-]{1,100}$/, KEY = /^[a-f0-9]{64}$/, UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const OWNER_FORMAT = 'render-cache-owner-v1', FORMAT = 'render-cache-entry-v1', PENDING_FORMAT = 'render-cache-pending-v1';
@@ -66,6 +66,22 @@ async function removeEmptyDirectory(directory, control) {
     if (['ENOTEMPTY','EEXIST'].includes(failure.code)) return false;
     throw failure;
   }
+}
+// Only descend through the cache's key/generation layout. Desktop metadata
+// can keep these folders nonempty after all recording data is gone.
+async function clearCacheFolders(directory, levels, control) {
+  if (await removeEmptyDirectory(directory, control)) return true;
+  await plainDirectory(directory);
+  const entries = await fs.readdir(directory, {withFileTypes:true});
+  let clear = true;
+  for (const entry of entries) {
+    control?.check();
+    if (isDesktopMetadata(entry)) continue;
+    if (!entry.isDirectory() || !levels[0]?.test(entry.name)) clear = false;
+    else if (!await clearCacheFolders(path.join(directory, entry.name), levels.slice(1), control)) clear = false;
+  }
+  if (clear && levels.length) await removeEmptyDirectory(directory, control);
+  return clear;
 }
 async function durableJson(file, value) {
   const handle = await fs.open(file, 'wx');
@@ -357,7 +373,7 @@ export class RenderCache {
       const manifest = path.join(directory, 'manifest.json');
       try { const value = await readJson(this.root, manifest); if (value.value.token !== path.basename(directory)) return; await fs.unlink(manifest); } catch (failure) { if (failure.code !== 'ENOENT') return; }
       if(pending)await fs.unlink(path.join(directory,'pending.json'));
-      if ((await fs.readdir(directory)).some(name => name !== 'owner.json')) return;
+      if ((await fs.readdir(directory,{withFileTypes:true})).some(item => item.name !== 'owner.json' && !isDesktopMetadata(item))) return;
       await fs.unlink(path.join(directory, 'owner.json')); await fs.rmdir(directory);
     } catch { /* Never broaden cleanup after an identity/path failure. */ }
   }
@@ -379,8 +395,8 @@ export class RenderCache {
         if (stat.nlink !== 1n || !matchRemovalIdentity(stat, expected)) return { freedBytes, deletedFiles, preserved: [publicEntry(entry)] };
         if (!recordMatches(entry, name, (await readJson(this.root, path.join(entry.directory, name))).value)) return { freedBytes, deletedFiles, preserved: [publicEntry(entry)] };
       }
-      const names = await fs.readdir(entry.directory);
-      if (names.some(name => !['owner.json', 'manifest.json', 'video.mp4', REMOVAL].includes(name))) return { freedBytes: 0, deletedFiles: 0, preserved: [publicEntry(entry, '缓存目录含有未知文件，已保留')] };
+      const contents = await fs.readdir(entry.directory,{withFileTypes:true});
+      if (contents.some(item => !['owner.json', 'manifest.json', 'video.mp4', REMOVAL].includes(item.name) && !isDesktopMetadata(item))) return { freedBytes: 0, deletedFiles: 0, preserved: [publicEntry(entry, '缓存目录含有未知文件，已保留')] };
       if (!receipt) {
         control?.check();
         await durableJson(path.join(entry.directory, REMOVAL), value);
@@ -399,12 +415,12 @@ export class RenderCache {
       }
       // The short-lived receipt was created by cleanup itself and is not
       // counted as reclaimed recording bytes. Remove it last, without rm -r.
-      if ((await fs.readdir(entry.directory)).some(name=>name!==REMOVAL)) return { freedBytes, deletedFiles, preserved: [publicEntry(entry)] };
+      if ((await fs.readdir(entry.directory,{withFileTypes:true})).some(item=>item.name!==REMOVAL&&!isDesktopMetadata(item))) return { freedBytes, deletedFiles, preserved: [publicEntry(entry)] };
       if (!matchRemovalIdentity(await checkedFile(this.root,path.join(entry.directory,REMOVAL)),receipt.identity)) return { freedBytes, deletedFiles, preserved: [publicEntry(entry)] };
       control?.check();
       await fs.unlink(path.join(entry.directory, REMOVAL));
       control?.progress();
-      await fs.rmdir(entry.directory); this.revision++; this.entries.delete(entry.id);
+      await removeEmptyDirectory(entry.directory,control); this.revision++; this.entries.delete(entry.id);
       control?.progress();
       for (const parent of [path.dirname(entry.directory), path.dirname(path.dirname(entry.directory))]) try { await plainDirectory(parent); control?.check(); await fs.rmdir(parent); control?.progress(); } catch (failure) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(failure.code)) throw failure; }
       return { freedBytes, deletedFiles, preserved: [] };
@@ -412,7 +428,7 @@ export class RenderCache {
       control?.check();
       if (failure.code === 'ENOENT') {
         try {
-          if (await removeEmptyDirectory(entry.directory, control)) {
+          if (await clearCacheFolders(entry.directory, [], control)) {
             control?.check();
             this.entries.delete(entry.id);
             this.revision++;
@@ -448,18 +464,9 @@ export class RenderCache {
     catch (failure) { control?.check(); return { freedBytes: 0, deletedFiles: 0, preserved: [cacheFailure(path.join(this.root, id),failure)] }; }
     const sessionRoot = path.join(this.root, id);
     try {
-      await plainDirectory(sessionRoot);
-      // A failed/cancelled producer can leave a key or generation directory
-      // without any files. rmdir is deliberately nonrecursive: unknown files
-      // and live/partial generations are never removed by this sweep.
-      for (const key of (await fs.readdir(sessionRoot)).filter(name => KEY.test(name))) {
-        const directory = path.join(sessionRoot, key); await plainDirectory(directory);
-        for (const token of (await fs.readdir(directory)).filter(name => UUID.test(name))) await removeEmptyDirectory(path.join(directory, token),control);
-        await removeEmptyDirectory(directory,control);
+      if (!await clearCacheFolders(sessionRoot, [KEY,UUID], control)) {
+        result.preserved.push({ path: sessionRoot, reason: '缓存目录仍含未知、未完成或被替换的文件，已保留' });
       }
-      const remaining = await fs.readdir(sessionRoot);
-      control?.check();
-      if (remaining.length) result.preserved.push({ path: sessionRoot, reason: '缓存目录仍含未知、未完成或被替换的文件，已保留' }); else {await fs.rmdir(sessionRoot);control?.progress();}
     }
     catch (failure) { control?.check(); if (failure.code !== 'ENOENT') result.preserved.push(cacheFailure(sessionRoot,failure)); }
     return result;

@@ -13,9 +13,9 @@ import { temporaryCleanupOptions, reviewStorageCleanup, reconcileTemporaryReceip
 const markerName = '.bili-temp-owner.json';
 const missing = file => assert.rejects(fs.access(file), { code: 'ENOENT' });
 
-async function fixture(t) {
+async function fixture(t, dataName = 'data') {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'caibo-upgrade-cleanup-'));
-  const data = path.join(root, 'data'), temp = path.join(data, 'temp');
+  const data = path.join(root, dataName), temp = path.join(data, 'temp');
   let store = new Store(data);
   t.after(async () => { store.close(); await fs.rm(root, { recursive: true, force: true }); });
   const manager = () => new TemporaryWorkspaces(temp, { ...temporaryCleanupOptions(store), processAlive: () => false });
@@ -142,6 +142,53 @@ test('小红书浏览器运行目录计入暂存用量，但不会触发素材�
   assert.equal(await fs.readFile(unknownFile, 'utf8'), 'unknown');
 });
 
+test('旧版样式预览不是素材残留，程序退出后仍可回收其工作文件', async t => {
+  const f = await fixture(t), running = f.manager();
+  const directory = await running.create('bili-export-', 'style-preview');
+  await fs.writeFile(path.join(directory, 'part-0.ass'), 'preview subtitles');
+  async function verifyHidden(manager) {
+    const snapshot = await reviewStorageCleanup(f.store, manager, { usageIfRetained:true });
+    assert.deepEqual(snapshot.workspaces, []);
+    assert.equal(snapshot.usage, null);
+  }
+  await verifyHidden(running);
+  const restarted = f.restart();
+  await verifyHidden(restarted);
+  await restarted.cleanupStale();
+  await missing(directory);
+});
+
+test('旧版登记的普通桌面文件可结束核对，同名目录和陌生文件仍保留记录', async t => {
+  const f = await fixture(t), manager = f.manager();
+  const directory = await manager.create('bili-export-', 'deleted-session');
+  const metadata = path.join(directory, 'Desktop.ini');
+  const unknown = path.join(directory, 'notes.tmp');
+  const folder = path.join(directory, 'Thumbs.db');
+  await fs.writeFile(metadata, 'folder settings');
+  await fs.writeFile(unknown, 'keep');
+  await fs.mkdir(folder);
+  const entries = [metadata, unknown, folder].map(file => ({path:file, reason:'待核实'}));
+  f.store.run('INSERT INTO cleanup_retained VALUES(?,?,?)', 'deleted-session', '旧素材', JSON.stringify(entries));
+  const restarted = f.restart();
+  await reconcileTemporaryReceipts(f.store, restarted);
+  assert.deepEqual(f.store.retainedCleanup()[0].retained, entries.slice(1));
+  const snapshot = await reviewStorageCleanup(f.store, restarted, { usageIfRetained:true });
+  assert.deepEqual(snapshot.workspaces[0].files.map(file => file.name).sort(), ['Thumbs.db', 'notes.tmp']);
+  assert.equal(await fs.readFile(metadata, 'utf8'), 'folder settings');
+});
+
+test('数据路径含 emoji 时，其他素材引用的工作文件仍受保护', async t => {
+  const f = await fixture(t, '录像 🎥'), original = f.manager();
+  const directory = await original.create('bili-export-', 'deleted-session');
+  const file = path.join(directory, 'part-0.mp4');
+  await fs.writeFile(file, 'used in another recording');
+  const other = f.store.createSession({status:'finished'});
+  f.store.addSource(other.id, file);
+  const current = f.restart();
+  await current.cleanupStale();
+  assert.equal(await fs.readFile(file, 'utf8'), 'used in another recording');
+});
+
 test('设置页先查素材残留，空时跳过目录用量，有残留时返回完整统计', async t => {
   const f = await fixture(t), temporary = f.manager();
   const material = f.store.createSession({ status: 'finished' });
@@ -201,8 +248,11 @@ test('完成素材删除后仅显示仍存在的已关联暂存，通用临时�
 
   // A surviving receipt still identifies the file if the ownership marker is lost.
   await fs.unlink(path.join(directory, markerName));
+  await fs.writeFile(path.join(directory, 'neighbor.tmp'), 'unrelated');
   const withoutMarker = (await review()).workspaces;
   assert.deepEqual(withoutMarker.map(item => item.path), [directory]);
+  assert.deepEqual(withoutMarker[0].files.map(file => file.name), ['keep-me.txt']);
+  assert.equal(withoutMarker[0].bytes, Buffer.byteLength('retained for review'));
   assert.equal(withoutMarker[0].files[0].confirmation, undefined);
 
   await fs.unlink(leftover);

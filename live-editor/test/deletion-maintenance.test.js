@@ -121,13 +121,52 @@ test('重复录制/删除后空库回收数据库页和 WAL，保留设置、删
   assert.ok(Math.max(...sizes)-Math.min(...sizes)<32768,JSON.stringify(sizes));
 });
 
+test('分片和弹幕缓存夹杂系统目录信息时只回收素材，升级前挂起的任务也能收尾', async t => {
+  const f=await setup(t), r=await recording(f), c=cache(f);
+  const lease=await c.build({version:1,sessionId:r.s.id,sourceId:r.source.id,startMs:0,endMs:1000,sourceFingerprint:'s',profileHash:'p',assHash:'a'}, file=>fs.writeFile(file,minimalMp4));
+  lease.release();
+  const folder=path.dirname(lease.file), keyRoot=path.dirname(folder), sessionRoot=path.dirname(keyRoot);
+  const systemFiles=await Promise.all([
+    path.join(path.dirname(r.chunk),'Desktop.ini'), path.join(folder,'.DS_Store'),
+    path.join(keyRoot,'Thumbs.db'), path.join(sessionRoot,'desktop.ini'),
+  ].map(file=>write(file,'system file')));
+  const unknown=await write(path.join(folder,'user-note.txt'),'keep');
+  assert.equal((await f.store.deleteSession(r.s.id,true)).pending,true);
+  assert.equal(await fs.readFile(unknown,'utf8'),'keep');
+  const ownedFiles=[lease.file,path.join(folder,'manifest.json'),path.join(folder,'owner.json')];
+  const ownedBytes=(await Promise.all(ownedFiles.map(file=>fs.stat(file)))).reduce((n,stat)=>n+stat.size,0);
+  const neighbor=await write(path.join(f.root,'originals','other.flv'),'other recording');
+  await fs.unlink(unknown);
+  await c.close(); f.store.close(); f.store=new Store(f.root); cache(f);
+  const result=await f.store.deleteSession(r.s.id,true);
+  assert.equal(result.ok,true);
+  assert.equal(result.freedBytes,ownedBytes);
+  assert.equal(result.deletedFiles,ownedFiles.length);
+  assert.equal(await fs.readFile(neighbor,'utf8'),'other recording');
+  assert.deepEqual(f.store.pendingCleanup(),[]);
+  assert.deepEqual(f.store.retainedCleanup(),[]);
+  await missing(lease.file); await missing(r.chunk);
+  for(const file of systemFiles)assert.equal(await fs.readFile(file,'utf8'),'system file');
+});
+
+test('与桌面元数据同名的目录仍保留待核对',async t=>{
+  const f=await setup(t),r=await recording(f);cache(f);
+  const disguised=await write(path.join(f.root,'render-cache','v1',r.s.id,'desktop.ini','note'),'keep');
+  const note=await write(path.join(path.dirname(r.chunk),'Thumbs.db','note'),'keep');
+  const result=await f.store.deleteSession(r.s.id,true);
+  assert.equal(result.pending,true);
+  for(const file of [disguised,note])assert.equal(await fs.readFile(file,'utf8'),'keep');
+  assert.ok(result.retained.some(entry=>entry.path===path.dirname(r.chunk)));
+  assert.ok(result.retained.some(entry=>entry.path===path.dirname(path.dirname(disguised))));
+});
+
 for (const mode of ['before', 'manual', 'automatic']) {
   test(`缓存已清空时同进程恢复清理：${mode}`, async t => {
     const f = await setup(t), r = await recording(f), c = cache(f);
     const lease = await c.build({version:1,sessionId:r.s.id,sourceId:r.source.id,startMs:0,endMs:1000,sourceFingerprint:'s',profileHash:'p',assHash:'a'}, file => fs.writeFile(file,minimalMp4));
     lease.release();
     const directory = path.dirname(lease.file);
-    await write(path.join(directory, '.DS_Store'));
+    await write(path.join(directory, 'unrecognized.txt'));
     if (mode !== 'before') assert.equal((await f.store.deleteSession(r.s.id,true)).pending,true);
     for (const name of await fs.readdir(directory)) await fs.unlink(path.join(directory,name));
     if (mode === 'automatic') {

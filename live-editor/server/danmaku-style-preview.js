@@ -78,7 +78,7 @@ export class DanmakuStylePreview{
       const font=await this.media.fonts.selection(input.font);
       if(signal?.aborted)return null;
       const background=await stylePreviewBackground(this.imageRoot);
-      work=await this.media.temporaryDirectory('bili-export-','style-preview');
+      work=await this.media.temporaryDirectory('bili-export-');
       const motion=input.motion?stylePreviewMotion(rate,style,font,previewOptions):null;
       const events=motion?.events||stylePreviewEvents(rate,style,font,previewOptions);
       await fs.writeFile(path.join(work,'part-0.ass'),assText(events,STYLE_PREVIEW_WIDTH,STYLE_PREVIEW_HEIGHT,font,style));

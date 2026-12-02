@@ -6,6 +6,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { TemporaryWorkspaces } from '../server/temp-workspaces.js';
+import { fingerprint } from '../server/storage-files.js';
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'bili-retained-test-'));
 const MARKER = '.bili-temp-owner.json', MANIFEST = '.bili-export-publication.json';
@@ -250,12 +251,12 @@ test('finish 已进入清理时 retain 和 beforeSpawn 拒绝，不能向正在�
 });
 
 test('缓存拼接音视频工作文件只在 export 精确放行，近似后缀与 probe 同名文件不清理', async () => {
-  const names = ['audio-0.flac', 'audio-12.flac', 'audio-concat.txt', 'video-concat.txt', 'video-concat-danmaku.txt', 'video.mp4', 'video-danmaku.mp4', 'audio.m4a'];
+  const names = ['audio-0.flac', 'audio-12.flac', 'audio-concat.txt', 'video-concat.txt', 'video-concat-danmaku.txt', 'video.mp4', 'video-danmaku.mp4', 'audio.m4a', 'connected-clean-video.mp4'];
   const owned = await fixture('mux-work-files');
   for (const name of names) await fs.writeFile(path.join(owned.directory, name), 'owned mux work');
   assert.equal(await owned.manager.finish(owned.directory), true);
   await missing(owned.directory);
-  for (const name of ['audio-evil.flac', 'audio-0.flac.bak', 'video-danmaku-extra.mp4', 'video-concat-unknown.txt', 'other.m4a']) {
+  for (const name of ['audio-evil.flac', 'audio-0.flac.bak', 'video-danmaku-extra.mp4', 'video-concat-unknown.txt', 'other.m4a', 'connected-clean-video-copy.mp4']) {
     const f = await fixture('unknown-mux-' + randomUUID());
     await fs.writeFile(path.join(f.directory, name), 'not owned');
     assert.equal(await f.manager.finish(f.directory), false);
@@ -267,6 +268,26 @@ test('缓存拼接音视频工作文件只在 export 精确放行，近似后缀
   assert.equal(await probe.manager.finish(probe.directory), false);
   await missing(probe.file);
   for (const name of names) await fs.access(path.join(probe.directory, name));
+});
+
+test('清理登记只接受写入器生成的 UUID 暂存文件，复用旧清理计划也保留近似名', async () => {
+  const f = await fixture('atomic-temporaries');
+  const prefixes = ['.bili-temp-owner-', '.bili-export-checkpoint-'];
+  const exact = prefixes.map(prefix => prefix + randomUUID() + '.tmp');
+  const lookalikes = prefixes.map(prefix => prefix + 'dead-beef.tmp');
+  for (const name of [...exact, ...lookalikes]) await fs.writeFile(path.join(f.directory, name), name);
+  // Simulate the plan captured by the older, less specific matcher.
+  const files = {};
+  for (const name of [...exact, ...lookalikes, 'final.mp4']) {
+    files[name] = fingerprint(await fs.lstat(path.join(f.directory, name), { bigint: true }));
+  }
+  const stat = await fs.lstat(f.directory, { bigint: true });
+  f.manager.journal.set(path.basename(f.directory), {
+    token: (await marker(f.directory)).token, directoryId: [stat.dev, stat.ino].join(':'), files,
+  });
+  assert.equal(await f.manager.finish(f.directory), false);
+  for (const name of exact) await missing(path.join(f.directory, name));
+  for (const name of lookalikes) assert.equal(await fs.readFile(path.join(f.directory, name),'utf8'), name);
 });
 test.after(async () => {
   if (path.dirname(root) !== path.resolve(os.tmpdir()) || !path.basename(root).startsWith('bili-retained-test-')) throw new Error('Unexpected retained-workspace test root');

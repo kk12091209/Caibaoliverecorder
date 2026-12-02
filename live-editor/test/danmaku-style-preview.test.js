@@ -93,6 +93,8 @@ test('motion preview encodes the selected FPS, plays through the full round, and
   }
   const controller=new AbortController(),render=preview.render({style:{size:.6,opacity:100,speed:.5,fps:60},rate:50,font:fontId,motion:true},controller.signal);
   while(!media.children.size&&preview.busy)await new Promise(resolve=>setTimeout(resolve,10));
+  const [workspace]=media.temporaryWorkspaces.active.values();
+  assert.equal(workspace.data.sessionId,undefined);
   controller.abort();assert.equal(await render,null);
   assert.equal(preview.busy,false);assert.equal(media.children.size,0);assert.deepEqual(await fs.readdir(media.temporaryRoot),[]);
   await assert.rejects(preview.render({style:{size:.6,opacity:100},rate:50,motion:'yes'}),/参数无效/);

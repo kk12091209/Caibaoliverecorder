@@ -49,7 +49,8 @@ function remove() {
     snapshot.value = await api('storage/cleanup' + panelQuery);
   });
 }
-onMounted(inspect);
+// Reconcile old receipts even when there is no longer a panel to click.
+onMounted(() => inspect(true));
 watch(() => props.cleanupRevision, () => {
   if (!busy.value) void inspect();
 });

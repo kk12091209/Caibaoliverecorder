@@ -577,6 +577,17 @@ export class Updates {
     if(receipts.length&&idle())this.store.setting('update-retired-downloads',[...readRetired(),...receipts]);
   }
   async removeRetiredDownloads(){
+    // A failed or cancelled download can outlive a Windows file lock even
+    // when the user never starts another download or restarts the app.
+    const partial=this.store.setting('update-partial');
+    if(partial?.identity&&this.downloadCleanupAllowed()&&!this.store.setting('update-publishing')){
+      try{
+        if(await this.releasePartial(partial)){
+          const latest=this.store.setting('update-partial');
+          if(latest?.name===partial.name&&latest.identity===partial.identity)this.store.setting('update-partial',null);
+        }
+      }catch{ /* Retry a still-locked partial on the next idle pass. */ }
+    }
     await this.cleanupRetiredPartials();
     await this.registerHistoricalDownloads();
     const history=this.store.setting('update-retired-downloads');
@@ -593,7 +604,6 @@ export class Updates {
     // A missing or replaced file cannot serve as the one rollback copy.
     const stable=retired.filter(({record})=>!isPrerelease(record.version)&&record.channel!=='beta')
       .sort((a,b)=>newerRelease(a.record,b.record)?-1:newerRelease(b.record,a.record)?1:0);
-    if(retired.length===1&&stable.length===1)return;
     let rollback=null;
     for(const item of stable){
       if(!this.downloadCleanupAllowed())return;
@@ -601,7 +611,7 @@ export class Updates {
         const stat=await checkedDownloadFile(this.root,item.file,{missing:true});
         if(!stat||stat.nlink!==1n)continue;
         const identity=fingerprint(stat);
-        if(item.record.identity===identity||await verifyDownload(this.root,item.file,item.record,()=>this.downloadCleanupAllowed(),{forCleanup:true})===identity){
+        if(retired.length===1||item.record.identity===identity||await verifyDownload(this.root,item.file,item.record,()=>this.downloadCleanupAllowed(),{forCleanup:true})===identity){
           rollback=item;break;
         }
       }catch{item.preserve=true;}
@@ -612,7 +622,7 @@ export class Updates {
         const saved=this.store.setting('update-download');
         return this.downloadCleanupAllowed()&&(!saved||item.file!==downloadPath(this.root,saved,packageName(saved.version,this.platform)));
       };
-      if(item===rollback||item.preserve)continue;
+      if(item.file===rollback?.file||item.preserve)continue;
       try{
         if(!await removeDownload(this.root,item.file,item.record,stillUnreferenced))continue;
         const latest=this.store.setting('update-retired-downloads')??[];

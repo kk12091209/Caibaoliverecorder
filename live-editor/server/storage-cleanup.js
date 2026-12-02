@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { checkedFile, pathKey } from './storage-files.js';
+import { checkedFile, isDesktopMetadataName, pathKey } from './storage-files.js';
 import { matchesDeletionLocation } from './deletion.js';
 
 function within(directory, file) {
@@ -40,12 +40,14 @@ export function temporaryCleanupOptions(store) {
       if (ownerSession && ownerSession !== deletingSession && belongsToOtherStorage(ownerSession)) return true;
       const fileInside = file => within(directory, file);
       const prefix = pathKey(directory) + path.sep;
+      // SQLite substr counts Unicode code points, including in custom data paths.
+      const prefixLength = Array.from(prefix).length;
       // Check persisted references before deleting from an old workspace.
       // Include job data even when its recording has already been removed.
       const found = store.get(`SELECT 1 FROM sources WHERE substr(path,1,?)=? COLLATE NOCASE
         OR substr(xml,1,?)=? COLLATE NOCASE UNION ALL
         SELECT 1 FROM sessions WHERE substr(archive,1,?)=? COLLATE NOCASE LIMIT 1`,
-        prefix.length,prefix,prefix.length,prefix,prefix.length,prefix);
+        prefixLength,prefix,prefixLength,prefix,prefixLength,prefix);
       if (found) return true;
       for (const row of store.all("SELECT id,session,status,file,data FROM jobs WHERE file!='' OR data LIKE '%bili-%'")) {
         if (fileInside(row.file)) return true;
@@ -101,7 +103,8 @@ export async function reviewStorageCleanup(store, temporary, { usageIfRetained =
   const retainedParents = new Set([...retainedPaths].map(file => path.dirname(file)));
   const missingSessions = new Map();
   function missingSession(id) {
-    if (!id) return false;
+    // Older builds used this placeholder for the settings preview, which has no recording.
+    if (!id || id === 'style-preview') return false;
     if (!missingSessions.has(id)) missingSessions.set(id, !store.get(`SELECT 1 FROM sessions WHERE id=?
       UNION ALL SELECT 1 FROM cleanup_relocated WHERE session=? LIMIT 1`, id, id));
     return missingSessions.get(id);
@@ -112,11 +115,22 @@ export async function reviewStorageCleanup(store, temporary, { usageIfRetained =
     const key = pathKey(directory);
     return retainedPaths.has(key) || retainedParents.has(key) || missingSession(marker?.sessionId);
   });
-  const workspaces = reviewed.filter(({ path: directory, files, sessionId }) => {
-    if (retainedPaths.has(pathKey(directory)) || files.some(file => retainedPaths.has(pathKey(path.join(directory, file.name))))) return true;
-    // Old workspaces can outlive their session even if no cleanup receipt was written.
-    return files.length > 0 && missingSession(sessionId);
-  });
+  const workspaces = [];
+  for (const workspace of reviewed) {
+    if (workspace.files.length && missingSession(workspace.sessionId)) {
+      workspaces.push(workspace);
+      continue;
+    }
+    // Without the deleted recording's marker, a receipt identifies only the
+    // paths it actually named. A new neighbor does not inherit that ownership.
+    const files = workspace.files.filter(file => retainedPaths.has(pathKey(path.join(workspace.path, file.name))));
+    if (files.length) {
+      const bytes = files.every(file => file.bytes !== null) ? files.reduce((sum, file) => sum + file.bytes, 0) : null;
+      workspaces.push({ ...workspace, files, bytes });
+    } else if (retainedPaths.has(pathKey(workspace.path))) {
+      workspaces.push({ ...workspace, files, bytes: workspace.files.length ? null : workspace.bytes });
+    }
+  }
   if (usageIfRetained && !workspaces.length) return { usage: null, workspaces, removedBytes: temporary.removedBytes };
   const seen = new Set(), usage = {};
   for (const [kind, location] of categories) {
@@ -139,13 +153,13 @@ export async function reconcileTemporaryReceipts(store, temporary) {
         continue;
       }
       try {
-        // Keep replaced files and paths that cannot be safely read. Only a
-        // verified missing path on the original data volume closes a receipt.
+        // Retire stale receipts for missing paths and ordinary desktop metadata.
+        // Replaced directories, links and unreadable files still need review.
         const parent = path.dirname(file);
         temporary.checkRoot();
         if (pathKey(parent) !== pathKey(temporary.root) && !await checkedFile(temporary.root, parent, { directory: true, missing: true })) continue;
-        await fs.lstat(file);
-        remaining.push(entry);
+        const stat = await fs.lstat(file);
+        if (!stat.isFile() || !isDesktopMetadataName(path.basename(file))) remaining.push(entry);
       } catch (error) {
         if (error.code !== 'ENOENT') remaining.push(entry);
       }

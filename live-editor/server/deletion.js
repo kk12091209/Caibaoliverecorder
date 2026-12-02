@@ -1,4 +1,4 @@
-import { pathKey as key, inside } from './storage-files.js';
+import { pathKey as key, inside, isDesktopMetadata } from './storage-files.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { archiveFile, exportedJobFile } from './output-names.js';
@@ -48,6 +48,7 @@ function references(store, id) {
   const result = [], add = (file, reason) => { if (typeof file === 'string' && path.isAbsolute(file)) result.push({ file: path.resolve(file), reason }); };
   for (const source of store.all("SELECT sources.* FROM sources JOIN sessions ON sessions.id=sources.session WHERE sources.session<>? AND sessions.purged_at=''", id)) {
     add(source.path, '其他素材仍在使用'); add(source.xml, '其他素材仍在使用');
+    if (/\.flv$/i.test(source.path)) add(source.path.replace(/\.flv$/i,'.txt'), '其他素材仍在使用');
   }
   for (const chunk of store.all("SELECT chunks.path FROM chunks JOIN sources ON sources.id=chunks.source JOIN sessions ON sessions.id=sources.session WHERE sources.session<>? AND sessions.purged_at=''", id)) add(chunk.path, '其他素材仍在使用');
   for (const session of store.all("SELECT archive FROM sessions WHERE id<>? AND purged_at='' AND archive!=''", id)) for (const file of archiveFiles(session.archive)) add(file, '其他素材仍在使用');
@@ -55,6 +56,7 @@ function references(store, id) {
     add(job.file, '已导出的视频'); add(exportedJobFile(job, 'danmaku'), '已导出的视频');
     let data; try { data = JSON.parse(job.data); } catch {}
     add(data?.output?.file, '已导出的视频'); add(data?.output?.danmakuFile, '已导出的视频');
+    if (Array.isArray(data?.publishedFiles)) for (const receipt of data.publishedFiles) add(receipt?.path, '已导出的视频');
   }
   return result;
 }
@@ -227,7 +229,8 @@ export async function removeDeletionFiles(store, id, plan, { control, completedP
       if (error.code === 'ENOENT') continue;
       if (['ENOTEMPTY','EEXIST'].includes(error.code)) {
         const protectedPaths=await protections(store,id,plan.protectionCache);
-        if((await fs.readdir(entry.file)).some(name=>!protectedPaths.has(key(path.join(entry.file,name)))))retain(entry.file, '内部片段目录仍有其他文件，已保留');
+        const remaining=await fs.readdir(entry.file,{withFileTypes:true});
+        if(remaining.some(item=>!isDesktopMetadata(item)&&!protectedPaths.has(key(path.join(entry.file,item.name)))))retain(entry.file, '内部片段目录仍有其他文件，已保留');
         plan.preserved.set(key(entry.file), { path: entry.file, reason: '目录中仍有其他文件，已保留' }); continue;
       }
       throw error;

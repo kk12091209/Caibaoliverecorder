@@ -86,6 +86,23 @@ test('Windows 大小写不同的来源路径仍作为同一共享文件保护', 
   await f.store.deleteSession(f.session.id, true); await fs.access(f.original); await fs.access(f.xml); await missing(f.chunk);
 });
 
+test('通过目录别名共享的原片日志和导出凭据记录的成片一同保留', async () => {
+  const f=await setup('published-and-shared-log',{archive:false});
+  const other=f.store.createSession({status:'finished'}), alias=path.join(f.store.root,'imported-room');
+  await fs.symlink(path.dirname(f.original),alias,process.platform==='win32'?'junction':'dir');
+  const shared=f.store.addSource(other.id,path.join(alias,path.basename(f.original)));
+  f.store.run('UPDATE sources SET closed=2 WHERE id=?',shared.id);
+  const log=await write(f.original.replace(/\.flv$/,'.txt'),'recorder log');
+  const output=await write(path.join(f.store.root,'archives','legacy.mp4'),'exported video');
+  f.store.run("UPDATE sessions SET archive=?,archive_status='done' WHERE id=?",output,f.session.id);
+  f.store.run('INSERT INTO jobs(id,session,status,mode,data) VALUES(?,?,?,?,?)',
+    'published',other.id,'done','clean',JSON.stringify({publishedFiles:[{path:output}]}));
+  assert.equal((await f.store.deleteSession(f.session.id,true)).ok,true);
+  assert.equal(await fs.readFile(log,'utf8'),'recorder log');
+  assert.equal(await fs.readFile(output,'utf8'),'exported video');
+  await fs.access(f.original);await missing(f.chunk);
+});
+
 test('本素材的外部原片同时被旧archive字段引用时，保留规则优先于清理归档', async () => {
   const f = await setup('cross-field', { external: true });
   f.store.run('UPDATE sources SET path=?,xml=? WHERE id=?', f.archivePath, f.archiveXml, f.source.id);

@@ -417,6 +417,8 @@ Windows 使用已准备的 Node、FFmpeg、FFprobe、录制核心和相应环境
 | 礼物重复昵称、SC 有事件却缺正文或预览 | 类型逐层验证，发送人/内容分离，注明预览和导出支持差异 | `gifts.test.js`、`gift-export.test.js` |
 | 弹幕还在画面上，列表边框已消失 | 以实际存续区间同步普通/凸显状态，含暂停和跳转 | `src/use-message-browser.js`、`src/components/DanmakuOverlay.vue` |
 | 缓存提醒出现长小数、显示值与阈值不同 | 明确 GB/GiB 换算和旧值保留，显示与生效数值一致 | `preparation-cache-warning.test.js` |
+| 素材已删，清理面板仍显示普通临时文件或系统索引 | 用旧库和真实导出文件名验证回收。只有能关联已删素材的残留才显示，桌面索引原样保留。覆盖文件解锁后重试、同名替换和含 emoji 的共享文件路径 | `storage-cleanup-upgrade.test.js`、`temporary-cleanup.test.js`、`deletion-maintenance.test.js` |
+| 更新下载失败后留下半包，历史扫描重复登记回滚包 | 校验空闲时重试已登记的半包，以及同一路径出现多条旧记录时保留回滚包 | `updates.test.js`、`update-history.test.js` |
 | 宽度、弹窗或新样式引发操作回归 | 验证窄窗口、缩放、键盘、滚动和完整关键操作，不只看静态截图 | 第 8、12 节 |
 
 本表是回归检查索引，不是所有问题已在所有设备上复现并解决的证明。新增真实故障时补充触发条件、修复边界和长期可重复的测试；不把用户身份、私有日志或临时绝对路径写入公开文档。

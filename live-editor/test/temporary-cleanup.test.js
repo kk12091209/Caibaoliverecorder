@@ -90,6 +90,33 @@ test('明确删除素材可清理已停止的编码检查点，等待发布的�
   await missing(directory);
 });
 
+test('单场清理保留系统索引，目录里只有索引时不留下待核对任务',async()=>{
+  const f=await workspace('desktop-metadata');
+  const directory=await f.manager.create('bili-export-','meta-session');
+  const metadata=['.DS_Store','Desktop.INI'];
+  for(const name of metadata)await fs.writeFile(path.join(directory,name),'desktop metadata');
+  await fs.writeFile(path.join(directory,'connected-clean-video.mp4'),'rendered video');
+  // A directory with a system filename is still an unknown user entry.
+  const unknown=path.join(directory,'Thumbs.db');
+  await fs.mkdir(unknown);
+  await orphan({...f,directory});
+  const manager=collector(f.temporaryRoot);
+  const signed=manager.confirmation(directory,manager.reviewMarker(directory),metadata[0],
+    await fs.lstat(path.join(directory,metadata[0]),{bigint:true}));
+  await assert.rejects(manager.removeReviewed({directory:path.basename(directory),file:metadata[0],confirmation:signed,confirmed:true}));
+  const result=await manager.removeSession('meta-session',{keepRetained:true});
+  assert.deepEqual(result.retained.map(item=>item.path),[unknown]);
+  await missing(path.join(directory,'connected-clean-video.mp4'));
+  await fs.rmdir(unknown);
+  await fs.writeFile(unknown,'desktop metadata');
+  metadata.push('Thumbs.db');
+  const second=await manager.removeSession('meta-session');
+  assert.deepEqual(second.retained,[]);
+  assert.deepEqual(second.waiting,[]);
+  assert.deepEqual((await fs.readdir(directory)).sort(),metadata.sort());
+  assert.equal(manager.journal.has(path.basename(directory)),false);
+});
+
 test('目录联接、内部链接和marker硬链接都不会穿透到其他文件',async()=>{
   const f=await workspace('links');await orphan(f);
   const outside=path.join(root,'outside-link-target');await fs.mkdir(outside);const kept=path.join(outside,'keep.flv');await fs.writeFile(kept,'outside original');
@@ -106,6 +133,27 @@ test('temp根目录自身被junction重定向时不扫描目标',async()=>{
   const alias=path.join(root,'temp-alias');await fs.symlink(f.temporaryRoot,alias,process.platform==='win32'?'junction':'dir');
   const result=await collector(alias).cleanupStale();assert.equal(result.removed,0);assert.ok(result.skipped);await fs.access(f.directory);
   await assert.rejects(new TemporaryWorkspaces(alias).create('bili-probe-'),/链接|路径/);
+});
+
+test('Windows 暂时占用已清空的工作区时，同一进程重试能关闭目录并回收登记',async t=>{
+  const f=await workspace('locked-empty-workspace');
+  await fs.writeFile(path.join(f.directory,'final.mp4'),'done');
+  const rmdir=fs.rmdir.bind(fs);
+  const lock=t.mock.method(fs,'rmdir',async (directory,...args)=>{
+    if(directory===f.directory)throw Object.assign(new Error('directory busy'),{code:'EBUSY'});
+    return rmdir(directory,...args);
+  });
+  assert.equal(await f.manager.finish(f.directory),false);
+  assert.deepEqual(await fs.readdir(f.directory),[]);
+  lock.mock.restore();
+  const neighbor=path.join(f.directory,'later.tmp');
+  await fs.writeFile(neighbor,'new arrival');
+  assert.equal((await f.manager.cleanupStale()).removed,0);
+  assert.equal(await fs.readFile(neighbor,'utf8'),'new arrival');
+  await fs.unlink(neighbor);
+  assert.equal((await f.manager.cleanupStale()).removed,1);
+  await missing(f.directory);
+  assert.equal(f.manager.journal.has(path.basename(f.directory)),false);
 });
 
 test('进程权限或状态检查异常按活跃处理，删除I/O失败保留marker以便重试',async t=>{

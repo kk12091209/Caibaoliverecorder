@@ -633,3 +633,25 @@ test('a locked failed download retains its own receipt through the next download
   await assert.rejects(fs.stat(lockedFile),{code:'ENOENT'});assert.deepEqual(f.store.setting('update-retired-partials'),[]);
   assert.deepEqual(await fs.readFile(f.updates.ready.file),f.published.bytes);
 });
+
+test('idle cleanup releases the last failed partial after its Windows lock clears without another download',async t=>{
+  const f=await fixture(t);
+  const unlink=fs.unlink.bind(fs);
+  const lock=t.mock.method(fs,'unlink',async file=>{
+    if(file.endsWith('.part'))throw Object.assign(new Error('sharing violation'),{code:'EPERM'});
+    return unlink(file);
+  });
+  f.updates.fetcher=(url,init)=>url.endsWith('.exe')?new Response('incomplete'):f.fetcher(url,init);
+  await downloaded(f);
+  await f.updates.cleanupRetiredDownloads();
+  const receipt=f.store.setting('update-partial');
+  const file=path.join(f.updates.root,receipt.name);
+  assert.equal(await fs.readFile(file,'utf8'),'incomplete');
+  const sibling=path.join(f.updates.root,'unregistered.part');
+  await fs.writeFile(sibling,'user data');
+  lock.mock.restore();
+  await f.updates.cleanupRetiredDownloads();
+  await assert.rejects(fs.stat(file),{code:'ENOENT'});
+  assert.equal(f.store.setting('update-partial'),null);
+  assert.equal(await fs.readFile(sibling,'utf8'),'user data');
+});
