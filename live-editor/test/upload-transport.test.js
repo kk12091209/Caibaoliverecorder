@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
 import https from 'node:https';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -45,7 +46,7 @@ test('bundled uploader resumes the same open part, retaining acknowledged chunks
       final(finished) {
         assert.equal(record.bytes,Number(options.headers['Content-Length']));
         record.accepted=responseStatus===200;
-        const reply=new EventEmitter();reply.statusCode=responseStatus;
+        const reply=new EventEmitter();reply.statusCode=responseStatus;reply.complete=true;
         respond(reply);
         reply.emit('end');
         finished();
@@ -68,6 +69,66 @@ test('bundled uploader resumes the same open part, retaining acknowledged chunks
   const retry=new WebVideoUploader({path:file,title:'测试'},undefined,{concurrency:1,retryTimes:0,bandwidth:governor.transfer()});
   retry.preupload=uploader.preupload;retry.getUploadInfo=uploader.getUploadInfo;retry.mergeVideoApi=uploader.mergeVideoApi;
   await assert.rejects(retry.upload(),{statusCode:503});
+});
+
+test('the bundled uploader retries an interrupted HTTP 200 response without resending earlier chunks', { timeout: 5000 }, async t => {
+  const {WebVideoUploader,file}=bundledFixture(t);
+  writeFileSync(file,'abcdefghij');
+  const requests=[];
+  let interruptions=1,merges=0;
+  const server=http.createServer(async (request,response)=>{
+    const query=new URL(request.url,'http://127.0.0.1').searchParams;
+    const part=query.get('partNumber');
+    const buffers=[];
+    for await(const buffer of request)buffers.push(buffer);
+    const body=Buffer.concat(buffers).toString();
+    requests.push([part,query.get('uploadId'),body]);
+    if(part==='2'&&interruptions>0){
+      interruptions--;
+      response.writeHead(200,{'Content-Length':'10'});
+      response.write('a');
+      response.socket.end();
+      return;
+    }
+    response.end('accepted');
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(async ()=>{
+    const closed=once(server,'close');
+    server.close();
+    server.closeAllConnections();
+    await closed;
+  });
+  const {port}=server.address();
+  t.mock.method(https,'request',(options,respond)=>{
+    assert.equal(options.hostname,'127.0.0.1');
+    assert.equal(Number(options.port),port);
+    return http.request(options,reply=>{
+      // Keep the fixture alive even if the SDK leaves the response unhandled.
+      reply.on('error',()=>{});
+      respond(reply);
+    });
+  });
+
+  const start=()=>{
+    const uploader=new WebVideoUploader({path:file},undefined,{concurrency:1,retryTimes:1,retryDelay:1});
+    uploader.preupload=async()=>({url:`https://127.0.0.1:${port}/upload`,biz_id:7,chunk_size:5,auth:'fixture'});
+    uploader.getUploadInfo=async()=>({key:'/fixture.mp4',upload_id:'one-session'});
+    uploader.mergeVideoApi=async()=>{merges++;return {OK:1};};
+    uploader.on('error',()=>{});
+    t.after(()=>uploader.cancel());
+    return uploader.upload();
+  };
+  const expected=[['1','one-session','abcde'],['2','one-session','fghij'],['2','one-session','fghij']];
+  assert.equal((await start()).cid,7);
+  assert.deepEqual(requests.splice(0),expected);
+  assert.equal(merges,1);
+
+  interruptions=Infinity;
+  await assert.rejects(start(),{code:'ECONNRESET'});
+  assert.deepEqual(requests,expected);
+  assert.equal(merges,1);
 });
 
 test('numeric and decimal string chunk sizes read the same three exact ranges', async t=>{

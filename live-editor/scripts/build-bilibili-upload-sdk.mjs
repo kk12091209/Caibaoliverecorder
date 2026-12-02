@@ -97,6 +97,19 @@ const BCUT_BUILD =`);
                 }
                 if (e.code == "ERR_CANCELED") {`);
       contents = replaceExpected(contents, '            let uploaded = 0;', `            let uploaded = 0;
+            let settled = false;
+            const finish = error => {
+                if (settled) return false;
+                settled = true;
+                if (error) reject(error);
+                else resolve();
+                return true;
+            };
+            const incompleteResponse = () =>
+                Object.assign(new Error("Upload response closed before completion"), { code: "ECONNRESET" });
+            const stop = error => {
+                if (finish(error)) req.destroy();
+            };
             const bandwidth = this.options.bandwidth;
             const socketClosed = new AbortController();
             const streamSignal = AbortSignal.any([abortSignal, socketClosed.signal]);
@@ -112,26 +125,54 @@ const BCUT_BUILD =`);
       contents = replaceExpected(contents, '                    uploaded += chunk.length;',
         '                    bandwidth?.sent(Number(params.partNumber), uploaded, chunk.length);\n                    uploaded += chunk.length;');
       contents = replaceExpected(contents, '                    reject(new Error(`File stream error: ${error.message}`));',
-        '                    reject(error);\n                    req.destroy();');
+        '                    stop(error);');
       contents = replaceExpected(contents, '            req.on("error", error => {',
-        `            req.on("timeout", () => {
+        `            const onAbort = () => stop(new CancelError("Upload aborted"));
+            req.on("timeout", () => {
                 const code = bandwidth?.paused() && uploaded < streamSize ? "CAIBO_UPLOAD_YIELDED" : "ETIMEDOUT";
-                const error = Object.assign(new Error("Upload request timed out"), { code });
-                reject(error);
-                req.destroy();
+                stop(Object.assign(new Error("Upload request timed out"), { code }));
             });
             req.once("close", () => {
+                if (!settled) finish(incompleteResponse());
+                abortSignal.removeEventListener("abort", onAbort);
                 socketClosed.abort();
                 if (!Buffer.isBuffer(fileStream)) fileStream.destroy();
-                if (!Buffer.isBuffer(source)) source.destroy();
+                if (source !== fileStream) source.destroy();
             });
             req.on("error", error => {`);
       contents = replaceExpected(contents, '                let responseData = "";\n                res.on("data", chunk => {\n                    responseData += chunk;\n                });',
-        '                res.on("data", () => {});');
+        `                const interrupt = () => stop(incompleteResponse());
+                res.once("aborted", interrupt);
+                res.once("error", interrupt);
+                res.once("close", () => {
+                    if (!res.complete) interrupt();
+                });
+                res.on("data", () => {});`);
+      contents = replaceExpected(contents, '                res.on("end", () => {',
+        `                res.once("end", () => {
+                    if (!res.complete) return interrupt();`);
+      contents = replaceExpected(contents, '                        resolve();', '                        finish();');
       contents = replaceExpected(contents, 'reject(new Error(`Upload failed with status: ${res.statusCode}, response: ${responseData}`));',
-        'reject(Object.assign(new Error("Upload response was unsuccessful"), { statusCode: res.statusCode }));');
+        'finish(Object.assign(new Error("Upload response was unsuccessful"), { statusCode: res.statusCode }));');
       contents = replaceExpected(contents, 'reject(new Error(`Upload request failed: ${error.message}`));',
-        'reject(new Error("Upload request failed", { cause: error }));');
+        'stop(new Error("Upload request failed", { cause: error }));');
+      contents = replaceExpected(contents, `            if (abortSignal.aborted) {
+                const abortError = new CancelError("Upload aborted");
+                reject(abortError);
+                req.destroy();
+                return;
+            }
+            abortSignal.addEventListener("abort", () => {
+                const abortError = new CancelError("Upload aborted");
+                reject(abortError);
+                req.destroy();
+            }, {
+                once: true,
+            });`, `            if (abortSignal.aborted) {
+                onAbort();
+                return;
+            }
+            abortSignal.addEventListener("abort", onAbort, { once: true });`);
       contents = replaceExpected(contents, 'this.request.post(url, "", {',
         'this.request.post(url, "", {\n            maxRedirects: 0,');
       contents = replaceExpected(contents, 'this.request.post(url, {}, {',
@@ -169,7 +210,7 @@ async function notices(inputs) {
     .map(file => file.replaceAll('\\', '/').match(packageRoot)?.[0]).filter(Boolean));
   if (!included.has('node_modules/@renmu/bili-api')) throw new Error('Missing npm provenance for the Bilibili upload SDK');
   const sections = [`Bilibili upload library source (@renmu/bili-api 2.15.2): ${source}`,
-    'Caibo changes the upload transport in scripts/build-bilibili-upload-sdk.mjs to verify TLS, keep account cookies off the upload CDN, prevent redirects, time out idle requests, and share a recording-aware budget across uploads.',
+    'Caibo changes the upload transport in scripts/build-bilibili-upload-sdk.mjs to verify TLS, keep account cookies off the upload CDN, prevent redirects, handle incomplete and idle responses, and share a recording-aware budget across uploads.',
     'The release source contains these changes and the dependency lockfile.'];
   for (const key of [...included].sort()) {
     const locked = packages[key];
