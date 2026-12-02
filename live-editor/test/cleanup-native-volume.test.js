@@ -98,8 +98,10 @@ async function windowsImage(base) {
   // DiskPart only creates a brand-new virtual disk file. All later operations obtain
   // their disk/partition object from this exact image; no host disk number is accepted.
   const script = path.join(base,'create.txt');
-  // DiskPart expects a BOM for Unicode scripts (the temp path may contain Unicode).
-  await fs.writeFile(script, '\uFEFFcreate vdisk file="'+image+'" maximum=96 type=expandable\r\nexit\r\n', {flag:'wx', encoding:'utf16le'});
+  // Server 2022 DiskPart reads this script as plain text. A UTF-16 BOM
+  // makes it reject the first command before it creates the fixture VHD.
+  assert.match(image,/^[\x20-\x7e]+$/,'Set TEMP to an ASCII path for the DiskPart fixture.');
+  await fs.writeFile(script, 'create vdisk file="'+image+'" maximum=96 type=expandable\r\nexit\r\n', {flag:'wx',encoding:'ascii'});
   await run(path.join(process.env.SystemRoot,'System32','diskpart.exe'),['/s',script],{windowsHide:true});
   let attached = false;
   const disk = {
