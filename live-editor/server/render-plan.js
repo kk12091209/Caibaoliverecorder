@@ -17,7 +17,7 @@ import { clipFile } from './output-names.js';
 import {danmakuAssSize} from './danmaku-font.js';
 import { savedDanmakuStyle, normalizedDanmakuStyle, danmakuGeometry, danmakuDuration } from '../shared/danmaku-style.js';
 import { linkmicAss } from './linkmic.js';
-import { avatarFilter, radioBackdropFilter } from './linkmic-avatars.js';
+import { avatarBudgetExceeded, avatarFilter, radioBackdropFilter } from './linkmic-avatars.js';
 import { hasLinkmicOverlay, isRadioStage } from '../shared/linkmic-labels.js';
 import { scrollingTracks, scrollingTrackEvents } from '../shared/danmaku-tracks.js';
 import {chatRate,validateChatRate} from './chat-rules.js';
@@ -748,7 +748,7 @@ export class RenderPipeline {
       reusedSeconds:prepared.filter(p=>p.cached||p.reusedSlice).reduce((sum,p)=>sum+p.duration,0),
       renderedSeconds:prepared.filter(p=>!p.cached&&!p.reusedSlice).reduce((sum,p)=>sum+p.duration,0)});
     const cannotRetry=error=>this.media.closed||error?.name==='AbortError'||
-      ['PREP_INCOMPATIBLE','EXPORT_CANCELLED','PREP_CANCELLED','ABORT_ERR'].includes(error?.code)||['action','temporary'].includes(mediaFailure(error));
+      ['PREP_INCOMPATIBLE','EXPORT_CANCELLED','PREP_CANCELLED','ABORT_ERR',avatarBudgetExceeded].includes(error?.code)||['action','temporary'].includes(mediaFailure(error));
     const attempt=capacity=>this.media.withForegroundBatch?this.media.withForegroundBatch(capacity,()=>renderAttempt(capacity)):renderAttempt(capacity);
     try{return {...result(await attempt(concurrency)),workers:concurrency};}
     catch(error) {

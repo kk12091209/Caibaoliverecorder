@@ -7,7 +7,7 @@ import {execFileSync} from 'node:child_process';
 import {linkmicCards,linkmicEventAt,isRadioStage} from '../shared/linkmic-labels.js';
 import {linkmicAss} from '../server/linkmic.js';
 import {linkmicSei} from '../server/linkmic-sei.js';
-import {avatarFilter,radioBackdropFilter} from '../server/linkmic-avatars.js';
+import {avatarBudgetExceeded,avatarFilter,radioBackdropFilter} from '../server/linkmic-avatars.js';
 import {exportPictureSize} from '../server/export-plan.js';
 import {mergeRadioTimeline} from '../server/radio-roster.js';
 import {RADIO_MOTION_SECONDS,withRadioMotion} from '../server/radio-motion.js';
@@ -175,4 +175,18 @@ test('FFmpeg renders confirmed radio only in its time window and keeps visible m
   assert.ok(emptyRGB[2]>emptyRGB[0]+20,'empty microphone has its own neutral disk');
   assert.ok(color(2,23,23)[1]>200,'foreground messages are not hidden by the backdrop');
   for(const frame of [0,3])assert.ok(color(frame,cx,cy)[0]>200&&color(frame,cx,cy)[1]>200,'native video returns outside the verified interval');
+});
+
+test('9 to 30 dynamic seats reuse one PNG decoder per avatar and limit long participant turnover',async t=>{
+  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-radio-avatars-'));
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const people=Array.from({length:60},(_,index)=>({position:index%30,linkId:'mic-'+index,
+    name:'Guest '+index,avatar:index.toString(16).padStart(64,'0'),owner:index%30===0}));
+  const growing=Array.from({length:22},(_,n)=>({...event,source:'one',time:n,end:n+1,participants:people.slice(0,n+9)}));
+  const graph=await avatarFilter({get:()=>({png:Buffer.from('fixture')})},withRadioMotion(growing),720,1280,dir);
+  assert.equal(graph.match(/movie=/g).length,30);
+  assert.match(graph,/eval=frame/);
+  const turnover=[growing.at(-1),{...event,source:'one',time:22,end:28,participants:people.slice(30)}];
+  await assert.rejects(avatarFilter({get:()=>assert.fail('check number of inputs before preparing PNGs')},turnover,720,1280,dir),
+    {code:avatarBudgetExceeded});
 });

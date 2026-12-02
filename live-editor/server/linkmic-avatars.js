@@ -85,8 +85,7 @@ export function radioBackdropFilter(events,{base=0,from=0,to=Infinity}={}) {
     `drawbox=x='max(0,(iw-ih*9/16)/2)':y='max(0,(ih-iw*16/9)/2)':w='min(iw,ih*9/16)':h='min(ih,iw*16/9)':color=0x${radioColors.background.slice(1)}:t=fill:enable='${enable}'`].join(',');
 }
 
-// Keep one PNG decoder for an avatar at a given size. Moves only change the
-// two overlay coordinates, even when the same picture moves many times.
+// Use the recorded layout time for both position and scale.
 function avatarCoordinate(spans,key) {
   const changes=spans.filter((span,index)=>!index||span[key]!==spans[index-1][key]);
   function build(start,end){
@@ -97,20 +96,30 @@ function avatarCoordinate(spans,key) {
   return build(0,changes.length);
 }
 
+export const avatarBudgetExceeded='LINKMIC_AVATAR_BUDGET';
+// A dual export can open two graphs in the same process. Leave room for
+// source, output and other overlays under the 256-descriptor desktop limit.
+const maxAvatarInputs=48;
+
 export async function avatarFilter(store,events,width,height,workDir,{base=0,from=0,to=Infinity,sourceWidth=width,sourceHeight=height,prefix='mic'}={}) {
   const cards=new Map();
+  let photoInputs=0;
   for(const event of events)for(const g of linkmicCards(event,width,height,sourceWidth,sourceHeight)) {
     const start=Math.max(from,event.time)-base,end=Math.min(to,event.end)-base;
     if(!g?.audioOnly||end<=start)continue;
     const avatar=g.person?.avatar;
     if(g.radio&&!avatar)continue;
     const size=Math.max(1,Math.round(g.avatarSize));
-    const key=JSON.stringify(g.radio?[event.source,avatar,radioIdentity(g.person)||g.position,size]:
+    const key=JSON.stringify(g.radio?[event.source,avatar,radioIdentity(g.person)||g.position]:
       [event.source,avatar,g.left,g.top,g.right,g.bottom]);
-    if(!cards.has(key))cards.set(key,{g,source:event.source,avatar,size,spans:[]});
+    if(!cards.has(key)){
+      if (/^[a-f0-9]{64}$/.test(avatar||'') && ++photoInputs>maxAvatarInputs)
+        throw Object.assign(new Error('当前区间的连麦头像较多，需要分段导出。'),{code:avatarBudgetExceeded, splitAt:event.time});
+      cards.set(key,{g,source:event.source,avatar,size,spans:[]});
+    }
     const spans=cards.get(key).spans,last=spans.at(-1),x=Math.round(g.avatarX),y=Math.round(g.avatarY);
-    if(last&&start<=last.end+.00001&&last.x===x&&last.y===y)last.end=Math.max(last.end,end);
-    else spans.push({start,end,x,y});
+    if(last&&start<=last.end+.00001&&last.x===x&&last.y===y&&last.size===size)last.end=Math.max(last.end,end);
+    else spans.push({start,end,x,y,size});
   }
   const filters=[],written=new Set();let n=0;
   const bases=radioSeatBasesAss(events,width,height,{base,from,to,sourceWidth,sourceHeight});
@@ -130,7 +139,11 @@ export async function avatarFilter(store,events,width,height,workDir,{base=0,fro
       await fs.writeFile(path.join(workDir,file),png);
       written.add(file);
     }
-    filters.push(`null[${id}v];movie=${file}:dec_threads=1,scale=${size}:${size}[${id}a];[${id}v][${id}a]overlay=x='${avatarCoordinate(spans,'x')}':y='${avatarCoordinate(spans,'y')}':eof_action=repeat:enable='${enable}'`);
+    const movingScale=spans.some(span=>span.size!==size);
+    const scale=movingScale
+      ? `loop=loop=-1:size=1:start=0,settb=1/60000,setpts=N*1000,scale=w='${avatarCoordinate(spans,'size')}':h=ow:eval=frame`
+      : `scale=${size}:${size}`;
+    filters.push(`null[${id}v];movie=${file}:dec_threads=1,${scale}[${id}a];[${id}v][${id}a]overlay=x='${avatarCoordinate(spans,'x')}':y='${avatarCoordinate(spans,'y')}':eof_action=repeat${movingScale?':shortest=1':''}:enable='${enable}'`);
   }
   return filters.join(',');
 }

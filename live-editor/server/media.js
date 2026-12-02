@@ -30,7 +30,7 @@ import { PreviewRequests, previewCancelled } from './preview-requests.js';
 import {PREVIEW_WINDOW_SECONDS,previewSourceAt} from '../shared/preview-position.js';
 import { linkmicAss } from './linkmic.js';
 import {freezeLinkmicEvents,restoreLinkmicEvents} from './export-linkmic-snapshot.js';
-import { avatarFilter, radioBackdropFilter } from './linkmic-avatars.js';
+import { avatarBudgetExceeded, avatarFilter, radioBackdropFilter } from './linkmic-avatars.js';
 import { hasLinkmicOverlay, isRadioStage } from '../shared/linkmic-labels.js';
 import { CHORUS_SCENE } from '../shared/radio-layout.js';
 import { MediaScheduler } from './media-scheduler.js';
@@ -938,7 +938,12 @@ export class Media {
     const exportCpu=async(plan=sourcePlan)=>{
       job.output??=await this.reserveOutput(job,this.store.session(job.session),sources);
       Object.assign(job.output,{namingVersion:2,sidecars:false});
-      return this.renderer.exportJob(job,encoder,plan,{cpuCheckpoints:true});
+      try {return await this.renderer.exportJob(job,encoder,plan,{cpuCheckpoints:true});}
+      catch(error) {
+        if(error.code!==avatarBudgetExceeded)throw error;
+        this.assertExportActive();
+        return this.encodeJob(job,encoder,{first,info,copyClean,sourcePlan:plan});
+      }
     };
     const immediateParallel=encoder.hardware&&selectedDuration>=60;
     const prepareSelected = finished && this.selectedExportPreparation(job);
@@ -1183,14 +1188,16 @@ export class Media {
           copyAudio=false;job.audioStreamCopyFallback=true;await renderWhole();
         }
       };
-      const overlayFailure=error=>['EXPORT_OVERLAY_EXPRESSION','CAMERA_LAYOUT_COMPLEX'].includes(error.code);
+      const overlayFailure=error=>['EXPORT_OVERLAY_EXPRESSION','CAMERA_LAYOUT_COMPLEX',avatarBudgetExceeded].includes(error.code);
       const renderSplit=async()=>{
         copyClean=false;copyAudio=false;job.cleanStreamCopy=false;
         const files=[],bakedFiles=[],failedBlocks=new Set(job.overlaySplitParts?.[splitKey]||[]);
         const splitBlock=async(start,end,block)=>{
           this.assertExportActive();
           const stem=`part-${number}-block-${block}`,file=stem+'.mp4',baked=stem+'-danmaku.mp4';
-          if(!failedBlocks.has(block))try{
+          const cutMarker=block+'@';
+          let avatarCut=[...failedBlocks].find(value=>value.startsWith(cutMarker))?.slice(cutMarker.length);
+          if(!failedBlocks.has(block)&&avatarCut===undefined)try{
             await checkpoint.run(stem,()=>renderRange({from:start,to:end,out:file,bakedOut:baked,videoOnly:true,stem}),dual?[file,baked]:[file]);
             const rate=bakedOnly?fps:cleanFps;
             files.push({file:path.join(workDir,file),duration:frameCount(start,end,rate)/rate});
@@ -1198,15 +1205,21 @@ export class Media {
             return;
           }catch(error){
             this.assertExportActive();
-            if(!overlayFailure(error)||this.closed||end-start<=2||block.split('-').length>=7)throw error;
-            failedBlocks.add(block);
+            if(!overlayFailure(error)||this.closed)throw error;
+            if(error.code===avatarBudgetExceeded){
+              const cut=error.splitAt,rate=bakedOnly?fps:dual?Math.min(fps,cleanFps):cleanFps;
+              if(!(cut>start&&cut<end)||!frameCount(start,cut,rate)||!frameCount(cut,end,rate)||block.split('-').length>=10)
+                throw error;
+              avatarCut=String(cut);
+            }else if(end-start<=2||block.split('-').length>=7)throw error;
+            failedBlocks.add(avatarCut===undefined?block:cutMarker+avatarCut);
             job.overlaySplitParts[splitKey]=[...failedBlocks];this.persistExportJob(job);
           }
-          const cut=start+Math.max(1,Math.floor((end-start)/2));
+          const cut=avatarCut===undefined?start+Math.max(1,Math.floor((end-start)/2)):Number(avatarCut);
           await splitBlock(start,cut,block+'-0');
           await splitBlock(cut,end,block+'-1');
         };
-        const length=to-from,step=length>60?60:Math.max(1,Math.floor(length/2));
+        const length=to-from,step=length>60?60:length<2?length:Math.floor(length/2);
         for(let block=0;;block++){
           const start=from+block*step,next=start+step;
           const end=to-next<1?to:next;
@@ -1228,7 +1241,7 @@ export class Media {
           this.assertExportActive();
           if(this.closed||mediaFailure(error)==='action'||mediaFailure(error)==='temporary')throw error;
           if(overlayFailure(error)) {
-            if(to-from<=2)throw error;
+            if(to-from<=2&&error.code!==avatarBudgetExceeded)throw error;
             job.overlaySplitParts??={};job.overlaySplitParts[splitKey]=[];this.persistExportJob(job);
             this.store.diagnostics?.record('导出分段重试',error.message,{level:'警告'});
             return renderSplit();
