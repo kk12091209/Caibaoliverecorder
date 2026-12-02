@@ -58,6 +58,43 @@ test('export history projects the required fields, recovers old rows and tracks 
   assert.equal(store.get("SELECT job FROM export_job_summaries WHERE job='legacy'"),undefined);
 });
 
+test('turnover budget preserves different frame counts for a dual clip starting 10 ms before a roster change', async t => {
+  const ffmpeg=process.env.FFMPEG_PATH||'ffmpeg',ffprobe=process.env.FFPROBE_PATH||'ffprobe';
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-avatar-turnover-'));
+  const input=path.join(root,'source.flv'),store=new Store(path.join(root,'data'));
+  const media=new Media(store,{ffmpeg,ffprobe,exportAcceleration:'software'});
+  media.work=async()=>{};
+  t.after(async()=>{media.close();await media.waitForSaves();store.close();await fs.rm(root,{recursive:true,force:true});});
+  const run=args=>execFileSync(ffmpeg,['-v','error',...args]);
+  run(['-f','lavfi','-i','color=black:s=160x160:r=15','-f','lavfi','-i','sine=sample_rate=48000','-t','2',
+    '-c:v','libx264','-g','15','-bf','0','-c:a','aac','-f','flv',input]);
+  const png=run(['-f','lavfi','-i','color=red:s=24x24','-frames:v','1','-threads','1','-f','image2pipe','-c:v','png','pipe:1']);
+  const session=store.createSession({status:'finished'}),source=store.addSource(session.id,input,0,undefined,true);
+  const ingest=new Ingestor(store);
+  for(let i=0;i<4;i++)await ingest.tick();
+  const people=Array.from({length:60},(_,index)=>{
+    const avatar=index.toString(16).padStart(64,'0');
+    store.run('INSERT INTO linkmic_avatars(source,hash,png) VALUES(?,?,?)',source.id,avatar,png);
+    return {position:index%30,owner:index%30===0,name:'Guest '+index,linkId:'guest-'+index,avatar};
+  });
+  const layout={source:source.id,mode:'radio',layout:'douyin-radio',scene:9,layoutId:76,seatCount:29};
+  store.linkmic={async ensure(){},events(){return [
+    {...layout,time:0,end:.5,participants:people.slice(0,30)},
+    {...layout,time:.5,end:2,participants:people.slice(30)}
+  ];}};
+  const job=await media.enqueue(session.id,{mode:'dual',ranges:[{start:.49,end:1.8}],exportDirectory:path.join(root,'exports')});
+  const clean=await media.exportJob(job);
+  assert.deepEqual(Object.values(job.overlaySplitParts).flat(),['0@0.5']);
+  const count=file=>Number(execFileSync(ffprobe,['-v','error','-select_streams','v:0','-show_entries','stream=nb_frames','-of','csv=p=0',file],{encoding:'utf8'}));
+  assert.equal(count(clean),20);
+  assert.equal(count(job.output.danmakuFile),79);
+  const first=run(['-i',job.output.danmakuFile,'-frames:v','1','-vf','scale=180:320','-pix_fmt','rgb24','-f','rawvideo','pipe:1']);
+  let red=0;
+  for(let index=0;index<first.length;index+=3)
+    if(first[index]>175&&first[index+1]<60&&first[index+2]<60)red++;
+  assert.ok(red>100,'the first danmaku frame retains the avatar layer');
+});
+
 test('a compact clip snapshot is restored after restart and renders the same decoded video as its legacy job', async t => {
   const ffmpeg=process.env.FFMPEG_PATH||'ffmpeg', ffprobe=process.env.FFPROBE_PATH||'ffprobe';
   const root = await fs.mkdtemp(path.join(os.tmpdir(),'caibo-frozen-clip-'));

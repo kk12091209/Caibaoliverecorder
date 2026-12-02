@@ -1093,13 +1093,20 @@ export class Media {
       const splitKey=hashRender([source.id,from,to]);
       const frameCount=(start,end,rate)=>joined?frameSpan(start,end,rate).frames:Math.round((end-from)*rate)-Math.round((start-from)*rate);
       let lastProgress=0;
-      const renderRange=async({from:start,to:end,out,bakedOut,videoOnly=false,stem})=>{
+      const renderRange=async({from:start,to:end,out,bakedOut,videoOnly=false,stem,writeClean=!bakedOnly,writeDanmaku=dual||bakedOnly,holdRadioEdges=false})=>{
         const clipInput=job.scope==='clips'&&sourceInfo.bFrames!==0?clipDecodeInput(this.store,sources,[{source,from:start,to:end}],sourceInfo):null;
         const base=clipInput?.base??seekBase(this.store,source.id,start);
         if(base===undefined)throw new Error('选段没有可用关键帧。');
         const subFile=`${stem}.ass`,labelFile=`names-${stem}.ass`;
-        const shownLabels=labels.filter(event=>event.time<end&&event.end>start);
-        if(dual||bakedOnly) {
+        const labelPadding=holdRadioEdges?1/Math.min(cleanFps,fps):0;
+        const shownLabels=labels.filter(event=>event.time<end&&event.end>start).map(event=>{
+          if(!labelPadding||!isRadioStage(event))return event;
+          // A split clip keeps a fixed frame count. FFmpeg may use the last
+          // source frame to fill its boundary slot, even on the faster output.
+          return {...event,time:event.time<=start?Math.min(event.time,start-labelPadding):event.time,
+            end:event.end>=end?Math.max(event.end,end+labelPadding):event.end};
+        });
+        if(writeDanmaku) {
           const messages=visibleComments(chatLayout,{excluded,filterLottery:job.filterLottery!==false},start,end);
           // ASS uses the input clock, which starts at the preceding keyframe.
           const window={base,from:start,to:end};
@@ -1112,12 +1119,13 @@ export class Media {
           {sourceWidth:sourceInfo.width,sourceHeight:sourceInfo.height,base,from:start,to:end,fallback:videoGeometryFilter(sourceInfo,width,height)||'null'});
         // Apply the selection on the source clock before resampling; a nearby
         // outside frame must not be chosen for the first or last output slot.
+        const cardOptions={base,from:start-labelPadding,to:end+labelPadding,sourceWidth:sourceInfo.width,sourceHeight:sourceInfo.height};
         const filter=[trimMixedClip?`trim=start=${Math.max(0,start-base)}:end=${end-base}`:'',geometry||'null',
-          radioBackdropFilter(shownLabels,{base,from:start,to:end})].filter(Boolean).join(',');
-        const cardOptions={base,from:start,to:end,sourceWidth:sourceInfo.width,sourceHeight:sourceInfo.height};
+          radioBackdropFilter(shownLabels,cardOptions)].filter(Boolean).join(',');
         if(shownLabels.length)await fs.writeFile(path.join(workDir,labelFile),linkmicAss(shownLabels,width,height,cardOptions));
         const withNames=async prefix=>[await avatarFilter(this.store,shownLabels,width,height,workDir,{...cardOptions,prefix}),shownLabels.length?`ass=${labelFile}`:''].filter(Boolean).join(',');
-        const labelFilter=await withNames('cleanmic'),danmakuLabelFilter=dual?await withNames('danmic'):labelFilter;
+        const both=writeClean&&writeDanmaku;
+        const labelFilter=await withNames('cleanmic'),danmakuLabelFilter=both?await withNames('danmic'):labelFilter;
         const giftWindow={base,from:start,to:end};
         const giftFilter=giftTrack ? await giftArtwork(giftTrack,job.giftIcons,width,height,job.giftStyle,workDir,giftWindow)
           : await giftIconFilter(job.gifts||[],job.giftIcons,width,height,workDir,giftWindow);
@@ -1143,7 +1151,7 @@ export class Media {
         const copied=file=>['-t',String(end-start),'-map','0:v:0','-map','0:a:0?',
           ...(job.audioStreamCopyFallback?['-c:v','copy','-c:a','aac','-b:a','192k']:['-c','copy']),...mux,'-y',file];
         let filters=[],outputs;
-        if(dual) {
+        if(both) {
           const bakedFilter=[overlayFilter,danmakuLabelFilter].filter(Boolean).join(',')+finish;
           const cleanFilter=[cleanTrim,labelFilter,joined?presentationClock(cleanFps):''].filter(Boolean).join(',')||'null';
           const split=cleanTrim||labelFilter||videoOnly
@@ -1154,9 +1162,9 @@ export class Media {
           outputs=[...(copyClean?copied(out):encode('[clean]',out)),...encode('[danmaku]',bakedOut,true)];
         } else if(copyClean)outputs=copied(out);
         else {
-          const chain=[cleanTrim,filter,...(bakedOnly?[overlayFilter]:[]),labelFilter,joined&&!bakedOnly?presentationClock(cleanFps):''].filter(Boolean).join(',');
+          const chain=[cleanTrim,filter,...(writeDanmaku?[overlayFilter]:[]),labelFilter,joined&&writeClean?presentationClock(cleanFps):''].filter(Boolean).join(',');
           if(chain||videoOnly)filters=['-filter_threads','2','-vf',(chain||'null')+finish];
-          outputs=encode('0:v:0',out,bakedOnly);
+          outputs=encode('0:v:0',dual&&writeDanmaku?bakedOut:out,writeDanmaku);
         }
         try{
           await this.processExportVideo(['-stats_period','1','-progress','pipe:2','-nostats',...(joined||clipInput||trimMixedClip?['-copyts']:[]),'-fflags','+genpts','-threads','2','-f','flv','-i','pipe:0',...filters,...outputs],
@@ -1192,32 +1200,37 @@ export class Media {
       const renderSplit=async()=>{
         copyClean=false;copyAudio=false;job.cleanStreamCopy=false;
         const files=[],bakedFiles=[],failedBlocks=new Set(job.overlaySplitParts?.[splitKey]||[]);
-        const splitBlock=async(start,end,block)=>{
+        const splitBlock=async(start,end,block,holdRadioEdges=false)=>{
           this.assertExportActive();
+          // A roster change can fall between the 15 fps clean and 60 fps
+          // danmaku frame boundaries. Keep any frames due on either clock.
+          const cleanFrames=bakedOnly?0:frameCount(start,end,cleanFps);
+          const danmakuFrames=dual||bakedOnly?frameCount(start,end,fps):0;
+          if(!cleanFrames&&!danmakuFrames)return;
           const stem=`part-${number}-block-${block}`,file=stem+'.mp4',baked=stem+'-danmaku.mp4';
           const cutMarker=block+'@';
           let avatarCut=[...failedBlocks].find(value=>value.startsWith(cutMarker))?.slice(cutMarker.length);
           if(!failedBlocks.has(block)&&avatarCut===undefined)try{
-            await checkpoint.run(stem,()=>renderRange({from:start,to:end,out:file,bakedOut:baked,videoOnly:true,stem}),dual?[file,baked]:[file]);
-            const rate=bakedOnly?fps:cleanFps;
-            files.push({file:path.join(workDir,file),duration:frameCount(start,end,rate)/rate});
-            if(dual)bakedFiles.push({file:path.join(workDir,baked),duration:frameCount(start,end,fps)/fps});
+            const writeClean=cleanFrames>0,writeDanmaku=danmakuFrames>0;
+            const outputs=[...(writeClean||bakedOnly?[file]:[]),...(dual&&writeDanmaku?[baked]:[])];
+            await checkpoint.run(stem,()=>renderRange({from:start,to:end,out:file,bakedOut:baked,videoOnly:true,stem,writeClean,writeDanmaku,holdRadioEdges}),outputs);
+            if(writeClean||bakedOnly)files.push({file:path.join(workDir,file),duration:bakedOnly?danmakuFrames/fps:cleanFrames/cleanFps});
+            if(dual&&writeDanmaku)bakedFiles.push({file:path.join(workDir,baked),duration:danmakuFrames/fps});
             return;
           }catch(error){
             this.assertExportActive();
             if(!overlayFailure(error)||this.closed)throw error;
             if(error.code===avatarBudgetExceeded){
-              const cut=error.splitAt,rate=bakedOnly?fps:dual?Math.min(fps,cleanFps):cleanFps;
-              if(!(cut>start&&cut<end)||!frameCount(start,cut,rate)||!frameCount(cut,end,rate)||block.split('-').length>=10)
-                throw error;
+              const cut=error.splitAt;
+              if(!(cut>start&&cut<end)||block.split('-').length>=10)throw error;
               avatarCut=String(cut);
             }else if(end-start<=2||block.split('-').length>=7)throw error;
             failedBlocks.add(avatarCut===undefined?block:cutMarker+avatarCut);
             job.overlaySplitParts[splitKey]=[...failedBlocks];this.persistExportJob(job);
           }
           const cut=avatarCut===undefined?start+Math.max(1,Math.floor((end-start)/2)):Number(avatarCut);
-          await splitBlock(start,cut,block+'-0');
-          await splitBlock(cut,end,block+'-1');
+          await splitBlock(start,cut,block+'-0',holdRadioEdges||avatarCut!==undefined);
+          await splitBlock(cut,end,block+'-1',holdRadioEdges||avatarCut!==undefined);
         };
         const length=to-from,step=length>60?60:length<2?length:Math.floor(length/2);
         for(let block=0;;block++){
