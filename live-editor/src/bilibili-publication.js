@@ -71,3 +71,18 @@ export function publicationStatus(status) {
     cancelled: copy.已取消,
   })[status] || copy.还未提交;
 }
+
+export function publicationCleanupDetails(waitingIds, automatic = [], quick = []) {
+  const details = new Map();
+  if (!waitingIds.size) return details;
+  for (const [type, jobs] of [[copy.自动投稿, automatic], [copy.快速投稿, quick]]) {
+    for (const job of jobs) {
+      if (!waitingIds.has(job.session) || ['submitted','cancelled','canceled'].includes(job.status)) continue;
+      const stage = publicationStatus(job.retry ? 'waiting-retry' : job.stage || job.status);
+      const label = [type, stage, job.error].filter(Boolean).join(' · ');
+      if (!details.has(job.session)) details.set(job.session, new Set());
+      details.get(job.session).add(label);
+    }
+  }
+  return details;
+}

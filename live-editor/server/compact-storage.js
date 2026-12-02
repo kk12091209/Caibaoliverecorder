@@ -3,6 +3,7 @@ import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {setImmediate as immediate,setTimeout as pause} from 'node:timers/promises';
 import {tags} from './ingest.js';
+import {recordingAnchor} from './recording-content.js';
 import {RecordingClock} from './flv-clock.js';
 import {checkedFile,fingerprint,inside,pathKey,originalTags,isMedia,isCodecHeader,isKeyframe,chunkReaderCount} from './storage-files.js';
 import {codecHeaderSignature,keyframesDigest,directKeyframesDigest} from './source-range-identity.js';
@@ -129,9 +130,16 @@ export class CompactStorage {
         manifest.push({seq:entry.seq,path:entry.path,fingerprint:fingerprint(entry.stat),sha256,mediaOffset,header:identity?.header});
         chunkKeys.push(...expectedKeys.map(key=>({...key,mediaOffset:mediaOffset+key.offset})));mediaOffset+=data.length;chunkHash.update(data);await this.cooperate(source);
       }
+      // A recording may close before its ingestor catches up. Use this existing
+      // full-file scan only when the producer's original identity still matches.
+      const anchor=recordingAnchor(originalStat);
+      const needsContent=this.store.get('SELECT 1 FROM source_file_receipts WHERE source=? AND path=? AND fingerprint=? AND anchor=?',
+        source.id,source.path,sealed,anchor);
+      const wholeFile=needsContent ? digest().update(header) : null;
       const rawHash=digest(),rawKeys=[],headers={},rawClock=new RecordingClock();let rawMediaOffset=0,rawBytes=13,chunkIndex=0;
       for await(const {tag,offset} of originalTags(handle,13,{checkpoint:()=>this.cooperate(source)})) {
         rawBytes=offset+tag.length;
+        wholeFile?.update(tag);
         if(!isMedia(tag))continue;
         if(tag[0]===9&&(tag[11]&15)!==7)throw new Error('原片视频编码与内部索引不符。');
         if(isCodecHeader(tag)){headers[tag[0]===9?'video':'audio']=tag.toString('base64');continue;}
@@ -160,6 +168,11 @@ export class CompactStorage {
         for(const entry of manifest) {
           const mapped=this.store.all('SELECT time,chunk_offset,raw_offset FROM direct_keyframes WHERE source=? AND seq=? ORDER BY chunk_offset',source.id,entry.seq);
           this.store.run('INSERT INTO compact_chunks(source,seq,path,fingerprint,sha256,keys_hash) VALUES(?,?,?,?,?,?)',source.id,entry.seq,entry.path,entry.fingerprint,entry.sha256,directKeyframesDigest(mapped));
+        }
+        if (wholeFile) {
+          const contentProof={prefix:0,sha256:digest().update(wholeFile.digest()).digest('hex'),anchor};
+          this.store.run('UPDATE source_file_receipts SET fingerprint=? WHERE source=? AND path=? AND fingerprint=? AND anchor=?',
+            JSON.stringify({...JSON.parse(sealed),contentProof}),source.id,source.path,sealed,anchor);
         }
         this.store.run("UPDATE source_storage SET mode='direct',status='pending',reason='',fingerprint=?,verified_bytes=?,next_retry=0,updated=? WHERE source=?",sealed,mediaOffset,new Date(this.now()).toISOString(),source.id);
       }));

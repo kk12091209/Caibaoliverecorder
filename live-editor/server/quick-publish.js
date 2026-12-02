@@ -54,7 +54,7 @@ export class QuickPublish {
       export_job TEXT PRIMARY KEY, session TEXT NOT NULL, uid TEXT NOT NULL, title TEXT NOT NULL,
       status TEXT NOT NULL, form TEXT NOT NULL, remote_task TEXT, progress REAL, aid TEXT, bvid TEXT,
       error TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL
-    )`);
+    ); CREATE INDEX IF NOT EXISTS quick_publish_cleanup ON quick_publish_jobs(session,status) WHERE status NOT IN ('submitted','cancelled','canceled')`);
     store.run("UPDATE quick_publish_jobs SET status='uncertain',error=? WHERE status='submitting'", unknownSubmission);
   }
 

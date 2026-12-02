@@ -21,10 +21,12 @@ export async function checkedFile(root,file,{directory=false,missing=false}={}) 
 
 // Sequential bounded reads preserve exact original tag bytes and absolute
 // offsets. No process is spawned and no original recording is modified.
-export async function* originalTags(handle,start=13,{signal,checkpoint}={}) {
+export async function* originalTags(handle,start=13,{signal,checkpoint,end=Infinity}={}) {
   let position=start,buffer=Buffer.alloc(0),bufferOffset=start;
   while(!signal?.aborted) {
-    const next=Buffer.allocUnsafe(1024*1024),{bytesRead}=await handle.read(next,0,next.length,position);
+    const length=Math.min(1024*1024,end-position);
+    if(length<=0){if(buffer.length)throw new Error('已索引区间未结束于完整数据包。');return;}
+    const next=Buffer.allocUnsafe(length),{bytesRead}=await handle.read(next,0,next.length,position);
     if(!bytesRead){if(buffer.length)throw new Error('完整原片末尾存在截断数据，已保留过渡片段。');return;}
     position+=bytesRead;buffer=buffer.length?Buffer.concat([buffer,next.subarray(0,bytesRead)]):next.subarray(0,bytesRead);
     let consumed=0;

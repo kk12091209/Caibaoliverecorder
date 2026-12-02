@@ -16,11 +16,12 @@ export class DeletionMaintenance {
     return this.running;
   }
   async sweep() {
-    const pending = this.store.all(`SELECT s.id,b.session AS batch FROM sessions s
-      LEFT JOIN cleanup_batch_requests b ON b.session=s.id WHERE s.deleted_at<>'' AND s.purge_started_at<>'' ORDER BY s.purge_started_at`);
-    for (const { id, batch } of pending) {
+    const pending = this.store.all(`SELECT s.id,b.session AS batch,0 AS publication,s.purge_started_at AS requested FROM sessions s
+      LEFT JOIN cleanup_batch_requests b ON b.session=s.id WHERE s.deleted_at<>'' AND s.purge_started_at<>''
+      UNION ALL SELECT session,NULL,1,requested FROM publication_cleanup_waits ORDER BY requested`);
+    for (const { id, batch, publication } of pending) {
       if (this.closed || this.busy()) return;
-      try { await this.remove(id,{batch:!!batch}); }
+      try { await this.remove(id,{batch:!!batch,...(publication && {afterPublication:true})}); }
       catch (error) {
         this.lastError = error.message;
         this.store.run('UPDATE sessions SET purge_error=? WHERE id=?',error.message,id);

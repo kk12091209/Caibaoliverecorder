@@ -24,6 +24,7 @@ import RecordingSettings from './components/RecordingSettings.vue';
 import SettingsGroup from './components/SettingsGroup.vue';
 import StorageCleanupPanel from './components/StorageCleanupPanel.vue';
 import DeferredCleanupPanel from './components/DeferredCleanupPanel.vue';
+import PublicationCleanupRow from './components/PublicationCleanupRow.vue';
 import RecorderStatus from './components/RecorderStatus.vue';
 import WorkbenchThemePicker from './components/WorkbenchThemePicker.vue';
 import { DEFAULT_WORKBENCH_THEME, isWorkbenchTheme } from '../shared/workbench-theme.js';
@@ -58,7 +59,7 @@ import { toRecordingInput } from './recording-time.js';
 import { overlayWindow as makeOverlayWindow, containsOverlay } from './message-window.js';
 import { isDesktop, isMacDesktop, openAuthorPage, openStudioPage, pickExportFolder } from './desktop.js';
 import { api } from './api.js';
-import { publicationRetryLabel, publicationStatus, publicationTransferLabel } from './bilibili-publication.js';
+import { publicationCleanupDetails, publicationRetryLabel, publicationStatus, publicationTransferLabel } from './bilibili-publication.js';
 import { roomAvailable } from './room-status.js';
 import { stateSync } from './state-sync.js';
 import { createBackdropClickGuard } from './backdrop-click.js';
@@ -163,6 +164,9 @@ const danmakuPreference=ref(true),bottomTab=ref('clips');
 const danmakuVisible=computed(()=>!!selected.value&&danmakuPreference.value);
 watch(selected,()=>{danmakuPreference.value=true;},{flush:'sync'});
 const pendingCleanup=computed(()=>(state.value.pendingCleanup||[]).map(item=>({...item,task:state.value.deletions?.find(task=>task.id===item.id)})));
+const cleanupAfterPublication=computed(()=>new Set(pendingCleanup.value.filter(item=>item.waitingForPublication).map(item=>item.id)));
+const cleanupPublicationDetails=computed(()=>publicationCleanupDetails(cleanupAfterPublication.value,state.value.autoPost?.jobs,state.value.quickPublish));
+const batchCandidates=computed(()=>pendingCleanup.value.filter(item=>!item.waitingForPublication));
 const storageCleanupRevision = computed(() => JSON.stringify([
   state.value.pendingCleanup?.map(({ id }) => id) ?? [], state.value.retainedCleanup ?? [],
 ]));
@@ -192,10 +196,13 @@ const deleteBlock=computed(()=>{
   const s=[...materialSessions.value,...pendingCleanup.value].find(s=>s.id===confirmTarget.value.id);
   if(!s)return ui.workbench.素材已被永久删除;
   if(s.status!=='finished')return ui.workbench.录制中禁止删除;
+  if(s.publicationCleanupEligible)return '';
   if(state.value.jobs.some(j=>j.session===s.id&&j.status==='save_failed'))return ui.workbench.待保存成片阻止删除;
   if(s.archive_status==='running'||state.value.jobs.some(j=>j.session===s.id&&['queued','running','finalizing','saving','cancelling'].includes(j.status)))return ui.workbench.素材使用中禁止删除;
   return '';
 });
+const confirmAfterPublication=computed(()=>modal.value==='delete-session' &&
+  materialSessions.value.some(s=>s.id===confirmTarget.value?.id && s.publicationCleanupEligible));
 const modalTitle=computed(()=>({settings:ui.workbench.设置,'auto-post':ui.autoPost.设置,'quick-publish':ui.autoPost.快速投稿,'edit-message':ui.workbench.编辑文本,lottery:lotteryEditing.value?ui.workbench.编辑奖品备注:ui.workbench.天选时刻中奖名单,'danmaku-style':ui.workbench.调整弹幕样式,'recording-style':ui.workbench.调整录制样式,'cookie-management':ui.common.Cookie管理,'xiaohongshu-cookie-notice':ui.credentials.小红书采集提示标题,export:exportScope.value==='full'?ui.workbench.导出完整素材:ui.workbench.导出选段,'choose-room':ui.workbench.选择主播,'remove-room':ui.common.移除监控主播,'delete-session':ui.workbench.删除已录制素材,'delete-job':abandonSave.value?ui.workbench.放弃这次导出:ui.workbench.删除导出任务,'retry-save':ui.workbench.更换保存位置})[modal.value]||'');
 const activeSession=computed(()=>materialSessions.value.find(s=>s.id===selected.value)||detail.value);
 const preparationEnabled=computed(()=>state.value.preparation?.enabled!==false);
@@ -518,7 +525,7 @@ async function notifyCleanupFinished(id, request, retained) {
 function applyState(value){
   state.value=value;
   const reloadingPages=pages.acceptState(value);
-  if(selected.value&&(value.pendingCleanup?.some(s=>s.id===selected.value)||
+  if(selected.value&&(value.pendingCleanup?.some(s=>s.id===selected.value && !s.waitingForPublication)||
     !reloadingPages&&!materialSessions.value.some(s=>s.id===selected.value)))resetSelection();
   for(const [id,request] of requestedDeletions){
     if(!request.notifying&&!value.sessions.some(s=>s.id===id)&&!value.pendingCleanup?.some(s=>s.id===id)&&!value.deletions?.some(s=>s.id===id)){
@@ -706,7 +713,12 @@ async function confirmJobRemoval(){
   catch(e){jobDeleteError.value=e.message;if(!recordOnly)await loadJobDeletePreview(false);}
   finally{modalBusy.value=false;}
 }
-function requestDelete(session){closeContext();materialDeleteError.value='';confirmTarget.value={id:session.id,title:session.title,created:session.created,duration:session.duration};modal.value='delete-session';}
+function requestDelete(session){
+  closeContext();
+  if(cleanupAfterPublication.value.has(session.id)){void openCleanup();return;}
+  materialDeleteError.value='';
+  confirmTarget.value={id:session.id,title:session.title,created:session.created,duration:session.duration};modal.value='delete-session';
+}
 async function deleteRecording(id){
   // Only wait for acceptance; a disconnected page never cancels confirmed cleanup.
   return api('sessions/'+id+'/delete',{confirmed:true,background:true},{signal:AbortSignal.timeout(15000)});
@@ -742,8 +754,8 @@ async function stopDeferredCleanup(session) {
   }
 }
 async function cleanVisibleMaterials(event){
-  if(event.detail>1||cleanupBatchSize.value||cleanupRequests.value.size||!pendingCleanup.value.length)return;
-  const batch=pendingCleanup.value;
+  if(event.detail>1||cleanupBatchSize.value||cleanupRequests.value.size||!batchCandidates.value.length)return;
+  const batch=batchCandidates.value;
   const ids=batch.map(item=>item.id);
   cleanupBatchSize.value=ids.length;
   finishCleanupId.value='';
@@ -762,7 +774,7 @@ async function cleanVisibleMaterials(event){
     void refresh();
   }
 }
-const finishCleanupItem=computed(()=>pendingCleanup.value.find(item=>item.id===finishCleanupId.value && item.canFinishWithoutFiles===true && !item.task));
+const finishCleanupItem=computed(()=>batchCandidates.value.find(item=>item.id===finishCleanupId.value && item.canFinishWithoutFiles===true && !item.task));
 watch([modal,finishCleanupItem],([view,item])=>{if(view!=='settings'||!item)finishCleanupId.value='';});
 function requestFinishCleanup(id){
   finishCleanupId.value=id;
@@ -803,6 +815,22 @@ async function retryCleanup(item,keepRetained=false){
   }catch(error){tell(error.message);}
   finally{cleanupRequests.value.delete(item.id);}
 }
+async function changePublicationCleanup(id,abandon=false){
+  const current=pendingCleanup.value.find(item=>item.id===id && item.waitingForPublication);
+  if(!current || (abandon && !current.publicationNeedsAttention) || cleanupRequests.value.has(id))return;
+  cleanupRequests.value.add(id);
+  try{
+    const options={signal:AbortSignal.timeout(15000)};
+    if(abandon){
+      const result=await api('sessions/'+encodeURIComponent(id)+'/retry-cleanup',{abandonPublication:true,confirmed:true},options);
+      tell(result.waitingForPublication?ui.workbench.已安排投稿后清理:ui.workbench.已开始后台清理可继续操作其他素材,'success');
+    }else{
+      const result=await api('sessions/'+encodeURIComponent(id)+'/cancel-publication-cleanup',{confirmed:true},options);
+      tell(result.cancelled?ui.workbench.已撤回自动清理:ui.workbench.自动清理状态已变化,'success');
+    }
+  }catch(error){tell(error.name==='TimeoutError'?ui.workbench.清理操作响应超时:error.message);}
+  finally{await refresh();cleanupRequests.value.delete(id);}
+}
 async function requestRemove(room){
   if(!roomAvailable(room,state.value.recorder)||roomBusyIds.value.includes(room.key))return;
   anchorModalReturnFocus=anchorMenu.value?.trigger;
@@ -814,7 +842,16 @@ async function requestRemove(room){
 }
 async function confirmRemoval(){if(!['remove-room','delete-session'].includes(modal.value)||!confirmTarget.value||modalBusy.value||deleteBlock.value)return;modalBusy.value=true;const kind=modal.value,target=confirmTarget.value;try{
   if(kind==='remove-room'){await api('anchors/'+target.key+'/remove',{confirmed:true});tell(ui.workbench.已移除监控主播已录制素材保留,'success');}
-  else if(kind==='delete-session'){materialDeleteError.value='';await deleteRecording(target.id);requestedDeletions.set(target.id,{title:target.title});pages.forget(target.id);editor.forget(target.id);if(selected.value===target.id)resetSelection();tell(ui.workbench.已开始后台清理可继续操作其他素材,'success');}
+  else if(kind==='delete-session'){
+    materialDeleteError.value='';
+    const result=await deleteRecording(target.id);
+    if(result.waitingForPublication)tell(ui.workbench.已安排投稿后清理,'success');
+    else {
+      requestedDeletions.set(target.id,{title:target.title});
+      pages.forget(target.id);editor.forget(target.id);if(selected.value===target.id)resetSelection();
+      tell(ui.workbench.已开始后台清理可继续操作其他素材,'success');
+    }
+  }
   modal.value='';if(kind==='remove-room')anchorModalReturnFocus=null;void refresh();
 }catch(e){if(kind==='delete-session'){materialDeleteError.value=e.name==='TimeoutError'?ui.workbench.清理确认超时:e.message;tell(materialDeleteError.value);void refresh();}else tell(e.message);}finally{modalBusy.value=false;}}
 function statusText(s){return ({recording:ui.common.录制中,waiting:ui.common.等待重连,finishing:ui.workbench.整理中,finished:ui.workbench.已完成,importing:ui.workbench.整理中})[s]||s;}
@@ -1262,7 +1299,7 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
         <Pause v-if="menuPreparationAction==='pause'" :size="16"/><Play v-else :size="16"/>{{ preparationActionLabel(menuPreparation,true) }}
       </button>
       <p v-if="!preparationEnabled&&menuScopeAction==='full'" class="context-hint">{{ ui.workbench.请在设置中开启后台预处理 }}</p>
-      <button role="menuitem" class="context-danger" @click="requestDelete(sessionMenu.session)"><Trash2 :size="16"/>{{ ui.workbench.删除素材 }}</button>
+      <button role="menuitem" :class="{'context-danger':!cleanupAfterPublication.has(sessionMenu.session.id)}" @click="requestDelete(sessionMenu.session)"><Trash2 :size="16"/>{{ cleanupAfterPublication.has(sessionMenu.session.id)?ui.workbench.素材清理进度查看:ui.workbench.删除素材 }}</button>
     </div>
     <div v-if="jobMenu" class="session-context job-context" role="menu" :aria-label="ui.workbench.导出任务操作" tabindex="-1" :style="{left:jobMenu.x+'px',top:jobMenu.y+'px'}" @pointerdown.stop @keydown.up.prevent="messageMenuKey" @keydown.down.prevent="messageMenuKey">
       <button v-if="canQuickPublish(jobMenuTarget)" type="button" role="menuitem" @click="openQuickPublish(jobMenuTarget)"><PlatformBadge platform="bilibili" compact decorative/>{{ ui.autoPost.快速投稿 }}</button>
@@ -1288,8 +1325,8 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
           <p v-if="jobDeleteBlock&&!jobPreviewLoading" class="inline-warning">{{ jobDeleteBlock }}</p>
           <button v-if="!jobDeleteRecordOnly&&!jobPreviewLoading&&!modalBusy&&(!jobDeletePreview||jobDeletePreview.blocked)" class="button small" @click="loadJobDeletePreview()">{{ ui.workbench.重新核对文件 }}</button>
         </template>
-        <template v-else-if="modal==='delete-session'"><p>{{ ui.workbench.确认删除 }}{{ confirmTarget.title }}」？</p><p class="confirm-meta">{{ date(confirmTarget.created) }} · {{ format(confirmTarget.duration) }}</p><p>{{ ui.workbench.永久删除素材确认 }}</p><p class="muted">{{ ui.workbench.已导出的成片保留 }}</p><p v-if="materialDeleteError" class="inline-warning" role="alert">{{ materialDeleteError }}</p><p v-if="deleteBlock" class="inline-warning">{{ deleteBlock }}</p></template>
-        <div class="confirm-actions"><button class="button" :class="{'job-delete-cancel':modal==='delete-job'}" :disabled="modalBusy" @click="closeModal">{{ ui.common.取消 }}</button><button class="button danger" :disabled="modalBusy||!!(modal==='delete-job'?jobDeleteBlock:deleteBlock)" @click="modal==='delete-job'?confirmJobRemoval():confirmRemoval()"><LoaderCircle v-if="modalBusy" class="spin" :size="16"/>{{ modal==='delete-job'&&jobDeleteRecordOnly?ui.workbench.确认移除记录:modal==='remove-room'?ui.common.确认移除:ui.workbench.确认永久删除 }}</button></div>
+        <template v-else-if="modal==='delete-session'"><p>{{ confirmAfterPublication?ui.workbench.排队清理确认(confirmTarget.title):ui.workbench.确认删除+confirmTarget.title+'」？' }}</p><p class="confirm-meta">{{ date(confirmTarget.created) }} · {{ format(confirmTarget.duration) }}</p><p>{{ confirmAfterPublication?ui.workbench.投稿后清理说明:ui.workbench.永久删除素材确认 }}</p><p class="muted">{{ ui.workbench.已导出的成片保留 }}</p><p v-if="materialDeleteError" class="inline-warning" role="alert">{{ materialDeleteError }}</p><p v-if="deleteBlock" class="inline-warning">{{ deleteBlock }}</p></template>
+        <div class="confirm-actions"><button class="button" :class="{'job-delete-cancel':modal==='delete-job'}" :disabled="modalBusy" @click="closeModal">{{ ui.common.取消 }}</button><button class="button danger" :disabled="modalBusy||!!(modal==='delete-job'?jobDeleteBlock:deleteBlock)" @click="modal==='delete-job'?confirmJobRemoval():confirmRemoval()"><LoaderCircle v-if="modalBusy" class="spin" :size="16"/>{{ modal==='delete-job'&&jobDeleteRecordOnly?ui.workbench.确认移除记录:modal==='remove-room'?ui.common.确认移除:confirmAfterPublication?ui.workbench.投稿结束后清理:ui.workbench.确认永久删除 }}</button></div>
       </template>
       <template v-else-if="modal==='choose-room'"><h2><Radio :size="22"/>{{ ui.workbench.选择主播 }}</h2>
         <p v-if="roomChoice.candidates.length>1">{{ ui.workbench.找到同号房间请选择主播 }}</p><p v-else>{{ ui.workbench.请确认要添加的主播 }}</p>
@@ -1335,12 +1372,20 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
             <div class="setting-info"><span>{{ ui.workbench.完整原始录像与弹幕 }}</span><code>{{ state.paths?.originals }}</code><button class="text-button" @click="openFolder({kind:'originals'})">{{ ui.workbench.打开原始素材文件夹 }}</button></div>
             <section v-if="pendingCleanup.length||cleanupBatchSize" class="cleanup-settings" :aria-label="ui.workbench.素材清理进度">
               <strong>{{ ui.workbench.素材清理进度素材清理进度 }}{{ pendingCleanup.length }}）</strong>
-              <p id="cleanup-batch-description" class="muted" :title="ui.workbench.清理大小说明">{{ ui.workbench.批量清理范围说明 }}</p>
-              <button type="button" class="button primary" aria-describedby="cleanup-batch-description" :disabled="!!cleanupBatchSize||!!cleanupRequests.size" @click="cleanVisibleMaterials">
-                {{ cleanupBatchSize?ui.workbench.正在清理几条素材(cleanupBatchSize):ui.workbench.清理这几条素材(pendingCleanup.length) }}
-              </button>
+              <template v-if="batchCandidates.length||cleanupBatchSize">
+                <p id="cleanup-batch-description" class="muted" :title="ui.workbench.清理大小说明">{{ ui.workbench.批量清理范围说明 }}
+                  <span v-if="cleanupAfterPublication.size">{{ ui.workbench.批量清理跳过投稿 }}</span>
+                </p>
+                <button type="button" class="button primary" aria-describedby="cleanup-batch-description" :disabled="!!cleanupBatchSize||!!cleanupRequests.size" @click="cleanVisibleMaterials">
+                  {{ cleanupBatchSize?ui.workbench.正在清理几条素材(cleanupBatchSize):ui.workbench.清理这几条素材(batchCandidates.length) }}
+                </button>
+              </template>
               <template v-for="item in pendingCleanup" :key="item.id">
-                <div class="cleanup-row">
+                <PublicationCleanupRow v-if="item.waitingForPublication" :item="item" :busy="cleanupRequests.has(item.id)" :stages="cleanupPublicationDetails.get(item.id)"
+                  @cancel="changePublicationCleanup(item.id)" @abandon="changePublicationCleanup(item.id,true)">
+                  {{ date(item.created) }} · {{ format(item.duration) }}
+                </PublicationCleanupRow>
+                <div v-else class="cleanup-row">
                   <div>
                     <strong>{{ item.title }}</strong><small>{{ date(item.created) }} · {{ format(item.duration) }}</small>
                     <p role="status">{{ cleanupLabel(item) }}</p><small v-if="item.task?.detail">{{ item.task.detail }}</small>

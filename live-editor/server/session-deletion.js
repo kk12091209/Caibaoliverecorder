@@ -1,4 +1,5 @@
 import { DeletionControl } from './deletion-control.js';
+import {requestPublicationCleanup} from './publication-cleanup.js';
 
 // The confirmed request is durable before any await. Readers see deleted_at
 // immediately; an OS operation keeps its task/locks until it actually settles.
@@ -15,8 +16,16 @@ export class SessionDeletion {
       detail: task.control.signal.aborted ? `等待${task.control.detail || '文件操作'}结束后自动重试` : task.control.detail,
       completed: task.control.completed || 0, total: task.control.total || 0, attempt: task.attempt }));
   }
-  start(id, { retry = false, keepRetained = false, finishWithoutFiles = false, batch = false } = {}) {
+  start(id, { retry = false, keepRetained = false, finishWithoutFiles = false, batch = false,afterPublication=false,abandonPublication=false } = {}) {
     if (this.closed) throw new Error('后台正在退出，请稍后重试。');
+    if (!batch && !finishWithoutFiles && (afterPublication || abandonPublication || !retry ||
+        this.store.get('SELECT 1 FROM publication_cleanup_waits WHERE session=?',id))) {
+      const waiting=requestPublicationCleanup(this.store,id,{onlyWaiting:afterPublication,abandonPublication});
+      if (waiting) {
+        const accepted={accepted:true,id,...waiting};
+        return {accepted,done:Promise.resolve({ok:true,...accepted})};
+      }
+    }
     if (batch) {
       const row=this.store.get('SELECT deleted_at,purge_started_at,purged_at FROM sessions WHERE id=?',id);
       if (!row || row.purged_at) return {accepted:{accepted:true,pending:false,id},done:Promise.resolve({ok:true,alreadyFinished:true,pending:false,id,deletedFiles:0,freedBytes:0,deferredFiles:0})};
@@ -49,7 +58,7 @@ export class SessionDeletion {
   async delete(id, { signal,...options } = {}) {
     const running=this.has(id);
     const task = this.start(id,options);
-    if (running) return task.accepted;
+    if (running || !task.control) return task.accepted;
     const abort = () => task.control.stop();
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();

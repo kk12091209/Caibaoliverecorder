@@ -1,13 +1,16 @@
+import {recordIndexedXml,observeClosedRecording,truncatedRecordingTail} from './interrupted-recording-receipts.js';
 import { decodeXML, chatEventPattern, xmlAttributes } from './chat-xml.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import {collectRecordingContent} from './recording-content.js';
 import { acquireReader, checkedFile, fingerprint, originalTags, isMedia, isCodecHeader, tags } from './storage-files.js';
 import { chatRate, isLongChat } from './chat-rules.js';
 import {mediaDigest,keyframesDigest,codecHeaderSignature,readSealedChunk,verifyDirectKeyframes,metadataOnlyChange,verifiedDirectChunks} from './source-range-identity.js';
 import {timestamp, RecordingClock} from './flv-clock.js';
 import {giftFromXml,retractSuperChat,saveGift} from './gifts.js';
 import {senderFromXml,saveSender} from './senders.js';
+import {hasRecordingSpace,isRecordingSpaceError} from './recording-disk-space.js';
 export {tags} from './storage-files.js';
 export {timestamp} from './flv-clock.js';
 
@@ -16,6 +19,7 @@ function writeTimestamp(tag, ms) { const value = Math.max(0, Math.round(ms)) >>>
 export function retime(tag, ms) { const b = Buffer.from(tag); writeTimestamp(b, ms); return b; }
 const STREAM_BATCH_BYTES = 256 * 1024;
 const ARCHIVE_XML_BATCH = 4;
+const SPACE_RECHECK_MS = 30000;
 const VISIBLE_SOURCE = "EXISTS (SELECT 1 FROM sessions WHERE id=s.session AND deleted_at='')";
 function videoData(b) { return b[0] === 9 && b.length > 16 && b[12] === 1; }
 function keyframe(b) { return videoData(b) && b[11] >> 4 === 1; }
@@ -23,8 +27,9 @@ function keyframe(b) { return videoData(b) && b[11] >> 4 === 1; }
 export class Ingestor {
   constructor(store, { now = Date.now, xmlRetryMs = 30000, maxBufferedBytes = 64 * 1024 * 1024, maxTotalBufferedBytes = 256 * 1024 * 1024, maxBufferedTags = 100000, stalledMediaMs = 30000 } = {}) {
     for(const value of [maxBufferedBytes,maxTotalBufferedBytes,maxBufferedTags,stalledMediaMs])if(!Number.isSafeInteger(value)||value<=0)throw new Error('索引缓存预算必须是正整数。');
-    this.store = store; this.states = new Map(); this.xmlStates = new Map(); this.health = new Map(); this.now = now; this.xmlRetryMs = xmlRetryMs; this.busy = false; this.timer = null;
+    this.store = store; store.ingestor=this; this.states = new Map(); this.xmlStates = new Map(); this.health = new Map(); this.now = now; this.xmlRetryMs = xmlRetryMs; this.busy = false; this.timer = null;
     this.pendingXml = new Set(); this.historyXml = new Set(); this.sleepingXml = new Map(); this.nextHistoryCheck = 0;
+    this.waitingForSpace = new Map();
     this.maxBufferedBytes=maxBufferedBytes;this.maxTotalBufferedBytes=maxTotalBufferedBytes;this.maxBufferedTags=maxBufferedTags;this.stalledMediaMs=stalledMediaMs;
   }
   checkBuffer(state,tag) {
@@ -46,6 +51,7 @@ export class Ingestor {
   stop() {
     clearInterval(this.timer); this.states.clear(); this.xmlStates.clear();
     this.pendingXml.clear(); this.historyXml.clear(); this.sleepingXml.clear(); this.nextHistoryCheck = 0;
+    this.waitingForSpace.clear();
   }
   queueXml(id) {
     const state = this.xmlStates.get(id);
@@ -85,6 +91,18 @@ export class Ingestor {
   }
   sourceError(source, error) {
     this.states.delete(source.id);
+    if (isRecordingSpaceError(error)) {
+      if (!this.waitingForSpace.has(source.id))
+        this.store.diagnostics?.record('素材索引',`素材 ${source.id} 的索引磁盘空间不足，等待恢复后继续。`,{level:'警告'});
+      // The database may itself be full. Keep the last committed source.pos
+      // and avoid writing a permanent source error during this wait.
+      this.waitingForSpace.set(source.id, {
+        directory: error.errcode ? this.store.root : path.join(this.store.root,'chunks',source.id),
+        nextCheck: this.now() + SPACE_RECHECK_MS,
+      });
+      return;
+    }
+    this.waitingForSpace.delete(source.id);
     if (error.code === 'ENOENT') return;
     this.store.run('UPDATE sources SET error=? WHERE id=?', error.message, source.id);
     this.store.run('UPDATE sessions SET error=? WHERE id=?', error.message, source.session);
@@ -95,14 +113,22 @@ export class Ingestor {
       const rows = this.store.all(`SELECT s.* FROM sources s WHERE s.closed<2 AND s.error='' AND ${VISIBLE_SOURCE} ORDER BY s.closed`);
       const active=new Set(rows.map(source=>source.id));
       for(const id of this.states.keys())if(!active.has(id))this.states.delete(id);
+      for(const id of this.waitingForSpace.keys())if(!active.has(id))this.waitingForSpace.delete(id);
       for (const source of rows) {
         this.historyXml.delete(source.id); this.pendingXml.delete(source.id); this.sleepingXml.delete(source.id);
+        const wait=this.waitingForSpace.get(source.id);
+        if (wait) {
+          if (this.now()<wait.nextCheck) continue;
+          wait.nextCheck=this.now()+SPACE_RECHECK_MS;
+          if (!await hasRecordingSpace(wait.directory) || !this.store.session(source.session)) continue;
+        }
         try {
           await this.readSource(source); await this.readDanmaku(source);
+          if (wait) this.waitingForSpace.delete(source.id);
           if (source.closed === 1 && !this.states.has(source.id)) this.queueXml(source.id);
         } catch (error) { this.sourceError(source, error); }
       }
-      await this.store.linkmic?.tick(rows);
+      await this.store.linkmic?.tick(this.waitingForSpace.size ? rows.filter(row=>!this.waitingForSpace.has(row.id)) : rows);
       for (const id of this.archiveXmlBatch(active)) {
         const source = this.store.get(`SELECT s.* FROM sources s WHERE s.id=? AND s.closed=2 AND s.error='' AND ${VISIBLE_SOURCE}`, id);
         if (!source) { this.xmlStates.delete(id); continue; }
@@ -121,20 +147,22 @@ export class Ingestor {
     }
     const file = await fs.open(source.path, 'r');
     try {
-      const stat = await file.stat();
+      const stat = await file.stat({bigint:true}), fileSize=Number(stat.size);
+      if (source.closed===1) observeClosedRecording(this.store,source,source.path,stat);
       const health=this.healthState(source.id),initialPos=state.pos;
-      health.observedAt=this.now();health.lastIngestAt=health.observedAt;health.unreadBytes=Math.max(0,stat.size-state.pos);
-      if (stat.size < 13) return;
+      health.observedAt=this.now();health.lastIngestAt=health.observedAt;health.unreadBytes=Math.max(0,fileSize-state.pos);
+      if (fileSize < 13) return;
       if (state.pos === 13 && !state.parts.length) {
         const head = Buffer.alloc(13); await file.read(head, 0, 13, 0);
         if (head.toString('ascii', 0, 3) !== 'FLV' || head.readUInt32BE(5) !== 9) throw new Error('当前版本需要标准 FLV 录制文件。');
       }
       let scanned = 0, incompleteTail = false;
-      while (state.pos < stat.size && scanned < 32 * 1024 * 1024) {
-        const size = Math.min(20 * 1024 * 1024, stat.size - state.pos);
+      while (state.pos < fileSize && scanned < 32 * 1024 * 1024) {
+        const size = Math.min(20 * 1024 * 1024, fileSize - state.pos);
         const buffer = Buffer.alloc(size); const { bytesRead } = await file.read(buffer, 0, size, state.pos);
         const { items, consumed } = tags(buffer.subarray(0, bytesRead));
         if (!consumed) { incompleteTail = true; break; }
+        if (source.closed===0) collectRecordingContent(state,stat,state.pos,buffer.subarray(0,consumed));
         for (const { tag } of items) {
           const type = tag[0];
           if (type === 8 || type === 9) {
@@ -160,11 +188,11 @@ export class Ingestor {
             }
           }
           state.pos += tag.length;
-          health.unreadBytes=Math.max(0,stat.size-state.pos);
+          health.unreadBytes=Math.max(0,fileSize-state.pos);
         }
         scanned += consumed;
       }
-      if (source.closed === 1 && state.pos >= stat.size) {
+      if (source.closed === 1 && state.pos >= fileSize) {
         await this.flush(source, state);
         this.store.run('UPDATE sources SET closed=2,pos=?,header=? WHERE id=?', state.pos, JSON.stringify(state.header), source.id);
         this.states.delete(source.id);
@@ -172,7 +200,7 @@ export class Ingestor {
       } else if (source.closed === 1 && incompleteTail) {
         // A crashed writer may leave a partial final tag; preserve original bytes and report the truncated tail.
         await this.flush(source, state);
-        this.store.run('UPDATE sources SET closed=2,error=? WHERE id=?', '末尾存在未写完整的数据包；已保留原文件。', source.id);
+        this.store.run('UPDATE sources SET closed=2,pos=?,error=? WHERE id=?', state.pos, truncatedRecordingTail, source.id);
         this.states.delete(source.id);
       }
       if(state.pos>initialPos)health.lastProgressAt=this.now();
@@ -185,7 +213,13 @@ export class Ingestor {
     const folder = path.join(this.store.root, 'chunks', source.id); await fs.mkdir(folder, { recursive: true });
     const target = path.join(folder, `${String(state.seq).padStart(8, '0')}.flvpart`);
     const data=Buffer.concat(state.parts),out = await fs.open(target + '.tmp', 'w');
-    try { await out.writeFile(data); await out.sync(); } finally { await out.close(); }
+    try { await out.writeFile(data); await out.sync(); }
+    catch (error) {
+      // Release a short write's bytes through its own handle. A later pass
+      // rebuilds this sequence from the unchanged, committed FLV offset.
+      if (isRecordingSpaceError(error)) await out.truncate(0).catch(()=>{});
+      throw error;
+    } finally { await out.close(); }
     await fs.rename(target + '.tmp', target);
     const sealed=fingerprint(await fs.stat(target,{bigint:true}));
     const start = source.start + state.start, end = source.start + state.end;
@@ -211,7 +245,7 @@ export class Ingestor {
       if (previous?.ioRetryAt) delete previous.ioRetryAt;
     } catch (error) {
       const state=this.xmlStates.get(source.id);
-      if (!state || !['EACCES','EPERM','EBUSY','EIO','ESTALE','ENODEV','ENXIO','EMFILE','ENFILE','ETIMEDOUT','EISDIR'].includes(error.code)) throw error;
+      if (!state || !isRecordingSpaceError(error) && !['EACCES','EPERM','EBUSY','EIO','ESTALE','ENODEV','ENXIO','EMFILE','ENFILE','ETIMEDOUT','EISDIR'].includes(error.code)) throw error;
       if (!state.ioRetryAt) this.store.diagnostics?.record('弹幕索引',`素材 ${source.id} 的弹幕文件暂时无法读取（${error.code}），稍后重试。`,{level:'警告'});
       state.complete=false;
       state.nextCheck=state.ioRetryAt=this.now()+this.xmlRetryMs;
@@ -235,7 +269,9 @@ export class Ingestor {
     };
     let file; try { file = await fs.open(source.xml, 'r'); } catch (e) { if (e.code === 'ENOENT') { observed('missing'); return; } throw e; }
     try {
-      const stat = await file.stat(); observed(`${stat.size}:${stat.mtimeMs}`);
+      const precise = await file.stat({bigint:true});
+      if (current.closed>0) observeClosedRecording(this.store,source,source.xml,precise);
+      const stat={size:Number(precise.size),mtimeMs:Number(precise.mtimeMs)}; observed(`${stat.size}:${stat.mtimeMs}`);
       if (stat.size <= current.xmlpos) return;
       const buffer = Buffer.alloc(Math.min(4 * 1024 * 1024, stat.size - current.xmlpos));
       const { bytesRead } = await file.read(buffer, 0, buffer.length, current.xmlpos);
@@ -289,7 +325,9 @@ export class Ingestor {
         // New rows and their flags become visible atomically to the rowid
         // cursor. Rebuild only when a previously indexed row is reclassified.
         if(changed)this.store.density?.invalidate(source.session);
-        this.store.run('UPDATE sources SET xmlpos=? WHERE id=?', byteOffset + Buffer.byteLength(text.slice(previousStart, consumed)), source.id);
+        const nextPos=byteOffset + Buffer.byteLength(text.slice(previousStart, consumed));
+        recordIndexedXml(this.store,source,precise,current.xmlpos,buffer.subarray(0,nextPos-current.xmlpos));
+        this.store.run('UPDATE sources SET xmlpos=? WHERE id=?', nextPos, source.id);
       });
       // The recorder closes the <i> document when its XML writer is disposed.
       // Only seal after reading the actual EOF, never after a bounded backlog read.

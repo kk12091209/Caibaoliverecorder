@@ -87,6 +87,25 @@ test('a completed deletion invalidates another window’s cached and in-flight p
   assert.equal(pages.materialSessions.value.length,203);
   assert.ok(!pages.materialSessions.value.some(item=>item.id===rows[1].id));
 });
+test('publication cleanup waits keep recent and older materials available until physical deletion',async t=>{
+  const recent={id:'recent',created:'2026-10-01'}, older={id:'older',created:'2026-09-01'};
+  const state=ref({sessions:[recent],pendingCleanup:[],materialListVersion:'unchanged'});
+  const pages=useMaterialPages({state,api:async()=>({sessions:[older],materialListVersion:'unchanged'}),onError:assert.fail});
+  t.after(pages.close);
+  const visible=()=>pages.materialSessions.value.map(row=>row.id);
+  const accept=rows=>{state.value={...state.value,pendingCleanup:rows};pages.acceptState(state.value);};
+  accept([]);
+  await pages.loadOlderSessions();
+  accept([recent,older].map(({id})=>({id,waitingForPublication:true})));
+  assert.deepEqual(visible(),['recent','older']);
+  accept([{id:'recent',waitingForPublication:true}]);
+  assert.deepEqual(visible(),['recent','older']);
+  accept([{id:'older'}, {id:'recent',waitingForPublication:true}]);
+  assert.deepEqual(visible(),['recent']);
+  accept([]);
+  assert.deepEqual(visible(),['recent']);
+});
+
 test('API retains timeout and cancellation across the request and response body',async t=>{
   for (const name of ['TimeoutError','AbortError']){
     for (const duringBody of [false,true]){

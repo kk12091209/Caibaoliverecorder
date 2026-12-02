@@ -55,7 +55,7 @@ export class AutoPost {
       session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
       room TEXT NOT NULL, config TEXT NOT NULL, status TEXT NOT NULL,
       export_job TEXT, result TEXT, error TEXT NOT NULL DEFAULT ''
-    )`);
+    ); CREATE INDEX IF NOT EXISTS auto_post_cleanup ON auto_post_jobs(session,status) WHERE status NOT IN ('submitted','cancelled','canceled')`);
   }
 
   get configured() { return this.credentials.snapshot().platforms.bilibili.configured; }

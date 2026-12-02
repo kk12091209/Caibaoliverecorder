@@ -5,7 +5,7 @@ export function useMaterialPages({state,api,onError,onReloaded}) {
   const older=ref([]), loadingOlder=ref(false), noMoreSessions=ref(false);
   let cursor, pageCount=0, requestedPages=0, generation=0, version, controller, reloading=false;
   const materialSessions=computed(()=>{
-    const seen=new Set(state.value.pendingCleanup?.map(item=>item.id));
+    const seen=physicallyCleaningIds(state.value);
     return [...state.value.sessions,...older.value].filter(item=>{
       if(seen.has(item.id))return false;
       seen.add(item.id);
@@ -38,10 +38,8 @@ export function useMaterialPages({state,api,onError,onReloaded}) {
       loadingOlder.value=false;noMoreSessions.value=false;reloading=!!requestedPages;
       if(reloading)void fetchPages(requestedPages);
     }
-    if(value.pendingCleanup?.length){
-      const removed=new Set(value.pendingCleanup.map(item=>item.id));
-      older.value=older.value.filter(item=>!removed.has(item.id));
-    }
+    const removed=physicallyCleaningIds(value);
+    if(removed.size && older.value.some(item=>removed.has(item.id)))older.value=older.value.filter(item=>!removed.has(item.id));
     return reloading;
   }
   function loadOlderSessions(){
@@ -52,4 +50,8 @@ export function useMaterialPages({state,api,onError,onReloaded}) {
   function forget(id){older.value=older.value.filter(item=>item.id!==id);}
   function close(){generation++;controller?.abort();}
   return {materialSessions,loadingOlder,noMoreSessions,acceptState,loadOlderSessions,forget,close};
+}
+
+function physicallyCleaningIds(state) {
+  return new Set((state.pendingCleanup||[]).filter(item=>!item.waitingForPublication).map(item=>item.id));
 }

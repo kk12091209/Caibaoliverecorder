@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import {ui} from '../shared/ui-copy.js';
 import {api} from '../src/api.js';
-import {publicationRetryLabel} from '../src/bilibili-publication.js';
+import {publicationCleanupDetails,publicationRetryLabel} from '../src/bilibili-publication.js';
 
 async function sourceFiles(directory){
   const files=[];
@@ -64,6 +64,22 @@ test('分 P 重试展示已传部分、倒计时及离线或让位状态', () =>
   assert.equal(publicationRetryLabel({...retry,offline:true},1000), 'P1 已上传，等待网络恢复后自动重试 P2（第 2/3 次）');
   assert.equal(publicationRetryLabel(retry,1000,{state:'paused'}), 'P1 已上传，等待录制保护结束后自动重试 P2（第 2/3 次）');
   assert.equal(publicationRetryLabel({...retry,part:1,completedParts:0},1000), 'P1 30 秒后自动重试（第 2/3 次）');
+});
+
+test('投稿后清理只显示本场仍未结束的自动和快速投稿阶段', () => {
+  const waiting=new Set(['first','older']);
+  const details=publicationCleanupDetails(waiting,[
+    {session:'first',status:'uploading',retry:{part:2}},
+    {session:'older',status:'exporting'},
+    {session:'other',status:'uploading'},
+  ],[
+    {session:'first',status:'uncertain',error:'等待平台结果'},
+    {session:'first',status:'submitted'},
+    {session:'older',status:'cancelled'},
+  ]);
+  assert.deepEqual([...details.get('first')],['自动投稿 · 等待自动重试上传','快速发布 · '+ui.autoPost.结果待确认+' · 等待平台结果']);
+  assert.deepEqual([...details.get('older')],['自动投稿 · '+ui.autoPost.正在导出]);
+  assert.equal(details.has('other'),false);
 });
 
 test('local connection fallback and server error details remain visible',async t=>{

@@ -1,9 +1,17 @@
 import path from 'node:path';
 import fs from 'node:fs/promises';
+import {createHash} from 'node:crypto';
 import {checkedFile, fingerprint, inside} from './storage-files.js';
 import {readCleanupVolume} from './cleanup-volume.js';
+import {recordingAnchor as anchor,sealRecordingContent} from './recording-content.js';
 
 export function initRecordingFileReceipts(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS interrupted_xml_ranges(
+    source TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, start INTEGER NOT NULL, end INTEGER NOT NULL,
+    sha256 TEXT NOT NULL, PRIMARY KEY(source,start));
+    CREATE TABLE IF NOT EXISTS interrupted_file_snapshot(
+    source TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, path TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY(source,path))`);
+
   db.exec(`CREATE TABLE IF NOT EXISTS source_file_receipts(
     source TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE, path TEXT NOT NULL,
     opening TEXT NOT NULL DEFAULT '', anchor TEXT NOT NULL DEFAULT '',
@@ -16,7 +24,6 @@ export function recordingFileReceipts(store,session) {
     JOIN sources s ON s.id=r.source WHERE s.session=? AND r.fingerprint<>''`,session);
 }
 
-const anchor = stat => [stat.dev,stat.ino,stat.birthtimeNs].map(String).join('/');
 const usable = stat => stat?.isFile() && stat.ino>0n && stat.nlink===1n;
 
 export async function recordingLogMatches(file,stat,token) {
@@ -54,6 +61,13 @@ async function seal(store,source,file,stat,volumes,opening='') {
     const checked=await checkedFile(root,file,{missing:true});
     if (!usable(checked) || anchor(checked)!==anchor(stat) || fingerprint(checked)!==fingerprint(stat)) return false;
   }
+  let identity=fingerprint(stat);
+  if (file===source.path && /\.flv$/i.test(file)) {
+    const proof=await tryReceipt(store,()=>sealRecordingContent(store,source,stat));
+    if (proof) identity=JSON.stringify({...JSON.parse(identity),contentProof:{...proof,anchor:anchor(stat)}});
+    const latest=await checkedFile(root,file,{missing:true});
+    if (!usable(latest) || fingerprint(latest)!==fingerprint(stat) || anchor(latest)!==anchor(stat)) return false;
+  }
   // A delayed writer callback cannot authorize cleanup after the confirmation,
   // or update the identity of a replacement after the first successful seal.
   const result=store.run(`INSERT INTO source_file_receipts(source,path,opening,anchor,fingerprint,volume)
@@ -62,8 +76,47 @@ async function seal(store,source,file,stat,volumes,opening='') {
     ON CONFLICT(source,path) DO UPDATE SET fingerprint=excluded.fingerprint,volume=excluded.volume
     WHERE source_file_receipts.fingerprint='' AND source_file_receipts.anchor=excluded.anchor
     AND source_file_receipts.opening=excluded.opening`,
-    source.id,file,opening,anchor(stat),fingerprint(stat),volume,source.id,source.path,source.xml);
+    source.id,file,opening,anchor(stat),identity,volume,source.id,source.path,source.xml);
   return Number(result.changes)>0;
+}
+
+// Both writers flush a small XML header before notifying the editor. Keep
+// these exact bytes so even a room without any chat can be identified later.
+async function recordOpeningXml(store,source,stat,writer) {
+  if (stat.size<=0n || stat.size>16384n) return;
+  const handle=writer ?? await fs.open(source.xml,'r');
+  try {
+    const identity=fingerprint(stat),size=Number(stat.size);
+    if (fingerprint(await handle.stat({bigint:true}))!==identity) return;
+    const buffer=Buffer.alloc(size);
+    if ((await handle.read(buffer,0,size,0)).bytesRead!==size || fingerprint(await handle.stat({bigint:true}))!==identity) return;
+    store.run(`INSERT OR IGNORE INTO interrupted_xml_ranges(source,start,end,sha256)
+      SELECT source,-1,?,? FROM source_file_receipts WHERE source=? AND path=? AND anchor=? AND fingerprint=''`,
+      size,createHash('sha256').update(buffer).digest('hex'),source.id,source.xml,anchor(stat));
+  } finally {if (!writer) await handle.close();}
+}
+
+// Keep the identity of exclusive writer handles before any video is written.
+// A killed Node process may never reach the normal seal.
+export async function observeWrittenRecordingFiles(store,source,[flv,xml]) {
+  for (const [file,handle] of [[source.path,flv],[source.xml,xml]]) {
+    if (handle && file) await tryReceipt(store,async()=>{
+      const stat=await handle.stat({bigint:true});
+      if (!usable(stat)) return;
+      const inserted=store.run(`INSERT OR IGNORE INTO source_file_receipts(source,path,anchor)
+        SELECT id,?,? FROM sources WHERE id=? AND closed=0`,file,anchor(stat),source.id);
+      if (inserted.changes && file===source.xml) await recordOpeningXml(store,source,stat,handle);
+    });
+  }
+}
+
+function releaseXmlRecoveryEvidence(store,source) {
+  // A normal XML receipt supersedes any temporarily retained crash evidence.
+  if (!store.get("SELECT 1 FROM source_file_receipts WHERE source=? AND path=? AND fingerprint<>''",source.id,source.xml)) return;
+  store.transaction(()=>{
+    store.run('DELETE FROM interrupted_xml_ranges WHERE source=?',source.id);
+    store.run('DELETE FROM interrupted_file_snapshot WHERE source=? AND path=?',source.id,source.xml);
+  });
 }
 
 // Douyin and Xiaohongshu own these exclusive-create writer handles through
@@ -73,6 +126,7 @@ export async function sealWrittenRecordingFiles(store,source,[flv,xml]) {
   for (const [file,handle] of [[source.path,flv],[source.xml,xml]]) {
     if (handle) await tryReceipt(store,async()=>seal(store,source,file,await handle.stat({bigint:true}),volumes));
   }
+  releaseXmlRecoveryEvidence(store,source);
 }
 
 // The Bilibili core runs out of process. Bind a live opening observation to
@@ -90,9 +144,10 @@ export async function observeCoreRecordingFiles(store,source,type,event) {
       await tryReceipt(store,async()=>{
         const stat=await checkedFile(root,file,{missing:true});
         if (!usable(stat) || stat.birthtimeNs/1000000n!==BigInt(created)) return;
-        store.run(`INSERT OR IGNORE INTO source_file_receipts(source,path,opening,anchor)
+        const inserted=store.run(`INSERT OR IGNORE INTO source_file_receipts(source,path,opening,anchor)
           SELECT ?,?,?,? FROM sources s JOIN sessions a ON s.session=a.id
           WHERE s.id=? AND s.closed=0 AND a.deleted_at=''`,source.id,file,opening,anchor(stat),source.id);
+        if (inserted.changes && file===source.xml) await recordOpeningXml(store,source,stat);
       });
     }
   } else if (type==='FileClosed') {
@@ -107,6 +162,7 @@ export async function observeCoreRecordingFiles(store,source,type,event) {
       });
       if (sealed && row.path===source.path) sealedVideo=true;
     }
+    releaseXmlRecoveryEvidence(store,source);
     const log=event.DiagnosticLog;
     if (log && sealedVideo && /\.flv$/i.test(source.path) &&
         Number.isSafeInteger(log.FileCreatedUnixMs) && log.FileCreatedUnixMs>0 && Number.isSafeInteger(log.FileSize)) {

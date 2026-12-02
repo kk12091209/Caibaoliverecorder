@@ -1,10 +1,11 @@
 import path from 'node:path';
+import {matchesRecordingContent} from './recording-content.js';
 import { checkedFile, inside, pathKey as sourcePathKey } from './storage-files.js';
 import { recordingFileReceipts } from './recording-file-receipts.js';
 
 // Some legacy confirmations predate deletion inventories. Use identities
 // written by ingest/compaction; an existing pathname alone proves nothing.
-function registeredMedia(store,session,dataRoot=store.root) {
+function registeredMedia(store,session,dataRoot=store.root,recovered) {
   const originals=path.join(dataRoot,'originals'), archives=path.join(dataRoot,'archives');
   const registered=new Map();
   function add(file,root,identity,{primary=false,volume,recordingLogToken}={}) {
@@ -14,10 +15,15 @@ function registeredMedia(store,session,dataRoot=store.root) {
   }
   const hasReceipts=store.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_file_receipts'");
   const receipts=new Map((hasReceipts ? recordingFileReceipts(store,session.id) : []).map(row=>[sourcePathKey(row.path),row]));
+  // A compactor can verify an identical copy at the old pathname. When the
+  // producer saw a specific file open, that observation also has to match.
+  const pending=new Set((hasReceipts ? store.all(`SELECT r.path FROM source_file_receipts r JOIN sources s
+    ON s.id=r.source WHERE s.session=? AND r.fingerprint=''`,session.id) : []).map(row=>sourcePathKey(row.path)));
   const sources=store.all('SELECT s.id,s.path,s.xml,st.fingerprint FROM sources s LEFT JOIN source_storage st ON st.source=s.id WHERE s.session=?',session.id);
   for (const source of sources) {
-    const original=receipts.get(sourcePathKey(source.path)), xml=source.xml && receipts.get(sourcePathKey(source.xml));
-    add(source.path,originals,original?.fingerprint || source.fingerprint,{primary:true,volume:original?.volume});
+    const sourceKey=sourcePathKey(source.path), original=receipts.get(sourceKey) ?? recovered?.get(sourceKey);
+    const xml=source.xml && (receipts.get(sourcePathKey(source.xml)) ?? recovered?.get(sourcePathKey(source.xml)));
+    add(source.path,originals,original?.fingerprint || (!pending.has(sourceKey) && source.fingerprint),{primary:true,volume:original?.volume});
     if (/\.flv$/i.test(source.path)) {
       const file=source.path.replace(/\.flv$/i,'.txt'),log=receipts.get(sourcePathKey(file));
       if (log?.source===source.id && validLogToken(log.recordingLogToken)) add(file,originals,log.fingerprint,log);
@@ -54,6 +60,7 @@ function recordedEntry(row,started) {
   if (!receiptFields.every(key=>typeof fields?.[key]==='string' && /^-?\d+$/.test(fields[key])) ||
       BigInt(fields.ino)<=0n || Number.isFinite(started) && BigInt(fields.ctimeNs)>=BigInt(started+1)*1000000n) return null;
   return {file:row.file,root:row.root,...Object.fromEntries(receiptFields.map(key=>[key,fields[key]])),
+    ...(row.primary && fields.contentProof && {contentProof:fields.contentProof}),
     ...(row.volume && {volume:row.volume}),
     ...(validLogToken(row.recordingLogToken) && {recordingLog:true,recordingLogToken:row.recordingLogToken})};
 }
@@ -83,19 +90,26 @@ export function unownedRecorderNote(root,entry,logs) {
 
 // An observed file has a pathname and today's metadata. Only a producer
 // receipt can bind it to a confirmation whose inventory never completed.
-export function reconcileFirstInventory(store,session,plan,requireReceipt) {
-  const rows=registeredMedia(store,session),retained=[], files=[],observed=new Set(plan.preserved.keys());
+export async function reconcileFirstInventory(store,session,plan,requireReceipt,recovered,control) {
+  const rows=registeredMedia(store,session,store.root,recovered),retained=[], files=[],observed=new Set(plan.preserved.keys());
   const started=session.purge_started_at ? Date.parse(session.purge_started_at) : null;
   const originals=path.join(store.root,'originals');
   const archive=session.archive && inside(path.join(store.root,'archives'),session.archive)
     ? plan.files.find(entry=>sourcePathKey(entry.file)===sourcePathKey(session.archive)) : null;
+  let retainArchive=false;
   for (const entry of plan.files) {
     const key=sourcePathKey(entry.file),row=rows.get(key),record=recordedEntry(row,started);
     observed.add(key);
-    // Creating our archive hard link changes ctime without changing content.
     const archivedOriginal=archive && row?.primary && entry.dev===archive.dev && entry.ino===archive.ino &&
       entry.birthtimeNs===archive.birthtimeNs;
-    const sameReceipt=record && receiptFields.every(k=>record[k]===String(entry[k]) || k==='ctimeNs' && archivedOriginal);
+    let sameReceipt=record && receiptFields.every(k=>record[k]===String(entry[k]));
+    if (record?.contentProof && record.dev===store.cleanupStorage[0]) {
+      entry.contentProof=record.contentProof;
+      if (archivedOriginal) {
+        archive.contentProof=record.contentProof;
+      }
+      if (!sameReceipt) sameReceipt=await matchesRecordingContent(record,entry,control);
+    }
     if (unownedRecorderNote(store.root,entry) && !record?.recordingLogToken) {
       retained.push({path:entry.file,reason:'同名文本缺少录制器创建凭据，已保留。'});
     } else if (record && record.dev!==store.cleanupStorage[0]) {
@@ -106,6 +120,7 @@ export function reconcileFirstInventory(store,session,plan,requireReceipt) {
       if (record?.recordingLogToken) {entry.recordingLog=true;entry.recordingLogToken=record.recordingLogToken;}
       files.push(entry);
     } else {
+      if (archivedOriginal) retainArchive=true;
       retained.push({path:entry.file,reason:record?'文件与录制时的记录不符，已保留。':unchecked});
     }
   }
@@ -115,7 +130,8 @@ export function reconcileFirstInventory(store,session,plan,requireReceipt) {
     if (receipt && receipt.dev!==store.cleanupStorage[0]) files.push(receipt);
     else if (row.primary && !receipt) retained.push({path:row.file,reason:'原位置未找到文件，缺少原盘凭据，无法核实。'});
   }
-  plan.files=files;
+  if (retainArchive) retained.push({path:archive.file,reason:'归档与需保留的原片是同一文件，已保留。'});
+  plan.files=retainArchive ? files.filter(entry=>entry.file!==archive.file) : files;
   if (requireReceipt) plan.directories=[]; // A later directory at this path is not part of the old confirmation.
   return retained;
 }
@@ -127,7 +143,15 @@ export async function legacyBatchFiles(store,session,control,dataRoot) {
   for (const row of registeredMedia(store,session,dataRoot).values()) {
     control?.progress();
     const record=recordedEntry(row,started);
-    if (record) {files.push(record);continue;}
+    if (record) {
+      if (record.contentProof && dataRoot===store.root && record.dev===store.cleanupStorage[0]) {
+        const current=await checkedFile(row.root,row.file,{missing:true});
+        if (current && record.ctimeNs!==String(current.ctimeNs) && await matchesRecordingContent(record,current,control)) {
+          record.ctimeNs=String(current.ctimeNs);
+        }
+      }
+      files.push(record);continue;
+    }
     if (row.root && inside(row.root,row.file)) {
       try {
         if (!await checkedFile(row.root,row.file,{missing:true}) && !row.primary) {missingFiles++;continue;}

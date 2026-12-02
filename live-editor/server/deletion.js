@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { archiveFile, exportedJobFile } from './output-names.js';
 import { deletionWork } from './deletion-work.js';
+import { matchesRecordingContent } from './recording-content.js';
 import { recordingLogMatches } from './recording-file-receipts.js';
 
 function absolute(file) {
@@ -29,10 +30,11 @@ async function checked(root, file, directory = false) {
   return stat;
 }
 
-export function assertDeletable(store, id) {
+export function assertDeletable(store, id, {waitingForPublication=false}={}) {
   const session = store.get('SELECT * FROM sessions WHERE id=?', id);
   if (!session || session.purged_at) throw new Error('素材不存在或已永久删除。');
   if (session.status !== 'finished' || store.get('SELECT id FROM sources WHERE session=? AND (closed IS NULL OR closed<>2)', id)) throw new Error('这份素材仍在录制或整理中，请结束后再删除。');
+  if (waitingForPublication) return session;
   if (session.archive_status === 'running' || store.get("SELECT id FROM jobs WHERE session=? AND status IN ('queued','running','finalizing','saving','cancelling')", id)) throw new Error('这份素材正在归档或导出，请完成后再删除。');
   if (store.get("SELECT id FROM jobs WHERE session=? AND status='save_failed'", id)) throw new Error('这份素材还有编码完成但尚未保存的导出，请先重试保存。');
   return session;
@@ -62,8 +64,9 @@ function references(store, id) {
   return result;
 }
 
+const referenceSignature = entries => JSON.stringify(entries.map(entry => [key(entry.file), entry.reason]));
+
 export async function deletionProtections(store, id, cache) {
-  const signature = entries => JSON.stringify(entries.map(entry => [key(entry.file), entry.reason]));
   cache.resolved??=new Map();
   // Chat and progress updates do not change the actual reference signature.
   // Cache resolved paths within this deletion so an unrelated new recording
@@ -71,7 +74,7 @@ export async function deletionProtections(store, id, cache) {
   for(let attempt=0;attempt<4;attempt++) {
     const revision=store.get('SELECT total_changes() AS n').n;
     if(cache.revision===revision)return cache.paths;
-    const entries=references(store,id),current=signature(entries);
+    const entries=references(store,id),current=referenceSignature(entries);
     if(cache.signature===current){cache.revision=revision;return cache.paths;}
     const paths=new Map();
     for(let offset=0;offset<entries.length;offset+=32) {
@@ -86,7 +89,7 @@ export async function deletionProtections(store, id, cache) {
       }));
     }
     const after=store.get('SELECT total_changes() AS n').n;
-    if(after===revision||signature(references(store,id))===current){cache.revision=after;cache.signature=current;cache.paths=paths;return paths;}
+    if(after===revision||referenceSignature(references(store,id))===current){cache.revision=after;cache.signature=current;cache.paths=paths;return paths;}
   }
   throw new Error('素材文件引用正在变化，请稍后重试删除。');
 }
@@ -174,6 +177,9 @@ export async function removeDeletionFiles(store, id, plan, { control, completedP
   control?.check();
   let deletedFiles = 0, freedBytes = 0;
   const retained = new Map();
+  const preservedLinks=new Set();
+  const originals=path.join(store.root,'originals');
+  const archive=plan.archive && plan.files.find(entry=>entry.file===plan.archive);
   const retain = (file, reason) => retained.set(key(file), { path: file, reason });
   // Keep originals/companions ordered: a locked original must fail before its
   // XML or any transient chunks are removed. Only the large chunk set runs in
@@ -200,17 +206,30 @@ export async function removeDeletionFiles(store, id, plan, { control, completedP
     if (protectedPaths.has(key(entry.file))) { plan.preserved.set(key(entry.file), { path: entry.file, reason: protectedPaths.get(key(entry.file)) }); return; }
     const current = await checked(entry.root, entry.file);
     if (!current) { markComplete(entry.file); return; }
-    const keepChanged = () => fileWarnings.push({path:entry.file,reason:'文件已被替换或发生变化，已保留'});
-    if (!identityMatches(current, entry)) {keepChanged();return;}
-    if (entry.recordingLogToken) {
-      if (!await recordingLogMatches(entry.file,current,entry.recordingLogToken)) {keepChanged();return;}
+    const keepChanged = () => {
+      fileWarnings.push({path:entry.file,reason:'文件已被替换或发生变化，已保留'});
+      if (archive && inside(originals,entry.file) && identityMatches(entry,archive,['dev','ino','birthtimeNs'])) preservedLinks.add(archive.file);
+    };
+    if (preservedLinks.has(entry.file)) {keepChanged();return;}
+    if (!identityMatches(current, entry) || entry.interruptedRecording && (current.nlink!==1n || String(current.ctimeNs)!==String(entry.ctimeNs))) {keepChanged();return;}
+    if (entry.ctimeNs!==undefined && String(current.ctimeNs)!==String(entry.ctimeNs)) {
+      if (entry.contentProof) {
+        if (!await matchesRecordingContent(entry,current,control)) {keepChanged();return;}
+      } else if (inside(originals,entry.file) && /\.flv$/i.test(entry.file)) {
+        // A saved plan from before content receipts cannot distinguish a tag
+        // from an edit made while waiting. Keep the recording and its archive.
+        keepChanged();return;
+      }
+    }
+    if (entry.recordingLogToken || entry.interruptedRecording || entry.contentProof) {
+      if (entry.recordingLogToken && !await recordingLogMatches(entry.file,current,entry.recordingLogToken)) {keepChanged();return;}
       // The verified header came from an open handle. An editor can replace
       // the pathname or a job can acquire it while the handle is in use.
       control?.check();
       await store.checkCleanupDatabase();
       const version=store.get('PRAGMA data_version').data_version;
-      const references={};
-      const latestPaths=await deletionProtections(store,id,references);
+      const latestRefs={};
+      const latestPaths=await deletionProtections(store,id,latestRefs);
       const reason=latestPaths.get(key(entry.file));
       if (reason) {plan.preserved.set(key(entry.file),{path:entry.file,reason});return;}
       const latest=await checked(entry.root,entry.file);
@@ -218,11 +237,13 @@ export async function removeDeletionFiles(store, id, plan, { control, completedP
       // checked() also resolves the full ancestry. Sample the final pathname
       // again after that asynchronous resolution, immediately before unlink.
       const final=await fs.lstat(entry.file,{bigint:true});
-      if (!final.isFile() || final.nlink!==1n || !identityMatches(final,current) || final.ctimeNs!==current.ctimeNs) {
+      if (!final.isFile() || final.nlink!==(entry.recordingLogToken || entry.interruptedRecording ? 1n : current.nlink) ||
+          !identityMatches(final,current) || final.ctimeNs!==current.ctimeNs) {
         keepChanged();return;
       }
-      if (version!==store.get('PRAGMA data_version').data_version ||
-          references.revision!==store.get('SELECT total_changes() AS n').n) {
+      const changed=version!==store.get('PRAGMA data_version').data_version ||
+        latestRefs.revision!==store.get('SELECT total_changes() AS n').n;
+      if (changed && referenceSignature(references(store,id))!==latestRefs.signature) {
         throw Object.assign(new Error('素材文件引用正在变化，请稍后重试删除。'),{code:'EAGAIN'});
       }
     }

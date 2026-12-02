@@ -6,7 +6,9 @@ import { randomUUID } from 'node:crypto';
 import { assertDeletable, prepareDeletion, removeDeletionFiles, deletionStorageIdentity, matchesDeletionLocation, canSettleRelocatedPlan, savedDataRoot } from './deletion.js';
 import { checkedFile, sourceReaderCount } from './storage-files.js';
 import {unownedRecorderNote,savedLogReceipts,reconcileFirstInventory,legacyBatchFiles} from './material-file-ownership.js';
+import {recoverInterruptedFiles} from './interrupted-recording-receipts.js';
 import {initRecordingFileReceipts} from './recording-file-receipts.js';
+import {cancelPublicationCleanup,cleanupOrigin,requestPublicationCleanup,unfinishedPublications} from './publication-cleanup.js';
 import {recordRetainedLocations} from './storage-cleanup.js';
 import {inspectRelocatedFiles,saveDeferredCleanup,ensureDeferredCleanupSchema} from './deferred-cleanup.js';
 import {readCleanupVolume} from './cleanup-volume.js';
@@ -102,6 +104,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS cleanup_completed(session TEXT REFERENCES sessions(id) ON DELETE CASCADE, path TEXT, PRIMARY KEY(session,path));
       CREATE TABLE IF NOT EXISTS cleanup_batch_requests(session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);
+      CREATE TABLE IF NOT EXISTS publication_cleanup_waits(session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+        requested TEXT NOT NULL,origin TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS cleanup_retained(session TEXT PRIMARY KEY, title TEXT NOT NULL, paths TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS cleanup_relocated(session TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS deleted_source_paths(path TEXT PRIMARY KEY);
@@ -143,20 +147,42 @@ export class Store {
   run(sql, ...args) { return this.db.prepare(sql).run(...args); }
   get(sql, ...args) { return this.db.prepare(sql).get(...args); }
   all(sql, ...args) { return this.db.prepare(sql).all(...args); }
-  transaction(fn) { this.db.exec('BEGIN IMMEDIATE'); try { const result = fn(); this.db.exec('COMMIT'); return result; } catch (e) { this.db.exec('ROLLBACK'); throw e; } }
+  transaction(fn) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try { const result = fn(); this.db.exec('COMMIT'); return result; }
+    catch (error) {
+      // SQLITE_FULL can roll back the transaction itself.
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
   createSession({ id = randomUUID(), title = '未命名录像', room = 0, created = new Date().toISOString(), status = 'recording' } = {}) {
     this.run('INSERT OR IGNORE INTO sessions(id,title,room,created,status) VALUES(?,?,?,?,?)', id, title, room, created, status);
     return this.session(id);
   }
   session(id) { return this.get("SELECT * FROM sessions WHERE id=? AND deleted_at=''", id); }
   sessions(before) {
-    if (before) return this.all("SELECT * FROM sessions WHERE deleted_at='' AND (created,id)<(?,?) ORDER BY created DESC,id DESC LIMIT 200",before.created,before.id);
-    return this.all("SELECT * FROM sessions WHERE deleted_at='' ORDER BY created DESC,id DESC LIMIT 200");
+    const rows=before ? this.all("SELECT * FROM sessions WHERE deleted_at='' AND (created,id)<(?,?) ORDER BY created DESC,id DESC LIMIT 200",before.created,before.id)
+      : this.all("SELECT * FROM sessions WHERE deleted_at='' ORDER BY created DESC,id DESC LIMIT 200");
+    const states=unfinishedPublications(this);
+    for (const row of rows) if (states.has(row.id)) row.publicationCleanupEligible=true;
+    return rows;
   }
   pendingCleanup() {
-    return this.all("SELECT id,title,created,status,duration,purge_started_at,purge_error,purge_retained FROM sessions WHERE deleted_at!='' AND purge_started_at!='' AND purged_at='' ORDER BY purge_started_at DESC")
+    const regular=this.all("SELECT id,title,created,status,duration,purge_started_at,purge_error,purge_retained FROM sessions WHERE deleted_at!='' AND purge_started_at!='' AND purged_at='' ORDER BY purge_started_at DESC")
       .map(({purge_retained,...item})=>({...item,canKeep:!!purge_retained,canFinishWithoutFiles:canFinishWithoutFiles(item.purge_error),retained:purge_retained?JSON.parse(purge_retained):[]}));
+    const waiting=this.all(`SELECT s.id,s.title,s.created,s.status,s.duration,s.purge_error,w.requested AS purge_started_at
+      FROM publication_cleanup_waits w JOIN sessions s ON s.id=w.session ORDER BY w.requested DESC`);
+    if (!waiting.length) return regular;
+    const states=unfinishedPublications(this);
+    return regular.concat(waiting.map(item=>{
+      const state=states.get(item.id);
+      const message=state==='active'?'投稿结束后自动清理素材。':state==='attention'?'投稿需要处理，素材已保留。':item.purge_error || '投稿已结束，空闲后自动清理素材。';
+      return {...item,purge_error:message,waitingForPublication:true,publicationNeedsAttention:state==='attention'};
+    }));
   }
+  cancelPublicationCleanup(id) { return cancelPublicationCleanup(this,id); }
+  invalidateMaterialList() { this.materialListVersion=randomUUID(); }
   retainedCleanup() {
     return this.all('SELECT session,title,paths FROM cleanup_retained ORDER BY rowid DESC')
       .map(({paths,...item})=>({...item,retained:JSON.parse(paths).map(({path,reason})=>({path,reason}))}));
@@ -167,9 +193,9 @@ export class Store {
     const now = new Date().toISOString();
     // Capture the root with the confirmation, even if the process exits
     // before it can inventory the files. Older clients can read an empty list.
-    const origin = {storageRoot:this.root, storageIdentity:this.cleanupStorage, storageDatabase:this.cleanupDatabase,pending:true, files:[], directories:[]};
+    const origin = cleanupOrigin(this);
     this.run("UPDATE sessions SET deleted_at=?,purge_started_at=?,purge_plan=?,purge_error='' WHERE id=?",now,now,JSON.stringify(origin),id);
-    this.materialListVersion = randomUUID();
+    this.invalidateMaterialList();
     return true;
   }
   async cleanupNeedsLocationCheck(id,control) {
@@ -182,8 +208,12 @@ export class Store {
         !await ownsCleanupLocation(this,JSON.parse(row.purge_plan),current,control);
     } catch {return true;}
   }
-  async deleteSession(id, confirmed, { control, resourcesStopped = false, keepRetained = false, manualRetry = false, locationCheckOnly = false, newlyConfirmed = false, batch = false }={}) {
+  async deleteSession(id, confirmed, { control, resourcesStopped = false, keepRetained = false, manualRetry = false, locationCheckOnly = false, newlyConfirmed = false, batch = false,afterPublication=false }={}) {
     if (confirmed !== true) throw new Error('请先确认是否删除这份素材。');
+    if (afterPublication || (!batch && this.session(id))) {
+      const waiting=requestPublicationCleanup(this,id,{onlyWaiting:afterPublication});
+      if (waiting) return {ok:true,id,...waiting};
+    }
     this.deletions??=new Set();
     if(this.deletions.has(id))throw new Error('这份素材正在删除，请稍候。');
     this.deletions.add(id);
@@ -229,7 +259,8 @@ export class Store {
       const savedPlan = origin?.pending ? null : origin;
       const plan=await wait(prepareDeletion(this,id,{control}));
       const fileWarnings=savedPlan ? [...(savedPlan.fileWarnings??[])] :
-        reconcileFirstInventory(this,session,plan,!!session.purge_started_at && !newlyConfirmed);
+        await wait(reconcileFirstInventory(this,session,plan,!!session.purge_started_at && !newlyConfirmed,
+          await wait(recoverInterruptedFiles(this,session,plan,control)),control));
       if (savedPlan) {
         const originalPaths=new Set(savedPlan.files.map(({file})=>sourcePathKey(file)));
         fileWarnings.push(...plan.files.filter(entry=>!originalPaths.has(sourcePathKey(entry.file)))

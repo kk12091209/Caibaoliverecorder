@@ -85,7 +85,12 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
   }
   if((match=/^\/api\/sessions\/([\w-]+)\/retry-cleanup$/.exec(p))&&req.method==='POST'){
     const input=await body(req);
-    return json(res,deletingSessions.start(match[1],{retry:true,keepRetained:input.keepRetained===true}).accepted,202);
+    if (input.abandonPublication===true && input.confirmed!==true) return json(res,{error:'请确认放弃这场投稿并清理素材。'},400);
+    return json(res,deletingSessions.start(match[1],{retry:true,keepRetained:input.keepRetained===true,abandonPublication:input.abandonPublication===true}).accepted,202);
+  }
+  if((match=/^\/api\/sessions\/([\w-]+)\/cancel-publication-cleanup$/.exec(p))&&req.method==='POST'){
+    if ((await body(req)).confirmed!==true) return json(res,{error:'请确认撤回这条自动清理。'},400);
+    return json(res,store.cancelPublicationCleanup(match[1]));
   }
   if((match=/^\/api\/sessions\/([\w-]+)\/finish-cleanup$/.exec(p))&&req.method==='POST'){
     const input=await body(req);
@@ -97,11 +102,6 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
     if(input.confirmed!==true)throw new Error('请先确认是否永久删除这份素材。');
     if(input.background===true)return json(res,deletingSessions.start(id).accepted,202);
     if(deletingSessions.has(id))throw new Error('这份素材正在删除，请等待完成。');
-    const session=store.get('SELECT * FROM sessions WHERE id=?',id);
-    if(!session||session.purged_at)throw new Error('素材不存在或已经彻底删除。');
-    if(session.status!=='finished'||store.get('SELECT id FROM sources WHERE session=? AND closed<2',id))throw new Error('这份素材仍在录制或整理中，请结束后再删除。');
-    if(session.archive_status==='running'||store.get("SELECT id FROM jobs WHERE session=? AND status IN ('queued','running','finalizing','saving','cancelling')",id))throw new Error('这份素材正在导出或保存，请完成后再删除。');
-    if(store.get("SELECT id FROM jobs WHERE session=? AND status='save_failed'",id))throw new Error('这份素材还有编码完成但尚未保存的导出，请先重试保存。');
     const controller=new AbortController(),disconnected=()=>{if(!res.writableFinished)controller.abort();};
     res.once('close',disconnected);
     try{return json(res,await deleteMaterial(id,{signal:controller.signal}));}
