@@ -260,17 +260,17 @@ namespace BililiveRecorder.Flv.Writer
             var pos = this.tagWriter.FileSize;
             var tags = dataAction.Tags;
             var firstTag = tags[0];
-            var duration = tags[tags.Count - 1].Timestamp / 1000d;
-            this.lastDuration = duration;
-
             var beforeFileSize = this.tagWriter.FileSize;
 
             foreach (var tag in tags)
+            {
                 await this.tagWriter.WriteTag(tag).ConfigureAwait(false);
+                this.lastDuration = tag.Timestamp / 1000d;
+            }
 
             this.bytesWrittenByCurrentWriteCall += (int)(this.tagWriter.FileSize - beforeFileSize);
 
-            await this.RewriteScriptTagImpl(duration, firstTag.IsKeyframeData(), firstTag.Timestamp, pos).ConfigureAwait(false);
+            await this.RewriteScriptTagImpl(this.lastDuration, firstTag.IsKeyframeData(), firstTag.Timestamp, pos).ConfigureAwait(false);
         }
 
         private async Task WriteEndTag(PipelineEndAction endAction)

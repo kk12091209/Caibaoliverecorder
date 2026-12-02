@@ -22,6 +22,19 @@ test('视频错误显示短失败，完整原因留作提示',()=>{
  const room=details([{roomId:1,recording:false,error:'原始详细错误：磁盘空间不足'}])[0].rooms[0];
  assert.equal(room.video,'失败');assert.equal(room.videoFailed,true);assert.equal(room.videoHint,'原始详细错误：磁盘空间不足');
 });
+test('空间不足停录覆盖旧录制信号，保留独立的弹幕连接状态',()=>{
+ const platforms=['bilibili','douyin','xiaohongshu'];
+ const rooms=platforms.map(platform=>({platform,roomId:7,recording:true,storageFullStopped:true,error:'旧写入错误',
+   danmakuConnected:true,chatStatus:{connection:'connected'}}));
+ const rows=details(rooms,{...online,xiaohongshuOnline:true}).map(platform=>platform.rooms[0]);
+ for(const room of rows){
+   assert.equal(room.video,'录制空间不足，已停录');
+   assert.equal(room.videoFailed,true);
+   assert.match(room.videoHint,/手动点击「开始录制」/);
+   assert.equal(room.chat,'已连接');
+ }
+ assert.equal(details([{...rooms[0],danmakuConnected:false}])[0].rooms[0].chat,'待机');
+});
 test('抖音没有明确连接信息时保留待确认，不把无错误或写入错误当作连通证据',()=>{
  const room={platform:'douyin',roomId:'douyin:1',recording:true};
  for(const chatError of ['', '弹幕保存失败。']){

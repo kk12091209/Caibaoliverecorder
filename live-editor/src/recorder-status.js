@@ -33,13 +33,13 @@ export function recorderStatusDetails(recorder={},rooms=[],connected=true,anchor
         // The same display rules apply to both platforms. No capture task is
         // idle, not a connection failure; preserve a confirmed background socket.
         if(connection==='connected')chat=copy.已连接;
-        else if(!room.recording)chat=copy.等待启动;
+        else if(!room.recording || room.storageFullStopped)chat=copy.等待启动;
         else if(['disconnected','retrying','stopped'].includes(connection)){chat=copy.未连接;chatFailed=true;}
-        const videoFailed=!!room.error;
+        const videoFailed=!!(room.storageFullStopped || room.error);
         return {
           id:room.roomId,name:room.name||String(room.roomId),
-          video:videoFailed?copy.保存失败:room.recording?ui.common.录制中:copy.未采集,
-          videoFailed,videoHint:room.error||'',chat,chatFailed,
+          video:room.storageFullStopped?ui.anchors.空间不足已停录:videoFailed?copy.保存失败:room.recording?ui.common.录制中:copy.未采集,
+          videoFailed,videoHint:room.storageFullStopped?ui.anchors.磁盘停录说明:room.error||'',chat,chatFailed,
           chatHint:room.chatError||(room.chatStatus?.writeFailed?copy.保存失败:'')
         };
       }):[]

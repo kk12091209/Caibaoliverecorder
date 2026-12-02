@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using BililiveRecorder.Flv;
 using BililiveRecorder.Flv.Writer;
 using Microsoft.Extensions.DependencyInjection;
@@ -15,13 +16,13 @@ namespace BililiveRecorder.Core.Recording
             this.serviceProvider = serviceProvider ?? throw new ArgumentNullException(nameof(serviceProvider));
         }
 
-        public IFlvProcessingContextWriter CreateWriter(IFlvWriterTargetProvider targetProvider)
+        public IFlvProcessingContextWriter CreateWriter(IFlvWriterTargetProvider targetProvider, Func<IOException, bool> stopOnOutputError)
         {
             var logger = this.serviceProvider.GetService<ILogger>();
             return new FlvProcessingContextWriter(
                             tagWriter: new FlvTagFileWriter(targetProvider: targetProvider,
                                                             memoryStreamProvider: this.serviceProvider.GetRequiredService<IMemoryStreamProvider>(),
-                                                            logger: logger),
+                                                            logger: logger, stopOnOutputError: stopOnOutputError),
                             allowMissingHeader: false,
                             disableKeyframes: false,
                             logger: logger);

@@ -7,14 +7,24 @@ export function roomAvailable(room, recorder) {
     : !!(recorder.biliOnline ?? recorder.online);
 }
 export function roomRecordEnabled(room) {
+  if (room.storageFullStopped) return false;
   return !!room.recording || (typeof room.recordingEnabled==='boolean'
     ? room.recordingEnabled : !!room.autoRecord && room.autoRecordForThisSession !== false);
 }
 export function roomStatus(room) {
+  if (room.storageFullStopped) return ui.anchors.空间不足已停录;
   if(room.recordingEnabled!==false&&room.recordingHealth?.message)return room.recordingHealth.message;
   if (room.recording) return ui.roomStatus.正在录制;
   if (roomRecordEnabled(room)) return room.streaming ? ui.roomStatus.正在准备录制 : ui.roomStatus.监控中等待开播;
   return room.streaming ? ui.roomStatus.直播中已停止录制 : ui.common.已停止;
+}
+
+export function anchorRecordingControl(anchor) {
+  const copy=ui.anchors;
+  if (anchor.storageFullStopped) return {action:'start',text:copy.开始录制,label:copy.开始录制+' · '+anchor.name};
+  return anchor.enabled
+    ? {action:'stop',text:copy.停止,label:copy.停止监控+anchor.name}
+    : {action:'start',text:copy.开始,label:copy.开始监控+anchor.name};
 }
 
 // Live status and capture status are independent: a verified broadcast may
@@ -30,11 +40,14 @@ function hasRecordingOutput(anchor) {
 
 export function monitoredAnchorStatus(anchor) {
   const { enabled, streaming } = anchor;
-  const recording = hasRecordingOutput(anchor);
+  const recording = !anchor.storageFullStopped && hasRecordingOutput(anchor);
   const copy = ui.anchors;
   if(anchor.policyPending){
     const label=copy.本场结束后移除;
     return {recording,label,detail:label,warning:''};
+  }
+  if (anchor.storageFullStopped) {
+    return {recording:false,label:copy.空间不足已停录,detail:copy.空间不足已停录,warning:copy.磁盘停录说明};
   }
   let detail = (enabled && anchor.recordingHealth?.message) ||
     (anchor.legacy ? roomStatus(anchor) : anchor.state || '');

@@ -294,17 +294,19 @@ namespace BililiveRecorder.Web.Api
         /// 开始录制
         /// </summary>
         /// <param name="roomId"></param>
+        /// <param name="resumeDiskFull">用户明确恢复的满盘停止事件编号。</param>
         /// <returns></returns>
         [HttpPost("{roomId:int}/start")]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(typeof(RestApiError), StatusCodes.Status404NotFound)]
-        public ActionResult<RoomDto> StartRecording(int roomId)
+        public ActionResult<RoomDto> StartRecording(int roomId, [FromQuery] Guid? resumeDiskFull = null)
         {
             var room = this.FetchRoom(roomId);
             if (room is null)
                 return this.NotFound(new RestApiError { Code = RestApiErrorCode.RoomNotFound, Message = "Room not found" });
 
-            room.StartRecord();
+            if (resumeDiskFull is { } sessionId) room.ResumeAfterDiskFull(sessionId);
+            else room.StartRecord();
 
             return this.mapper.Map<RoomDto>(room);
         }
@@ -313,17 +315,19 @@ namespace BililiveRecorder.Web.Api
         /// 开始录制
         /// </summary>
         /// <param name="objectId"></param>
+        /// <param name="resumeDiskFull">用户明确恢复的满盘停止事件编号。</param>
         /// <returns></returns>
         [HttpPost("{objectId:guid}/start")]
         [ProducesResponseType(StatusCodes.Status200OK)]
         [ProducesResponseType(typeof(RestApiError), StatusCodes.Status404NotFound)]
-        public ActionResult<RoomDto> StartRecording(Guid objectId)
+        public ActionResult<RoomDto> StartRecording(Guid objectId, [FromQuery] Guid? resumeDiskFull = null)
         {
             var room = this.FetchRoom(objectId);
             if (room is null)
                 return this.NotFound(new RestApiError { Code = RestApiErrorCode.RoomNotFound, Message = "Room not found" });
 
-            room.StartRecord();
+            if (resumeDiskFull is { } sessionId) room.ResumeAfterDiskFull(sessionId);
+            else room.StartRecord();
 
             return this.mapper.Map<RoomDto>(room);
         }

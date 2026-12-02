@@ -17,6 +17,8 @@ namespace BililiveRecorder.Web.Models.Graphql
             this.Field(x => x.AreaNameChild);
             this.Field(x => x.Recording);
             this.Field(x => x.Streaming);
+            this.Field(x => x.DiskFullSessionId, nullable: true);
+            this.Field(x => x.RecordingStopReason, nullable: true);
             this.Field(x => x.AutoRecordForThisSession);
             this.Field(x => x.DanmakuConnected);
             this.Field("ioStats", x => x.Stats, type: typeof(IOStatsType));

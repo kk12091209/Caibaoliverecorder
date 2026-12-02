@@ -24,6 +24,8 @@ namespace BililiveRecorder.Core
 
         bool Recording { get; }
         bool RecordingHasOutput { get; }
+        Guid? DiskFullSessionId { get; }
+        string? RecordingStopReason { get; }
         bool RecordingPolicyContinuation { get; }
         bool Streaming { get; }
         bool DanmakuConnected { get; }
@@ -38,6 +40,7 @@ namespace BililiveRecorder.Core
         event EventHandler<IOStatsEventArgs>? IOStats;
 
         void StartRecord();
+        void ResumeAfterDiskFull(Guid sessionId);
         void StopRecord();
         void SplitOutput();
         Task RefreshRoomInfoAsync();

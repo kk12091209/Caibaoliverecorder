@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {monitoredAnchorStatus,roomAvailable,roomRecordEnabled,roomStatus} from '../src/room-status.js';
+import {anchorRecordingControl,monitoredAnchorStatus,roomAvailable,roomRecordEnabled,roomStatus} from '../src/room-status.js';
 
 test('直播间按钮分别使用 B站和抖音服务状态',()=>{
   const bili={platform:'bilibili'},douyin={platform:'douyin'};
@@ -52,6 +52,24 @@ test('三个平台已开播但尚未开始写入时，卡片区别于等待开�
     const failed=monitoredAnchorStatus({...waiting,error:'暂未取得录制线路。'});
     assert.equal(failed.label,status.label);
     assert.equal(failed.warning,'暂未取得录制线路。');
+  }
+});
+
+test('三个平台空间不足时优先显示已停录，监控启用也只能手动开始',()=>{
+  for(const platform of ['bilibili','douyin','xiaohongshu']){
+    for(const enabled of [false,true]){
+      const room={platform,name:'一号',storageFullStopped:true,enabled,recording:true,recordingEnabled:true,streaming:true,
+        recordingStats:{totalOutputBytes:900},recordingHealth:{message:'正在恢复录制'},error:'旧线路错误'};
+      assert.equal(roomRecordEnabled(room),false);
+      assert.equal(roomStatus(room),'录制空间不足，已停录');
+      const status=monitoredAnchorStatus(room);
+      assert.equal(status.recording,false);
+      assert.equal(status.label,roomStatus(room));
+      assert.match(status.warning,/已写入的原片.*保留.*腾出空间.*手动.*开始录制/);
+      assert.deepEqual(anchorRecordingControl(room),{action:'start',text:'开始录制',label:'开始录制 · 一号'});
+      const resumed={...room,storageFullStopped:false,enabled:true};
+      assert.deepEqual(anchorRecordingControl(resumed),{action:'stop',text:'停止',label:'停止监控：一号'});
+    }
   }
 });
 

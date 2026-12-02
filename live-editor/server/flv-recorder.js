@@ -5,16 +5,19 @@ import {DouyinStreamChange as StreamChange} from './douyin-flv.js';
 import {deferRecordingRoute, openRecordingInput} from './recording-input.js';
 import {chatRate} from './chat-rules.js';
 import {observeWrittenRecordingFiles,sealWrittenRecordingFiles} from './recording-file-receipts.js';
-import {hasRecordingSpace, isRecordingSpaceError} from './recording-disk-space.js';
+import {hasRecordingSpace, isOriginalDiskFull, isRecordingSpaceError} from './recording-disk-space.js';
+import {recordingDiskLatch} from './recording-disk-latch.js';
 
-const spaceWaitMessage='录制空间或写入配额不足，恢复可写且可用空间达到 2 GiB 后会自动续录。';
+const diskStopMessage='原片磁盘空间或写入配额不足，录制已停止。腾出空间后请手动开始录制。';
 
 export const xmlText=value=>String(value??'').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g,'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&apos;');
 export async function writeAll(file, bytes, position = null) {
   bytes = Buffer.from(bytes);
   let written = 0;
   while (written < bytes.length) {
-    const result = await file.write(bytes, written, bytes.length - written, position === null ? null : position + written);
+    let result;
+    try {result=await file.write(bytes, written, bytes.length - written, position === null ? null : position + written);}
+    catch(error){if(isOriginalDiskFull(error))error.partialWriteBytes=written;throw error;}
     if (!result.bytesWritten) throw new Error('录像写入失败。');
     written += result.bytesWritten;
   }
@@ -46,12 +49,24 @@ export class FlvRecorder {
     for(const value of [pollMs,idleMs,mediaIdleMs,watchdogMs])if(!Number.isSafeInteger(value)||value<1)throw new Error('录制监测间隔无效。');
     Object.assign(this,{store,platform,label,resolver,request,chat,userAgent,referer,streamUrl,streamRedirect,streamResource,ffmpeg,chatStatusMessage,now,pollMs,idleMs,mediaIdleMs,watchdogMs});this.entries=new Map();this.started=false;this.closed=false;this.paused=false;this.shutdown=new AbortController();
     this.chat.setRateLimit?.(chatRate(store));
+    this.diskLatch=recordingDiskLatch(store.root);
     this.credentialVersion=0;
     const savedRooms=store.setting(this.platform+'-rooms');
     this.savedRoomsJson = JSON.stringify(savedRooms ?? []);
     for(const saved of Array.isArray(savedRooms)?savedRooms:[])if(saved&&typeof saved.webRid==='string'&&/^\d{1,20}$/.test(saved.webRid)&&this.entries.size<64)this.entries.set(saved.webRid,this.entry(saved));
   }
-  entry(saved){return {webRid:saved.webRid,name:String(saved.name||this.label+'直播间').slice(0,100),title:String(saved.title||'').slice(0,300),autoRecord:saved.autoRecord!==false,enabled:saved.enabled!==false,followers:new Map(),streaming:false,recording:false,error:'',chatError:'',nextPoll:0,retryAt:0,recoveryFailures:0,recoveryReason:'',diskWait:saved.diskWait===true,diskCheckAt:0,diskDelay:0};}
+  entry(saved){
+    const room={webRid:saved.webRid,name:String(saved.name||this.label+'直播间').slice(0,100),title:String(saved.title||'').slice(0,300),autoRecord:saved.autoRecord!==false,enabled:saved.enabled!==false,followers:new Map(),streaming:false,recording:false,error:'',chatError:'',nextPoll:0,retryAt:0,recoveryFailures:0,recoveryReason:'',storageFullStopped:false,legacyDiskWait:saved.diskWait===true,startGeneration:0};
+    try {
+      if (saved.diskWait===true || saved.storageFullStopped===true) this.diskLatch.stop(this.platform,room.webRid);
+      room.storageFullStopped=this.diskLatch.isStopped(this.platform,room.webRid);
+      if (room.storageFullStopped) room.error=diskStopMessage;
+    } catch {
+      room.storageFullStopped=true;
+      room.error='无法核对磁盘停录状态，请检查磁盘后手动开始录制。';
+    }
+    return room;
+  }
   recordingForAnchor(key) {
     const room = [...this.entries.values()].find(item => item.recording && item.recordingAnchorKey === key);
     const session = room?.session && this.store.session(room.session);
@@ -64,7 +79,11 @@ export class FlvRecorder {
   }
   policyPending(room){return this.policy?.blocked(this.platform,room.metadata?.ownerId)&&
     (room.recording||this.continuesBroadcast(room));}
-  get rooms(){return [...this.entries.values()].map(room=>({platform:this.platform,roomId:this.platform+':'+room.webRid,webRid:room.webRid,name:room.name,title:room.title,followOnly:room.followOnly===true,streaming:room.streaming,recording:room.recording,recordingEnabled:this.wanted(room),followUsers:room.followers.size,autoRecord:room.autoRecord,autoRecordForThisSession:this.wanted(room),error:room.error,chatError:this.chat.snapshot?.(room.sourceId)?.error||room.chatError,chatStatus:room.sourceId?(this.chat.snapshot?.(room.sourceId)??null):null,recordingHealth:room.recoveryReason?{state:'recovering',message:room.recoveryReason}:null,recordingProgress:room.progress?{...room.progress}:null,policyPending:!!this.policyPending(room)}));}
+  get rooms(){return [...this.entries.values()].map(room=>{
+    const targets=this.diskTargets?.(room)??[];
+    const storageFullStopped=room.storageFullStopped || targets.length>0 && targets.every(t=>this.targetDiskStopped(t));
+    return {platform:this.platform,roomId:this.platform+':'+room.webRid,webRid:room.webRid,name:room.name,title:room.title,followOnly:room.followOnly===true,streaming:room.streaming,recording:room.recording,recordingEnabled:!storageFullStopped&&this.wanted(room),storageFullStopped,followUsers:room.followers.size,autoRecord:room.autoRecord,autoRecordForThisSession:this.wanted(room),error:storageFullStopped?(room.error||diskStopMessage):room.error,chatError:this.chat.snapshot?.(room.sourceId)?.error||room.chatError,chatStatus:room.sourceId?(this.chat.snapshot?.(room.sourceId)??null):null,recordingHealth:room.recoveryReason?{state:'recovering',message:room.recoveryReason}:null,recordingProgress:room.progress?{...room.progress}:null,policyPending:!!this.policyPending(room)};
+  });}
   async applyCredentials(){
     // Reauthenticate chat only; never interrupt the video writer on a login edit.
     const version=++this.credentialVersion;
@@ -92,7 +111,7 @@ export class FlvRecorder {
 
   save() {
     const rooms = [...this.entries.values()].filter(room => !room.followOnly)
-      .map(({webRid,name,title,autoRecord,enabled,diskWait}) => ({webRid,name,title,autoRecord,enabled,...(diskWait && {diskWait:true})}));
+      .map(({webRid,name,title,autoRecord,enabled,storageFullStopped}) => ({webRid,name,title,autoRecord,enabled,...(storageFullStopped && {storageFullStopped:true})}));
     const serialized = JSON.stringify(rooms);
     if (serialized === this.savedRoomsJson) return;
     this.store.setting(this.platform+'-rooms', rooms);
@@ -136,6 +155,16 @@ export class FlvRecorder {
   poll(force=false){
     if(this.closed||this.paused||!this.started)return Promise.resolve();if(this.polling)return this.polling;
     this.polling=(async()=>{
+      // A closed file can outlive a full SQLite volume and the live room.
+      // Its local state must settle even if every remote lookup now fails.
+      for(const room of this.entries.values()){
+        if(room.active || !room.pendingSourceClose || this.now()<(room.closeRetryAt||0))continue;
+        try {this.finishSource(room);}
+        catch(error){
+          room.closeRetryAt=this.now()+30000;
+          if(!isRecordingSpaceError(error))this.reportPollError(error);
+        }
+      }
       const rooms=[...this.entries.values()].filter(room=>force||this.now()>=room.nextPoll);let cursor=0;
       const scan=async()=>{while(cursor<rooms.length&&!this.closed&&!this.paused){const room=rooms[cursor++];
         try{
@@ -143,7 +172,7 @@ export class FlvRecorder {
           const metadata=await this.resolver.room(room.webRid,{signal:AbortSignal.any([this.shutdown.signal,AbortSignal.timeout(15000)])});
           if(this.closed||!this.entries.has(room.webRid)||version!==this.credentialVersion)continue;
           this.validateMetadata?.(room,metadata);
-          room.metadata=metadata;room.name=metadata.name;room.title=metadata.title;room.streaming=metadata.streaming;if(!room.blocked)room.error='';
+          room.metadata=metadata;room.name=metadata.name;room.title=metadata.title;room.streaming=metadata.streaming;if(!room.blocked&&!room.storageFullStopped)room.error='';
           if(room.sourceId)this.chat.update?.(room.sourceId,{cookie:metadata.cookie,userUniqueId:metadata.userUniqueId},{reauthenticate:room.credentialsPending===true});
           room.credentialsPending=false;
           room.nextPoll=this.now()+(metadata.streaming?15000:30000);
@@ -155,44 +184,100 @@ export class FlvRecorder {
           }else await this.onRoomMetadata?.(room,metadata);
           if(this.closed||version!==this.credentialVersion)continue;
           this.maybeRecord(room);
-        }catch(error){if(!this.closed){this.store.diagnostics?.record(this.label+`开播检查 ${room.webRid}`,error,{level:'警告'});room.error=this.label+'连接失败，正在重试。';room.nextPoll=this.now()+15000;}}
+        }catch(error){if(!this.closed){this.store.diagnostics?.record(this.label+`开播检查 ${room.webRid}`,error,{level:'警告'});if(!room.storageFullStopped)room.error=this.label+'连接失败，正在重试。';room.nextPoll=this.now()+15000;}}
       }};
-      await Promise.all([scan(),scan()]);if(!this.closed)this.save();
+      await Promise.all([scan(),scan()]);
+      if(!this.closed) {
+        try {this.save();}
+        catch(error){if(!isRecordingSpaceError(error))throw error;}
+      }
     })().finally(()=>{this.polling=null;});return this.polling;
   }
   maybeRecord(room){
-    if(this.closed||this.paused||!this.started||room.active||room.blocked||!this.wanted(room)||!room.streaming||this.now()<room.retryAt||this.now()<room.diskCheckAt)return;
+    if(this.closed||this.paused||!this.started||room.active||this.now()<room.retryAt)return;
+    if(room.pendingSourceClose||room.storageFullStopped||room.blocked||!this.wanted(room)||!room.streaming)return;
     if(!this.continuesBroadcast(room)){
       try{this.policy?.assertAllowed(this.platform,room.metadata?.ownerId);}
       catch(error){room.error=error.message;return;}
     }
     if(!room.metadata?.stream&&!room.metadata?.streams?.length){this.store.diagnostics?.record(this.label+'录制',`房间 ${room.webRid}：未提供可录制的画质或线路，继续监控`,{level:'警告'});room.error='已开播，平台暂未提供可录制的线路。';return;}
+    try {
+      const targets=this.diskTargets?.(room)??[];
+      const allowed=targets.filter(target=>this.prepareTargetDisk(target));
+      if (targets.length && !allowed.length)return;
+      if (!this.diskLatch.prepare(this.platform,room.webRid)) {
+        room.storageFullStopped=true;room.error=diskStopMessage;return;
+      }
+    } catch (error) {
+      room.storageFullStopped=true;room.error='无法准备磁盘停录保护，请检查磁盘后手动开始录制。';
+      this.store.diagnostics?.record(this.label+'录制',error,{level:'警告'});return;
+    }
     room.active=this.capture(room).catch(error=>{
       this.store.diagnostics?.record(this.label+'录制',error,{level:'错误'});
-      if(isRecordingSpaceError(error) && !room.blocked) {
-        if (room.diskCheckAt<=this.now()) this.waitForDisk(room);
-      }
-      else {if(!this.closed)room.error='录像写入失败，请检查磁盘后重试。';room.blocked=true;}
+      if(room.storageFullStopped)return;
+      if(isRecordingSpaceError(error)&&room.pendingSourceClose){
+        room.error='素材库空间不足，正在等待保存录像信息。';room.retryAt=this.now()+30000;
+      }else {if(!this.closed)room.error='录像写入失败，请检查磁盘后重试。';room.blocked=true;}
     }).finally(()=>{room.active=null;room.recording=false;room.abort=null;room.openingRoomId=null;room.sourceId=null;room.progress=null;room.nextPoll=0;});
   }
-  setDiskWait(room,waiting) {
-    if (room.diskWait===waiting) return;
-    room.diskWait=waiting;
-    // If the database volume is also full, the poller retries this save.
-    try {this.save();} catch (error) {if (!isRecordingSpaceError(error)) throw error;}
+  targetDiskStopped(target) {
+    if (target.storageFullStopped===undefined) {
+      try {target.storageFullStopped=this.diskLatch.isStopped(this.platform+'-user',target.uid);}
+      catch {target.storageFullStopped=true;}
+    }
+    return target.storageFullStopped;
   }
-  waitForDisk(room) {
-    if (!room.diskWait) this.store.diagnostics?.record(this.label+'录制恢复',`房间 ${room.webRid}：${spaceWaitMessage}`,{level:'警告'});
-    this.setDiskWait(room,true);
-    room.diskDelay=Math.min(300000,room.diskDelay?room.diskDelay*2:30000);
-    room.diskCheckAt=this.now()+room.diskDelay;
-    room.recoveryReason=spaceWaitMessage;
+  migrateTargetDiskStop(target) {
+    // The earlier auto-resume build recorded diskWait only on the room.
+    const oldRoom=this.entries.get(target.ownWebRid||target.roomId);
+    if (!oldRoom?.legacyDiskWait)return;
+    target.storageFullStopped=true;
+    try {this.diskLatch.stop(this.platform+'-user',target.uid);}
+    catch(error){this.store.diagnostics?.record(this.label+'主播停录保护',error,{level:'错误'});}
   }
-  endDiskWait(room) {
-    if (!room.diskWait) return;
-    this.setDiskWait(room,false);
-    room.diskCheckAt=0;room.diskDelay=0;room.recoveryReason='';
-    if (!room.blocked) this.store.diagnostics?.record(this.label+'录制恢复',`房间 ${room.webRid}：磁盘空间已恢复，原片已继续写入。`);
+  prepareTargetDisk(target) {
+    if (this.targetDiskStopped(target))return false;
+    if(!target.diskPermitReady) {
+      try {target.diskPermitReady=this.diskLatch.prepare(this.platform+'-user',target.uid);}
+      catch {target.diskPermitReady=false;}
+      target.storageFullStopped=!target.diskPermitReady;
+    }
+    return target.diskPermitReady;
+  }
+  stopForFullDisk(room) {
+    if (room.storageFullStopped)return;
+    room.storageFullStopped=true;room.error=diskStopMessage;room.startGeneration++;
+    room.recoveryReason='';clearTimeout(room.recoveryTimer);room.recoveryTimer=null;
+    for (const target of this.diskTargets?.(room)??[]) {
+      target.storageFullStopped=true;target.diskPermitReady=false;
+      try {this.diskLatch.stop(this.platform+'-user',target.uid);}
+      catch(error){this.store.diagnostics?.record(this.label+'主播停录保护',error,{level:'错误'});}
+    }
+    try {this.diskLatch.stop(this.platform,room.webRid);}
+    catch(error){this.store.diagnostics?.record(this.label+'磁盘停录保护',error,{level:'错误'});}
+    try {this.save();} catch(error){this.store.diagnostics?.record(this.label+'停录状态',error,{level:'警告'});}
+    this.store.diagnostics?.record(this.label+'录制',`房间 ${room.webRid}：${diskStopMessage}`,{level:'警告'});
+  }
+  async clearDiskStop(webRid,target,isCurrent=()=>true) {
+    const room=this.entries.get(webRid), generation=room?.startGeneration;
+    const clearTarget=target && this.targetDiskStopped(target);
+    const clearRoom=room?.storageFullStopped || webRid && this.diskLatch.isStopped(this.platform,webRid);
+    if (!clearTarget && !clearRoom) return;
+    if(room?.active) await room.active;
+    const directory=path.join(this.store.root,'originals',this.platform,webRid||'');
+    if (!await hasRecordingSpace(directory) || !await hasRecordingSpace(this.store.root)) {
+      throw new Error('原片磁盘或素材库的可用空间仍不足 2 GiB，或无法核实可用空间。录制保持停止。');
+    }
+    if(this.closed || !isCurrent() || this.entries.get(webRid)!==room || room?.startGeneration!==generation) throw new Error('录制操作已变化，请重新确认。');
+    if (room?.pendingSourceClose)this.finishSource(room);
+    if (clearRoom && room) {
+      room.storageFullStopped=false;
+      try {this.save();this.diskLatch.clear(this.platform,webRid);}
+      catch(error){room.storageFullStopped=true;throw error;}
+      room.error='';
+    } else if (clearRoom) this.diskLatch.clear(this.platform,webRid);
+    if (clearTarget) {this.diskLatch.clear(this.platform+'-user',target.uid);target.storageFullStopped=false;target.diskPermitReady=true;}
+    if(room){room.blocked=false;room.retryAt=0;room.nextPoll=0;}
   }
   finishSource(room) {
     const close=room.pendingSourceClose;
@@ -201,11 +286,12 @@ export class FlvRecorder {
       this.store.run('UPDATE sources SET closed=MAX(closed,?),error=? WHERE id=?',close.closed,close.error,close.source);
       this.store.run("UPDATE sessions SET status=?,error=? WHERE id=? AND deleted_at=''",close.status,close.error,close.session);
     });
-    room.pendingSourceClose=null;
+    room.pendingSourceClose=null;room.closeRetryAt=0;
   }
   async capture(room){
     const metadata=room.metadata,abort=new AbortController();room.abort=abort;room.openingRoomId=metadata.roomId;
-    let input,flv,xml,source,session,normalizer,spaceError;
+    let input,flv,xml,source,session,normalizer,spaceError,writingOriginal=false;
+    let completeBytes=0;
     let chatWriteBlocked=false;
     const reportChatFileError=(stage,error)=>{
       room.chatError='弹幕文件'+stage+'失败。';
@@ -223,14 +309,6 @@ export class FlvRecorder {
     const signal=AbortSignal.any([this.shutdown.signal,abort.signal]);
     const directory=path.join(this.store.root,'originals',this.platform,room.webRid);
     try{
-      if (room.diskWait) {
-        // Original files and the SQLite/chunk store may live on separate volumes.
-        const ready=await hasRecordingSpace(directory) && await hasRecordingSpace(this.store.root);
-        signal.throwIfAborted();
-        if (!ready) {this.waitForDisk(room);return;}
-        this.finishSource(room); // The previous SQLite transaction may have encountered the same full volume.
-        room.recoveryReason='';
-      }
       input=await openRecordingInput(metadata,this,signal,room.routePass,room.deferredRoutes);
       signal.throwIfAborted();
       if(!this.continuesBroadcast(room,metadata)){
@@ -241,8 +319,10 @@ export class FlvRecorder {
       room.routePass=0;room.error='';
       normalizer=input.normalizer;openedAt=lastData=lastMedia=lastVideo=this.now();
       const wall=new Date(this.now()).toISOString();
+      writingOriginal=true;
       await fs.mkdir(directory,{recursive:true});const file=path.join(directory,wall.replace(/[^\d]/g,'')+'-'+randomUUID()+'.flv');
       flv=await fs.open(file,'wx');
+      writingOriginal=false;
       session=room.session&&this.store.session(room.session);
       if(!session){session=this.store.createSession({room:0,title:metadata.title||metadata.name,created:wall});room.session=session.id;this.store.setting(this.platform+'-session:'+session.id,{platform:this.platform,webRid:room.webRid,roomId:metadata.roomId,hostName:metadata.name});}
       room.actualRoom=metadata.roomId;
@@ -296,7 +376,9 @@ export class FlvRecorder {
         if(signal.aborted)break;
         const started=this.now();let written=0;
         room.progress.inFlightWriteSince=started;
-        for(const bytes of frames){await writeAll(flv,bytes);written+=bytes.length;}
+        writingOriginal=true;
+        for(const bytes of frames){await writeAll(flv,bytes);written+=bytes.length;completeBytes+=bytes.length;}
+        writingOriginal=false;
         room.progress.bytes+=written;room.progress.mediaMs=normalizer.duration*1000;
         lastData=this.now();room.progress.writeLatencyMs=Math.max(0,lastData-started);room.progress.inFlightWriteSince=null;room.progress.observedAt=lastData;
         if(room.progress.mediaMs>mediaValue){mediaValue=room.progress.mediaMs;lastMedia=this.now();}
@@ -306,7 +388,6 @@ export class FlvRecorder {
         }
         if(!stable&&this.now()-openedAt>=30000&&this.now()-lastVideo<this.mediaIdleMs&&normalizer.videoTime>=20000){
           stable=true;room.recoveryFailures=0;room.deferredRoutes?.clear();
-          this.endDiskWait(room);
         }
       }
       endedByInput=!signal.aborted;
@@ -314,13 +395,23 @@ export class FlvRecorder {
     }catch(error){
       recoverable=signal.aborted?(signal.reason?.code==='DOUYIN_STREAM_CHANGE'?signal.reason:null):error.code==='DOUYIN_STREAM_CHANGE'?error:null;
       if(!this.closed&&(!room.abort?.signal.aborted||room.abort.signal.reason?.message==='直播连接超时。'))this.store.diagnostics?.record(this.label+'录制连接',error,{level:'警告'});
-      if(error.code==='RECORDING_INPUT_UNAVAILABLE'){room.routePass=(room.routePass||0)+1;room.error=error.message;}
-      else if(!signal.aborted && isRecordingSpaceError(error))spaceError=error;
+      if(writingOriginal && isOriginalDiskFull(error)){
+        spaceError=error;this.stopForFullDisk(room);
+        // Each buffer is one complete FLV header or tag. Drop only a short write
+        // acknowledged by this writer on its exclusive-create file handle.
+        if(flv && error.partialWriteBytes>0) {
+          try {
+            const stat=await flv.stat();
+            if(stat.nlink===1 && stat.size===completeBytes+error.partialWriteBytes) await flv.truncate(completeBytes);
+          } catch(trimError){this.store.diagnostics?.record(this.label+'原片尾包保留',trimError,{level:'警告'});}
+        }
+      }
+      else if(error.code==='RECORDING_INPUT_UNAVAILABLE'){room.routePass=(room.routePass||0)+1;room.error=error.message;}
       else if(!recoverable&&!signal.aborted&&input){recordError=error;room.blocked=true;room.error=error.message;}
       else if(!this.closed&&!abort.signal.aborted)room.error='直播连接中断，正在重试。';
     }finally{
       clearInterval(watchdog);if(!signal.aborted)abort.abort();
-      await input?.close();
+      try {await input?.close();} catch(error){this.store.diagnostics?.record(this.label+'关闭直播连接',error,{level:'警告'});}
       if(source){
         try { await this.chat.stop(source.id); }
         catch { this.store.diagnostics?.record(this.label+'弹幕',`房间 ${room.webRid}：弹幕收尾失败。`,{level:'警告'}); }
@@ -332,7 +423,7 @@ export class FlvRecorder {
         }
         try {await flv.sync();}
         catch(error){
-          if(isRecordingSpaceError(error))spaceError=error;
+          if(isOriginalDiskFull(error)){spaceError=error;this.stopForFullDisk(room);}
           else {recordError??=error;room.blocked=true;room.error='录像保存失败，请检查磁盘。';}
         }
         try {if((await flv.stat()).size<13)recordError??=new Error('本次录制未收到完整画面。');}
@@ -340,14 +431,17 @@ export class FlvRecorder {
         try { await sealWrittenRecordingFiles(this.store,source,[flv,xml]); }
         catch (error) { this.store.diagnostics?.record('素材文件登记',error,{level:'警告'}); }
       }
-      await Promise.allSettled([xml?.close(),flv?.close()]);
-      if (spaceError && !room.blocked) this.waitForDisk(room);
-      else if (room.blocked || source && !recordError) this.endDiskWait(room);
+      const [,videoClose]=await Promise.allSettled([xml?.close(),flv?.close()]);
+      if(videoClose.status==='rejected') {
+        if(isOriginalDiskFull(videoClose.reason)){spaceError=videoClose.reason;this.stopForFullDisk(room);}
+        else {recordError??=videoClose.reason;room.blocked=true;room.error='录像保存失败，请检查磁盘。';}
+      }
+      if(spaceError){room.session=null;room.actualRoom=null;room.recordingAnchorKey=null;}
       if(source){
-        this.store.diagnostics?.record(this.label+'录制',`房间 ${room.webRid}：结束当前文件；${recordError?'文件错误：'+recordError.message:spaceError?spaceWaitMessage:!room.enabled?'用户停止':this.closed?'应用退出':'直播结束或连接中断，将按监控设置继续'}`,{level:recordError?'错误':spaceError?'警告':'信息'});
+        this.store.diagnostics?.record(this.label+'录制',`房间 ${room.webRid}：结束当前文件；${recordError?'文件错误：'+recordError.message:spaceError?diskStopMessage:!room.enabled?'用户停止':this.closed?'应用退出':'直播结束或连接中断，将按监控设置继续'}`,{level:recordError?'错误':spaceError?'警告':'信息'});
         // An unsupported/empty/failed source has no index work left to wait for.
         // Preserve its originals and expose the error; it remains deletable.
-        const continueSession=(!recordError || spaceError && !room.blocked) && this.wanted(room) && !this.closed;
+        const continueSession=!recordError && !spaceError && this.wanted(room) && !this.closed;
         room.pendingSourceClose={source:source.id,session:session.id,closed:recordError?2:1,error:recordError?.message||'',status:continueSession?'waiting':'finishing'};
         this.finishSource(room);
       }
@@ -370,8 +464,8 @@ export class FlvRecorder {
       }
     }
   }
-  async startRoom(key){this.assertOpen();const room=this.room(key);this.policy?.assertAllowed(this.platform,room.metadata?.ownerId,{requireIdentity:false});room.followOnly=false;room.enabled=true;room.blocked=false;room.error='';room.recoveryFailures=0;room.recoveryReason='';clearTimeout(room.recoveryTimer);room.recoveryTimer=null;room.diskCheckAt=0;room.retryAt=0;room.nextPoll=0;this.save();await this.poll();this.maybeRecord(room);}
-  async setAuto(key,enabled){this.assertOpen();const room=this.room(key);if(enabled)this.policy?.assertAllowed(this.platform,room.metadata?.ownerId,{requireIdentity:false});room.followOnly=false;room.autoRecord=!!enabled;if(enabled){room.enabled=true;room.blocked=false;room.diskCheckAt=0;room.retryAt=0;room.nextPoll=0;}else if(!room.active||room.diskWait&&!room.recording){room.enabled=false;if(!this.wanted(room))await this.finish(room);}this.save();await this.poll();}
+  async startRoom(key,{manual=true}={}){this.assertOpen();const room=this.room(key);this.policy?.assertAllowed(this.platform,room.metadata?.ownerId,{requireIdentity:false});if(manual)await this.clearDiskStop(room.webRid);room.followOnly=false;room.enabled=true;room.blocked=false;if(!room.storageFullStopped)room.error='';room.recoveryFailures=0;room.recoveryReason='';clearTimeout(room.recoveryTimer);room.recoveryTimer=null;room.retryAt=0;room.nextPoll=0;this.save();await this.poll();this.maybeRecord(room);}
+  async setAuto(key,enabled){this.assertOpen();const room=this.room(key);if(enabled)this.policy?.assertAllowed(this.platform,room.metadata?.ownerId,{requireIdentity:false});room.followOnly=false;room.autoRecord=!!enabled;if(enabled){room.enabled=true;room.blocked=false;room.retryAt=0;room.nextPoll=0;}else if(!room.active||room.storageFullStopped){room.startGeneration++;room.enabled=false;if(!this.wanted(room))await this.finish(room);}this.save();await this.poll();}
   async finish(room){
     room.routePass=0;
     clearTimeout(room.recoveryTimer);room.recoveryTimer=null;room.recoveryFailures=0;
@@ -383,7 +477,7 @@ export class FlvRecorder {
     room.recordingAnchorKey = null;
     if(!room.autoRecord)room.enabled=false;
   }
-  async stopRoom(key){this.assertOpen();const room=this.room(key);room.enabled=false;this.save();if(!this.wanted(room))await this.finish(room);}
+  async stopRoom(key){this.assertOpen();const room=this.room(key);room.startGeneration++;room.enabled=false;this.save();if(!this.wanted(room))await this.finish(room);}
   async removeRoom(key,confirmed){if(confirmed!==true)throw new Error('请先确认是否移除这个监控房间。');await this.stopRoom(key);this.entries.delete(this.room(key).webRid);this.save();}
   async stopForExit(){this.stoppingForExit=true;this.paused=true;clearTimeout(this.timer);this.timer=null;await Promise.all([...this.entries.values()].map(room=>this.finish(room)));}
   async pauseIdle(){

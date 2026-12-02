@@ -107,7 +107,8 @@ namespace BililiveRecorder.Web.Graphql
             this.Field<RoomType>("startRecording",
                 arguments: new QueryArguments(
                     new QueryArgument<GuidGraphType> { Name = "objectId" },
-                    new QueryArgument<IntGraphType> { Name = "roomId" }
+                    new QueryArgument<IntGraphType> { Name = "roomId" },
+                    new QueryArgument<GuidGraphType> { Name = "resumeDiskFull" }
                     ),
                 resolve: context =>
                 {
@@ -119,7 +120,11 @@ namespace BililiveRecorder.Web.Graphql
                         : this.recorder.Rooms.FirstOrDefault(x => x.RoomConfig.RoomId == roomid || x.ShortId == roomid);
 
                     if (room is not null)
-                        room.StartRecord();
+                    {
+                        var resume = context.GetArgument<Guid?>("resumeDiskFull");
+                        if (resume is Guid id) room.ResumeAfterDiskFull(id);
+                        else room.StartRecord();
+                    }
                     else
                         context.Errors.Add(new ExecutionError("Room not found")
                         {

@@ -224,12 +224,21 @@ namespace BililiveRecorder.Core.Recording
             this.reader = this.tagGroupReaderFactory.CreateTagGroupReader(
                 this.flvTagReaderFactory.CreateFlvTagReader(pipe.Reader, trackInputProgress ? this.MediaTagReceived : null));
 
-            this.writer = this.writerFactory.CreateWriter(this.targetProvider);
+            this.writer = this.writerFactory.CreateWriter(this.targetProvider, this.MarkOutputDiskFull);
             this.writer.BeforeScriptTagWrite = this.Writer_BeforeScriptTagWrite;
             this.writer.FileClosed += (sender, e) =>
             {
                 var openingEventArgs = (RecordFileOpeningEventArgs)e.State!;
                 this.targetProvider.FileClosed(openingEventArgs);
+                var fileSize = e.FileSize;
+                if (this.OutputDiskFull)
+                {
+                    // FileStream.Length can include a pending buffered write that failed during close.
+                    fileSize = -1;
+                    try { fileSize = new FileInfo(openingEventArgs.FullPath).Length; }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    { this.logger.Warning(ex, "无法核对原片落盘大小"); }
+                }
                 this.OnRecordFileClosed(new RecordFileClosedEventArgs(this.room)
                 {
                     SessionId = this.SessionId,
@@ -239,7 +248,7 @@ namespace BililiveRecorder.Core.Recording
                     DanmakuFileCreated = openingEventArgs.DanmakuFileCreated,
                     FileCloseTime = DateTimeOffset.Now,
                     Duration = e.Duration,
-                    FileSize = e.FileSize,
+                    FileSize = fileSize,
                     DiagnosticLog = openingEventArgs.DiagnosticLog,
                 });
             };
@@ -422,6 +431,7 @@ namespace BililiveRecorder.Core.Recording
                     this.ioDiskStopwatch.Restart();
                     var bytesWritten = await this.writer.WriteAsync(this.context).ConfigureAwait(false);
                     this.ioDiskStopwatch.Stop();
+                    if (this.OutputDiskFull) break;
                     if (bytesWritten > 0 && inputMarks != null)
                         lock (this.seamLock) this.overlap!.RememberWritten(inputMarks, this.context.Actions);
                     var stats = this.pendingStats;
@@ -623,11 +633,17 @@ namespace BililiveRecorder.Core.Recording
             {
                 var paths = this.task.CreateFileName();
 
+                FileStream stream;
                 try
-                { _ = Directory.CreateDirectory(Path.GetDirectoryName(paths.fullPath)!); }
-                catch (Exception) { }
-
-                var stream = new FileStream(paths.fullPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read);
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(paths.fullPath)!);
+                    stream = new FileStream(paths.fullPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read);
+                }
+                catch (IOException ex)
+                {
+                    this.task.MarkOutputDiskFull(ex);
+                    throw;
+                }
                 try { return (stream, this.currentFile = this.OnNewFile(paths, stream)); }
                 catch { stream.Dispose(); throw; }
             }

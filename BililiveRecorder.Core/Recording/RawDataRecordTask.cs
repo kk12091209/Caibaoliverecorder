@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using System.Threading;
 using System.Threading.Tasks;
 using BililiveRecorder.Core.Api;
 using BililiveRecorder.Core.Event;
@@ -12,8 +11,6 @@ namespace BililiveRecorder.Core.Recording
 {
     internal class RawDataRecordTask : RecordTaskBase
     {
-        private RecordFileOpeningEventArgs? fileOpeningEventArgs;
-
         public RawDataRecordTask(IRoom room,
                                  ILogger logger,
                                  IApiClient apiClient,
@@ -31,12 +28,19 @@ namespace BililiveRecorder.Core.Recording
         {
             var (fullPath, relativePath) = this.CreateFileName();
 
+            FileStream file;
             try
-            { Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!); }
-            catch (Exception) { }
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+                file = new FileStream(fullPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read);
+            }
+            catch (Exception ex) when (this.MarkOutputDiskFull(ex))
+            {
+                this.logger.Warning(ex, "原片目录空间不足，无法创建录制文件");
+                throw;
+            }
 
-            var file = new FileStream(fullPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read);
-            this.fileOpeningEventArgs = new RecordFileOpeningEventArgs(this.room)
+            var opening = new RecordFileOpeningEventArgs(this.room)
             {
                 SessionId = this.SessionId,
                 FullPath = fullPath,
@@ -46,15 +50,15 @@ namespace BililiveRecorder.Core.Recording
                 Qn = this.qn,
                 QnDescription = StreamQualityNumber.MapToString(this.qn),
             };
-            try { this.OnRecordFileOpening(this.fileOpeningEventArgs); }
+            try { this.OnRecordFileOpening(opening); }
             catch { file.Dispose(); throw; }
 
             this.logger.Information("新建录制文件 {Path}", fullPath);
 
-            _ = Task.Run(async () => await this.WriteStreamToFileAsync(stream, file).ConfigureAwait(false));
+            _ = Task.Run(() => this.WriteStreamToFileAsync(stream, file, opening));
         }
 
-        private async Task WriteStreamToFileAsync(Stream stream, FileStream file)
+        internal async Task WriteStreamToFileAsync(Stream stream, FileStream file, RecordFileOpeningEventArgs opening)
         {
             try
             {
@@ -78,11 +82,19 @@ namespace BililiveRecorder.Core.Recording
 
                     this.ioDiskStopwatch.Restart();
 
+                    try
+                    {
 #if NET6_0_OR_GREATER
-                    await file.WriteAsync(buffer.AsMemory(0, bytesRead)).ConfigureAwait(false);
+                        await file.WriteAsync(buffer.AsMemory(0, bytesRead)).ConfigureAwait(false);
 #else
-                    await file.WriteAsync(buffer, 0, bytesRead).ConfigureAwait(false);
+                        await file.WriteAsync(buffer, 0, bytesRead).ConfigureAwait(false);
 #endif
+                    }
+                    catch (Exception ex) when (this.MarkOutputDiskFull(ex))
+                    {
+                        this.logger.Warning(ex, "原片写入空间不足，正在关闭录制文件");
+                        break;
+                    }
 
                     this.ioDiskStopwatch.Stop();
                     this.MediaWritten(bytesRead);
@@ -112,32 +124,40 @@ namespace BililiveRecorder.Core.Recording
                 this.StopTimers();
                 this.RequestStop();
 
-                RecordFileClosedEventArgs? recordFileClosedEvent;
-                if (this.fileOpeningEventArgs is { } openingEventArgs)
-                    recordFileClosedEvent = new RecordFileClosedEventArgs(this.room)
-                    {
-                        SessionId = this.SessionId,
-                        FullPath = openingEventArgs.FullPath,
-                        RelativePath = openingEventArgs.RelativePath,
-                        FileOpenTime = openingEventArgs.FileOpenTime,
-                        DanmakuFileCreated = openingEventArgs.DanmakuFileCreated,
-                        FileCloseTime = DateTimeOffset.Now,
-                        Duration = 0,
-                        FileSize = file.Length,
-                    };
-                else
-                    recordFileClosedEvent = null;
+                long fileSize = -1;
+                try
+                {
+                    await file.FlushAsync().ConfigureAwait(false);
+                    fileSize = file.Length;
+                }
+                catch (Exception ex)
+                {
+                    this.MarkOutputDiskFull(ex);
+                    this.logger.Warning(ex, "同步原片时发生错误");
+                }
 
                 try
                 {
 #if NET6_0_OR_GREATER
-                    await file.DisposeAsync();
+                    await file.DisposeAsync().ConfigureAwait(false);
 #else
                     file.Dispose();
 #endif
                 }
                 catch (Exception ex)
-                { this.logger.Warning(ex, "关闭文件时发生错误"); }
+                {
+                    fileSize = -1;
+                    this.MarkOutputDiskFull(ex);
+                    this.logger.Warning(ex, "关闭原片时发生错误");
+                }
+
+                // On a failed buffered write, FileStream.Length can include bytes
+                // that never reached disk. Observe the resulting file after close.
+                if (fileSize < 0)
+                {
+                    try { fileSize = new FileInfo(opening.FullPath).Length; }
+                    catch (Exception ex) { this.logger.Warning(ex, "无法核对原片落盘大小"); }
+                }
 
                 try
                 {
@@ -151,8 +171,17 @@ namespace BililiveRecorder.Core.Recording
 
                 try
                 {
-                    if (recordFileClosedEvent is not null)
-                        this.OnRecordFileClosed(recordFileClosedEvent);
+                    this.OnRecordFileClosed(new RecordFileClosedEventArgs(this.room)
+                    {
+                        SessionId = this.SessionId,
+                        FullPath = opening.FullPath,
+                        RelativePath = opening.RelativePath,
+                        FileOpenTime = opening.FileOpenTime,
+                        DanmakuFileCreated = opening.DanmakuFileCreated,
+                        FileCloseTime = DateTimeOffset.Now,
+                        Duration = 0,
+                        FileSize = fileSize,
+                    });
                 }
                 catch (Exception ex)
                 {

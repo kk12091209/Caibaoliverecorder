@@ -44,7 +44,7 @@ export class BilibiliPlatform extends Recorder {
   async anchorAction(key, action, input) {
     const roomId = Number(key.slice('bilibili:'.length));
     if (action === 'start') {
-      await this.setAuto(roomId, true);
+      await this.startRoom(roomId, {enableAuto:true});
       await this.poll();
       return;
     }
@@ -57,7 +57,8 @@ export class BilibiliPlatform extends Recorder {
       case 'stop': await this.stopRoom(id); break;
       case 'remove': await this.removeRoom(id, input.confirmed); break;
       case 'auto': await this.setAuto(id, input.enabled); break;
-      default: await this.startRoom(id);
+      case 'start': await this.startRoom(id); break;
+      default: throw new Error('直播间操作无效。');
     }
     await this.poll();
   }

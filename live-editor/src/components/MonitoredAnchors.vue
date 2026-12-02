@@ -2,16 +2,16 @@
 import { ui } from '../../shared/ui-copy.js';
 import {computed} from 'vue';
 import {MoreHorizontal,LoaderCircle} from 'lucide-vue-next';
-import {monitoredAnchorStatus,roomAvailable} from '../room-status.js';
+import {anchorRecordingControl,monitoredAnchorStatus,roomAvailable} from '../room-status.js';
 import PlatformBadge from './PlatformBadge.vue';
 const props=defineProps({anchors:{type:Array,default:()=>[]},recorder:{type:Object,required:true},busy:{type:Array,default:()=>[]},menuKey:{type:String,default:''}});
 defineEmits(['action','menu']);
-const cards=computed(()=>props.anchors.map(anchor=>({anchor,...monitoredAnchorStatus(anchor)})));
+const cards=computed(()=>props.anchors.map(anchor=>({anchor,control:anchorRecordingControl(anchor),...monitoredAnchorStatus(anchor)})));
 const roomNumber=anchor=>anchor.ownWebRid||(anchor.platform==='douyin'?(anchor.legacy?anchor.webRid:''):anchor.roomId)||'—';
 </script>
 <template>
   <article
-    v-for="{anchor,recording,label,detail,warning} in cards"
+    v-for="{anchor,recording,label,detail,warning,control} in cards"
     :key="anchor.key"
     class="monitored-anchor"
     :data-recording="recording"
@@ -37,8 +37,11 @@ const roomNumber=anchor=>anchor.ownWebRid||(anchor.platform==='douyin'?(anchor.l
     </div>
     <div class="anchor-room">{{ ui.anchors.本人直播间 }}{{ roomNumber(anchor) }}</div>
     <div class="anchor-summary">
-      <div class="anchor-state"><span class="anchor-status" role="status" :title="detail"><i :class="{'is-recording':recording,'is-enabled':anchor.enabled}" aria-hidden="true"/>{{ label }}</span></div>
-      <button class="anchor-toggle" :class="{'is-stopped':!anchor.enabled}" :disabled="busy.includes(anchor.key)||!roomAvailable(anchor,recorder)" :aria-label="(anchor.enabled?ui.anchors.停止监控:ui.anchors.开始监控)+anchor.name" @click="$emit('action',anchor,anchor.enabled?'stop':'start')"><LoaderCircle v-if="busy.includes(anchor.key)" :size="12" class="spin" aria-hidden="true"/><span>{{ anchor.enabled?ui.anchors.停止:ui.anchors.开始 }}</span></button>
+      <div class="anchor-state"><span class="anchor-status" role="status" :title="detail"><i :class="{'is-recording':recording,'is-enabled':control.action==='stop'}" aria-hidden="true"/>{{ label }}</span></div>
+      <button v-if="!(anchor.policyPending && anchor.storageFullStopped)" type="button" class="anchor-toggle" :class="{'is-stopped':control.action==='start'}"
+        :disabled="busy.includes(anchor.key)||!roomAvailable(anchor,recorder)" :aria-label="control.label" @click="$emit('action',anchor,control.action)">
+        <LoaderCircle v-if="busy.includes(anchor.key)" :size="12" class="spin" aria-hidden="true"/><span>{{ control.text }}</span>
+      </button>
     </div>
     <p v-if="warning" class="anchor-warning" role="status">{{ warning }}</p>
   </article>

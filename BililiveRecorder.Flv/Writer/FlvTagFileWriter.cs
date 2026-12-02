@@ -17,16 +17,22 @@ namespace BililiveRecorder.Flv.Writer
         private readonly IMemoryStreamProvider memoryStreamProvider;
         private readonly ILogger? logger;
 
+        private readonly Func<IOException, bool>? stopOnOutputError;
+        private IOException? terminalCloseError;
         private Stream? stream;
         private StreamWriter? textFile;
         private uint lastMetadataLength;
         private bool disposedValue;
 
         public FlvTagFileWriter(IFlvWriterTargetProvider targetProvider, IMemoryStreamProvider memoryStreamProvider, ILogger? logger)
+            : this(targetProvider, memoryStreamProvider, logger, null) { }
+
+        public FlvTagFileWriter(IFlvWriterTargetProvider targetProvider, IMemoryStreamProvider memoryStreamProvider, ILogger? logger, Func<IOException, bool>? stopOnOutputError)
         {
             this.targetProvider = targetProvider ?? throw new ArgumentNullException(nameof(targetProvider));
             this.memoryStreamProvider = memoryStreamProvider ?? throw new ArgumentNullException(nameof(memoryStreamProvider));
             this.logger = logger?.ForContext<FlvTagFileWriter>();
+            this.stopOnOutputError = stopOnOutputError;
         }
 
         public long FileSize => this.stream?.Length ?? 0;
@@ -43,7 +49,12 @@ namespace BililiveRecorder.Flv.Writer
             try
             { this.stream.Dispose(); }
             catch (Exception ex)
-            { this.logger?.Warning(ex, "关闭录像文件时发生错误"); }
+            {
+                // A buffered file may report its first write failure only during Dispose.
+                if (ex is IOException io && this.stopOnOutputError?.Invoke(io) == true)
+                    this.terminalCloseError = io;
+                this.logger?.Warning(ex, "关闭录像文件时发生错误");
+            }
 
             this.stream = null;
 
@@ -65,12 +76,43 @@ namespace BililiveRecorder.Flv.Writer
             if (this.disposedValue)
                 throw new ObjectDisposedException(nameof(FlvTagFileWriter));
 
+            if (this.terminalCloseError != null)
+                throw new IOException("上一段原片收尾时磁盘空间不足。", this.terminalCloseError);
+
             System.Diagnostics.Debug.Assert(this.stream is null, "stream is not null");
             this.stream?.Dispose();
 
             (this.stream, this.State) = this.targetProvider.CreateOutputStream();
 
-            await this.stream.WriteAsync(FLV_FILE_HEADER, 0, FLV_FILE_HEADER.Length).ConfigureAwait(false);
+            try
+            {
+                await this.stream.WriteAsync(FLV_FILE_HEADER, 0, FLV_FILE_HEADER.Length).ConfigureAwait(false);
+            }
+            catch (IOException ex)
+            {
+                this.RepairIncompleteAppend(ex, 0);
+                throw;
+            }
+        }
+
+        // Only called for an interrupted append. A metadata rewrite can be in
+        // the middle of an otherwise valid recording and must never trim it.
+        private void RepairIncompleteAppend(IOException error, long start)
+        {
+            if (this.stopOnOutputError?.Invoke(error) != true || this.stream is not { CanSeek: true } output)
+                return;
+            try
+            {
+                // Length can include buffered bytes. Only shrink after a successful
+                // flush, never extend a file to match the writer's logical position.
+                output.Flush();
+                if (output.Length > start)
+                    output.SetLength(start);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+            {
+                this.logger?.Warning(ex, "原片写满，无法裁去最后一个未写完的 FLV 标签，保留现有数据");
+            }
         }
 
         public async Task OverwriteMetadata(ScriptTagBody metadata)
@@ -88,13 +130,21 @@ namespace BililiveRecorder.Flv.Writer
                 buf.Seek(0, SeekOrigin.Begin);
                 try
                 {
-                    this.stream.Seek(9 + 4 + 11, SeekOrigin.Begin);
-                    await buf.CopyToAsync(this.stream);
-                    await this.stream.FlushAsync();
+                    try
+                    {
+                        this.stream.Seek(9 + 4 + 11, SeekOrigin.Begin);
+                        await buf.CopyToAsync(this.stream);
+                        await this.stream.FlushAsync();
+                    }
+                    finally
+                    {
+                        this.stream.Seek(0, SeekOrigin.End);
+                    }
                 }
-                finally
+                catch (IOException ex)
                 {
-                    this.stream.Seek(0, SeekOrigin.End);
+                    this.stopOnOutputError?.Invoke(ex);
+                    throw;
                 }
             }
             else
@@ -137,7 +187,7 @@ namespace BililiveRecorder.Flv.Writer
             await this.textFile.FlushAsync().ConfigureAwait(false);
         }
 
-        public Task WriteTag(Tag tag)
+        public async Task WriteTag(Tag tag)
         {
             if (this.disposedValue)
                 throw new ObjectDisposedException(nameof(FlvTagFileWriter));
@@ -145,13 +195,23 @@ namespace BililiveRecorder.Flv.Writer
             if (this.stream is null)
                 throw new InvalidOperationException("stream is null");
 
-            return tag switch
+            var start = this.stopOnOutputError != null && this.stream.CanSeek ? this.stream.Position : 0;
+            try
             {
-                Tag { Type: TagType.Script } => this.WriteScriptTagImpl(tag),
-                Tag header when header.IsHeader() => header.WriteTo(this.stream, 0, this.memoryStreamProvider),
-                Tag => tag.WriteTo(this.stream, tag.Timestamp, this.memoryStreamProvider),
-                _ => Task.CompletedTask,
-            };
+                var write = tag switch
+                {
+                    Tag { Type: TagType.Script } => this.WriteScriptTagImpl(tag),
+                    Tag header when header.IsHeader() => header.WriteTo(this.stream, 0, this.memoryStreamProvider),
+                    Tag => tag.WriteTo(this.stream, tag.Timestamp, this.memoryStreamProvider),
+                    _ => Task.CompletedTask,
+                };
+                await write.ConfigureAwait(false);
+            }
+            catch (IOException ex)
+            {
+                this.RepairIncompleteAppend(ex, start);
+                throw;
+            }
         }
 
         private async Task WriteScriptTagImpl(Tag tag)
@@ -200,18 +260,7 @@ namespace BililiveRecorder.Flv.Writer
             if (!this.disposedValue)
             {
                 if (disposing)
-                {
-                    try
-                    {
-                        this.stream?.Dispose();
-                    }
-                    catch (Exception ex)
-                    {
-                        this.logger?.Warning(ex, "关闭文件时发生错误");
-                    }
-
-                    this.stream = null;
-                }
+                    this.CloseCurrentFile();
 
                 // free unmanaged resources (unmanaged objects) and override finalizer
                 // set large fields to null

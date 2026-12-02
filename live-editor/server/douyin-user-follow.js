@@ -19,11 +19,12 @@ export class DouyinUserFollow{
     const histories = includeHistory ? this.histories([...this.targets.keys()]) : null;
     return [...this.targets.values()].map(target => {
       const active = target.active, room = this.recorder.entries.get(active?.webRid);
+      const storageFullStopped=!!room?.storageFullStopped||!!this.recorder.targetDiskStopped?.(target);
       return {
-        uid:target.uid, name:target.name, profile:target.profile, ownWebRid:target.ownWebRid || '',
+        storageFullStopped,uid:target.uid, name:target.name, profile:target.profile, ownWebRid:target.ownWebRid || '',
         enabled:target.enabled, streaming:target.enabled && target.streaming === true,
         state:room?.recoveryReason || target.state, kind:active?.kind || '', webRid:active?.webRid || '',
-        host:active?.host || '', recording:!!active && !!room?.recording,
+        host:active?.host || '', recording:!storageFullStopped && !!active && !!room?.recording,
         policyPending:!!this.recorder.policy?.blocked('douyin',target.uid) && this.continuesBroadcast(target),
         error:room?.error || '', chatError:room?.chatError || '',
         ...(histories ? {history:histories.get(target.uid) || []} : {}),
@@ -88,7 +89,7 @@ export class DouyinUserFollow{
       ()=>this.remove(target.uid,true));
   }
   attachMaterial(target){
-    if(!target.active)return;const room=this.recorder.entries.get(target.active.webRid);
+    if(!target.active || this.recorder.targetDiskStopped?.(target))return;const room=this.recorder.entries.get(target.active.webRid);
     if(room?.session&&room.actualRoom===target.active.roomId){this.store.run('INSERT OR IGNORE INTO douyin_follow_materials(interval,session) VALUES(?,?)',target.active.id,room.session);if(room.recording)this.store.run('UPDATE douyin_follow_intervals SET started=COALESCE(started,?) WHERE id=?',this.now(),target.active.id);}
   }
   async finish(target,reason){
@@ -113,6 +114,7 @@ export class DouyinUserFollow{
           await this.removeRestricted(target);return;
         }
         target.streaming=true;
+        this.recorder.prepareTargetDisk?.(target);
         if(kind==='self'&&(target.ownWebRid!==m.webRid||target.name!==m.name)){target.ownWebRid=m.webRid;target.name=m.name;this.save();}
         target.lastVerified=this.now();target.exitCount=0;target.exitSince=null;
         if(!target.active||target.active.webRid!==m.webRid||target.active.roomId!==m.roomId){

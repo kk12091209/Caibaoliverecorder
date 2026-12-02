@@ -15,6 +15,8 @@ namespace BililiveRecorder.Web.Models.Rest
         public string? AreaNameChild { get; set; }
         public bool Recording { get; set; }
         public bool RecordingHasOutput { get; set; }
+        public Guid? DiskFullSessionId { get; set; }
+        public string? RecordingStopReason { get; set; }
         public bool RecordingPolicyContinuation { get; set; }
         public string? RecordingPolicyOwnerId { get; set; }
         public bool Streaming { get; set; }

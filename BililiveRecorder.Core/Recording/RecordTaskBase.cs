@@ -97,6 +97,17 @@ namespace BililiveRecorder.Core.Recording
         }
 
         public Guid SessionId { get; } = Guid.NewGuid();
+        public bool OutputDiskFull { get; private set; }
+
+        // Call only at a primary FLV filesystem operation. A read from the
+        // network or an optional diagnostic/sidecar write cannot stop a room.
+        protected bool MarkOutputDiskFull(Exception error)
+        {
+            if (!OutputSpaceError.IsFull(error)) return false;
+            this.OutputDiskFull = true;
+            if (this.room is Room owner) owner.StopForDiskFull(this);
+            return true;
+        }
 
         public int Qn => this.qn;
         public bool HasRecordedOutput => this.progressWatchdog.HasRecordedOutput;

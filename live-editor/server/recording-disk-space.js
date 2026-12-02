@@ -1,8 +1,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
+export function isOriginalDiskFull(error) {
+  return error?.code === 'ENOSPC' || error?.code === 'EDQUOT';
+}
+
 export function isRecordingSpaceError(error) {
-  return error?.code === 'ENOSPC' || error?.code === 'EDQUOT' || (error?.errcode & 255) === 13; // SQLITE_FULL
+  return isOriginalDiskFull(error) || (error?.errcode & 255) === 13; // SQLITE_FULL
 }
 
 export async function hasRecordingSpace(directory) {

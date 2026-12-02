@@ -15,6 +15,13 @@ export class DouyinPlatform {
     this.core = new DouyinRecorder(store, { credentials: options.credentials, ffmpeg: options.ffmpeg, ...options.douyin });
     this.following = new DouyinUserFollow(store, { recorder: this.core, ...options.douyinFollow });
     this.core.policy = options.policy;
+    this.core.diskTargets = room => {
+      const host=this.following.targets.get(room.metadata?.ownerId);
+      const uids=new Set(room.followers.keys());
+      if(host?.enabled && host.ownWebRid===room.webRid)uids.add(host.uid);
+      return [...uids].map(uid=>this.following.targets.get(uid)).filter(Boolean);
+    };
+    for(const target of this.following.targets.values())this.core.migrateTargetDiskStop(target);
     this.roomTransfers = new Map();
     this.core.onRoomMetadata = (room, metadata) => this.adoptMonitoredRoom(room, metadata);
     this.core.anchorKeyForRecording = (room, metadata) => this.anchorKeyForRecording(room, metadata);
@@ -134,7 +141,18 @@ export class DouyinPlatform {
     if (key.startsWith(userPrefix)) {
       const uid = key.slice(userPrefix.length);
       if (action === 'remove') await this.following.remove(uid, input.confirmed);
-      else await this.following.enable(uid, action === 'start');
+      else {
+        const target=this.following.targets.get(uid);
+        if(action==='start' && target){
+          this.core.policy?.assertAllowed(this.id,uid);
+          const generation=target.generation;
+          await this.core.clearDiskStop(target.active?.webRid||target.ownWebRid,target,
+            ()=>this.following.targets.get(uid)===target && target.generation===generation);
+        }
+        await this.following.enable(uid, action === 'start');
+        const room=action==='start' && target && this.core.entries.get(target.active?.webRid||target.ownWebRid);
+        if(room)this.core.maybeRecord(room);
+      }
       return;
     }
 

@@ -424,7 +424,7 @@ Windows 使用已准备的 Node、FFmpeg、FFprobe、录制核心和相应环境
 | Windows 拔盘后盘符消失，或重新接入时换了盘符 | 在有 Storage 模块的管理员 PowerShell 中进入 `live-editor`，设置 `$env:CAIBO_TEST_NATIVE_CLEANUP_VOLUME='1'` 后运行 `node --test test/cleanup-native-volume.test.js`。macOS 用同一环境变量和命令验证临时磁盘映像。测试仅操作各自创建的测试卷 | `cleanup-native-volume.test.js` |
 | 投稿排队或 P2 等待重传时，清理素材取消了投稿 | 在上传中和重试等待时分别确认清理并重启。核对 P1 只上传一次、稿件只提交一次、成片保留。投稿失败待人工处理时可撤回清理 | `publication-cleanup-integration.test.js`、`publication-cleanup-waits.test.js` |
 | 新录像强退或添加 Finder 标签后清理留下整场原片 | 复测末尾缺 6 字节和完整收尾两种样片。分别对照仅改变标签、修改内容后恢复原修改时间，以及同名替换的情况。核对原片、归档硬链接和导出成片 | `interrupted-recording-cleanup.test.js`、`finder-recording-cleanup.test.js` |
-| 磁盘写满后监控不续录，或已保存的分段没有索引 | 对原片、分片和 SQLite 分别模拟空间耗尽。恢复后确认按监控设置开启下一段，旧分段可读，索引没有重复。手动停录和普通 I/O 故障分别复测 | `recording-disk-space.test.js`、`ingest-space-recovery.test.js` |
+| 原片写满后擅自续录，或已保存的分段没有索引 | 三个平台分别验证原片写入失败时停止该房间，保留可读的音视频。释放空间并重启后仍须手动开始，其他可写房间继续录。单独模拟分片或 SQLite 索引写满，恢复后从已提交位置补索引 | `recording-disk-space.test.js`、`recording-disk-latch.test.js`、`ingest-space-recovery.test.js` |
 | 更新下载失败后留下半包，历史扫描重复登记回滚包 | 校验空闲时重试已登记的半包，以及同一路径出现多条旧记录时保留回滚包 | `updates.test.js`、`update-history.test.js` |
 | 宽度、弹窗或新样式引发操作回归 | 验证窄窗口、缩放、键盘、滚动和完整关键操作，不只看静态截图 | 第 8、12 节 |
 

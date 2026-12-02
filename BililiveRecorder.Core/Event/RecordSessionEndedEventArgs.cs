@@ -11,5 +11,7 @@ namespace BililiveRecorder.Core.Event
         internal RecordSessionEndedEventArgs(IRoom room) : base(room) { }
 
         public Guid SessionId { get; set; }
+        [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+        public string? StopReason { get; internal set; }
     }
 }

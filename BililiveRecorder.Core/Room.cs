@@ -27,8 +27,11 @@ namespace BililiveRecorder.Core
 {
     internal class Room : IRoom
     {
-        private const int HR_ERROR_HANDLE_DISK_FULL = unchecked((int)0x80070027);
-        private const int HR_ERROR_DISK_FULL = unchecked((int)0x80070070);
+        private readonly string? diskPermitRoot = Environment.GetEnvironmentVariable("CAIBO_RECORDING_LATCH_DIR");
+        private RecordingDiskPermit diskPermit;
+        private int? verifiedPermitRoomId;
+        private bool diskStopPersisted;
+        private Guid? diskFullSessionId;
 
         private readonly object recordStartLock = new object();
         private readonly SemaphoreSlim recordRetryDelaySemaphoreSlim = new SemaphoreSlim(1, 1);
@@ -101,6 +104,16 @@ namespace BililiveRecorder.Core
             this.recordTaskFactory = recordTaskFactory ?? throw new ArgumentNullException(nameof(recordTaskFactory));
             this.userScriptRunner = userScriptRunner ?? throw new ArgumentNullException(nameof(userScriptRunner));
 
+            this.diskPermit = new RecordingDiskPermit(this.diskPermitRoot, roomConfig.RoomId);
+            try
+            {
+                if (this.diskPermit.IsStopped()) this.diskFullSessionId = Guid.NewGuid();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                this.logger.Warning(ex, "暂时无法读取原片录制许可，将在开始前重新核实。");
+            }
+
             this.timer = new Timer(this.RoomConfig.TimingCheckInterval * 1000d);
             this.cts = new CancellationTokenSource();
             this.ct = this.cts.Token;
@@ -146,9 +159,55 @@ namespace BililiveRecorder.Core
 
         public bool Streaming { get => this.streaming; private set => this.SetField(ref this.streaming, value); }
 
-        public bool AutoRecordForThisSession { get => this.autoRecordForThisSession; private set => this.SetField(ref this.autoRecordForThisSession, value); }
+        public bool AutoRecordForThisSession { get => this.DiskFullSessionId is null && this.autoRecordForThisSession; private set => this.SetField(ref this.autoRecordForThisSession, value); }
 
         public bool DanmakuConnected { get => this.danmakuConnected; private set => this.SetField(ref this.danmakuConnected, value); }
+
+        public Guid? DiskFullSessionId { get { lock (this.recordStartLock) return this.diskFullSessionId; } }
+        public string? RecordingStopReason => this.DiskFullSessionId.HasValue ? "disk_full" : null;
+
+        private void SetDiskFullSession(Guid? id)
+        {
+            if (this.diskFullSessionId == id) return;
+            this.diskFullSessionId = id;
+            this.OnPropertyChanged(nameof(this.DiskFullSessionId));
+            this.OnPropertyChanged(nameof(this.RecordingStopReason));
+            this.OnPropertyChanged(nameof(this.AutoRecordForThisSession));
+        }
+
+        internal void StopForDiskFull(IRecordTask task)
+        {
+            lock (this.recordStartLock)
+            {
+                if (!ReferenceEquals(this.recordTask, task)) return;
+                this.lastRecordedLiveTime = null;
+                if (!this.diskStopPersisted)
+                {
+                    try
+                    {
+                        this.diskPermit.Stop();
+                        this.diskStopPersisted = true;
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        this.logger.Error(ex, "原片磁盘已满，已停止录制；暂时无法保存跨重启停止状态。");
+                    }
+                }
+                this.SetDiskFullSession(task.SessionId);
+            }
+        }
+
+        public void ResumeAfterDiskFull(Guid sessionId)
+        {
+            lock (this.recordStartLock)
+            {
+                if (this.disposedValue || this.recordTask != null || this.diskFullSessionId != sessionId) return;
+                this.diskPermit.Clear();
+                this.diskStopPersisted = false;
+                this.SetDiskFullSession(null);
+                this.StartRecord();
+            }
+        }
 
         public bool Recording => this.recordTask != null;
         public bool RecordingHasOutput => this.recordTask?.HasRecordedOutput == true;
@@ -186,6 +245,7 @@ namespace BililiveRecorder.Core
 
             lock (this.recordStartLock)
             {
+                if (this.diskFullSessionId.HasValue) return;
                 this.AutoRecordForThisSession = true;
 
                 _ = Task.Run(() =>
@@ -251,6 +311,7 @@ namespace BililiveRecorder.Core
             {
                 this.logger.Debug("拉取房间信息成功: {@room}", room);
 
+                this.BindDiskPermit(room.Room.RoomId, room.Room.ShortId);
                 this.RoomConfig.RoomId = room.Room.RoomId;
                 this.ShortId = room.Room.ShortId;
                 this.Uid = room.Room.Uid;
@@ -273,6 +334,31 @@ namespace BililiveRecorder.Core
 
                 // allow danmaku client to connect
                 this.danmakuConnectHoldOff.Set();
+            }
+        }
+
+        // Bilibili can resolve a short room number to its permanent id. Only the
+        // permanent id may receive a new recording permit.
+        private void BindDiskPermit(int roomId, int shortId)
+        {
+            lock (this.recordStartLock)
+            {
+                if (this.verifiedPermitRoomId == roomId) return;
+                var canonical = new RecordingDiskPermit(this.diskPermitRoot, roomId);
+                if (shortId > 0 && shortId != roomId)
+                {
+                    var alias = new RecordingDiskPermit(this.diskPermitRoot, shortId);
+                    if (alias.IsStopped())
+                    {
+                        if (canonical.Prepare()) canonical.Stop();
+                        alias.Clear();
+                    }
+                }
+                var stopped = canonical.IsStopped();
+                this.diskPermit = canonical;
+                this.verifiedPermitRoomId = roomId;
+                if (stopped && !this.diskFullSessionId.HasValue)
+                    this.SetDiskFullSession(Guid.NewGuid());
             }
         }
 
@@ -313,7 +399,7 @@ namespace BililiveRecorder.Core
                 if (!this.Streaming)
                     return;
 
-                if (this.recordTask != null)
+                if (this.recordTask != null || this.diskFullSessionId.HasValue)
                     return;
 
                 try
@@ -345,7 +431,7 @@ namespace BililiveRecorder.Core
                 {
                     try
                     {
-                        if (!skipFetchRoomInfo || RecordingPolicy.FilePath != null && this.Uid <= 0)
+                        if (!skipFetchRoomInfo || this.verifiedPermitRoomId == null || RecordingPolicy.FilePath != null && this.Uid <= 0)
                             await this.FetchRoomInfoAsync();
 
                         if (!RecordingPolicy.Allows(this.Uid, this.RecordingPolicyContinuation))
@@ -354,7 +440,19 @@ namespace BililiveRecorder.Core
                             this.OnPropertyChanged(nameof(this.Recording));
                             return;
                         }
-                        this.recordingLiveTime = this.liveTime;
+                        lock (this.recordStartLock)
+                        {
+                            if (this.verifiedPermitRoomId == null)
+                                throw new IOException("尚未核实录制房间，稍后重试。");
+                            if (this.diskFullSessionId.HasValue || !this.diskPermit.Prepare())
+                            {
+                                this.SetDiskFullSession(this.diskFullSessionId ?? Guid.NewGuid());
+                                this.recordTask = null;
+                                this.OnPropertyChanged(nameof(this.Recording));
+                                return;
+                            }
+                            this.recordingLiveTime = this.liveTime;
+                        }
                         await task.StartAsync();
                     }
                     catch (RecordingRoutesDeferredException deferred)
@@ -379,15 +477,16 @@ namespace BililiveRecorder.Core
                     {
                         this.logger.Write(ex is ExecutionRejectedException ? LogEventLevel.Verbose : LogEventLevel.Warning, ex, "启动录制出错");
 
+                        // StartRecordingLoop can fail before a file-opening event exists.
+                        if (task.OutputDiskFull)
+                        {
+                            this.RecordTask_RecordSessionEnded(task, EventArgs.Empty);
+                            return;
+                        }
                         this.recordTask = null;
                         this.OnPropertyChanged(nameof(this.Recording));
 
-                        if (ex is IOException ioex && (ioex.HResult == HR_ERROR_DISK_FULL || ioex.HResult == HR_ERROR_HANDLE_DISK_FULL))
-                        {
-                            this.logger.Warning("因为硬盘空间已满，本次不再自动重试启动录制。");
-                            return;
-                        }
-                        else if (ex is BilibiliApiResponseCodeNotZeroException notzero && notzero.Code == 19002005)
+                        if (ex is BilibiliApiResponseCodeNotZeroException notzero && notzero.Code == 19002005)
                         {
                             // 房间已加密
                             this.logger.Warning("房间已加密，无密码获取不到直播流，本次不再自动重试启动录制。");
@@ -657,15 +756,21 @@ namespace BililiveRecorder.Core
         ///
         private void RecordTask_RecordSessionEnded(object? sender, EventArgs e)
         {
-            Guid id;
+            if (sender is not IRecordTask task) return;
+            var id = task.SessionId;
             lock (this.recordStartLock)
             {
-                id = this.recordTask?.SessionId ?? default;
+                if (!ReferenceEquals(this.recordTask, task)) return;
+                if (task.OutputDiskFull)
+                {
+                    this.StopForDiskFull(task);
+                    this.RouteRecovery.Reset();
+                }
                 if (this.AutoRecordForThisSession && this.Streaming && this.recordTask?.HasRecordedOutput == true &&
                     this.recordingLiveTime != null && this.recordingLiveTime == this.liveTime)
                     this.lastRecordedLiveTime = this.recordingLiveTime;
                 this.recordTask = null;
-                _ = Task.Run(async () =>
+                if (!task.OutputDiskFull) _ = Task.Run(async () =>
                 {
                     await Task.Yield();
 
@@ -697,7 +802,8 @@ namespace BililiveRecorder.Core
 
             RecordSessionEnded?.Invoke(this, new RecordSessionEndedEventArgs(this)
             {
-                SessionId = id
+                SessionId = id,
+                StopReason = task.OutputDiskFull ? "disk_full" : null,
             });
         }
 

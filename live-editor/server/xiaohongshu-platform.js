@@ -55,10 +55,12 @@ export class XiaohongshuPlatform {
     }
     for (const target of this.targets.values()) {
       if (!target.roomId) continue;
+      this.core.migrateTargetDiskStop(target);
       const room = this.core.entries.get(target.roomId);
       if (room) room.enabled = target.enabled;
       else this.core.entries.set(target.roomId, this.core.entry({webRid: target.roomId, name: target.name, enabled: target.enabled}));
     }
+    this.core.diskTargets = room => [...this.targets.values()].filter(target=>target.roomId===room.webRid);
     this.core.validateMetadata = (room, metadata) => {
       const target = [...this.targets.values()].find(target => target.roomId === room.webRid);
       if (target && target.uid !== metadata.ownerId) throw Error('小红书直播间的主播身份已变化，等待重新核验。');
@@ -80,7 +82,7 @@ export class XiaohongshuPlatform {
     return [...this.targets.values()].map(target => {
       const room = rooms.find(room => room.webRid === target.roomId);
       return {
-        ...room, ...target,
+        ...room, ...target, storageFullStopped:!!room?.storageFullStopped || this.core.targetDiskStopped(target),
         key: userPrefix + target.uid, platform: this.id, legacy: false,
         recording: !!room?.recording, ownWebRid: target.roomId,
         state: !target.enabled ? '已停止' : room?.recording ? '本人直播中' :
@@ -130,7 +132,7 @@ export class XiaohongshuPlatform {
       else {
         this.targets.set(target.uid, target);
         this.save();
-        if (target.roomId && !this.core.entries.get(target.roomId)?.enabled) await this.core.startRoom(target.roomId);
+        if (target.roomId && !this.core.entries.get(target.roomId)?.enabled) await this.core.startRoom(target.roomId,{manual:false});
       }
       this.nextCheck.delete(target.uid);
       this.wake();
@@ -151,13 +153,14 @@ export class XiaohongshuPlatform {
       if (!target) throw Error('小红书监控主播不存在。');
       if (action === 'remove' && input.confirmed !== true) throw Error('请确认移除这个监控主播。');
       if(action==='start'||action==='auto'&&input.enabled===true)this.core.policy?.assertAllowed(this.id,target.uid);
+      if (action==='start') await this.core.clearDiskStop(target.roomId,target);
       if (action !== 'auto') {
         target.enabled = action === 'start';
         this.save();
       }
       if (target.roomId) {
         switch (action) {
-          case 'start': await this.core.startRoom(target.roomId); break;
+          case 'start': await this.core.startRoom(target.roomId,{manual:false}); break;
           case 'stop': await this.core.stopRoom(target.roomId); break;
           case 'remove': if(this.core.entries.has(target.roomId))await this.core.removeRoom(target.roomId, true); break;
           case 'auto': await this.core.setAuto(target.roomId, input.enabled); break;
@@ -193,7 +196,7 @@ export class XiaohongshuPlatform {
       room.name = metadata.name;
       room.title = metadata.title;
     }
-    if (!room.enabled) await this.core.startRoom(target.roomId);
+    if (!room.enabled) await this.core.startRoom(target.roomId,{manual:false});
     else this.core.maybeRecord(room);
     if (previousRoom && previousRoom !== target.roomId && this.core.entries.has(previousRoom)) {
       await this.core.removeRoom(previousRoom, true);

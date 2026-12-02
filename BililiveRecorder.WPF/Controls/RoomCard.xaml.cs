@@ -22,7 +22,12 @@ namespace BililiveRecorder.WPF.Controls
 
         public event EventHandler? ShowSettingsRequested;
 
-        private void MenuItem_StartRecording_Click(object sender, RoutedEventArgs e) => (this.DataContext as IRoom)?.StartRecord();
+        private void MenuItem_StartRecording_Click(object sender, RoutedEventArgs e)
+        {
+            if (this.DataContext is not IRoom room) return;
+            if (room.DiskFullSessionId is Guid id) room.ResumeAfterDiskFull(id);
+            else room.StartRecord();
+        }
 
         private void MenuItem_StopRecording_Click(object sender, RoutedEventArgs e) => (this.DataContext as IRoom)?.StopRecord();
 

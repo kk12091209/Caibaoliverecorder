@@ -10,6 +10,7 @@ namespace BililiveRecorder.Core.Recording
 
         int Qn { get; }
         bool HasRecordedOutput { get; }
+        bool OutputDiskFull { get; }
 
         event EventHandler<IOStatsEventArgs>? IOStats;
         event EventHandler<RecordingStatsEventArgs>? RecordingStats;

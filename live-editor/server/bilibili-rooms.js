@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
+import {recordingDiskLatch} from './recording-disk-latch.js';
 
 export function roomEnabled(room) {
   return !!room.recording || (typeof room.recordingEnabled==='boolean'
@@ -30,6 +31,7 @@ function configProblem(config) {
 // User intent survives core exits. The core's AutoRecordForThisSession does not.
 export class BilibiliRooms {
   constructor(store) {
+    this.diskLatch=recordingDiskLatch(store.root);
     this.store=store;this.entries=new Map();this.operations=new Map();
     const saved=store.setting('bilibili-rooms');
     for(const room of Array.isArray(saved)?saved:[])if(room&&validId(room.roomId)&&typeof room.enabled==='boolean'){
@@ -66,8 +68,21 @@ export class BilibiliRooms {
     if(changed)this.save();
     return rooms.map(raw=>this.project(raw));
   }
-  project(raw){const room=this.get(raw.roomId);return room?{...raw,autoRecord:room.autoRecord,recordingEnabled:room.enabled,autoRecordForThisSession:room.enabled}:raw;}
-  snapshot(){return [...this.entries.values()].map(room=>this.project({...room,name:room.name||`直播间 ${room.roomId}`,streaming:false,recording:false}));}
+  storageFullStopped(raw) {
+    if(raw?.recordingStopReason==='disk_full')return true;
+    const room=this.get(raw?.roomId);
+    const ids=new Set([raw?.roomId,raw?.shortId,room?.roomId,room?.shortId]);
+    for(const id of ids)if(validId(id)&&this.diskLatch.isStopped('bilibili',id))return true;
+    return false;
+  }
+  project(raw){
+    const room=this.get(raw.roomId),stopped=!!raw.storageFullStopped||raw.recordingStopReason==='disk_full';
+    if(!room&&!stopped)return raw;
+    const enabled=!!room?.enabled&&!stopped;
+    return {...raw,storageFullStopped:stopped,autoRecord:room?.autoRecord??raw.autoRecord,recordingEnabled:enabled,autoRecordForThisSession:enabled};
+  }
+  sampleDiskStops(rooms){return rooms.map(raw=>({...raw,storageFullStopped:this.storageFullStopped(raw)}));}
+  snapshot(){return this.sampleDiskStops([...this.entries.values()]).map(room=>this.project({...room,name:room.name||`直播间 ${room.roomId}`,streaming:false,recording:false}));}
   async serial(id,action) {
     if(!validId(id))throw new Error('直播间编号无效。');
     const previous=this.operations.get(id);
