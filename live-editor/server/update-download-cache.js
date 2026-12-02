@@ -24,14 +24,27 @@ export function downloadPath(root, receipt, expectedName) {
   return path.join(root, receipt.folder, expectedName);
 }
 
+// Keep the r4 receipt format. Reject a reused inode if the file was created
+// after the recorded change time. The caller still verifies the full digest.
+function sameFileAfterTimestampChange(identity, stat) {
+  try {
+    const saved = JSON.parse(identity);
+    return stat.ino > 0n && saved.dev === String(stat.dev) && saved.ino === String(stat.ino) &&
+      saved.size === String(stat.size) && /^-?\d+$/.test(saved.mtimeNs) &&
+      /^-?\d+$/.test(saved.ctimeNs) && stat.birthtimeNs <= BigInt(saved.ctimeNs);
+  } catch { return false; }
+}
+
 // Older builds stored the verified digest and name in SQLite, without a file
 // fingerprint. For these receipts the signed content must still match.
-export async function verifyDownload(root, file, receipt, allowed) {
+export async function verifyDownload(root, file, receipt, allowed, {forCleanup = false} = {}) {
   if (!allowed()) return null;
   const before = await checkedDownloadFile(root, file, {missing:true});
   if (!before) return 'missing';
   const identity = fingerprint(before);
-  if (before.nlink !== 1n || (receipt.identity && receipt.identity !== identity)) return null;
+  if (before.nlink !== 1n) return null;
+  if (receipt.identity && receipt.identity !== identity &&
+      !(forCleanup && sameFileAfterTimestampChange(receipt.identity, before))) return null;
   const handle = await fs.open(file, 'r');
   try {
     if (fingerprint(await handle.stat({bigint:true})) !== identity) return null;
@@ -51,7 +64,7 @@ export async function verifyDownload(root, file, receipt, allowed) {
 }
 
 export async function removeDownload(root, file, receipt, allowed) {
-  const verified = await verifyDownload(root, file, receipt, allowed);
+  const verified = await verifyDownload(root, file, receipt, allowed, {forCleanup:true});
   if (!verified || !allowed()) return false;
   if (verified !== 'missing') {
     const current = await checkedDownloadFile(root, file, {missing:true});

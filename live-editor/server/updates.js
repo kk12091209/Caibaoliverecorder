@@ -601,7 +601,7 @@ export class Updates {
         const stat=await checkedDownloadFile(this.root,item.file,{missing:true});
         if(!stat||stat.nlink!==1n)continue;
         const identity=fingerprint(stat);
-        if(item.record.identity===identity||(!item.record.identity&&await verifyDownload(this.root,item.file,item.record,()=>this.downloadCleanupAllowed())===identity)){
+        if(item.record.identity===identity||await verifyDownload(this.root,item.file,item.record,()=>this.downloadCleanupAllowed(),{forCleanup:true})===identity){
           rollback=item;break;
         }
       }catch{item.preserve=true;}

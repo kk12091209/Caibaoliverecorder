@@ -5,6 +5,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { generateKeyPairSync,sign,createHash } from 'node:crypto';
 import { Store } from '../server/store.js';
+import { fingerprint } from '../server/storage-files.js';
 import { Updates, newerRelease, validateUpdate, githubFetch, UPDATE_REPOSITORY, packageName } from '../server/updates.js';
 import {createApp,fetch} from './helpers/authenticated-app.js';
 import packageInfo from '../package.json' with {type:'json'};
@@ -506,6 +507,12 @@ test('idle update collection preserves installed, rollback, active and unknown d
     return {key:version,version,revision:1,name,sha256:sha(data)};
   }
   const obsolete=await legacy('0.3.0',1,4*1024*1024),rollback=await legacy('0.4.8',2,4096);
+  for(const receipt of [obsolete,rollback]){
+    const file=path.join(f.updates.root,receipt.name);
+    receipt.identity=fingerprint(await fs.stat(file,{bigint:true}));
+    const earlier=new Date('2020-01-01T00:00:00Z');
+    await fs.utimes(file,earlier,earlier);
+  }
   const missing=await legacy('0.4.9',3,100),currentPkg=await legacy('0.4.10',4,146),future=await legacy('0.4.11',5,150);
   Object.assign(currentPkg,{revision:3,buildId:'0.4.10-r3'});
   await fs.unlink(path.join(f.updates.root,missing.name));
@@ -524,6 +531,28 @@ test('idle update collection preserves installed, rollback, active and unknown d
   const history=f.store.setting('update-retired-downloads');
   assert.equal(history.some(row=>row.version===obsolete.version||row.version===missing.version),false);
   assert.ok(history.some(row=>row.version===replaced.version));
+});
+
+test('manual cleanup rechecks the registered Windows installer after its timestamps change',async t=>{
+  const f=await fixture(t);
+  await downloaded(f);
+  const file=f.updates.ready.file, original=await fs.readFile(file);
+  const registered=f.store.setting('update-download');
+  await f.updates.close();
+  const restarted=new Updates(f.store,{current:f.updates.current,platform:'win32-x64'});
+  t.after(()=>restarted.close());
+
+  await fs.writeFile(file,Buffer.alloc(original.length,0));
+  await assert.rejects(restarted.clearCache(),/已变化/);
+  assert.deepEqual(f.store.setting('update-download'),registered);
+  assert.deepEqual(await fs.readFile(file),Buffer.alloc(original.length,0));
+
+  await fs.writeFile(file,original);
+  const earlier=new Date('2020-01-01T00:00:00Z');
+  await fs.utimes(file,earlier,earlier);
+  assert.equal((await restarted.clearCache()).hasCache,false);
+  await assert.rejects(fs.stat(file),{code:'ENOENT'});
+  assert.equal((await restarted.clearCache()).hasCache,false);
 });
 
 test('same-name revisions and same-name unowned files survive a verified download; changed cached files survive manual clear',async t=>{
