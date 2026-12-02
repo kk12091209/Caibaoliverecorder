@@ -55,7 +55,9 @@ async function seal(store,source,file,stat,volumes,opening='') {
   if (String(stat.dev)!==store.cleanupStorage[0]) {
     const directory=path.dirname(file);
     if (!volumes.has(directory)) {
-      volumes.set(directory,await readCleanupVolume(directory,{signal:AbortSignal.timeout(1200)}));
+      // Windows needs time to start PowerShell and query the Storage provider.
+      const signal=process.platform==='win32' ? undefined : AbortSignal.timeout(1200);
+      volumes.set(directory,await (store.readCleanupVolume ?? readCleanupVolume)(directory,{signal}));
     }
     volume=volumes.get(directory);
     const checked=await checkedFile(root,file,{missing:true});

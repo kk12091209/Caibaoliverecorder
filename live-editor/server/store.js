@@ -31,10 +31,10 @@ function checkCleanupReaders(store,id) {
     throw new Error('素材仍在读取或整理，请等待结束后再删除。');
   }
 }
-function cleanupVolume(directory,control) {
+function cleanupVolume(store,directory,control) {
   control?.progress();
   const signal=control && AbortSignal.any([control.signal,AbortSignal.timeout(Math.max(1,Math.floor(control.idleMs/3)))]);
-  return readCleanupVolume(directory,{signal});
+  return store.readCleanupVolume(directory,{signal});
 }
 async function ownsCleanupLocation(store,plan,current,control) {
   if (!matchesDeletionLocation(plan,store.root,current)) return false;
@@ -42,10 +42,12 @@ async function ownsCleanupLocation(store,plan,current,control) {
     await store.checkCleanupDatabase();
     if (plan.storageDatabase[1]!==store.cleanupDatabase[1]) return false;
   }
-  return !plan?.storageVolume || await cleanupVolume(store.root,control)===plan.storageVolume;
+  return !plan?.storageVolume || await cleanupVolume(store,store.root,control)===plan.storageVolume;
 }
 
 export class Store {
+  readCleanupVolume = readCleanupVolume;
+
   constructor(root) {
     this.root = path.resolve(root);
     this.materialListVersion = randomUUID();
@@ -279,14 +281,14 @@ export class Store {
       }
       let serialized=session.purge_plan;
       if (!savedPlan) {
-        const storageVolume=await wait(cleanupVolume(this.root,control));
+        const storageVolume=await wait(cleanupVolume(this,this.root,control));
         const mountedVolumes=new Map();
         for (const entry of plan.files) {
           // Strings here came from an earlier recording/volume. Never attach
           // the identity of the device currently occupying its old pathname.
           if (typeof entry.dev==='string' || String(entry.dev)===storageIdentity[0]) continue;
           if (!mountedVolumes.has(entry.dev)) {
-            const volume=await wait(cleanupVolume(path.dirname(entry.file),control));
+            const volume=await wait(cleanupVolume(this,path.dirname(entry.file),control));
             const stat=await wait(checkedFile(entry.root,entry.file,{missing:true}));
             if (stat && stat.dev===entry.dev && stat.ino===entry.ino) mountedVolumes.set(entry.dev,volume);
           }

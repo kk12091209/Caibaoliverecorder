@@ -73,6 +73,7 @@ async function createManagedApp(options,runtime) {
   const executable=options.noRecorder?'':resolveRuntimeTool(projectRoot,'recorder',{override:options.recorder,required:false});
   await runtime.startup('打开素材数据库');
   const store=await openRecoveredStore(root,diagnostics);
+  if(options.readCleanupVolume)store.readCleanupVolume=options.readCleanupVolume;
   const credentials=await new PlatformCredentials(root,{diagnostics,...options.credentialOptions,store}).initialize();
   const publisher=new BilibiliPublisher(store,credentials,options.publisherOptions);
   await publisher.initialize();

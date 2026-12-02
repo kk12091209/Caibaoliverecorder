@@ -97,6 +97,11 @@ for(const entry of entries){
       const dev=BigInt(f.store.cleanupStorage[0])+123n;
       // Simulate the media device number; all file content, inode and timestamps are real.
       let connected=true;
+      const readVolume=async file=>connected && (file===mount||file.startsWith(mount+path.sep))
+        ? 'test:recording-volume' : 'test:library-volume';
+      f.store.readCleanupVolume=readVolume;
+      const reopen=f.reopen;
+      f.reopen=()=>{reopen();f.store.readCleanupVolume=readVolume;};
       const lstat=fs.lstat.bind(fs);
       t.mock.method(fs,'lstat',async(file,options)=>{
         const stat=await lstat(file,options);

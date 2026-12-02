@@ -16,7 +16,11 @@ export async function writeRecordedSource(store, session, file, {video='fixture'
       chat=await fs.open(source.xml,'wx');
       await chat.writeFile(xml);
     }
-    if(seal) await sealWrittenRecordingFiles(store,source,[handle,chat??null]);
+    if(seal) {
+      await handle.sync();
+      await chat?.sync();
+      await sealWrittenRecordingFiles(store,source,[handle,chat??null]);
+    }
   } finally {
     await chat?.close();
     await handle.close();

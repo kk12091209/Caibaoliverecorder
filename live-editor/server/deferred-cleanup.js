@@ -261,7 +261,7 @@ async function processFile(store,ticket,state,out,control) {
   }
 }
 
-export async function inspectRelocatedFiles(store,session,plan,{control,readVolume=readCleanupVolume}={}) {
+export async function inspectRelocatedFiles(store,session,plan,{control,readVolume=store.readCleanupVolume??readCleanupVolume}={}) {
   const out=result(), root=savedDataRoot(plan), state={active:{},old:{},offline:new Set(),volumes:new Map(),readVolume,signal:control?.signal};
   const completed=new Set(store.all('SELECT path FROM cleanup_completed WHERE session=?',session.id).map(row=>pathKey(row.path)));
   try {
@@ -355,7 +355,7 @@ function* pendingReceipts(store) {
   }
 }
 
-export async function retryDeferredCleanup(store,{shouldStop=()=>false,readVolume=readCleanupVolume}={}) {
+export async function retryDeferredCleanup(store,{shouldStop=()=>false,readVolume=store.readCleanupVolume??readCleanupVolume}={}) {
   const out=result();
   const {active,stopping}=cleanupOperations(store);
   const offline=new Set(), volumes=new Map();

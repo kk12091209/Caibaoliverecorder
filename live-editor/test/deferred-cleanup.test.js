@@ -18,8 +18,17 @@ async function fixture(t) {
   const session=store.get('SELECT * FROM sessions WHERE id=?',row.id);
   const root=path.join(store.root,'originals');
   await fs.mkdir(root);
-  t.after(async()=>{store.close();await fs.rm(base,{recursive:true,force:true});});
-  return {store,session,root,base};
+  const libraries=[store];
+  function openLibrary(name) {
+    const library=new Store(path.join(base,name));
+    libraries.push(library);
+    return library;
+  }
+  t.after(async()=>{
+    for(const library of libraries.reverse())library.close();
+    await fs.rm(base,{recursive:true,force:true});
+  });
+  return {store,session,root,base,openLibrary};
 }
 async function original(root,name) {
   const file=path.join(root,name), bytes=Buffer.from(name);
@@ -90,8 +99,8 @@ test('盘符的文件系统根也无法访问时，缺失的根进入后台补�
 });
 
 test('原库的封口凭据和实际文件头均匹配才补清诊断日志，老清单附加标志不能授权笔记',async t=>{
-  const {store,root,base}=await fixture(t);
-  const current=new Store(path.join(base,'relocated'));t.after(()=>current.close());
+  const {store,root,openLibrary}=await fixture(t);
+  const current=openLibrary('relocated');
   const session=store.createSession({status:'finished'});
   const flv=await original(root,'stream.flv');
   const source=store.addSource(session.id,flv.file);
@@ -192,8 +201,8 @@ test('停止补清等待已提交的文件操作结算，尚未发出的文件�
 });
 
 test('确认后首次清点前迁移库，原卷自身的生产者凭据仍须匹配',async t=>{
-  const {store,root,base}=await fixture(t);
-  const current=new Store(path.join(base,'new-library'));t.after(()=>current.close());
+  const {store,root,openLibrary}=await fixture(t);
+  const current=openLibrary('new-library');
   const entry=await original(root,'original.flv');
   const session=store.createSession({status:'finished'});
   const source=store.addSource(session.id,entry.file,0,session.created,true);
@@ -246,12 +255,11 @@ test('素材库在线但 originals 子盘离线时保留补清票据，解锁后
 });
 
 test('接回原盘后，已撤销的删除确认和独立库同编号的新任务都不能授权补清',async t=>{
-  const {store,session,root,base}=await fixture(t);
+  const {store,session,root,openLibrary}=await fixture(t);
   const entry=await original(root,'source.flv'), remnant=await original(root,'other.flv');
   const plan={storageRoot:store.root,storageIdentity:store.cleanupStorage,files:[entry,remnant]};
   store.run('UPDATE sessions SET purge_plan=? WHERE id=?',JSON.stringify(plan),session.id);
-  const current=new Store(path.join(base,'copied'));
-  t.after(()=>current.close());
+  const current=openLibrary('copied');
   current.createSession({id:session.id,status:'finished'});
   store.run("UPDATE sessions SET deleted_at='' WHERE id=?",session.id);
   assert.equal((await inspectRelocatedFiles(current,session,plan)).deletedFiles,0);

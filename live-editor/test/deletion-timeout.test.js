@@ -13,7 +13,10 @@ const deferred=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {
 async function until(check){for(let n=0;n<200;n++){if(check())return;await delay(10);}assert.fail('deletion did not settle');}
 async function application(t){
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-delete-timeout-'));
-  const app=await createApp({data:root,port:0,noRecorder:true,preparation:false,compact:false,deletionIdleMs:150,deletionRetryMs:20,ffmpeg:'not-launched',ffprobe:'not-launched'});
+  const app=await createApp({data:root,port:0,noRecorder:true,preparation:false,compact:false,deletionIdleMs:5000,deletionRetryMs:20,ffmpeg:'not-launched',ffprobe:'not-launched'});
+  // This suite injects the stalled resource and unlink operations. Keep real
+  // local file/DB checks, without starting PowerShell or diskutil for each attempt.
+  app.store.readCleanupVolume=async()=>null;
   app.ingestor.stop();
   t.after(async()=>{await app.close();assert.equal(path.dirname(root),path.resolve(os.tmpdir()));assert.ok(path.basename(root).startsWith('caibo-delete-timeout-'));await fs.rm(root,{recursive:true,force:true});});
   return app;
@@ -64,10 +67,13 @@ test('确认后立即受理并阻止新读取，资源卡住时界面可继续�
     assert.ok(app.store.pendingCleanup().find(row=>row.id===f.session.id));
     await assert.rejects(app.media.probeSource(f.source),/删除/);
     await assert.rejects(app.media.enqueue(f.session.id,{}),/删除/);
-    await delay(180);assert.equal(app.snapshot().deletions.find(row=>row.id===f.session.id).phase,'waiting');
+    const task=app.deletingSessions.tasks.get(f.session.id);
+    task.control.idleMs=75;task.control.progress();
+    await until(()=>task.control.signal.aborted);
+    assert.equal(app.snapshot().deletions.find(row=>row.id===f.session.id).phase,'waiting');
     assert.ok(await fs.stat(f.original));
     assert.equal((await remove(app,other.session.id)).status,200);
-    hold.resolve();await until(()=>!app.store.get('SELECT id FROM sessions WHERE id=?',f.session.id));
+    hold.resolve();assert.equal((await task.done).ok,true);
     await assert.rejects(fs.stat(f.original),{code:'ENOENT'});
   }finally{hold.resolve();app.waveform.cancelSession=previous;}
 });
@@ -77,6 +83,7 @@ test('断开或重复提交不取消已确认任务，不启动重叠删除',{ti
   const previous=app.waveform.cancelSession.bind(app.waveform);let calls=0;
   app.waveform.cancelSession=()=>{calls++;return hold.promise;};
   try{
+    app.deletingSessions.idleMs=150;
     const task=app.deletingSessions.start(f.session.id);
     assert.equal(app.deletingSessions.start(f.session.id),task);
     assert.equal(calls,1);
@@ -96,8 +103,6 @@ test('断开或重复提交不取消已确认任务，不启动重叠删除',{ti
 test('文件操作超时仍持锁，旧 unlink 结束后自动重试，成片及其他素材不受影响',async t=>{
   const app=await application(t),f=await material(app,{chunks:20}),other=await material(app),hold=deferred(),unlink=fs.unlink;
   // Arm the short stall deadline only after the intended unlink batch starts.
-  // Setup, unrelated deletion and the retry must not race a 150 ms disk budget.
-  app.deletingSessions.idleMs=5000;
   let started=0,active=0,peak=0;
   const exported=path.join(app.root,'exports','clean.mp4');await fs.mkdir(path.dirname(exported),{recursive:true});await fs.writeFile(exported,'completed export');
   app.store.run('INSERT INTO jobs(id,session,status,mode,file,data) VALUES(?,?,?,?,?,?)','saved',f.session.id,'done','clean',exported,'{}');
@@ -105,14 +110,15 @@ test('文件操作超时仍持锁，旧 unlink 结束后自动重试，成片及
   try{
     const responsePending=remove(app,f.session.id);
     await until(()=>started===8);
-    const control=app.deletingSessions.tasks.get(f.session.id).control;
+    const task=app.deletingSessions.tasks.get(f.session.id),{control}=task;
     control.idleMs=30;control.progress();
     const response=await responsePending;assert.equal(response.status,408);
     assert.equal(started,8);assert.equal(app.store.deletions.has(f.session.id),true);
     assert.equal((await remove(app,f.session.id)).status,400);
     assert.equal((await remove(app,other.session.id)).status,200);
     assert.ok(await fs.stat(exported));hold.resolve();
-    await until(()=>!app.store.get('SELECT id FROM sessions WHERE id=?',f.session.id));
+    assert.equal((await task.done).ok,true);
+    assert.equal(app.store.get('SELECT id FROM sessions WHERE id=?',f.session.id),undefined);
     assert.equal(started,20);assert.equal(peak,8);assert.equal(active,0);
     await assert.rejects(fs.stat(f.folder),{code:'ENOENT'});assert.ok(await fs.stat(exported));
     assert.equal(app.store.get('SELECT session FROM jobs WHERE id=?','saved').session,null);

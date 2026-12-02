@@ -117,7 +117,8 @@ test('已确认的清理重试移除数据库行，成片、配置、备份保�
   f.store.confirmDeletion(r.s.id);
   const maintenance=new DeletionMaintenance(f.store);await maintenance.tick();await maintenance.close();
   assert.equal(f.store.all('SELECT * FROM sources').length,0);
-  for(const file of [r.file,r.chunk])await missing(file);
+  await assert.rejects(fs.stat(r.file),{code:'ENOENT'},'confirmed original was not removed');
+  await assert.rejects(fs.stat(r.chunk),{code:'ENOENT'},'confirmed edit chunk was not removed');
   assert.equal(await fs.readFile(config,'utf8'),'settings');assert.equal(await fs.readFile(backup,'utf8'),'backup');await fs.stat(output);
   assert.equal(f.store.get("SELECT session FROM jobs WHERE id='clean'").session,null);
 });

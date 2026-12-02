@@ -224,6 +224,9 @@ export class Ingestor {
     const sealed=fingerprint(await fs.stat(target,{bigint:true}));
     const start = source.start + state.start, end = source.start + state.end;
     this.store.transaction(() => {
+      if (!this.store.get(`SELECT 1 FROM sources s WHERE s.id=? AND s.closed<2 AND ${VISIBLE_SOURCE}`,source.id)) {
+        throw Object.assign(new Error('素材已不再接收过渡片段。'),{code:'ENOENT'});
+      }
       this.store.run('INSERT INTO chunks VALUES(?,?,?,?,?,?)', source.id, state.seq, start, end, target, state.bytes);
       this.store.run('INSERT INTO chunk_identities VALUES(?,?,?,?,?,?)',source.id,state.seq,mediaDigest(data),sealed,JSON.stringify(state.header),keyframesDigest(state.keys));
       for (const key of state.keys) this.store.run('INSERT INTO keyframes VALUES(?,?,?,?)', source.id, key.time, state.seq, key.offset);

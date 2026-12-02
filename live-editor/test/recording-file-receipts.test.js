@@ -7,6 +7,7 @@ import {Store} from '../server/store.js';
 import {Recorder} from '../server/recorder.js';
 import {Ingestor,FLV_HEADER} from '../server/ingest.js';
 import {recordingFileReceipts, sealWrittenRecordingFiles, observeCoreRecordingFiles} from '../server/recording-file-receipts.js';
+import {fingerprint} from '../server/storage-files.js';
 
 async function fixture(t) {
   const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'caibo-producer-receipt-')));
@@ -38,6 +39,23 @@ test('独占写入的原片和弹幕具有真实封口指纹；同名笔记不�
     await sealWrittenRecordingFiles(store,source,[flv,null]);
     assert.deepEqual(files().map(r=>r.path),[source.xml]);
   } finally {await flv.close();await xml.close();}
+});
+
+test('完成刷盘并关闭写入句柄后，录制器封口凭据仍匹配文件',async t=>{
+  const {store,source,files}=await fixture(t);
+  const flv=await fs.open(source.path,'wx'),xml=await fs.open(source.xml,'wx');
+  try {
+    await flv.writeFile('video');await xml.writeFile('chat');
+    await flv.sync();await xml.sync();
+    await sealWrittenRecordingFiles(store,source,[flv,xml]);
+  } finally {await flv.close();await xml.close();}
+  const receipts=new Map(files().map(row=>[row.path,JSON.parse(row.fingerprint)]));
+  for (const file of [source.path,source.xml]) {
+    const expected=JSON.parse(fingerprint(await fs.stat(file,{bigint:true})));
+    const actual=receipts.get(file);
+    assert.ok(actual,file);
+    for (const name of Object.keys(expected)) assert.equal(actual[name],expected[name],name);
+  }
 });
 
 test('B站关联同一轮真实开关文件，只有写入者声明且身份不变的对象才能封口',async t=>{

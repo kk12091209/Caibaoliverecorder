@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
+import {setTimeout as delay} from 'node:timers/promises';
 import {Store} from '../server/store.js';
 import {writeRecordedSource} from './helpers/recorded-source.js';
 import {DeletionMaintenance} from '../server/deletion-maintenance.js';
@@ -26,9 +27,16 @@ async function tag(file) {
     const plist='<?xml version="1.0"?><plist version="1.0"><array><string>fixture</string></array></plist>';
     execFileSync('/usr/bin/xattr',['-w','com.apple.metadata:_kMDItemUserTags',plist,file]);
   } else {
-    const mode=(await fs.stat(file)).mode;
-    await fs.chmod(file,mode&0o200 ? 0o444 : 0o644);
-    await fs.chmod(file,mode);
+    const before=await fs.stat(file,{bigint:true}),mode=Number(before.mode);
+    // Two attribute writes can fall within the original NTFS clock tick.
+    // Wait for a real change without rewriting any of the recorded bytes.
+    for(let attempt=0;attempt<5;attempt++){
+      await fs.chmod(file,mode&0o200 ? 0o444 : 0o644);
+      await fs.chmod(file,mode);
+      if((await fs.stat(file,{bigint:true})).ctimeNs!==before.ctimeNs) return;
+      await delay(25);
+    }
+    assert.fail('changing and restoring file attributes did not advance ctime');
   }
 }
 function packet(type,bytes) {

@@ -49,6 +49,7 @@ async function volume(t, base) {
   await fs.mkdir(mount);
   const parked = path.join(base, 'detached');
   const device = (await fs.stat(base, {bigint:true})).dev + 1n;
+  const readVolume = async file => file===mount||file.startsWith(mount+path.sep) ? 'test:recording-volume' : 'test:library-volume';
   function onVolume(file, stat) {
     if (typeof file === 'string' && (file === mount || file.startsWith(mount+path.sep))) {
       stat.dev = typeof stat.dev === 'bigint' ? device : Number(device);
@@ -66,12 +67,12 @@ async function volume(t, base) {
     }
     return handle;
   });
-  return {mount, connect:() => fs.rename(parked, mount), disconnect:() => fs.rename(mount, parked),
+  return {mount, readVolume, connect:() => fs.rename(parked, mount), disconnect:() => fs.rename(mount, parked),
     close() {sync.mock.restore();asyncStat.mock.restore();handles.mock.restore();}};
 }
 
-async function openApp(data, projectRoot) {
-  const app = await createApp({data, projectRoot, port:0, noRecorder:true, automaticClean:false,
+async function openApp(data, projectRoot, readCleanupVolume) {
+  const app = await createApp({data, projectRoot, readCleanupVolume, port:0, noRecorder:true, automaticClean:false,
     preparation:false, compact:false, updatesAutoCheck:false, ffmpeg:process.execPath, ffprobe:process.execPath});
   // Release maintenance at a known transition (restart or reconnection).
   app.deletionMaintenance.next = Infinity;
@@ -102,7 +103,9 @@ test('仅有旧确认标记时，用原片与分片封口指纹辨认本机文�
     fingerprint(await fs.stat(chunk,{bigint:true})),'{}','keys');
   const xml=await write(material.source.xml,'no ownership receipt');
   store.confirmDeletion(material.id);
-  store.run("UPDATE sessions SET purge_plan='new' WHERE id=?",material.id);
+  // Model a confirmation clock tick that lags behind NTFS's timestamp.
+  const confirmed=new Date(Number((await fs.stat(chunk,{bigint:true})).ctimeNs/1_000_000n)-20).toISOString();
+  store.run("UPDATE sessions SET deleted_at=?,purge_started_at=?,purge_plan='new' WHERE id=?",confirmed,confirmed,material.id);
   const result=await store.deleteSession(material.id,true,{batch:true});
   assert.equal(result.pending,false);
   assert.equal(result.deletedFiles,2);
@@ -138,6 +141,7 @@ test('一批清理三条真实任务，原盘重连后只补清仍匹配且独�
   const oldRoot = path.join(disk.mount, 'data'), current = path.join(base, 'current');
   let offline, replaced, shared, archive, notes;
   const old = new Store(oldRoot);
+  if(disk.readVolume)old.readCleanupVolume=disk.readVolume;
   try {
     offline = await recording(old, 'offline',{xml:'<chat/>',seal:true});
     replaced = (await recording(old,'offline-part2',{session:{id:offline.id},seal:true})).file;
@@ -165,7 +169,7 @@ test('一批清理三条真实任务，原盘重连后只补清仍匹配且独�
     const state = await (await fetch(app.runtime.origin+'/api/state')).json();
     return state.pendingCleanup.map(row => row.id);
   }
-  app = await openApp(current, base);
+  app = await openApp(current, base, disk.readVolume);
   const local = await recording(app.store, 'local',{seal:true});
   const manual = await recording(app.store, 'already removed');
   const untouched = await recording(app.store, 'untouched');
@@ -209,7 +213,7 @@ test('一批清理三条真实任务，原盘重连后只补清仍匹配且独�
   }
   await preserved();
   await app.close();
-  app = await openApp(current, base);
+  app = await openApp(current, base, disk.readVolume);
   const replay = await request(app, selected);
   assert.equal(replay.status, 200);
   assert.ok(replay.result.results.every(row => row.alreadyFinished));

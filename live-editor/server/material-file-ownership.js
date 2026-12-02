@@ -84,7 +84,10 @@ function recordedEntry(row,started) {
   let fields;
   try {fields=JSON.parse(row.identity);} catch {return null;}
   if (!receiptFields.every(key=>typeof fields?.[key]==='string' && /^-?\d+$/.test(fields[key])) ||
-      BigInt(fields.ino)<=0n || Number.isFinite(started) && BigInt(fields.ctimeNs)>=BigInt(started+1)*1000000n) return null;
+      BigInt(fields.ino)<=0n) return null;
+  // The producer commits ownership while the session is visible. The
+  // filesystem timestamp and the application's confirmation clock can
+  // have different precision. Keep ctime in the exact identity instead.
   return {file:row.file,root:row.root,...Object.fromEntries(receiptFields.map(key=>[key,fields[key]])),
     ...(row.primary && fields.contentProof && {contentProof:fields.contentProof}),
     ...(row.volume && {volume:row.volume}),
