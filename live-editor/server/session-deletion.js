@@ -15,11 +15,20 @@ export class SessionDeletion {
       detail: task.control.signal.aborted ? `等待${task.control.detail || '文件操作'}结束后自动重试` : task.control.detail,
       completed: task.control.completed || 0, total: task.control.total || 0, attempt: task.attempt }));
   }
-  start(id, { retry = false, keepRetained = false, finishWithoutFiles = false } = {}) {
+  start(id, { retry = false, keepRetained = false, finishWithoutFiles = false, batch = false } = {}) {
     if (this.closed) throw new Error('后台正在退出，请稍后重试。');
+    if (batch) {
+      const row=this.store.get('SELECT deleted_at,purge_started_at,purged_at FROM sessions WHERE id=?',id);
+      if (!row || row.purged_at) return {accepted:{accepted:true,pending:false,id},done:Promise.resolve({ok:true,alreadyFinished:true,pending:false,id,deletedFiles:0,freedBytes:0,deferredFiles:0})};
+      if (!row.deleted_at || !row.purge_started_at) throw new Error('仅能批量处理已确认删除的素材。');
+      this.store.run('INSERT OR IGNORE INTO cleanup_batch_requests(session) VALUES(?)',id);
+    }
+    batch ||= !!this.store.get('SELECT 1 FROM cleanup_batch_requests WHERE session=?',id);
+    if (batch && finishWithoutFiles) throw new Error('该任务已进入批量清理。');
     const running = this.tasks.get(id);
     if (running) {
-      if (finishWithoutFiles) throw Object.assign(new Error('这条清理任务正在运行，请等待本次操作结束。'), {status:409});
+      if (finishWithoutFiles || batch && running.finishWithoutFiles) throw Object.assign(new Error('这条清理任务正在运行，请等待本次操作结束。'), {status:409});
+      if (batch) running.batch = true;
       if (retry) running.manualRetry = true;
       if (keepRetained) running.keepRetained = true;
       return running;
@@ -27,8 +36,8 @@ export class SessionDeletion {
     if (retry && !this.store.get("SELECT id FROM sessions WHERE id=? AND deleted_at<>'' AND purge_started_at<>''",id)) {
       return {accepted:{accepted:true,pending:false,id},done:Promise.resolve({ok:true,pending:false,id})};
     }
-    const newlyConfirmed = !finishWithoutFiles && this.store.confirmDeletion(id);
-    const task = { control: new DeletionControl({ idleMs: this.idleMs }), attempt: 1,
+    const newlyConfirmed = !finishWithoutFiles && !batch && this.store.confirmDeletion(id);
+    const task = { control: new DeletionControl({ idleMs: this.idleMs }), attempt: 1, batch, finishWithoutFiles,
       accepted: { accepted: true, pending: true, id }, keepRetained, manualRetry: retry, done: null };
     this.tasks.set(id, task);
     const work = finishWithoutFiles ? this.store.finishCleanupWithoutFiles(id, {control:task.control}) : this.run(id, task, newlyConfirmed);
@@ -48,13 +57,15 @@ export class SessionDeletion {
   }
   async run(id, task, newlyConfirmed) {
     for (;;) {
-      const { keepRetained, manualRetry } = task;
+      const { keepRetained, manualRetry, batch } = task;
       try {
-        const result = await this.remove(id, task.control, keepRetained, manualRetry, newlyConfirmed);
-        if (result.pending && task.keepRetained && !keepRetained) continue;
+        const result = await this.remove(id, task.control, keepRetained, manualRetry, newlyConfirmed, batch);
+        if (result.pending && (task.keepRetained && !keepRetained || task.batch && !batch)) continue;
         return result;
       }
       catch (error) {
+        if (error.code==='CLEANUP_BATCH' && !batch) {task.batch=true;continue;}
+        if (task.batch && !batch && !task.control.signal.aborted) continue;
         if (error.code === 'CLEANUP_RELOCATED' && !manualRetry && task.manualRetry) continue;
         const phase = task.control.phase || 'resources';
         this.store.run('UPDATE sessions SET purge_error=? WHERE id=?', `${error.message}（${task.control.detail || phase}）`, id);
@@ -68,7 +79,7 @@ export class SessionDeletion {
       } finally { newlyConfirmed = false; }
     }
   }
-  async remove(id, control, keepRetained, manualRetry, newlyConfirmed) {
+  async remove(id, control, keepRetained, manualRetry, newlyConfirmed, batch) {
     const { store, storage, waveform, media, density } = this;
     const resources = [
       ['素材整理', storage, () => storage.blockSession(id)],
@@ -80,7 +91,7 @@ export class SessionDeletion {
     const pending = new Set(resources.map(([name]) => name));
     const stopped = new Set();
     control.stage('resources', [...pending].join('、'));
-    const checkLocation = store.cleanupNeedsLocationCheck(id);
+    const checkLocation = store.cleanupNeedsLocationCheck(id,control);
     try {
       const stopping = resources.map(async ([name, owner, stop]) => {
         // A fresh confirmation stops its live readers immediately. Producers
@@ -97,8 +108,8 @@ export class SessionDeletion {
       control.check();
       if (location.status === 'rejected') throw location.reason;
       const failed = results.find(result => result.status === 'rejected'); if (failed) throw failed.reason;
-      if (location.value) return await store.deleteSession(id, true, {control, keepRetained, manualRetry, locationCheckOnly:true});
-      return await store.deleteSession(id, true, { control, resourcesStopped: true, keepRetained, manualRetry });
+      if (location.value) return await store.deleteSession(id, true, {control, keepRetained, manualRetry, locationCheckOnly:true,batch});
+      return await store.deleteSession(id, true, { control, resourcesStopped: true, keepRetained, manualRetry,batch });
     } finally {
       density.drop(id);
       for (const owner of stopped) owner.allowSession(id);

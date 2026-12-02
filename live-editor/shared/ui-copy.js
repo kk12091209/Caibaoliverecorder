@@ -634,6 +634,14 @@ export const ui = Object.freeze({
       yellow: "暖黄",
     }),
     保留文件并结束清理: "保留文件并结束清理",
+    清理这几条素材: count => "清理这 " + count + " 条素材",
+    正在清理几条素材: count => "正在清理 " + count + " 条素材…",
+    批量清理范围说明: "只清理当前列表中能确认归属的素材文件，保留已导出的成片。原盘接回后自动补清。",
+    素材原盘待补清: (title,count) => "「" + title + "」已从清理列表收起，" + count + " 个文件待原盘接回后自动补清。",
+    批量清理结果: ({completed,pending,failed,deletedFiles,deferredFiles},space) =>
+      "已结束 " + completed + " 条，仍待处理 " + pending + " 条" + (failed ? "（其中 " + failed + " 条出错）" : "") +
+      "。已删除 " + deletedFiles + " 个文件，释放 " + space + "。" +
+      (deferredFiles ? "另有 " + deferredFiles + " 个文件待原盘接回后补清。" : ""),
     仅结束任务保留文件: "仅结束任务，保留文件",
     确认结束这条清理任务: title => "仅结束「" + title + "」的清理任务？",
     仅结束清理说明: "现有文件都会保留，本次不会释放磁盘空间。以后即使重新接回原磁盘，录包机也不会再自动清理这条任务的文件。",

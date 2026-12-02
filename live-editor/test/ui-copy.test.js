@@ -42,6 +42,18 @@ test('仅结束单条素材清理任务说明文件保留、原盘重连和磁�
   assert.equal(ui.workbench.已结束单条清理任务('第 3 场'),'「第 3 场」的清理任务已结束，文件已保留。');
 });
 
+test('批量清理显示本次条数并分开报告失联文件、已释放空间和仍待处理的素材',()=>{
+  const copy=ui.workbench;
+  assert.equal(copy.清理这几条素材(3),'清理这 3 条素材');
+  assert.equal(copy.正在清理几条素材(3),'正在清理 3 条素材…');
+  assert.equal(copy.素材原盘待补清('测试素材',2),'「测试素材」已从清理列表收起，2 个文件待原盘接回后自动补清。');
+  assert.match(copy.批量清理范围说明,/能确认归属.*保留已导出的成片.*原盘接回后自动补清/);
+  assert.equal(copy.批量清理结果({completed:2,pending:1,failed:1,deletedFiles:3,deferredFiles:4},'8 KB'),
+    '已结束 2 条，仍待处理 1 条（其中 1 条出错）。已删除 3 个文件，释放 8 KB。另有 4 个文件待原盘接回后补清。');
+  assert.equal(copy.批量清理结果({completed:3,pending:0,failed:0,deletedFiles:0,deferredFiles:0},'0 字节'),
+    '已结束 3 条，仍待处理 0 条。已删除 0 个文件，释放 0 字节。');
+});
+
 test('分 P 重试展示已传部分、倒计时及离线或让位状态', () => {
   const retry = {part:2, completedParts:1, attempt:2, maxAttempts:3, retryAt:31000, offline:false};
   assert.equal(publicationRetryLabel(retry,1000), 'P1 已上传，P2 30 秒后自动重试（第 2/3 次）');

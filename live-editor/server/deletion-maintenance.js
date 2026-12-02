@@ -1,8 +1,10 @@
+import { retryDeferredCleanup } from './deferred-cleanup.js';
+
 // Only resume deletions the user already confirmed. Never sweep unreferenced
 // originals/chunks: missing database rows are not proof that footage is trash.
 export class DeletionMaintenance {
   constructor(store, { remove, busy = () => false, now = Date.now, interval = 60000 } = {}) {
-    this.store = store; this.remove = remove || (id => store.deleteSession(id, true));
+    this.store = store; this.remove = remove || ((id,options) => store.deleteSession(id, true, options));
     this.busy = busy; this.now = now; this.interval = interval; this.next = 0;
     this.running = null; this.closed = false; this.lastError = '';
   }
@@ -14,14 +16,20 @@ export class DeletionMaintenance {
     return this.running;
   }
   async sweep() {
-    const pending = this.store.all("SELECT id FROM sessions WHERE deleted_at<>'' AND purge_started_at<>'' ORDER BY purge_started_at");
-    for (const { id } of pending) {
+    const pending = this.store.all(`SELECT s.id,b.session AS batch FROM sessions s
+      LEFT JOIN cleanup_batch_requests b ON b.session=s.id WHERE s.deleted_at<>'' AND s.purge_started_at<>'' ORDER BY s.purge_started_at`);
+    for (const { id, batch } of pending) {
       if (this.closed || this.busy()) return;
-      try { await this.remove(id); }
+      try { await this.remove(id,{batch:!!batch}); }
       catch (error) {
         this.lastError = error.message;
         this.store.run('UPDATE sessions SET purge_error=? WHERE id=?',error.message,id);
       }
+    }
+    if (this.closed || this.busy()) return;
+    const recovered=await retryDeferredCleanup(this.store,{shouldStop:()=>this.closed || this.busy()});
+    if (recovered.deletedFiles || recovered.missingFiles || recovered.retained.length) {
+      this.store.diagnostics?.record('素材删除',`原盘补清：删除 ${recovered.deletedFiles} 个文件，释放 ${recovered.freedBytes} 字节，已不存在 ${recovered.missingFiles} 个，保留 ${recovered.retained.length} 个。`);
     }
     if (!this.closed && !this.busy()) this.reclaimEmptyDatabase();
   }

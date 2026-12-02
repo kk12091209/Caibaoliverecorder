@@ -1,4 +1,5 @@
 import {readSeamOverlay} from './overlay-seams.js';
+import {cleanPendingMaterials} from './material-cleanup-batch.js';
 import {jobSummaries} from './workbench-snapshot.js';
 import { json, body } from './http-response.js';
 import {messageFeed} from './message-feed.js';
@@ -21,6 +22,9 @@ function selectedIntervals(edit) {
 // continue through the existing authenticated request pipeline.
 export async function handleMaterialRoutes({req,res,url,p},{store,media,preparation,deletingSessions,deleteMaterial,recorder,jobDeletion,waveform,density,linkmic}) {
   let match;
+  if(p==='/api/sessions/cleanup-batch'&&req.method==='POST'){
+    return json(res,await cleanPendingMaterials(store,deletingSessions,await body(req)));
+  }
   if(p==='/api/sessions'&&req.method==='GET'){
     const created=url.searchParams.get('before'),id=url.searchParams.get('id');
     if(!created||!id||created.length>64||!/^[-\w]{1,100}$/.test(id))return json(res,{error:'素材分页位置无效。'},400);
@@ -68,7 +72,9 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
   if((match=/^\/api\/sessions\/([\w-]+)\/cleanup-result$/.exec(p))&&req.method==='GET'){
     const row=store.get(`SELECT r.session, k.session AS kept FROM cleanup_relocated r
       LEFT JOIN cleanup_retained k ON k.session=r.session WHERE r.session=?`,match[1]);
-    return json(res,{storageChanged:!!row,filesPreserved:!!row?.kept});
+    const deferredFiles=store.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deferred_cleanup'") ?
+      store.get('SELECT COUNT(*) AS n FROM deferred_cleanup WHERE session=?',match[1]).n : 0;
+    return json(res,{storageChanged:!!row,filesPreserved:!!row?.kept,...(deferredFiles && {deferredFiles})});
   }
   if((match=/^\/api\/sessions\/([\w-]+)\/retry-cleanup$/.exec(p))&&req.method==='POST'){
     const input=await body(req);

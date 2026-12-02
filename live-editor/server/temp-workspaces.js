@@ -200,7 +200,7 @@ export class TemporaryWorkspaces {
     const outcome = await this.removeOutcome(directory, expected, ownActive, { control });
     return !!outcome?.removed;
   }
-  async removeOutcome(directory, expected, ownActive = false, { control, keepRetained = false, sessionId, checkReferences = false } = {}) {
+  async removeOutcome(directory, expected, ownActive = false, { control, keepRetained = false, sessionId, checkReferences = false, journalCutoff } = {}) {
     const directoryKey = key(directory);
     if (this.removing.has(directoryKey)) return null;
     this.removing.add(directoryKey);
@@ -215,7 +215,8 @@ export class TemporaryWorkspaces {
         if (directoryIdentity(directory) !== directoryId || !owner || owner.token !== expected.token ||
           owner.ownerPid !== expected.ownerPid || owner.retained || owner.pendingSpawns ||
           (!owner.cleanupKept && !ownActive && this.alive(owner.ownerPid)) || owner.childPids.some(pid => this.alive(pid)) ||
-          (checkReferences && this.isReferenced(directory, sessionId, owner.sessionId))) return null;
+          owner.sessionId !== expected.sessionId ||
+          (checkReferences && (journalCutoff === undefined ? this.isReferenced(directory, sessionId, owner.sessionId) : this.isReferenced(directory)))) return null;
         return owner;
       };
       const marker = currentOwner();
@@ -234,6 +235,7 @@ export class TemporaryWorkspaces {
       }
       const planKey = path.basename(directory);
       const prior = this.journal.get(planKey);
+      if (journalCutoff !== undefined && !prior) return null;
       const plan = prior ?? { token: marker.token, directoryId, files: Object.fromEntries(
         [...entries].filter(([name, stat]) => validName(name) && allowedFile(directory, name) && ordinary(stat))
           .map(([name, stat]) => [name, fingerprint(stat)])
@@ -242,6 +244,7 @@ export class TemporaryWorkspaces {
       if (!prior) this.journal.set(planKey, plan);
       for (const [name, stat] of entries) {
         if (!Object.hasOwn(plan.files, name) || !allowedFile(directory, name) || !ordinary(stat) || fingerprint(stat) !== plan.files[name]) continue;
+        if (journalCutoff !== undefined && (stat.ino <= 0n || stat.birthtimeNs <= 0n || stat.birthtimeNs >= journalCutoff || stat.ctimeNs >= journalCutoff)) continue;
         if (!currentOwner()) return null;
         const file = path.join(directory, name);
         const current = await statIfPresent(file);
@@ -319,7 +322,11 @@ export class TemporaryWorkspaces {
     if (this.cleaning) return this.cleaning;
     this.cleaning = this.cleanup().finally(() => { this.cleaning = null; }); return this.cleaning;
   }
-  async removeSession(sessionId, { control, keepRetained = false }={}) {
+  removeJournaledSession(sessionId, { control, startedAt }={}) {
+    const start = Date.parse(startedAt);
+    return this.removeSession(sessionId, { control, journalCutoff: Number.isFinite(start) ? BigInt(start) * 1000000n : 0n });
+  }
+  async removeSession(sessionId, { control, keepRetained = false, journalCutoff }={}) {
     const result={freedBytes:0,deletedFiles:0,retained:[],waiting:[]};
     if(this.cleaning){if(control)await control.wait(this.cleaning);else await this.cleaning;}
     if(!this.checkRoot())return result;
@@ -329,6 +336,19 @@ export class TemporaryWorkspaces {
       const directory=path.join(this.root,name);
       let marker;try{marker=readMarker(this.root,directory);}catch{continue;}
       if(marker?.sessionId!==sessionId)continue;
+      if (journalCutoff !== undefined) {
+        // A copied database can be opened next to a different session with
+        // the same ID. Replay only an existing journal for this exact directory.
+        const plan = this.journal.get(name), stat = await statIfPresent(directory);
+        if (!stat) continue;
+        if (!plan || plan.token !== marker.token || plan.directoryId !== directoryIdentity(directory) ||
+            stat.ino <= 0n || stat.birthtimeNs <= 0n || stat.birthtimeNs >= journalCutoff || marker.retained ||
+            !this.inactive(directory,marker) || this.isReferenced(directory)) {
+          if ((await fs.readdir(directory,{withFileTypes:true})).some(workspacePayload))
+            result.retained.push({path:directory,reason:'暂存文件仍被引用，或无法与旧清理任务核对，已保留。'});
+          continue;
+        }
+      }
       // Explicit material deletion may release its own inactive processing
       // checkpoints. Pending publication remains protected from this path.
       if(marker.retained?.processing&&!marker.retained.publicationIntent&&this.active.get(key(directory))?.completed!==false&&!marker.pendingSpawns&&!marker.childPids.some(pid=>this.alive(pid))){
@@ -340,7 +360,7 @@ export class TemporaryWorkspaces {
       const state=this.active.get(key(directory));
       if(state?.finishing){if(control)await control.wait(state.finishing);else await state.finishing;if(!this.active.has(key(directory)))continue;}
       if(marker.retained||marker.pendingSpawns||marker.childPids.some(pid=>this.alive(pid))||(!marker.cleanupKept&&(state?!state.completed:this.alive(marker.ownerPid))))throw new Error('这份素材的临时工作区仍在处理或等待保存，请稍后重试删除。');
-      const outcome=await this.removeOutcome(directory,marker,!!state,{control,keepRetained,sessionId,checkReferences:true});
+      const outcome=await this.removeOutcome(directory,marker,!!state,{control,keepRetained,sessionId,checkReferences:true,journalCutoff});
       if(!outcome)throw new Error('素材临时工作区仍被占用或所有权发生变化，请稍后重试删除。');
       if(outcome.removed||outcome.kept)this.active.delete(key(directory));
       result.freedBytes+=outcome.freedBytes;result.deletedFiles+=outcome.deletedFiles;

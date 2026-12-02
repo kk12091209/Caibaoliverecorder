@@ -61,7 +61,7 @@ function references(store, id) {
   return result;
 }
 
-async function protections(store, id, cache) {
+export async function deletionProtections(store, id, cache) {
   const signature = entries => JSON.stringify(entries.map(entry => [key(entry.file), entry.reason]));
   cache.resolved??=new Map();
   // Chat and progress updates do not change the actual reference signature.
@@ -150,7 +150,7 @@ export async function prepareDeletion(store, id, { control }={}) {
     if (inside(roots.archives, archive) && /\.(?:flv|mkv|mp4)$/i.test(archive)) for (const file of archiveFiles(archive)) await add(file, roots.archives);
     else preserve(archive, '非本项目自动归档文件');
   }
-  const protectionCache = {}, protectedPaths = await protections(store, id, protectionCache);
+  const protectionCache = {}, protectedPaths = await deletionProtections(store, id, protectionCache);
   control?.progress();
   const retainedPaths=new Map(preserved);
   for(const entry of preserved.values()) {
@@ -194,7 +194,7 @@ export async function removeDeletionFiles(store, id, plan, { control, completedP
       if (await checked(entry.root,entry.file)) retain(entry.file, '已清理路径出现同名文件，已保留');
       return;
     }
-    const protectedPaths=await protections(store,id,plan.protectionCache);
+    const protectedPaths=await deletionProtections(store,id,plan.protectionCache);
     control?.progress();
     if (protectedPaths.has(key(entry.file))) { plan.preserved.set(key(entry.file), { path: entry.file, reason: protectedPaths.get(key(entry.file)) }); return; }
     const current = await checked(entry.root, entry.file);
@@ -209,7 +209,7 @@ export async function removeDeletionFiles(store, id, plan, { control, completedP
       if (error.code === 'ENOENT') { markComplete(entry.file); return; }
       throw Object.assign(new Error(`未能删除素材文件，可稍后重试：${entry.file}（${error.code || error.message}）`, { cause: error }), { code: error.code });
     }
-    markComplete(entry.file);
+    markComplete(entry.file,current);
     deletedFiles++;
     control?.progress();
     // Count the last hard link only; old archives can share original FLV data.
@@ -228,7 +228,7 @@ export async function removeDeletionFiles(store, id, plan, { control, completedP
     catch (error) {
       if (error.code === 'ENOENT') continue;
       if (['ENOTEMPTY','EEXIST'].includes(error.code)) {
-        const protectedPaths=await protections(store,id,plan.protectionCache);
+        const protectedPaths=await deletionProtections(store,id,plan.protectionCache);
         const remaining=await fs.readdir(entry.file,{withFileTypes:true});
         if(remaining.some(item=>!isDesktopMetadata(item)&&!protectedPaths.has(key(path.join(entry.file,item.name)))))retain(entry.file, '内部片段目录仍有其他文件，已保留');
         plan.preserved.set(key(entry.file), { path: entry.file, reason: '目录中仍有其他文件，已保留' }); continue;

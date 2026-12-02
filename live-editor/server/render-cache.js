@@ -69,18 +69,25 @@ async function removeEmptyDirectory(directory, control) {
 }
 // Only descend through the cache's key/generation layout. Desktop metadata
 // can keep these folders nonempty after all recording data is gone.
-async function clearCacheFolders(directory, levels, control) {
-  if (await removeEmptyDirectory(directory, control)) return true;
-  await plainDirectory(directory);
-  const entries = await fs.readdir(directory, {withFileTypes:true});
+async function clearCacheFolders(directory, levels, control, readOnly = false) {
+  if (!readOnly && await removeEmptyDirectory(directory, control)) return true;
+  let entries;
+  try {
+    await plainDirectory(directory);
+    entries = await fs.readdir(directory, {withFileTypes:true});
+  } catch (failure) {
+    if (failure.code === 'ENOENT') return true;
+    throw failure;
+  }
   let clear = true;
   for (const entry of entries) {
     control?.check();
     if (isDesktopMetadata(entry)) continue;
     if (!entry.isDirectory() || !levels[0]?.test(entry.name)) clear = false;
-    else if (!await clearCacheFolders(path.join(directory, entry.name), levels.slice(1), control)) clear = false;
+    else if (!await clearCacheFolders(path.join(directory, entry.name), levels.slice(1), control, readOnly)) clear = false;
+    if (readOnly && !clear) break;
   }
-  if (clear && levels.length) await removeEmptyDirectory(directory, control);
+  if (!readOnly && clear && levels.length) await removeEmptyDirectory(directory, control);
   return clear;
 }
 async function durableJson(file, value) {
@@ -106,12 +113,13 @@ async function completeMp4(file, bytes) {
 }
 
 export class RenderCache {
-  constructor(dataRoot, { minFreeBytes = 2 * GiB, maxBytes = Infinity, pendingTtlMs = 120000, maxPendingBytes = 256 * 1024 ** 2, statfs = directory => fs.statfs(directory, { bigint: true }), now = Date.now } = {}) {
+  constructor(dataRoot, { minFreeBytes = 2 * GiB, maxBytes = Infinity, pendingTtlMs = 120000, maxPendingBytes = 256 * 1024 ** 2, statfs = directory => fs.statfs(directory, { bigint: true }), now = Date.now, deferOrphanCleanup = () => false } = {}) {
     if (typeof dataRoot !== 'string' || !path.isAbsolute(dataRoot)) throw error('PREP_PATH', '缓存数据目录必须使用完整路径。');
     // Production has no cache quota. A finite budget remains available to
     // isolated consumers/tests; physical free space is always checked.
     if (![minFreeBytes, maxPendingBytes, pendingTtlMs].every(value => Number.isFinite(value) && value >= 0) || !(maxBytes === Infinity || Number.isFinite(maxBytes) && maxBytes >= 0)) throw error('PREP_SPACE', '缓存容量设置无效。');
     this.root = path.join(path.resolve(dataRoot), 'render-cache', 'v1'); this.minFreeBytes = minFreeBytes; this.maxBytes = maxBytes; this.statfs = statfs; this.now = now;
+    this.deferOrphanCleanup = deferOrphanCleanup;
     this.entries = new Map(); this.revision = 0; this.loaded = new Set(); this.loading = new Map(); this.building = new Map(); this.blocked = new Set(); this.waiters = new Set(); this.closed = false; this.reserved = 0; this.spaceQueue = Promise.resolve(); this.inventoryReady = false;
     this.pending = new Map(); this.pendingCleanup = new Set(); this.pendingQueue=Promise.resolve(); this.pendingTtlMs = pendingTtlMs; this.maxPendingBytes = maxPendingBytes;
   }
@@ -127,9 +135,12 @@ export class RenderCache {
     if (this.busySession(id)) await new Promise(resolve => { this.waiters.add({ id, resolve }); this.notify(); });
     await this.dropPending(entry => entry.spec.sessionId === id);
   }
-  async loadSession(id, refresh = false) {
+  async loadSession(id, refresh = false, removingSession = false) {
     if (!ID.test(id || '')) throw error('PREP_SPEC', '素材编号无效。');
-    if (this.loading.has(id)) return this.loading.get(id);
+    while (this.loading.has(id)) {
+      await this.loading.get(id);
+      if (!removingSession) return;
+    }
     if (this.loaded.has(id) && !refresh) return;
     const operation = (async () => {
       const sessionRoot = path.join(this.root, id); let keys;
@@ -165,7 +176,7 @@ export class RenderCache {
                 const p=pending.value;
                 if(p.format!==PENDING_FORMAT||p.token!==token||p.spec?.sessionId!==id||renderCacheKey(p.spec)!==key||owner.value.format!==OWNER_FORMAT||owner.value.token!==token||owner.value.key!==key||owner.value.sessionId!==id||JSON.stringify(owner.identity)!==JSON.stringify(p.ownerIdentity))continue;
                 if(!['dev','ino','size','mtimeNs','ctimeNs'].every(name=>typeof p.partialIdentity?.[name]==='string'))continue;
-                if(ownerRunning(owner.value.ownerPid))continue;
+                if(ownerRunning(owner.value.ownerPid)||!removingSession&&this.deferOrphanCleanup(id))continue;
                 await this.discardBuild(directory,owner.identity,{partialIdentity:p.partialIdentity,pendingIdentity:pending.identity});
                 continue;
               }
@@ -444,9 +455,9 @@ export class RenderCache {
     }
     finally { entry.deleting = false; }
   }
-  async prune({ keepKeys, sessionId, targetBytes = this.maxBytes, control } = {}) {
+  async prune({ keepKeys, sessionId, targetBytes = this.maxBytes, control, removingSession = false } = {}) {
     control?.check();
-    if (sessionId) await this.loadSession(sessionId, true); else await this.loadAll();
+    if (sessionId) await this.loadSession(sessionId, true, removingSession); else await this.loadAll();
     const keep = keepKeys && new Set(keepKeys), result = { freedBytes: 0, deletedFiles: 0, preserved: [] };
     let used = [...this.entries.values()].reduce((sum, entry) => sum + entry.bytes, 0);
     for (const entry of [...this.entries.values()].sort((a, b) => a.lastUsed - b.lastUsed)) {
@@ -457,10 +468,21 @@ export class RenderCache {
     }
     return result;
   }
+  async retainedSessionLocation(id, { control }={}) {
+    if (!ID.test(id || '')) throw error('PREP_SPEC','素材编号无效。');
+    const directory = path.join(this.root,id);
+    try {
+      if (await clearCacheFolders(directory,[KEY,UUID],control,true)) return null;
+      return {path:directory,reason:'当前缓存缺少与旧清理任务对应的登记，已保留。'};
+    } catch (failure) {
+      control?.check();
+      return failure.code === 'ENOENT' ? null : cacheFailure(directory,failure);
+    }
+  }
   async removeSession(id, { control }={}) {
     if(control)await control.wait(this.cancelSession(id));else await this.cancelSession(id);
     let result;
-    try { result = await this.prune({ sessionId: id, keepKeys: [], control }); }
+    try { result = await this.prune({ sessionId: id, keepKeys: [], control, removingSession:true }); }
     catch (failure) { control?.check(); return { freedBytes: 0, deletedFiles: 0, preserved: [cacheFailure(path.join(this.root, id),failure)] }; }
     const sessionRoot = path.join(this.root, id);
     try {

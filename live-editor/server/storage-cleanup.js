@@ -1,7 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { checkedFile, isDesktopMetadataName, pathKey } from './storage-files.js';
-import { matchesDeletionLocation } from './deletion.js';
 
 function within(directory, file) {
   if (typeof file !== 'string' || !path.isAbsolute(file)) return false;
@@ -9,24 +8,16 @@ function within(directory, file) {
   return !relative || (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative));
 }
 
+// A general sweep cannot authenticate the old volume and database. Let the
+// task that owns their receipts decide what can be released.
+export function deferOrphanCleanup(store, id) {
+  return !!store.db && !!store.get(`SELECT 1 FROM sessions WHERE id=? AND deleted_at<>'' AND purge_started_at<>''
+    UNION ALL SELECT 1 FROM cleanup_relocated WHERE session=? LIMIT 1`,id,id);
+}
+
 export function temporaryCleanupOptions(store) {
   if (!store.db) return {};
   store.db.exec(`CREATE TABLE IF NOT EXISTS temporary_cleanup_plans(directory TEXT PRIMARY KEY, plan TEXT NOT NULL)`);
-  const oldTasks = new Set(store.all("SELECT id FROM sessions WHERE deleted_at<>'' AND purge_started_at<>''").map(row => row.id));
-  const foreignTasks = new Set();
-  function belongsToOtherStorage(id) {
-    // Only a plan carried into this process can refer to a previous root.
-    // Parse it once, on encountering its workspace, not for every file.
-    if (oldTasks.delete(id)) {
-      const plan = store.get('SELECT purge_plan FROM sessions WHERE id=?', id)?.purge_plan;
-      if (!plan || plan === 'new') foreignTasks.add(id);
-      else {
-        try { if (!matchesDeletionLocation(JSON.parse(plan), store.root, store.cleanupStorage)) foreignTasks.add(id); }
-        catch { foreignTasks.add(id); }
-      }
-    }
-    return foreignTasks.has(id) || !!store.get('SELECT 1 FROM cleanup_relocated WHERE session=?', id);
-  }
   return {
     storageIdentity: store.cleanupStorage.join(':'),
     journal: {
@@ -38,7 +29,7 @@ export function temporaryCleanupOptions(store) {
       delete: directory => store.run('DELETE FROM temporary_cleanup_plans WHERE directory=?', directory),
     },
     isReferenced(directory, deletingSession, ownerSession) {
-      if (ownerSession && ownerSession !== deletingSession && belongsToOtherStorage(ownerSession)) return true;
+      if (ownerSession && ownerSession !== deletingSession && deferOrphanCleanup(store,ownerSession)) return true;
       const fileInside = file => within(directory, file);
       const prefix = pathKey(directory) + path.sep;
       // SQLite substr counts Unicode code points, including in custom data paths.

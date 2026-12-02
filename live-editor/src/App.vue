@@ -502,9 +502,14 @@ function resetSelection(){
   edit.value={revision:0,ranges:[],excluded:[],undo:[]};messages.value=[];giftRows.value=[];lotteryRows.value=[];giftFeed.value=[];overlayFeed.value=[];position.value=0;
   clearDraftMarks();
 }
-async function notifyCleanupFinished(id, title, retained) {
+async function notifyCleanupFinished(id, request, retained) {
+  request.notifying=true;
   const result = await api('sessions/'+id+'/cleanup-result').catch(() => null);
-  const message = result?.filesPreserved ? ui.workbench.已结束单条清理任务(title) :
+  if(requestedDeletions.get(id)!==request)return;
+  requestedDeletions.delete(id);
+  const {title}=request;
+  const message = result?.deferredFiles>0 ? ui.workbench.素材原盘待补清(title,result.deferredFiles) :
+    result?.filesPreserved ? ui.workbench.已结束单条清理任务(title) :
     retained ? ui.workbench.清理结束已保留文件 : result?.storageChanged ? ui.workbench.原存储位置已变化清理任务已结束 :
     result ? ui.workbench.素材清理完成(title) : ui.workbench.清理任务已结束;
   tell(message, 'success');
@@ -514,10 +519,9 @@ function applyState(value){
   const reloadingPages=pages.acceptState(value);
   if(selected.value&&(value.pendingCleanup?.some(s=>s.id===selected.value)||
     !reloadingPages&&!materialSessions.value.some(s=>s.id===selected.value)))resetSelection();
-  for(const [id,title] of requestedDeletions){
-    if(!value.sessions.some(s=>s.id===id)&&!value.pendingCleanup?.some(s=>s.id===id)&&!value.deletions?.some(s=>s.id===id)){
-      requestedDeletions.delete(id);
-      void notifyCleanupFinished(id, title, value.retainedCleanup?.some(item=>item.session===id));
+  for(const [id,request] of requestedDeletions){
+    if(!request.notifying&&!value.sessions.some(s=>s.id===id)&&!value.pendingCleanup?.some(s=>s.id===id)&&!value.deletions?.some(s=>s.id===id)){
+      void notifyCleanupFinished(id, request, value.retainedCleanup?.some(item=>item.session===id));
     }
   }
 }
@@ -708,6 +712,28 @@ async function deleteRecording(id){
 }
 const cleanupRequests=ref(new Set());
 const finishCleanupId=ref('');
+const cleanupBatchSize=ref(0);
+async function cleanVisibleMaterials(event){
+  if(event.detail>1||cleanupBatchSize.value||cleanupRequests.value.size||!pendingCleanup.value.length)return;
+  const batch=pendingCleanup.value;
+  const ids=batch.map(item=>item.id);
+  cleanupBatchSize.value=ids.length;
+  finishCleanupId.value='';
+  const tracked=batch.filter(item=>requestedDeletions.delete(item.id));
+  try{
+    const result=await api('sessions/cleanup-batch',{ids,confirmed:true});
+    const finished=new Set(result.results.filter(item=>!item.pending).map(item=>item.id));
+    state.value.pendingCleanup=(state.value.pendingCleanup||[]).filter(item=>!finished.has(item.id));
+    tell(ui.workbench.批量清理结果(result,formatBytes(result.freedBytes)),result.failed?'error':'success');
+  }catch(error){
+    const pending=new Set(pendingCleanup.value.map(item=>item.id));
+    for(const {id,title} of tracked)if(pending.has(id))requestedDeletions.set(id,{title});
+    tell(error.message);
+  }finally{
+    cleanupBatchSize.value=0;
+    void refresh();
+  }
+}
 const finishCleanupItem=computed(()=>pendingCleanup.value.find(item=>item.id===finishCleanupId.value && item.canFinishWithoutFiles===true && !item.task));
 watch([modal,finishCleanupItem],([view,item])=>{if(view!=='settings'||!item)finishCleanupId.value='';});
 function requestFinishCleanup(id){
@@ -732,7 +758,7 @@ async function confirmFinishCleanup(){
     finishCleanupId.value='';
     tell(ui.workbench.已结束单条清理任务(item.title),'success');
   }catch(error){
-    if(wasTracked && pendingCleanup.value.some(pending=>pending.id===item.id))requestedDeletions.set(item.id,item.title);
+    if(wasTracked && pendingCleanup.value.some(pending=>pending.id===item.id))requestedDeletions.set(item.id,{title:item.title});
     tell(error.message);
   }finally{
     cleanupRequests.value.delete(item.id);
@@ -744,7 +770,7 @@ async function retryCleanup(item,keepRetained=false){
   cleanupRequests.value.add(item.id);
   try{
     await api('sessions/'+item.id+'/retry-cleanup',{keepRetained});
-    requestedDeletions.set(item.id,item.title);
+    requestedDeletions.set(item.id,{title:item.title});
     await refresh();
   }catch(error){tell(error.message);}
   finally{cleanupRequests.value.delete(item.id);}
@@ -760,7 +786,7 @@ async function requestRemove(room){
 }
 async function confirmRemoval(){if(!['remove-room','delete-session'].includes(modal.value)||!confirmTarget.value||modalBusy.value||deleteBlock.value)return;modalBusy.value=true;const kind=modal.value,target=confirmTarget.value;try{
   if(kind==='remove-room'){await api('anchors/'+target.key+'/remove',{confirmed:true});tell(ui.workbench.已移除监控主播已录制素材保留,'success');}
-  else if(kind==='delete-session'){materialDeleteError.value='';await deleteRecording(target.id);requestedDeletions.set(target.id,target.title);pages.forget(target.id);editor.forget(target.id);if(selected.value===target.id)resetSelection();tell(ui.workbench.已开始后台清理可继续操作其他素材,'success');}
+  else if(kind==='delete-session'){materialDeleteError.value='';await deleteRecording(target.id);requestedDeletions.set(target.id,{title:target.title});pages.forget(target.id);editor.forget(target.id);if(selected.value===target.id)resetSelection();tell(ui.workbench.已开始后台清理可继续操作其他素材,'success');}
   modal.value='';if(kind==='remove-room')anchorModalReturnFocus=null;void refresh();
 }catch(e){if(kind==='delete-session'){materialDeleteError.value=e.name==='TimeoutError'?ui.workbench.清理确认超时:e.message;tell(materialDeleteError.value);void refresh();}else tell(e.message);}finally{modalBusy.value=false;}}
 function statusText(s){return ({recording:ui.common.录制中,waiting:ui.common.等待重连,finishing:ui.workbench.整理中,finished:ui.workbench.已完成,importing:ui.workbench.整理中})[s]||s;}
@@ -1279,9 +1305,12 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
             <div class="directory-settings"><label class="field-label">{{ ui.workbench.默认导出根目录 }}<div class="path-picker"><input v-model="exportDirectory" :aria-label="ui.workbench.默认导出文件夹" :placeholder="ui.workbench.填写完整的文件夹路径" :disabled="modalBusy" @change="commitExportDirectory" @keydown.enter.prevent="commitExportDirectory"/><button v-if="isDesktop" type="button" class="button" :disabled="modalBusy" @click="browseFolder"><FolderOpen :size="16"/>{{ ui.workbench.选择 }}</button></div></label><p class="muted">{{ ui.workbench.导出目录说明 }}</p><div class="export-destinations"><span>{{ ui.workbench.完整素材 }}</span><code>{{ categoryPath(exportDirectory,'完整素材') }}</code><span>{{ ui.workbench.导出片段 }}</span><code>{{ categoryPath(exportDirectory,'导出片段') }}</code></div><div class="directory-actions"><button class="button" type="button" @click="openFolder({kind:'exports'})"><FolderOpen :size="16"/>{{ ui.workbench.打开文件目录 }}</button></div></div>
             <div v-if="state.recovery?.safeMode" class="setting-info"><span>{{ ui.workbench.安全启动前的旧录像已保留 }}</span><code>{{ state.paths?.retained }}</code><button class="button" @click="openFolder({kind:'retained'})"><FolderOpen :size="16"/>{{ ui.workbench.查看旧录像 }}</button><p class="muted">{{ ui.workbench.旧素材索引异常 }}</p></div>
             <div class="setting-info"><span>{{ ui.workbench.完整原始录像与弹幕 }}</span><code>{{ state.paths?.originals }}</code><button class="text-button" @click="openFolder({kind:'originals'})">{{ ui.workbench.打开原始素材文件夹 }}</button></div>
-            <section v-if="pendingCleanup.length" class="cleanup-settings" :aria-label="ui.workbench.素材清理进度">
+            <section v-if="pendingCleanup.length||cleanupBatchSize" class="cleanup-settings" :aria-label="ui.workbench.素材清理进度">
               <strong>{{ ui.workbench.素材清理进度素材清理进度 }}{{ pendingCleanup.length }}）</strong>
-              <p class="muted">{{ ui.workbench.文件占用释放后自动重试 }}</p>
+              <p id="cleanup-batch-description" class="muted">{{ ui.workbench.批量清理范围说明 }}</p>
+              <button type="button" class="button primary" aria-describedby="cleanup-batch-description" :disabled="!!cleanupBatchSize||!!cleanupRequests.size" @click="cleanVisibleMaterials">
+                {{ cleanupBatchSize?ui.workbench.正在清理几条素材(cleanupBatchSize):ui.workbench.清理这几条素材(pendingCleanup.length) }}
+              </button>
               <template v-for="item in pendingCleanup" :key="item.id">
                 <div class="cleanup-row">
                   <div>
@@ -1289,12 +1318,12 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
                     <p role="status">{{ cleanupLabel(item) }}</p><small v-if="item.task?.detail">{{ item.task.detail }}</small>
                     <p v-if="item.purge_error&&!item.task" class="cleanup-error">{{ item.purge_error }}</p>
                     <button v-if="item.canFinishWithoutFiles===true && !item.task" :id="'finish-cleanup-'+item.id" type="button" class="text-button"
-                      :disabled="cleanupRequests.has(item.id)" :aria-expanded="finishCleanupId===item.id" @click="requestFinishCleanup(item.id)">{{ ui.workbench.仅结束任务保留文件 }}</button>
+                      :disabled="!!cleanupBatchSize||cleanupRequests.has(item.id)" :aria-expanded="finishCleanupId===item.id" @click="requestFinishCleanup(item.id)">{{ ui.workbench.仅结束任务保留文件 }}</button>
                   </div>
-                  <button class="button small danger" :disabled="!!item.task||cleanupRequests.has(item.id)" @click="retryCleanup(item)">{{ item.task?ui.workbench.清理中:ui.workbench.重试清理 }}</button>
+                  <button class="button small" :disabled="!!cleanupBatchSize||!!item.task||cleanupRequests.has(item.id)" @click="retryCleanup(item)">{{ item.task?ui.workbench.清理中:ui.workbench.重试清理 }}</button>
                   <div v-if="item.canKeep&&!item.task">
                     <details><summary>{{ ui.workbench.查看保留位置 }}</summary><p v-for="entry in item.retained" :key="entry.path"><code>{{ entry.path }}</code></p></details>
-                    <button type="button" class="button small" :disabled="cleanupRequests.has(item.id)" @click="retryCleanup(item,true)">{{ ui.workbench.保留文件并结束清理 }}</button>
+                    <button type="button" class="button small" :disabled="!!cleanupBatchSize||cleanupRequests.has(item.id)" @click="retryCleanup(item,true)">{{ ui.workbench.保留文件并结束清理 }}</button>
                   </div>
                 </div>
                 <div v-if="finishCleanupItem?.id===item.id" role="alertdialog" :aria-label="ui.workbench.确认结束这条清理任务(item.title)"

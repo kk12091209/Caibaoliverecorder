@@ -419,6 +419,7 @@ Windows 使用已准备的 Node、FFmpeg、FFprobe、录制核心和相应环境
 | 弹幕还在画面上，列表边框已消失 | 以实际存续区间同步普通/凸显状态，含暂停和跳转 | `src/use-message-browser.js`、`src/components/DanmakuOverlay.vue` |
 | 缓存提醒出现长小数、显示值与阈值不同 | 明确 GB/GiB 换算和旧值保留，显示与生效数值一致 | `preparation-cache-warning.test.js` |
 | 素材已删，清理面板仍显示普通临时文件或系统索引 | 用旧库和真实导出文件名验证回收。只有能关联已删素材的残留才显示，桌面索引原样保留。覆盖文件解锁后重试、同名替换和含 emoji 的共享文件路径 | `storage-cleanup-upgrade.test.js`、`temporary-cleanup.test.js`、`deletion-maintenance.test.js` |
+| 一批旧素材被离线磁盘卡住 | 同时测试本机残留、手动已删及原盘离线。重启并接回原盘后核对同名文件、共享文件和导出成片。macOS 可设置 `CAIBO_TEST_CLEANUP_DISK_IMAGE=1` 用临时磁盘映像复跑 | `material-cleanup-batch.test.js`、`deferred-cleanup.test.js`、`cleanup-volume.test.js` |
 | 更新下载失败后留下半包，历史扫描重复登记回滚包 | 校验空闲时重试已登记的半包，以及同一路径出现多条旧记录时保留回滚包 | `updates.test.js`、`update-history.test.js` |
 | 宽度、弹窗或新样式引发操作回归 | 验证窄窗口、缩放、键盘、滚动和完整关键操作，不只看静态截图 | 第 8、12 节 |
 

@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { assertDeletable, prepareDeletion, removeDeletionFiles, deletionStorageIdentity, matchesDeletionLocation, canSettleRelocatedPlan, savedDataRoot } from './deletion.js';
-import { checkedFile, sourceReaderCount } from './storage-files.js';
+import { checkedFile, inside, sourceReaderCount } from './storage-files.js';
+import {inspectRelocatedFiles,saveDeferredCleanup} from './deferred-cleanup.js';
+import {readCleanupVolume} from './cleanup-volume.js';
 import { isStickerPlaceholder } from './chat-filter.js';
 import { ChatRuleIndex } from './chat-rules.js';
 import { installLayoutTracking } from './layout-tracking.js';
@@ -22,6 +24,76 @@ function checkCleanupReaders(store,id) {
   if (store.storage?.currentSession===id || store.sourceRows(id).some(source=>sourceReaderCount(store,source.id))) {
     throw new Error('素材仍在读取或整理，请等待结束后再删除。');
   }
+}
+function cleanupVolume(directory,control) {
+  control?.progress();
+  const signal=control && AbortSignal.any([control.signal,AbortSignal.timeout(Math.max(1,Math.floor(control.idleMs/3)))]);
+  return readCleanupVolume(directory,{signal});
+}
+async function ownsCleanupLocation(store,plan,current,control) {
+  if (!matchesDeletionLocation(plan,store.root,current)) return false;
+  if (plan?.storageDatabase) {
+    await store.checkCleanupDatabase();
+    if (plan.storageDatabase[1]!==store.cleanupDatabase[1]) return false;
+  }
+  return !plan?.storageVolume || await cleanupVolume(store.root,control)===plan.storageVolume;
+}
+
+// Some legacy confirmations predate deletion inventories. Use identities
+// written by ingest/compaction; an existing pathname alone proves nothing.
+function registeredMedia(store,session) {
+  const originals=path.join(store.root,'originals'), archives=path.join(store.root,'archives');
+  const registered=new Map();
+  function add(file,root,identity) {
+    if (typeof file!=='string' || !path.isAbsolute(file)) return;
+    const key=sourcePathKey(file);
+    if (!registered.has(key)) registered.set(key,{file,root,identity});
+  }
+  const sources=store.all('SELECT s.id,s.path,s.xml,st.fingerprint FROM sources s LEFT JOIN source_storage st ON st.source=s.id WHERE s.session=?',session.id);
+  for (const source of sources) {
+    add(source.path,originals,source.fingerprint);
+    add(source.xml,originals);
+  }
+  add(session.archive,archives);
+  const chunks=store.all(`SELECT c.path,c.seq,c.source,i.fingerprint FROM chunks c JOIN sources s ON s.id=c.source
+    LEFT JOIN chunk_identities i ON i.source=c.source AND i.seq=c.seq WHERE s.session=?
+    UNION ALL SELECT c.path,c.seq,c.source,c.fingerprint FROM compact_chunks c JOIN sources s ON s.id=c.source
+    WHERE s.session=? AND c.deleted=0`,session.id,session.id);
+  for (const chunk of chunks) {
+    const folder=path.join(store.root,'chunks',chunk.source);
+    const expected=path.join(folder,String(chunk.seq).padStart(8,'0')+'.flvpart');
+    if (/^[\w-]+$/.test(chunk.source) && typeof chunk.path==='string' && sourcePathKey(chunk.path)===sourcePathKey(expected)) {
+      const existing=registered.get(sourcePathKey(expected));
+      if (existing && !existing.identity) existing.identity=chunk.fingerprint;
+      else add(chunk.path,folder,chunk.fingerprint);
+    } else add(chunk.path,null);
+  }
+  return registered;
+}
+
+async function legacyBatchFiles(store,session,control) {
+  const files=[],retained=[];
+  let missingFiles=0;
+  const started=Date.parse(session.purge_started_at);
+  for (const {file,root,identity} of registeredMedia(store,session).values()) {
+    control?.progress();
+    let fields;
+    try {fields=JSON.parse(identity);} catch {}
+    const managed=root && inside(root,file);
+    if (managed && Number.isFinite(started) &&
+        ['dev','ino','size','mtimeNs','ctimeNs'].every(k=>typeof fields?.[k]==='string' && /^-?\d+$/.test(fields[k])) &&
+        BigInt(fields.ctimeNs)<BigInt(started+1)*1000000n) {
+      files.push({file,root,dev:fields.dev,ino:fields.ino,size:fields.size,mtimeNs:fields.mtimeNs,ctimeNs:fields.ctimeNs});
+    } else {
+      if (managed) {
+        try {
+          if (!await checkedFile(root,file,{missing:true})) { missingFiles++;continue; }
+        } catch (error) {if (error.code) throw error;}
+      }
+      retained.push({path:file,reason:'缺少可核对的文件凭据，已保留'});
+    }
+  }
+  return {plan:{storageRoot:store.root,storageIdentity:store.cleanupStorage,files,directories:[]},missingFiles,retained};
 }
 
 export class Store {
@@ -83,6 +155,7 @@ export class Store {
         status TEXT, progress REAL DEFAULT 0, data TEXT, file TEXT DEFAULT '', error TEXT DEFAULT '');
       CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS cleanup_completed(session TEXT REFERENCES sessions(id) ON DELETE CASCADE, path TEXT, PRIMARY KEY(session,path));
+      CREATE TABLE IF NOT EXISTS cleanup_batch_requests(session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE);
       CREATE TABLE IF NOT EXISTS cleanup_retained(session TEXT PRIMARY KEY, title TEXT NOT NULL, paths TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS cleanup_relocated(session TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS deleted_source_paths(path TEXT PRIMARY KEY);
@@ -146,37 +219,45 @@ export class Store {
     const now = new Date().toISOString();
     // Capture the root with the confirmation, even if the process exits
     // before it can inventory the files. Older clients can read an empty list.
-    const origin = {storageRoot:this.root, storageIdentity:this.cleanupStorage, pending:true, files:[], directories:[]};
+    const origin = {storageRoot:this.root, storageIdentity:this.cleanupStorage, storageDatabase:this.cleanupDatabase,pending:true, files:[], directories:[]};
     this.run("UPDATE sessions SET deleted_at=?,purge_started_at=?,purge_plan=?,purge_error='' WHERE id=?",now,now,JSON.stringify(origin),id);
     this.materialListVersion = randomUUID();
     return true;
   }
-  async cleanupNeedsLocationCheck(id) {
+  async cleanupNeedsLocationCheck(id,control) {
     const row=this.get('SELECT purge_started_at,purge_plan FROM sessions WHERE id=?',id);
     if (!row?.purge_started_at) return false;
     if (!row.purge_plan || row.purge_plan==='new') return true;
     try {
       const current=await deletionStorageIdentity(this.root);
       return JSON.stringify(current)!==JSON.stringify(this.cleanupStorage) ||
-        !matchesDeletionLocation(JSON.parse(row.purge_plan),this.root,current);
+        !await ownsCleanupLocation(this,JSON.parse(row.purge_plan),current,control);
     } catch {return true;}
   }
-  async deleteSession(id, confirmed, { control, resourcesStopped = false, keepRetained = false, manualRetry = false, locationCheckOnly = false }={}) {
+  async deleteSession(id, confirmed, { control, resourcesStopped = false, keepRetained = false, manualRetry = false, locationCheckOnly = false, batch = false }={}) {
     if (confirmed !== true) throw new Error('请先确认是否删除这份素材。');
     this.deletions??=new Set();
     if(this.deletions.has(id))throw new Error('这份素材正在删除，请稍候。');
     this.deletions.add(id);
     let started=false, preparationBlocked=false, cacheBlocked=false;
+    const reclaimed={deletedFiles:0,freedBytes:0};
+    batch ||= !!this.get('SELECT 1 FROM cleanup_batch_requests WHERE session=?',id);
     const wait=operation=>control?control.drain(operation):operation;
     try {
       control?.check();
       const session=assertDeletable(this,id);
+      if (batch && (!session.deleted_at || !session.purge_started_at)) throw new Error('仅能批量处理已确认删除的素材。');
       control?.stage('checking', '正在核对素材文件');
       const storageIdentity=await wait(deletionStorageIdentity(this.root));
       const origin=session.purge_plan && session.purge_plan!=='new' ? JSON.parse(session.purge_plan) : null;
       if (JSON.stringify(storageIdentity) !== JSON.stringify(this.cleanupStorage)) {
         throw Object.assign(new Error('当前素材库连接已变化，请接回原盘。已迁移资料库时，请重新打开软件。'), {code:'CLEANUP_STORAGE'});
       }
+      const local=await wait(ownsCleanupLocation(this,origin,storageIdentity,control));
+      if (batch && (!origin || !local)) {
+        return await this.cleanBatchFromReceipts(session,origin,control,reclaimed);
+      }
+      keepRetained ||= batch;
       if (!origin && session.purge_started_at) {
         // The legacy confirmation predates both the directory identity and the
         // file inventory. Never discover ownership by scanning today's paths.
@@ -191,8 +272,9 @@ export class Store {
         this.run('UPDATE sessions SET purge_error=?,purge_retained=? WHERE id=?',retained[0].reason,JSON.stringify(retained),id);
         return {ok:false,pending:true,deletedFiles:0,freedBytes:0,retained,preserved:[],message:retained[0].reason};
       }
-      if (!matchesDeletionLocation(origin, this.root, storageIdentity)) {
-        if (!await wait(canSettleRelocatedPlan(origin, this.root, storageIdentity))) {
+      if (!local) {
+        if (matchesDeletionLocation(origin,this.root,storageIdentity) ||
+            !await wait(canSettleRelocatedPlan(origin, this.root, storageIdentity))) {
           throw Object.assign(new Error(unverifiedCleanupLocation), {code:'CLEANUP_STORAGE'});
         }
         if (!manualRetry || !session.deleted_at || !session.purge_started_at) {
@@ -213,6 +295,23 @@ export class Store {
       const savedPlan = origin?.pending ? null : origin;
       const plan=await wait(prepareDeletion(this,id,{control}));
       const retained=[];
+      if (batch && origin?.pending) {
+        const startedAt=Date.parse(session.purge_started_at);
+        const cutoff=Number.isFinite(startedAt) ? BigInt(startedAt+1)*1000000n : null;
+        const registered=registeredMedia(this,session);
+        plan.files=plan.files.filter(entry=>{
+          const identity=registered.get(sourcePathKey(entry.file))?.identity;
+          let changed=cutoff===null || entry.birthtimeNs>=cutoff || entry.mtimeNs>=cutoff;
+          if (identity) {
+            try {
+              const saved=JSON.parse(identity);
+              changed ||= ['dev','ino','size','mtimeNs'].some(name=>saved?.[name]!==String(entry[name]));
+            } catch {changed=true;}
+          }
+          if (changed) retained.push({path:entry.file,reason:'删除确认后文件已变化，已保留。'});
+          return !changed;
+        });
+      }
       if (savedPlan) {
         const originalPaths=new Set(savedPlan.files.map(({file})=>sourcePathKey(file)));
         retained.push(...plan.files.filter(({file})=>!originalPaths.has(sourcePathKey(file)))
@@ -220,9 +319,25 @@ export class Store {
         plan.files=savedPlan.files;
         plan.directories=savedPlan.directories;
       }
-      const serialized=savedPlan?session.purge_plan:JSON.stringify(
-        {storageRoot:this.root,storageIdentity,files:plan.files,directories:plan.directories},(_,value)=>typeof value==='bigint'?String(value):value
-      );
+      let serialized=session.purge_plan;
+      if (!savedPlan) {
+        const storageVolume=await wait(cleanupVolume(this.root,control));
+        const mountedVolumes=new Map();
+        for (const entry of plan.files) {
+          if (String(entry.dev)===storageIdentity[0]) continue;
+          if (!mountedVolumes.has(entry.dev)) {
+            const volume=await wait(cleanupVolume(path.dirname(entry.file),control));
+            const stat=await wait(checkedFile(entry.root,entry.file,{missing:true}));
+            if (stat && stat.dev===entry.dev && stat.ino===entry.ino) mountedVolumes.set(entry.dev,volume);
+          }
+          if (mountedVolumes.get(entry.dev)) entry.volume=mountedVolumes.get(entry.dev);
+        }
+        if (JSON.stringify(await wait(deletionStorageIdentity(this.root)))!==JSON.stringify(storageIdentity)) {
+          throw Object.assign(new Error('原存储位置已变化，等待原磁盘连接'),{code:'CLEANUP_STORAGE'});
+        }
+        serialized=JSON.stringify({storageRoot:this.root,storageIdentity,storageDatabase:this.cleanupDatabase,...(storageVolume && {storageVolume}),
+          files:plan.files,directories:plan.directories},(_,value)=>typeof value==='bigint'?String(value):value);
+      }
       this.transaction(()=>{
         control?.check();
         assertDeletable(this,id);
@@ -236,27 +351,43 @@ export class Store {
       if (!session.deleted_at) this.materialListVersion = randomUUID();
       started=true;
       control?.stage('files', '正在清理原片与分片');
+      // The SQLite library may be online while its originals/chunks are on
+      // another mount. ENOENT there is not proof the user removed the file.
+      let mounted;
+      if (batch && plan.files.some(entry=>String(entry.dev)!==storageIdentity[0])) {
+        const inventory=savedPlan ?? JSON.parse(serialized);
+        const external=inventory.files.filter(entry=>entry.dev!==storageIdentity[0]);
+        mounted=await inspectRelocatedFiles(this,session,{...inventory,storageRoot:this.root,storageIdentity,files:external},{control});
+        reclaimed.deletedFiles+=mounted.deletedFiles;reclaimed.freedBytes+=mounted.freedBytes;
+        retained.push(...mounted.retained);
+        plan.files=plan.files.filter(entry=>String(entry.dev)===storageIdentity[0]);
+        plan.directories=plan.directories.filter(entry=>String(entry.dev)===storageIdentity[0]);
+      }
       const completedPaths=new Set(this.all('SELECT path FROM cleanup_completed WHERE session=?',id).map(x=>x.path));
       const result=await removeDeletionFiles(this,id,plan,{control,completedPaths,
-        markComplete:file=>{
+        markComplete:(file,stat)=>{
+          if (stat) { reclaimed.deletedFiles++;if (stat.nlink<=1n) reclaimed.freedBytes+=Number(stat.size); }
           const {n}=this.get('SELECT total_changes() AS n');
           const {changes}=this.run('INSERT OR IGNORE INTO cleanup_completed VALUES(?,?)',id,file);
           // Updating our journal leaves file references unchanged.
           if(plan.protectionCache.revision===n)plan.protectionCache.revision=n+Number(changes);
         }});
       result.retained.push(...retained);
-      let retryable=[];
+      if (mounted) {result.freedBytes+=mounted.freedBytes;result.deletedFiles+=mounted.deletedFiles;}
+      const retryable=[...(mounted?.waiting ?? [])];
       if(this.renderCache){
         control?.stage('cache', '正在清理预处理缓存');
         const cache=await this.renderCache.removeSession(id,{control});
+        reclaimed.freedBytes+=cache.freedBytes;reclaimed.deletedFiles+=cache.deletedFiles;
         result.freedBytes+=cache.freedBytes;result.deletedFiles+=cache.deletedFiles;
         result.preserved.push(...cache.preserved.map(entry=>({...entry,cache:true})));
-        retryable=cache.preserved.filter(entry=>entry.retryable);
+        retryable.push(...cache.preserved.filter(entry=>entry.retryable));
         result.retained.push(...cache.preserved.filter(entry=>!entry.retryable));
       }
       if(this.temporaryWorkspaces){
         control?.stage('temporary', '正在清理临时文件');
         const temporary=await this.temporaryWorkspaces.removeSession(id,{control,keepRetained:keepRetained&&!retryable.length});
+        reclaimed.freedBytes+=temporary.freedBytes;reclaimed.deletedFiles+=temporary.deletedFiles;
         result.freedBytes+=temporary.freedBytes;result.deletedFiles+=temporary.deletedFiles;
         result.retained.push(...temporary.retained);
         retryable.push(...temporary.waiting);
@@ -271,9 +402,13 @@ export class Store {
       if (JSON.stringify(await wait(deletionStorageIdentity(this.root)))!==JSON.stringify(storageIdentity)) {
         throw Object.assign(new Error('原存储位置已变化，等待原磁盘连接'), {code:'CLEANUP_STORAGE'});
       }
-      await this.finishDeletionRecords(session, remaining, control);
-      return {...result,ok:true,pending:false,message:remaining.length?'素材清理已结束，已保留需核对的文件。':result.message};
+      await this.finishDeletionRecords(session, remaining, control,false,mounted?.deferred);
+      return {...result,ok:true,pending:false,deferredFiles:mounted?.deferred.length ?? 0,message:remaining.length?'素材清理已结束，已保留需核对的文件。':result.message};
     } catch(error) {
+      if (batch) {
+        error.deletedFiles=(error.deletedFiles??0)+reclaimed.deletedFiles;
+        error.freedBytes=(error.freedBytes??0)+reclaimed.freedBytes;
+      }
       if(started||this.get('SELECT purge_started_at FROM sessions WHERE id=?',id)?.purge_started_at)this.run("UPDATE sessions SET purge_error=?,purge_retained='' WHERE id=?",error.message,id);
       throw error;
     } finally {
@@ -281,6 +416,42 @@ export class Store {
       if(preparationBlocked)this.preparation.allowSession(id);
       this.deletions.delete(id);
     }
+  }
+  async cleanBatchFromReceipts(session,origin,control,reclaimed) {
+    const id=session.id;
+    await this.checkCleanupDatabase();
+    checkCleanupReaders(this,id);
+    let plan=origin, missingFiles=0;
+    const retained=[];
+    if (!origin || origin.pending) {
+      const legacy=await legacyBatchFiles(this,session,control);
+      plan=origin ? {...origin,files:legacy.plan.files} : legacy.plan;
+      missingFiles+=legacy.missingFiles;retained.push(...legacy.retained);
+    }
+    const files=await inspectRelocatedFiles(this,session,plan,{control});
+    reclaimed.deletedFiles+=files.deletedFiles;reclaimed.freedBytes+=files.freedBytes;
+    missingFiles+=files.missingFiles;
+    retained.push(...files.retained);
+    const waiting=[...files.waiting];
+    if (this.temporaryWorkspaces) {
+      const temporary=await this.temporaryWorkspaces.removeJournaledSession(id,{control,startedAt:session.purge_started_at});
+      reclaimed.deletedFiles+=temporary.deletedFiles;reclaimed.freedBytes+=temporary.freedBytes;
+      retained.push(...temporary.retained);waiting.push(...temporary.waiting);
+    }
+    if (this.renderCache) {
+      const location=await this.renderCache.retainedSessionLocation(id,{control});
+      if (location?.retryable) waiting.push(location);
+      else if (location) retained.push(location);
+    }
+    const remaining=[...new Map(retained.map(item=>[sourcePathKey(item.path),item])).values()];
+    const result={...reclaimed,missingFiles,retained:remaining,preserved:remaining,deferredFiles:0};
+    if (waiting.length) {
+      this.run("UPDATE sessions SET purge_error=?,purge_retained='' WHERE id=?",waiting[0].reason,id);
+      return {...result,ok:false,pending:true,message:waiting[0].reason};
+    }
+    await this.checkCleanupDatabase();
+    await this.finishDeletionRecords(session,remaining,control,true,files.deferred);
+    return {...result,ok:true,pending:false,deferredFiles:files.deferred.length};
   }
   async checkCleanupDatabase() {
     await fs.promises.access(this.root, fs.constants.R_OK | fs.constants.X_OK);
@@ -319,18 +490,22 @@ export class Store {
       return {ok:true,pending:false,filesPreserved:true,deletedFiles:0,freedBytes:0,retained,message:'清理任务已结束，原位置的文件保留。'};
     } finally {this.deletions.delete(id);}
   }
-  async finishDeletionRecords(session, remaining, control, storageChanged = false) {
+  async finishDeletionRecords(session, remaining, control, storageChanged = false, deferred) {
     const id = session.id;
     control?.stage('records', '正在清理编辑记录');
     this.transaction(()=>{
       control?.check();
       if (storageChanged) {
+        if (!deferred && this.get('SELECT 1 FROM cleanup_batch_requests WHERE session=?',id)) {
+          throw Object.assign(new Error('该任务已进入批量清理。'),{code:'CLEANUP_BATCH'});
+        }
         const pending = assertDeletable(this, id);
         checkCleanupReaders(this,id);
         if (!pending.deleted_at || !pending.purge_started_at || pending.purge_plan !== session.purge_plan ||
             pending.purge_error !== session.purge_error) throw new Error('清理任务已变化，请重新检查。');
         this.run('INSERT INTO cleanup_relocated(session) VALUES(?)', id);
       }
+      if (deferred?.length) saveDeferredCleanup(this,id,deferred);
       if (remaining.length) this.run('INSERT OR REPLACE INTO cleanup_retained VALUES(?,?,?)',id,session.title,JSON.stringify(remaining));
       for(const source of this.sources(id)) {
         control?.check();

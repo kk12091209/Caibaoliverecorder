@@ -7,6 +7,8 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {RenderCache} from '../server/render-cache.js';
+import {Store} from '../server/store.js';
+import {Media} from '../server/media.js';
 import {minimalMp4} from './helpers/mp4-fixture.js';
 
 const spec={sessionId:'session',sourceId:'source',startMs:0,endMs:60000,sourceFingerprint:'source',profileHash:'profile',assHash:'ass',version:1};
@@ -95,6 +97,22 @@ test('restart discards only an owned dead-process pending generation and never p
   await promisify(execFile)(process.execPath,['--input-type=module','-e',code,f.root]);
   const sessionRoot=path.join(f.cache.root,spec.sessionId),key=f.cache.getKey(spec),generations=await fs.readdir(path.join(sessionRoot,key));
   const directory=path.join(sessionRoot,key,generations[0]);await fs.access(path.join(directory,'pending.json'));
-  assert.equal(await f.cache.acquire(spec),null);await missing(directory);
+  const store=new Store(f.root);
+  const session=store.createSession({id:spec.sessionId,status:'finished'});
+  store.confirmDeletion(session.id);
+  const plan=JSON.parse(store.get('SELECT purge_plan FROM sessions WHERE id=?',session.id).purge_plan);
+  store.run('UPDATE sessions SET purge_plan=? WHERE id=?',JSON.stringify({...plan,storageVolume:'unverified-volume'}),session.id);
+  const media=new Media(store);
+  try {
+    await media.renderCache.loadAll();
+    assert.deepEqual(await fs.readFile(path.join(directory,'partial.mp4')),minimalMp4);
+    store.run('UPDATE sessions SET purge_plan=? WHERE id=?',JSON.stringify(plan),session.id);
+    store.renderCache=media.renderCache;
+    assert.equal((await store.deleteSession(session.id,true,{batch:true})).pending,false);
+    await missing(directory);
+  } finally { media.close();await media.renderCache.close();store.close(); }
+  await promisify(execFile)(process.execPath,['--input-type=module','-e',code,f.root]);
+  const [orphan] = await fs.readdir(path.join(sessionRoot,key));
+  assert.equal(await f.cache.acquire(spec),null);await missing(path.join(sessionRoot,key,orphan));
   const lease=await f.build(spec,()=>true);lease.release();assert.equal(f.renders,1);
 });

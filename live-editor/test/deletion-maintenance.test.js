@@ -7,6 +7,7 @@ import { Store } from '../server/store.js';
 import { RenderCache } from '../server/render-cache.js';
 import { DeletionMaintenance } from '../server/deletion-maintenance.js';
 import { SessionDeletion } from '../server/session-deletion.js';
+import { cleanPendingMaterials } from '../server/material-cleanup-batch.js';
 import { TemporaryWorkspaces } from '../server/temp-workspaces.js';
 import { minimalMp4 } from './helpers/mp4-fixture.js';
 
@@ -21,6 +22,28 @@ async function setup(t) {
   return f;
 }
 async function write(file,data='fixture') { await fs.mkdir(path.dirname(file),{recursive:true});await fs.writeFile(file,data);return file; }
+
+test('批量确认先登记整组，重开后只按用户选过的范围继续批处理',async t=>{
+  const f=await setup(t);
+  const ids=['first','second','newer'];
+  for(const id of ids)f.store.createSession({id,status:'finished'});
+  for(const id of ids.slice(0,2))f.store.confirmDeletion(id);
+  const intents=()=>f.store.all('SELECT session FROM cleanup_batch_requests ORDER BY session').map(row=>row.session);
+  const stopping={start(){throw new Error('模拟应用退出');}};
+  await assert.rejects(cleanPendingMaterials(f.store,stopping,{confirmed:true,ids}),{status:409});
+  assert.deepEqual(intents(),[]);
+  const result=await cleanPendingMaterials(f.store,stopping,{confirmed:true,ids:['first','second','first']});
+  assert.equal(result.failed,2);
+  assert.equal(result.pending,2);
+  assert.deepEqual(intents(),['first','second']);
+  f.store.close();
+  f.store=new Store(f.root);
+  f.store.confirmDeletion('newer');
+  const visited=new Map();
+  const maintenance=new DeletionMaintenance(f.store,{remove:(id,{batch})=>visited.set(id,batch)});
+  await maintenance.tick();await maintenance.close();
+  assert.deepEqual(visited,new Map([['first',true],['second',true],['newer',false]]));
+});
 const missing=file=>assert.rejects(fs.stat(file),{code:'ENOENT'});
 async function recording(f) {
   const s=f.store.createSession({status:'finished'}),file=await write(path.join(f.root,'originals','room',s.id+'.flv'));

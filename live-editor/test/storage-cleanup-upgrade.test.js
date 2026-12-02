@@ -8,10 +8,91 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { Store } from '../server/store.js';
 import { TemporaryWorkspaces } from '../server/temp-workspaces.js';
+import { RenderCache } from '../server/render-cache.js';
+import { minimalMp4 } from './helpers/mp4-fixture.js';
 import { temporaryCleanupOptions, reviewStorageCleanup, reconcileTemporaryReceipts } from '../server/storage-cleanup.js';
 
 const markerName = '.bili-temp-owner.json';
 const missing = file => assert.rejects(fs.access(file), { code: 'ENOENT' });
+
+test('启动扫描不抢先清理持有卷或数据库凭据的未决素材，交给核对后的删除流程',async t=>{
+  const f=await fixture(t), previous=f.manager(), expected=[];
+  for(const proof of [{storageDatabase:['9','7']},{storageVolume:'darwin:'+'e'.repeat(64)}]){
+    const session=f.store.createSession({status:'finished'}), id=session.id;
+    const directory=await previous.create('bili-export-',id), file=path.join(directory,'final.mp4');
+    await fs.writeFile(file,'workspace on current disk');
+    f.store.confirmDeletion(id);
+    const plan={storageRoot:f.store.root,storageIdentity:f.store.cleanupStorage,pending:true,files:[],directories:[],...proof};
+    f.store.run('UPDATE sessions SET purge_plan=? WHERE id=?',JSON.stringify(plan),id);
+    expected.push({id,directory,file});
+  }
+  const unrelated=await previous.create('bili-export-','finished-orphan');
+  await fs.writeFile(path.join(unrelated,'final.mp4'),'finished workspace');
+  const current=f.restart();
+  await current.cleanupStale();
+  await missing(unrelated);
+  for(const {file} of expected)assert.equal(await fs.readFile(file,'utf8'),'workspace on current disk');
+
+  const {id,directory}=expected[0];
+  const plan={storageRoot:f.store.root,storageIdentity:f.store.cleanupStorage,storageDatabase:f.store.cleanupDatabase,pending:true,files:[],directories:[]};
+  f.store.run('UPDATE sessions SET purge_plan=? WHERE id=?',JSON.stringify(plan),id);
+  f.store.temporaryWorkspaces=current;
+  assert.equal((await f.store.deleteSession(id,true,{batch:true})).pending,false);
+  await missing(directory);
+  assert.equal(await fs.readFile(expected[1].file,'utf8'),'workspace on current disk');
+});
+
+test('位置存疑的批量任务只回收旧登记精确匹配的暂存，同名替换与新缓存均保留', async t => {
+  const f = await fixture(t), manager = f.manager(), id = 'prior-session';
+  const work = await manager.create('bili-export-',id);
+  const old = path.join(work,'video.mp4'), replaced = path.join(work,'final.mp4');
+  await fs.writeFile(old,'registered scratch');
+  await fs.writeFile(replaced,'old scratch');
+  const unlink = fs.unlink.bind(fs);
+  const lock = t.mock.method(fs,'unlink',async file=>{
+    if (file === old || file === replaced) throw Object.assign(new Error('locked'),{code:'EBUSY'});
+    return unlink(file);
+  });
+  try { assert.equal(await manager.finish(work), false); } finally { lock.mock.restore(); }
+  // Simulate deletion confirmation after the two files were registered.
+  const startedAt = new Date(Number((await fs.stat(old,{bigint:true})).ctimeNs / 1000000n) + 2).toISOString();
+  await new Promise(resolve=>setTimeout(resolve,Math.max(1,Date.parse(startedAt)-Date.now()+5)));
+  await fs.rename(replaced,replaced+'.prior');
+  await fs.writeFile(replaced,'different scratch');
+  const fresh = await manager.create('bili-export-',id);
+  const noProof = path.join(fresh,'video.mp4');
+  await fs.writeFile(noProof,'new workspace with same session');
+  const recentLock=t.mock.method(fs,'unlink',async file=>{
+    if(file===noProof)throw Object.assign(new Error('locked'),{code:'EBUSY'});
+    return unlink(file);
+  });
+  try { assert.equal(await manager.finish(fresh),false); } finally { recentLock.mock.restore(); }
+  const current = f.restart();
+  const result = await current.removeJournaledSession(id,{startedAt});
+  assert.equal(result.deletedFiles,1);
+  assert.equal(result.freedBytes,Buffer.byteLength('registered scratch'));
+  await missing(old);
+  assert.equal(await fs.readFile(replaced,'utf8'),'different scratch');
+  assert.equal(await fs.readFile(noProof,'utf8'),'new workspace with same session');
+  assert.ok(result.retained.some(item=>item.path===replaced));
+  assert.ok(result.retained.some(item=>item.path===fresh));
+
+  const cache = new RenderCache(f.data,{statfs:async()=>({bavail:100*2**30,bsize:1})});
+  try {
+    assert.equal(await cache.retainedSessionLocation(id),null);
+    const emptyKey=path.join(cache.root,id,'0'.repeat(64));
+    await fs.mkdir(emptyKey,{recursive:true});
+    const meta=path.join(emptyKey,'desktop.ini');
+    await fs.writeFile(meta,'desktop metadata');
+    assert.equal(await cache.retainedSessionLocation(id),null);
+    assert.equal(await fs.readFile(meta,'utf8'),'desktop metadata');
+    const lease = await cache.build({version:1,sessionId:id,sourceId:'source',startMs:0,endMs:1000,
+      sourceFingerprint:'same source',profileHash:'60fps',assHash:'chat'},file=>fs.writeFile(file,minimalMp4));
+    lease.release();
+    assert.equal((await cache.retainedSessionLocation(id)).path,path.join(cache.root,id));
+    assert.deepEqual(await fs.readFile(lease.file),minimalMp4);
+  } finally { await cache.close(); }
+});
 
 async function fixture(t, dataName = 'data') {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'caibo-upgrade-cleanup-'));
