@@ -23,7 +23,7 @@ async function fixture(t) {
 
 test('独占写入的原片和弹幕具有真实封口指纹；同名笔记不登记，替换文件不能沿用写入句柄',async t=>{
   const {store,source,files}=await fixture(t);
-  const flv=await fs.open(source.path,'wx'),xml=await fs.open(source.xml,'wx');
+  const flv=await fs.open(source.path,'wx'),xml=await fs.open(source.xml,'wx+');
   try {
     await flv.writeFile('video');await xml.writeFile('chat');
     await fs.writeFile(source.path.replace(/\.flv$/,'.txt'),'personal note');
@@ -43,7 +43,7 @@ test('独占写入的原片和弹幕具有真实封口指纹；同名笔记不�
 
 test('完成刷盘并关闭写入句柄后，录制器封口凭据仍匹配文件',async t=>{
   const {store,source,files}=await fixture(t);
-  const flv=await fs.open(source.path,'wx'),xml=await fs.open(source.xml,'wx');
+  const flv=await fs.open(source.path,'wx'),xml=await fs.open(source.xml,'wx+');
   try {
     await flv.writeFile('video');await xml.writeFile('chat');
     await flv.sync();await xml.sync();
@@ -145,7 +145,7 @@ test('B站 XML 暂时被占用且诊断文件拒绝读取时仍然封存原片',
 
 test('本机写入的 XML 句柄失效时仍然为独占 FLV 写入登记封口',async t=>{
   const {store,source,files}=await fixture(t);
-  const flv=await fs.open(source.path,'wx'),xml=await fs.open(source.xml,'wx');
+  const flv=await fs.open(source.path,'wx'),xml=await fs.open(source.xml,'wx+');
   try {
     await flv.writeFile('video');
     await xml.close();

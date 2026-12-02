@@ -69,6 +69,7 @@ jobs:
             live-editor/test/deletion-sealed-identity.test.js `
             live-editor/test/deletion-timeout.test.js `
             live-editor/test/finder-recording-cleanup.test.js `
+            live-editor/test/flv-recorder-sidecar.test.js `
             live-editor/test/material-cleanup-batch.test.js `
             live-editor/test/recording-file-receipts.test.js
       - name: Verify material cleanup across native volume changes

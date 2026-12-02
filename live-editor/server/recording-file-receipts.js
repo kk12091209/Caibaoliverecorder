@@ -46,7 +46,7 @@ async function tryReceipt(store,work) {
   catch (error) {store.diagnostics?.record('素材文件登记',error,{level:'警告'});return false;}
 }
 
-async function seal(store,source,file,stat,volumes,opening='') {
+async function seal(store,source,file,stat,volumes,opening='',reader) {
   const root=path.join(store.root,'originals');
   if (!usable(stat) || !inside(root,file)) return false;
   const current=await checkedFile(root,file,{missing:true});
@@ -65,7 +65,7 @@ async function seal(store,source,file,stat,volumes,opening='') {
   }
   let identity=fingerprint(stat);
   if (file===source.path && /\.flv$/i.test(file) || file===source.xml && /\.xml$/i.test(file)) {
-    const proof=await tryReceipt(store,()=>sealRecordingContent(store,source,stat,file));
+    const proof=await tryReceipt(store,()=>sealRecordingContent(store,source,stat,{filePath:file,reader}));
     if (proof) identity=JSON.stringify({...JSON.parse(identity),contentProof:{...proof,anchor:anchor(stat)}});
     const latest=await checkedFile(root,file,{missing:true});
     if (!usable(latest) || fingerprint(latest)!==fingerprint(stat) || anchor(latest)!==anchor(stat)) return false;
@@ -126,7 +126,8 @@ function releaseXmlRecoveryEvidence(store,source) {
 export async function sealWrittenRecordingFiles(store,source,[flv,xml]) {
   const volumes=new Map();
   for (const [file,handle] of [[source.path,flv],[source.xml,xml]]) {
-    if (handle) await tryReceipt(store,async()=>seal(store,source,file,await handle.stat({bigint:true}),volumes));
+    if (handle) await tryReceipt(store,async()=>seal(store,source,file,await handle.stat({bigint:true}),volumes,'',
+      file===source.xml?handle:undefined));
   }
   releaseXmlRecoveryEvidence(store,source);
 }
