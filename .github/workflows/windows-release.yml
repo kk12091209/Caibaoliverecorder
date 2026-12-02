@@ -61,15 +61,16 @@ jobs:
         run: node --test --test-name-pattern 'a registered provider|authenticated anchor API' live-editor/test/numeric-room-api.test.js live-editor/test/xiaohongshu.test.js
       - name: Verify material cleanup regressions on Windows
         shell: pwsh
-        run: >-
-          node --test --test-concurrency=2
-          live-editor/test/deferred-cleanup.test.js
-          live-editor/test/deletion-maintenance.test.js
-          live-editor/test/deletion-sealed-identity.test.js
-          live-editor/test/deletion-timeout.test.js
-          live-editor/test/finder-recording-cleanup.test.js
-          live-editor/test/material-cleanup-batch.test.js
-          live-editor/test/recording-file-receipts.test.js
+        run: |
+          . ./live-editor/scripts/dev-env.ps1 -ProjectRoot $PWD.Path
+          node --test --test-concurrency=2 `
+            live-editor/test/deferred-cleanup.test.js `
+            live-editor/test/deletion-maintenance.test.js `
+            live-editor/test/deletion-sealed-identity.test.js `
+            live-editor/test/deletion-timeout.test.js `
+            live-editor/test/finder-recording-cleanup.test.js `
+            live-editor/test/material-cleanup-batch.test.js `
+            live-editor/test/recording-file-receipts.test.js
       - name: Verify material cleanup across native volume changes
         shell: pwsh
         env:

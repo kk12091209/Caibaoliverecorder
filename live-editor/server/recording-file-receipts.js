@@ -64,8 +64,8 @@ async function seal(store,source,file,stat,volumes,opening='') {
     if (!usable(checked) || anchor(checked)!==anchor(stat) || fingerprint(checked)!==fingerprint(stat)) return false;
   }
   let identity=fingerprint(stat);
-  if (file===source.path && /\.flv$/i.test(file)) {
-    const proof=await tryReceipt(store,()=>sealRecordingContent(store,source,stat));
+  if (file===source.path && /\.flv$/i.test(file) || file===source.xml && /\.xml$/i.test(file)) {
+    const proof=await tryReceipt(store,()=>sealRecordingContent(store,source,stat,file));
     if (proof) identity=JSON.stringify({...JSON.parse(identity),contentProof:{...proof,anchor:anchor(stat)}});
     const latest=await checkedFile(root,file,{missing:true});
     if (!usable(latest) || fingerprint(latest)!==fingerprint(stat) || anchor(latest)!==anchor(stat)) return false;

@@ -7,6 +7,7 @@ import { readCleanupVolume } from './cleanup-volume.js';
 import { recordRetainedLocations } from './storage-cleanup.js';
 import { sealedInventory, unownedRecorderNote, verifySavedMaterialInventory } from './material-file-ownership.js';
 import { recordingLogMatches } from './recording-file-receipts.js';
+import { matchesRecordingContent } from './recording-content.js';
 
 const same = (a,b) => pathKey(a) === pathKey(b);
 const integer = value => typeof value === 'string' && /^-?\d+$/.test(value);
@@ -198,7 +199,9 @@ async function processFile(store,ticket,state,out,control) {
     if (log && (!/^[0-9a-f]{32}$/.test(entry.recordingLogToken??'') || !integer(entry.ctimeNs))) {
       retain('同名文本缺少录制程序创建凭据，已保留'); return;
     }
-    if (!matches(stat,entry,mediaDevice) || stat.nlink !== 1n) { retain('文件已变化或仍有其他硬链接，已保留'); return; }
+    const observed=matches(stat,entry,mediaDevice) ? entry
+      : await matchesRecordingContent(entry,stat,control) ? {...entry,ctimeNs:String(stat.ctimeNs)} : null;
+    if (!observed || stat.nlink !== 1n) { retain('文件已变化或仍有其他硬链接，已保留'); return; }
     const local = same(root,store.root);
     if (local && (!ticket.local || store.cleanupDatabase[1]!==ticket.databaseInode)) { retain('当前数据目录中的同名文件已保留'); return; }
     if (!local && (inside(store.root,file) || same(store.root,file))) { retain('当前素材库中的文件已保留'); return; }
@@ -231,7 +234,7 @@ async function processFile(store,ticket,state,out,control) {
       retain('文本与录制器独占创建的诊断日志不符，已保留'); return;
     }
     const latest = await checkedFile(root,file,{missing:true});
-    if (!latest || !matches(latest,entry,mediaDevice) || latest.nlink !== 1n || await disk() !== where) {
+    if (!latest || !matches(latest,observed,mediaDevice) || latest.nlink !== 1n || await disk() !== where) {
       out.waiting.push(note(file,'核对期间文件或磁盘发生变化，等待重试')); return;
     }
     if (store.get('PRAGMA data_version').data_version!==activeVersion ||

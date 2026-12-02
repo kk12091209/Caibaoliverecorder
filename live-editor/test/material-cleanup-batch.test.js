@@ -257,6 +257,9 @@ test('一条任务部分释放后遇到占用，其余任务继续，重启后�
   const partial = await recording(app.store, 'first',{xml:'companion',seal:true});
   const locked = partial.source.xml;
   const other = await recording(app.store, 'second',{seal:true});
+  const metadata=async()=>Object.fromEntries(Object.entries(await fs.stat(locked,{bigint:true}))
+    .filter(([name])=>['dev','ino','size','atimeNs','mtimeNs','ctimeNs','birthtimeNs','nlink'].includes(name)).map(([name,value])=>[name,String(value)]));
+  let beforeRead,afterRead,saved;
   for (const row of [partial,other]) app.store.confirmDeletion(row.id);
   const unlink = fs.unlink.bind(fs);
   const lock = t.mock.method(fs, 'unlink', async file => {
@@ -273,7 +276,10 @@ test('一条任务部分释放后遇到占用，其余任务继续，重启后�
     assert.equal(result.results.find(row => row.id === partial.id).freedBytes, Buffer.byteLength('first'));
     await missing(partial.file);
     await missing(other.file);
+    saved=JSON.parse(app.store.get('SELECT purge_plan FROM sessions WHERE id=?',partial.id).purge_plan).files.find(entry=>entry.file===locked);
+    beforeRead=await metadata();
     assert.equal(await fs.readFile(locked,'utf8'), 'companion');
+    afterRead=await metadata();
   } finally { lock.mock.restore(); }
   await write(partial.file, 'replacement first');
   await app.close();
@@ -281,9 +287,52 @@ test('一条任务部分释放后遇到占用，其余任务继续，重启后�
   app.deletionMaintenance.next = 0;
   await app.deletionMaintenance.tick();
   assert.deepEqual(app.store.pendingCleanup(), []);
-  await missing(locked);
+  if (await fs.stat(locked).catch(error=>{if(error.code!=='ENOENT')throw error;})) {
+    const retained=app.store.retainedCleanup().find(row=>row.session===partial.id);
+    const deferred=app.store.all('SELECT path,reason FROM deferred_cleanup WHERE session=?',partial.id);
+    assert.fail(JSON.stringify({retained,deferred,saved,beforeRead,afterRead,afterRetry:await metadata()}));
+  }
   assert.equal(await fs.readFile(partial.file,'utf8'), 'replacement first');
   const replay = await request(app, [partial.id,other.id]);
   assert.equal(replay.result.freedBytes, 0);
   assert.equal(replay.result.deletedFiles, 0);
 });
+
+for(const edited of [false,true]) {
+  test(`重试清理时弹幕文件的 ctime 变化，${edited?'已改写的文件保留':'内容相同的已登记文件删除'}`,async t=>{
+    const base=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'caibo-xml-retry-')));
+    const store=new Store(base);
+    store.readCleanupVolume=async()=>null;
+    t.after(async()=>{store.close();await fs.rm(base,{recursive:true,force:true});});
+    const material=await recording(store,'recording',{xml:'<i>recorded chat</i>',seal:true});
+    const sidecar=material.source.xml,unlink=fs.unlink.bind(fs);
+    store.confirmDeletion(material.id);
+    const held=t.mock.method(fs,'unlink',async file=>{
+      if(file===sidecar)throw Object.assign(new Error('occupied fixture'),{code:'EBUSY'});
+      return unlink(file);
+    });
+    try {await assert.rejects(store.deleteSession(material.id,true,{batch:true}),{code:'EBUSY'});}
+    finally {held.mock.restore();}
+    const saved=await fs.stat(sidecar,{bigint:true});
+    if(edited)await fs.writeFile(sidecar,'<i>modified chat</i>');
+    // Force the same timestamp observation on path and handle queries to
+    // exercise the identity decision independently of the host filesystem.
+    function stamp(file,stat) {
+      if(file===sidecar){stat.mtimeNs=saved.mtimeNs;stat.ctimeNs=saved.ctimeNs+50_000_000n;}
+      return stat;
+    }
+    const lstat=fs.lstat.bind(fs),open=fs.open.bind(fs);
+    t.mock.method(fs,'lstat',async(file,options)=>stamp(file,await lstat(file,options)));
+    t.mock.method(fs,'open',async(file,...args)=>{
+      const handle=await open(file,...args);
+      if(file===sidecar){const stat=handle.stat.bind(handle);handle.stat=async options=>stamp(file,await stat(options));}
+      return handle;
+    });
+    const result=await store.deleteSession(material.id,true,{batch:true});
+    assert.equal(result.ok,true);
+    if (edited) {
+      assert.equal(await fs.readFile(sidecar,'utf8'),'<i>modified chat</i>');
+      assert.ok(result.retained.some(entry=>entry.path===sidecar));
+    } else await missing(sidecar);
+  });
+}

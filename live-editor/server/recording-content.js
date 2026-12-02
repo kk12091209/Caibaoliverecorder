@@ -45,15 +45,15 @@ async function fileDigest(file,size,prefix,indexed,control) {
   return full.update(body.digest()).digest('hex');
 }
 
-export async function sealRecordingContent(store,source,stat) {
+export async function sealRecordingContent(store,source,stat,path=source.path) {
   const size=Number(stat.size);
-  let indexed=store.ingestor?.states.get(source.id)?.rawContent;
+  let indexed=path===source.path?store.ingestor?.states.get(source.id)?.rawContent:null;
   if (indexed && (indexed.anchor!==recordingAnchor(stat)||indexed.end>size)) indexed=null;
   if (!Number.isSafeInteger(size) || size-(indexed?.end??0)>sealReadLimit) return null;
   // Copy the hash state and offsets together before ingest can resume.
   if (indexed) indexed={...indexed,body:indexed.body.copy()};
   const prefix=indexed?.prefix??0;
-  const file=await fs.open(source.path,'r');
+  const file=await fs.open(path,'r');
   try {
     const matches=async()=>fingerprint(await file.stat({bigint:true}))===fingerprint(stat);
     if (!await matches()) return null;

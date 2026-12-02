@@ -89,7 +89,7 @@ function recordedEntry(row,started) {
   // filesystem timestamp and the application's confirmation clock can
   // have different precision. Keep ctime in the exact identity instead.
   return {file:row.file,root:row.root,...Object.fromEntries(receiptFields.map(key=>[key,fields[key]])),
-    ...(row.primary && fields.contentProof && {contentProof:fields.contentProof}),
+    ...((row.primary || /\.xml$/i.test(row.file)) && fields.contentProof && {contentProof:fields.contentProof}),
     ...(row.volume && {volume:row.volume}),
     ...(validLogToken(row.recordingLogToken) && {recordingLog:true,recordingLogToken:row.recordingLogToken})};
 }
