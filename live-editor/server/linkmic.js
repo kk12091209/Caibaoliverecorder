@@ -4,27 +4,75 @@ import { platformSei, linkmicFrames, cameraFrames } from './linkmic-sei.js';
 import { cameraLayout } from '../shared/recording-style.js';
 import { LinkmicAvatars } from './linkmic-avatars.js';
 
-import {observeRadioSubtitle,withRadioSubtitles,RADIO_SUBTITLE_TTL} from './radio-subtitles.js';
+import {withRadioSubtitles} from './radio-subtitles.js';
 import {RadioRosterCapture,radioParticipants,mergeRadioTimeline} from './radio-roster.js';
 import {RADIO_MOTION_SECONDS,withRadioMotion} from './radio-motion.js';
+import {installLinkmicStaging,recordTimeline,renewLiveTimeline,publishLinkmicTimeline} from './linkmic-timeline.js';
 
-const VERSION=14,TTL=6,CAMERA_TTL=10;
-const stamp=tag=>(tag.readUIntBE(4,3)+tag[7]*16777216)/1000;
+export const LINKMIC_INDEX_VERSION=15;
+const batchBytes=20*1024*1024;
+const stamp=tag=>tag.readUIntBE(4,3)+tag[7]*16777216;
+const freshProgress=staging=>({version:LINKMIC_INDEX_VERSION,pos:13,seq:0,lengthSize:4,mode:'original',staging});
 
-// Both timelines coalesce repeated SEI frames, but keep separate expiry windows
-// and persisted progress fields so either one can change or clear independently.
-function recordFrames(store,source,frames,progress,{table,ttl,active,signature,seen}) {
-  for(const {time,data} of frames) {
-    const value=JSON.stringify(data);
-    if(progress[signature]===value&&time>=progress[seen]&&time-progress[seen]<=ttl)
-      store.run(`UPDATE ${table} SET end=? WHERE source=? AND time=?`,time+ttl,source,progress[active]);
-    else {
-      if(Number.isFinite(progress[active]))store.run(`UPDATE ${table} SET end=MIN(end,?) WHERE source=? AND time=?`,time,source,progress[active]);
-      store.run(`INSERT OR REPLACE INTO ${table}(source,time,end,data) VALUES(?,?,?,?)`,source,time,time+ttl,value);
-      progress[active]=time;progress[signature]=value;
+async function readOriginal(source,progress) {
+  let file;
+  try {
+    file=await fs.open(source.path,'r');
+    const stat=await file.stat({bigint:true}),size=Number(stat.size);
+    if(!stat.isFile()||size<Math.max(13,progress.pos,source.pos||0)||size===13&&source.duration>0)return null;
+    const identity=`${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+    if(progress.identity&&progress.identity!==identity)return null;
+    if(progress.pos===13){
+      const header=Buffer.alloc(13);
+      const {bytesRead}=await file.read(header,0,13,0);
+      if(bytesRead!==13||header.toString('ascii',0,3)!=='FLV'||header.readUInt32BE(5)!==9)return null;
     }
-    progress[seen]=time;
+    const bytes=Buffer.alloc(Math.min(batchBytes,size-progress.pos));
+    const {bytesRead}=await file.read(bytes,0,bytes.length,progress.pos);
+    if(bytesRead!==bytes.length)return null;
+    progress.identity=identity;
+    return {bytes,more:progress.pos+bytesRead<size};
+  }catch(error){if(!['ENOENT','ENOTDIR','EACCES','EPERM','ENODEV','ESTALE','EIO'].includes(error.code))throw error;return null;}
+  finally{await file?.close();}
+}
+
+async function readChunk(store,source,progress) {
+  const header=JSON.parse(source.header||'{}');
+  if(header.video){const tag=Buffer.from(header.video,'base64');if(tag.length>20)progress.lengthSize=(tag[20]&3)+1;}
+  const chunk=store.get('SELECT * FROM chunks WHERE source=? AND seq>=? ORDER BY seq LIMIT 1',source.id,progress.seq);
+  if(!chunk)return progress.seq?{bytes:Buffer.alloc(0),more:false}:null;
+  if(chunk.seq!==progress.seq)return null;
+  try{
+    const bytes=await fs.readFile(chunk.path);
+    if(!bytes.length||bytes.length!==chunk.bytes)return null;
+    return {bytes,more:true,seq:chunk.seq+1};
+  }catch(error){if(!['ENOENT','ENOTDIR','EACCES','EPERM','ENODEV','ESTALE','EIO'].includes(error.code))throw error;return null;}
+}
+
+function observeTags(bytes,source,progress,roomId) {
+  const samples=[];
+  let consumed=0,decodeTime=progress.decodeTime;
+  while(consumed+15<=bytes.length) {
+    const length=bytes.readUIntBE(consumed+1,3)+15;
+    if(length>16*1024*1024||consumed+length>bytes.length)break;
+    const tag=bytes.subarray(consumed,consumed+length);
+    if(tag.readUInt32BE(length-4)!==length-4)break;
+    consumed+=length;
+    if(tag[0]!==9||tag.length<20)continue;
+    if(tag[12]===0&&tag.length>20){progress.lengthSize=(tag[20]&3)+1;continue;}
+    const decoded=stamp(tag);
+    decodeTime=Math.max(decodeTime??source.start,source.start+decoded/1000);
+    const time=source.start+Math.max(0,decoded+tag.readIntBE(13,3))/1000;
+    for(const payload of platformSei(tag,progress.lengthSize)){
+      const [frame]=linkmicFrames([payload]),[camera]=cameraFrames([payload]);
+      const value=payload.value;
+      const speech=roomId&&payload.platform==='douyin'&&(frame||value?.audio_subtitle||Object.hasOwn(value||{},'app_data'))
+        ?{...(Object.hasOwn(value||{},'app_data')?{app_data:null}:{}),...(value?.audio_subtitle?{audio_subtitle:value.audio_subtitle}:{})}:undefined;
+      if(frame||camera||speech)samples.push({time,frame,camera,speech});
+    }
   }
+  progress.decodeTime=decodeTime;
+  return {samples,consumed};
 }
 
 export class LinkmicIndex {
@@ -86,76 +134,84 @@ export class LinkmicIndex {
   }
   async read(source) {
     if(this.closed||!this.store.session(source.session))return false;
-    let progress=this.store.setting('linkmic-index:'+source.id)||{version:VERSION,pos:13,seq:0,lengthSize:4,mode:'original'};
-    if(progress.version!==VERSION){
-      // A newly supported layout must replace old empty frames, including
-      // timestamps that were previously stored separately.
-      this.store.run('DELETE FROM linkmic_frames WHERE source=?',source.id);
-      this.store.run('DELETE FROM camera_frames WHERE source=?',source.id);
-      this.store.run('DELETE FROM radio_subtitles WHERE source=?',source.id);
-      progress={version:VERSION,pos:13,seq:0,lengthSize:4,mode:'original'};
-    }
-    if(progress.complete&&source.closed===2)return false;
-    let bytes,more=false;
-    if(progress.mode==='original'){
-      let file;
-      try {
-        file=await fs.open(source.path,'r');const stat=await file.stat();
-        if(progress.pos>=stat.size){if(source.closed===2){progress.complete=true;this.store.setting('linkmic-index:'+source.id,progress);}return false;}
-        if(progress.pos===13){const header=Buffer.alloc(13);await file.read(header,0,13,0);if(header.toString('ascii',0,3)!=='FLV'||header.readUInt32BE(5)!==9)return false;}
-        bytes=Buffer.alloc(Math.min(20*1024*1024,stat.size-progress.pos));
-        const read=await file.read(bytes,0,bytes.length,progress.pos);bytes=bytes.subarray(0,read.bytesRead);more=progress.pos+bytes.length<stat.size;
-      }catch(error){
-        if(error.code!=='ENOENT')throw error;
-        progress={version:VERSION,pos:0,seq:0,lengthSize:4,mode:'chunks'};bytes=Buffer.alloc(0);
-        // A retained original is optional. Compacted materials can still use
-        // their indexed media chunks, which contain the same SEI NAL units.
-      }finally{await file?.close();}
-    }
-    if(progress.mode==='chunks') {
-      const header=JSON.parse(source.header||'{}');
-      if(header.video){const tag=Buffer.from(header.video,'base64');if(tag.length>20)progress.lengthSize=(tag[20]&3)+1;}
-      const chunk=this.store.get('SELECT * FROM chunks WHERE source=? AND seq>=? ORDER BY seq LIMIT 1',source.id,progress.seq);
-      if(!chunk){if(source.closed===2){progress.complete=true;this.store.setting('linkmic-index:'+source.id,progress);}return false;}
-      bytes=await fs.readFile(chunk.path);progress.seq=chunk.seq+1;more=true;
-    }
+    const key='linkmic-index:'+source.id,old=this.store.setting(key);
+    const current=old?.version===LINKMIC_INDEX_VERSION;
+    if(current&&old.complete&&source.closed===2)return false;
+    const rebuild=current&&old.rebuild&&source.closed===2;
+    let progress=current&&!rebuild?old:freshProgress(!!old||source.closed===2);
     const origin=this.store.setting('douyin-session:'+source.session);
     const roomId=origin?.platform==='douyin' && (this.store.setting('linkmic-owner:'+source.id)?.roomId || origin.roomId);
-    const frames=[],cameras=[],subtitles=[];let consumed=0;
-    while(consumed+15<=bytes.length) {
-      const length=bytes.readUIntBE(consumed+1,3)+15;
-      if(length>16*1024*1024)break;
-      if(consumed+length>bytes.length)break;
-      const tag=bytes.subarray(consumed,consumed+length);consumed+=length;
-      if(tag.readUInt32BE(length-4)!==length-4)break;
-      if(tag[0]!==9||tag.length<20)continue;
-      if(tag[12]===0&&tag.length>20){progress.lengthSize=(tag[20]&3)+1;continue;}
-      const composition=tag.readIntBE(13,3)/1000,time=Math.max(source.start,source.start+stamp(tag)+composition);
-      const payloads=platformSei(tag,progress.lengthSize);
-      for(const payload of payloads){
-        const [frame]=linkmicFrames([payload]);
-        if(frame)frames.push({time,data:frame});
-        if(roomId && payload.platform==='douyin'){
-          const cue=observeRadioSubtitle(progress.radioSubtitleState??={},time,frame,payload.value,roomId);
-          if(cue)subtitles.push(cue);
+    if(progress.sorting)return this.sortHistory(source,key,progress,roomId);
+
+    const read=progress.mode==='original'
+      ?await readOriginal(source,progress):await readChunk(this.store,source,progress);
+    let data=read,reset=!current||rebuild;
+    if(!data&&progress.mode==='original'){
+      if(!progress.staging||progress.pos!==13){progress=freshProgress(!!old||source.closed===2);reset=true;}
+      progress.mode='chunks';progress.pos=0;
+      data=await readChunk(this.store,source,progress);
+    }else if(!data&&progress.mode==='chunks'){
+      const replacement=freshProgress(true);
+      data=await readOriginal(source,replacement);
+      if(data){progress=replacement;reset=true;}
+    }
+    if(!data||this.closed||!this.store.session(source.session))return false;
+
+    const {samples,consumed}=observeTags(data.bytes,source,progress,roomId);
+    if(progress.mode==='chunks'){
+      if(consumed!==data.bytes.length)return false;
+      progress.seq=data.seq??progress.seq;
+    }else progress.pos+=consumed;
+    // An incomplete or unreadable source cannot publish an empty upgrade.
+    const atEnd=!data.more&&consumed===data.bytes.length;
+    const complete=source.closed===2&&atEnd;
+    const advancing=progress.mode==='chunks'?data.seq!==undefined:consumed>0;
+    if(!advancing&&!(atEnd&&progress.staging)&&!complete)return false;
+
+    if(progress.staging) {
+      if(!this.stagingReady){installLinkmicStaging(this.store);this.stagingReady=true;}
+      this.store.transaction(()=>{
+        if(reset){
+          this.store.run('DELETE FROM linkmic_observations WHERE source=?',source.id);
+          this.store.run('DELETE FROM linkmic_intervals_pending WHERE source=?',source.id);
         }
-      }
-      for(const data of cameraFrames(payloads))cameras.push({time,data});
+        for(const sample of samples){
+          progress.sequence=(progress.sequence||0)+1;
+          this.store.run('INSERT INTO linkmic_observations VALUES(?,?,?,?)',source.id,sample.time,progress.sequence,JSON.stringify(sample));
+        }
+        if(atEnd){progress.sorting=true;progress.sealed=complete;}
+        this.store.setting(key,progress);
+      });
+    }else{
+      this.store.transaction(()=>{
+        renewLiveTimeline(this.store,source.id,progress,samples,progress.decodeTime,roomId,complete);
+        if(complete&&!progress.rebuild)progress.complete=true;
+        this.store.setting(key,progress);
+      });
     }
-    if(progress.mode==='original')progress.pos+=consumed;
-    if(this.closed||!this.store.session(source.session))return false;
-    this.store.transaction(()=>{
-      recordFrames(this.store,source.id,frames,progress,{table:'linkmic_frames',ttl:TTL,active:'active',signature:'signature',seen:'seen'});
-      recordFrames(this.store,source.id,cameras,progress,{table:'camera_frames',ttl:CAMERA_TTL,active:'cameraActive',signature:'cameraSignature',seen:'cameraSeen'});
-      recordFrames(this.store,source.id,subtitles,progress,{table:'radio_subtitles',ttl:RADIO_SUBTITLE_TTL,active:'subtitleActive',signature:'subtitleSignature',seen:'subtitleSeen'});
-      this.store.setting('linkmic-index:'+source.id,progress);
-    });
-    const frame=frames.at(-1)?.data;
     if(source.closed===0){
-      for(const sample of frames)if(sample.data.platform==='douyin')this.radioCaptures.get(source.id)?.confirmSei(sample.data);
-      if(frame?.platform==='douyin' && frame.layout!=='douyin-radio' && frame.channel)this.refreshPeople(source,frame);
+      const frames=samples.filter(sample=>sample.frame?.platform==='douyin').sort((a,b)=>a.time-b.time);
+      for(const sample of frames)this.radioCaptures.get(source.id)?.confirmSei(sample.frame,sample.time);
+      const frame=frames.at(-1)?.frame;
+      if(frame&&frame.layout!=='douyin-radio'&&frame.channel)this.refreshPeople(source,frame);
     }
-    return consumed>0&&more;
+    return advancing&&data.more||!!progress.sorting||complete&&!!progress.rebuild;
+  }
+  sortHistory(source,key,progress,roomId) {
+    const rows=this.store.all('SELECT * FROM linkmic_observations WHERE source=? ORDER BY time,sequence LIMIT 256',source.id);
+    this.store.transaction(()=>{
+      recordTimeline(this.store,source.id,progress.timeline??={},rows.map(row=>JSON.parse(row.data)),roomId,true);
+      if(rows.length)progress.settledThrough=rows.at(-1).time;
+      for(const row of rows)this.store.run('DELETE FROM linkmic_observations WHERE source=? AND time=? AND sequence=?',source.id,row.time,row.sequence);
+      if(rows.length<256){
+        publishLinkmicTimeline(this.store,source.id);
+        const next={...freshProgress(false),mode:progress.mode,pos:progress.pos,seq:progress.seq,
+          lengthSize:progress.lengthSize,identity:progress.identity,complete:progress.sealed};
+        if(!next.complete)Object.assign(next,{timeline:progress.timeline,settledThrough:progress.settledThrough,decodeTime:progress.decodeTime});
+        this.store.setting(key,next);
+      }else this.store.setting(key,progress);
+    });
+    return rows.length===256;
   }
   refreshPeople(source,frame) {
     const key=source.id+':'+frame.channel;
@@ -212,7 +268,8 @@ export class LinkmicIndex {
       }).filter(e=>e.end>e.time);
       const first=Math.min(frames[0]?.time??Infinity,snapshots[0]?.time??Infinity);
       const previous=Number.isFinite(first)&&snapshots.length?this.store.get('SELECT data FROM linkmic_frames WHERE source=? AND time<? ORDER BY time DESC LIMIT 1',source.id,first):null;
-      const timeline=mergeRadioTimeline(withRadioSubtitles(frames,subtitleRows.get(source.id)||[]),snapshots,source.id,radio,previous&&JSON.parse(previous.data));
+      const expectedRoom=this.store.setting('linkmic-owner:'+source.id)?.roomId;
+      const timeline=mergeRadioTimeline(withRadioSubtitles(frames,subtitleRows.get(source.id)||[]),snapshots,source.id,{...radio,expectedRoom},previous&&JSON.parse(previous.data));
       for(const event of withRadioMotion(timeline))if(event.end>from)result.push(event);
     }
     return result.filter(event=>event.end>from).sort((a,b)=>a.time-b.time);

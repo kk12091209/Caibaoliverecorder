@@ -50,7 +50,7 @@ export async function liveMetadataReady(store,sources,signal) {
     // ensure() has drained the SEI reader. A missing or lagging index cannot be
     // mistaken for a stream without link-mic overlays.
     const progress=store.setting('linkmic-index:'+source.id);
-    if(!progress)return false;
+    if(!progress||progress.staging||progress.rebuild)return false;
     if(progress.mode==='original'&&progress.pos<current.pos)return false;
     if(progress.mode==='chunks'){
       const latest=store.get('SELECT MAX(seq) AS seq FROM chunks WHERE source=?',source.id);

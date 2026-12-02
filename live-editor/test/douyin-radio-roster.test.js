@@ -57,12 +57,40 @@ test('错场、错误房主、视频布局、重复麦位/人、片段名单和�
     d=>{d.user[0].role_type=1;},d=>{d.user[0].user_position=0;},d=>{d.user[0].user.id_str=anchorId;},
     d=>{d.user[0].linkmic_id_str=d.user[1].linkmic_id_str;},d=>{d.user[0].link_type=1;},
     d=>{d.positions.pop();},d=>{d.positions[6].position=0;},d=>{d.has_more=true;},d=>{d.total_count++;},
-    d=>{d.positions[2].is_masked=true;},d=>{d.positions[6].client_ui_position=1;},d=>{d.locked_positions=[2];},
+    d=>{d.positions[2].is_masked=true;},d=>{d.positions[6].client_ui_position=1;},
+    d=>{d.locked_positions=[6];},d=>{d.locked_positions=[9];},
   ]){
     const r=roster();change(r.data);assert.equal(await resolver(r).load(),null);
   }
   for(const failed of [{status_code:31001},{status_code:0,data:{}},new Error('timeout')]){
     const r=resolver(failed);assert.equal(await r.load(),null);assert.equal(r.calls.length,1);
+  }
+});
+
+test('9、10、30 麦位的空位加锁或解锁不影响房主与其他在麦人员',async()=>{
+  for(const [capacity,layoutId,scene] of [[9,27,5],[10,26,5],[30,61,9]]){
+    for(const members of [[user(0,anchorId,0)],[user(0,anchorId,0),user(1,guestId,1),user(2,'102',0)]]){
+      const response=roster(members,capacity,layoutId);
+      response.data.linker_base_info.scene=scene;
+      const before=await resolver(response).load(layoutId,scene);
+      assert.equal(before.participants.length,members.length);
+      const position=capacity-1;
+      response.data.locked_positions=[position];
+      Object.assign(response.data.positions[position],{is_masked:true,status:1});
+      const locked=await resolver(response).load(layoutId,scene);
+      assert.deepEqual(locked,before);
+      const grids=members.map(({user_position,linkmic_id_str})=>scene===9?
+        {uid_str:linkmic_id_str,type:0,talk:1}:grid(user_position,linkmic_id_str,1));
+      const encoded=frame(grids,{ui_layout:layoutId,interactive_scene:scene,sub_scene:scene,
+        ...(scene===9?{event_params:{func_type:'chorus'}}:{})});
+      const [late]=mergeRadioTimeline([{...encoded,time:13,end:15}],[
+        {...before,time:0,end:12},{...locked,time:13,end:15},
+      ],'s');
+      assert.deepEqual(late.participants.map(person=>person.id),members.map(person=>person.user.id_str));
+      response.data.locked_positions=[];
+      Object.assign(response.data.positions[position],{is_masked:false,status:0});
+      assert.deepEqual(await resolver(response).load(layoutId,scene),before);
+    }
   }
 });
 
@@ -149,7 +177,10 @@ test('合唱按同场名单选出前三十位在麦嘉宾，未上麦的原始�
   assert.equal(merged.radioSubtitle.position,29);
   assert.equal(linkmicCards(merged,720,1280).filter(p=>p.position!==undefined).length,30);
   assert.equal(linkmicCards(merged,720,1280).some(p=>p.text==='用户30'),false);
-  assert.deepEqual(mergeRadioTimeline([{...sample,...time}],[{...snapshot,...time,channel:'999'}],'s'),[]);
+  const foreign=mergeRadioTimeline([{...sample,...time}],[{...snapshot,...time,channel:'999'}],'s')[0];
+  assert.deepEqual(foreign.participants,sample.participants);
+  assert.ok(linkmicCards(foreign,720,1280).filter(card=>card.occupied).every(card=>!card.avatar&&!card.person.name));
+  assert.deepEqual(mergeRadioTimeline([{...sample,...time}],[{...snapshot,...time}],'s',{expectedRoom:'999'}),[]);
   const quiet=mergeRadioTimeline([{...frame([],extra),...time}],[{...snapshot,...time}],'s')[0];
   assert.equal(linkmicCards(quiet,720,1280).filter(p=>!p.occupied).length,9);
   const sparse=mergeRadioTimeline([{...frame(grids.slice(0,1),extra),...time,radioSubtitle:{linkId:users[39].linkmic_id_str,text:'高号麦字幕'}}],
@@ -157,4 +188,34 @@ test('合唱按同场名单选出前三十位在麦嘉宾，未上麦的原始�
   const cards=linkmicCards(sparse,720,1280);
   assert.equal(cards[1].text,'用户39');
   assert.equal(cards.find(p=>p.subtitle).text,'用户39');
+});
+
+test('合唱上麦先显示占位，旧座位的头像、昵称和字幕不会串给新嘉宾',()=>{
+  const extra={interactive_scene:9,sub_scene:9,ui_layout:61,event_params:{func_type:'chorus'},canvas:{width:720,height:1280}};
+  const current=ids=>frame(ids.map((uid_str,i)=>({uid_str,type:0,talk:Number(i>0)})),extra);
+  const host={linkId:'host',position:0,id:anchorId,name:'房主',avatarUrl:avatar,owner:true},old={linkId:'old',position:1,id:'111',name:'旧嘉宾',avatarUrl:avatar};
+  const next={linkId:'new',position:1,id:'222',name:'新嘉宾',avatarUrl:'https://p3.douyinpic.com/new.jpeg'};
+  const frames=[
+    {...current(['host','old']),time:1,end:2},
+    {...current(['host','new']),time:2,end:5,radioSubtitle:{linkId:'old',text:'旧字幕'}},
+    {...current(['host','new']),time:5,end:6,radioSubtitle:{linkId:'new',text:'新字幕'}},
+  ];
+  const snapshot={channel:roomId,layoutId:61,scene:9,seatCount:29};
+  const result=mergeRadioTimeline(frames,[
+    {...snapshot,time:1.5,end:4,participants:[host,old]},
+    {...snapshot,time:4,end:6,participants:[host,next]},
+  ],'source');
+  const cardsAt=time=>linkmicCards(result.find(e=>e.time<=time&&time<e.end),720,1280);
+  const initial=cardsAt(1).filter(card=>card.occupied);
+  assert.equal(initial.length,2);
+  assert.ok(initial.every(card=>!card.avatar&&!card.person.name));
+  const waiting=cardsAt(2),placeholder=waiting.find(card=>card.person?.linkId==='new');
+  assert.equal(waiting[0].text,'房主');
+  assert.ok(placeholder?.occupied);
+  assert.equal(placeholder.speaking,true);
+  assert.ok(!placeholder.avatar&&!placeholder.person.name);
+  assert.ok(!waiting.some(card=>card.text==='旧嘉宾'||card.subtitle));
+  assert.equal(cardsAt(4).find(card=>card.person?.linkId==='new').text,'新嘉宾');
+  assert.equal(cardsAt(5).find(card=>card.person?.linkId==='new').avatar,next.avatarUrl);
+  assert.ok(cardsAt(5).some(card=>card.subtitle&&card.text==='新字幕'));
 });

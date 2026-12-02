@@ -37,19 +37,24 @@ function radioParticipants(result,roomId,anchorId,expectedLayout,scene) {
     !Number.isSafeInteger(capacity)||capacity<2||
     data.has_more!==false||!Array.isArray(data.user)||data.user.length>capacity||data.total_count!==data.user.length||
     !Array.isArray(data.positions)||data.positions.length!==capacity)return null;
-  // Keep the original position of every occupied microphone for identity and subtitles.
-  if(data.locked_positions?.length||
-    data.positions.some(seat=>!seat||!Number.isSafeInteger(seat.position)||seat.position<0||seat.position>=capacity||
-    seat.client_ui_position!==seat.position||seat.status!==0||
-    seat.is_masked!==false||seat.position_type!==0||
-    (seat.hide_status!==0&&!(seat.position===0&&seat.hide_status===2))))return null;
+  const locked=data.locked_positions??[];
+  if(!Array.isArray(locked)||locked.some(position=>!Number.isSafeInteger(position)||position<0||position>=capacity))return null;
+  const lockedSeats=new Set(locked);
+  // A confirmed locked empty position does not change any occupied identity.
+  // Keep checking the position itself and reject an occupant at a locked seat.
+  for(const seat of data.positions){
+    if(!seat||!Number.isSafeInteger(seat.position)||seat.position<0||seat.position>=capacity||
+      seat.client_ui_position!==seat.position)return null;
+    if(!lockedSeats.has(seat.position)&&(seat.status!==0||seat.is_masked!==false||seat.position_type!==0||
+      (seat.hide_status!==0&&!(seat.position===0&&seat.hide_status===2))))return null;
+  }
   const seats=new Set(data.positions.map(seat=>seat.position));
   if(seats.size!==capacity)return null;
   const participants=[],seenIds=new Set(),seenLinks=new Set();
   for(const entry of data.user) {
     const id=String(entry?.user?.id_str||''),linkId=entry?.linkmic_id_str,position=entry?.user_position;
     if(!validShareId(id)||typeof linkId!=='string'||!/^\w[\w-]{0,99}$/.test(linkId)||
-      !seats.delete(position)||seenIds.has(id)||seenLinks.has(linkId)||
+      lockedSeats.has(position)||!seats.delete(position)||seenIds.has(id)||seenLinks.has(linkId)||
       entry.link_status!==2||(entry.link_type!=null&&entry.link_type!==2)||entry.role_type===1&&id!==anchorId)return null;
     seenIds.add(id);seenLinks.add(linkId);
     participants.push({position,id,linkId,name:labelText(entry.user.nickname),avatarUrl:avatarUrl(entry.user),

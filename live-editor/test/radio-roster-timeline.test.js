@@ -134,3 +134,25 @@ test('switching to a camera discards an in-flight roster and halts polling until
   wall=9000;capture.advance(9);assert.equal(at(index,session,8.5).participants[0].id,'201');
   assert.equal(store.get('SELECT COUNT(*) AS n FROM radio_rosters WHERE source=?',source.id).n,1);
 });
+
+test('new SEI identities coalesce into a rate-limited roster refresh without waiting for the normal poll',async t=>{
+  const {index,source,requests}=await fixture(t);let wall=0;
+  const capture=index.watchRadio(source,meta,{now:()=>wall,signal:new AbortController().signal});
+  const observe=(time,...ids)=>capture.confirmSei({platform:'douyin',layout:'douyin-radio',channel:meta.roomId,participants:ids.map(linkId=>({linkId}))},time);
+  const step=time=>{wall=time*1000;capture.advance(time);};
+  observe(0,'1_a');step(0.01);
+  assert.equal(requests.length,1);
+  requests[0].resolve(roster());await capture.pending;
+  step(.6);observe(.6,'1_a','1_b');
+  step(.7);observe(.7,'1_a','1_b','1_c');
+  step(1);assert.equal(requests.length,1);
+  step(1.22);assert.equal(requests.length,2);
+  observe(.65,'1_a','stale');assert.deepEqual([...capture.links],['1_a','1_b','1_c']);
+  step(1.6);observe(1.6,'1_a','1_b','1_c','1_d');
+  step(2);assert.equal(requests.length,2);
+  requests[1].resolve({...roster(),participants:['1_a','1_b','1_c','1_d'].map((linkId,position)=>({id:String(201+position),linkId,position}))});
+  await capture.pending;
+  step(3);assert.equal(requests.length,2);
+  step(6.3);assert.equal(requests.length,3);
+  requests[2].resolve(null);await capture.pending;
+});
