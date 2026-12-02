@@ -1,5 +1,5 @@
 import {randomUUID} from 'node:crypto';
-import {DouyinUserDiscovery,decimal} from './douyin-user-discovery.js';
+import {DouyinUserDiscovery,decimal,radioShareDetails} from './douyin-user-discovery.js';
 
 export class DouyinUserFollow{
   constructor(store,{recorder,discovery=new DouyinUserDiscovery({resolver:recorder.resolver,request:recorder.request}),now=Date.now,pollMs=15000,exitMs=15000,lostMs=180000,maxFollowMs=4*60*60*1000}={}){
@@ -10,7 +10,7 @@ export class DouyinUserFollow{
     store.run("UPDATE douyin_follow_intervals SET ended=?,reason='应用重启，重新核验' WHERE ended IS NULL",now());
     store.run('CREATE INDEX IF NOT EXISTS douyin_follow_user_time ON douyin_follow_intervals(uid,discovered DESC)');
     const savedUsers=store.setting('douyin-follow-users');
-    for(const saved of Array.isArray(savedUsers)?savedUsers:[]){const uid=decimal(saved?.uid);if(!uid||this.targets.size>=64)continue;this.targets.set(uid,{uid,name:String(saved.name||'抖音用户').slice(0,100),secUid:String(saved.secUid||''),profile:String(saved.profile||''),ownWebRid:decimal(saved.ownWebRid),enabled:saved.enabled===true,generation:0,nextAt:0,state:saved.enabled?'监控中，等待开播或连麦':'已停止',failures:0});}
+    for(const saved of Array.isArray(savedUsers)?savedUsers:[]){const uid=decimal(saved?.uid);if(!uid||this.targets.size>=64)continue;this.targets.set(uid,{uid,name:String(saved.name||'抖音用户').slice(0,100),secUid:String(saved.secUid||''),profile:String(saved.profile||''),ownWebRid:decimal(saved.ownWebRid),...radioShareDetails(saved.radioShare,uid),enabled:saved.enabled===true,generation:0,nextAt:0,state:saved.enabled?'监控中，等待开播或连麦':'已停止',failures:0});}
     recorder.followCaptured=room=>{for(const target of this.targets.values())if(target.active?.webRid===room.webRid)this.attachMaterial(target);};
   }
   get snapshot() { return this.describeTargets(true); }
@@ -49,13 +49,26 @@ export class DouyinUserFollow{
     }
     return histories;
   }
-  save(){this.store.setting('douyin-follow-users',[...this.targets.values()].map(({uid,secUid,name,profile,ownWebRid,enabled})=>({uid,secUid,name,profile,ownWebRid,enabled})));}
+  save(){this.store.setting('douyin-follow-users',[...this.targets.values()].map(({uid,secUid,name,profile,ownWebRid,enabled,radioShare})=>({uid,secUid,name,profile,ownWebRid,enabled,...radioShareDetails(radioShare,uid)})));}
+  radioShareForRoom(webRid){
+    return [...this.targets.values()].find(target=>target.ownWebRid===webRid&&target.radioShare)?.radioShare ??
+      this.recorder.entries.get(webRid)?.radioShare;
+  }
   register(identity,{enabled=false}={}){
     if(this.closed)throw Error('录制服务已关闭。');if(!decimal(identity?.uid))throw Error('主播身份无效。');
     this.recorder.policy?.assertAllowed('douyin',identity.uid);
+    const details=radioShareDetails(identity.radioShare,identity.uid);
     let target=this.targets.get(identity.uid);
-    if(!target){if(this.targets.size>=64)throw Error('最多同时监控64个抖音主播。');target={...identity,enabled,generation:0,nextAt:0,state:enabled?'监控中，等待开播或连麦':'已停止',failures:0};this.targets.set(identity.uid,target);}
-    else {for(const key of ['name','secUid','profile','ownWebRid'])if(identity[key])target[key]=identity[key];}
+    if(!target){if(this.targets.size>=64)throw Error('最多同时监控64个抖音主播。');target={...identity,radioShare:details.radioShare,enabled,generation:0,nextAt:0,state:enabled?'监控中，等待开播或连麦':'已停止',failures:0};this.targets.set(identity.uid,target);}
+    else {
+      const moved=identity.ownWebRid&&identity.ownWebRid!==target.ownWebRid;
+      if(moved||details.radioShare&&details.radioShare.roomId!==target.radioShare?.roomId){
+        target.generation++;target.abort?.abort();target.nextAt=0;
+      }
+      if(moved)delete target.radioShare;
+      for(const key of ['name','secUid','profile','ownWebRid'])if(identity[key])target[key]=identity[key];
+      Object.assign(target,details);
+    }
     this.save();return target;
   }
   async add(input){
@@ -65,7 +78,7 @@ export class DouyinUserFollow{
     return this.snapshot.find(target=>target.uid===identity.uid);
   }
   async addAnchor(input){
-    const identity=await this.discovery.monitorIdentity(input,{signal:AbortSignal.any([this.recorder.shutdown.signal,AbortSignal.timeout(20000)])});
+    const identity=await this.discovery.monitorIdentity(input,{signal:AbortSignal.any([this.recorder.shutdown.signal,AbortSignal.timeout(20000)]),radioShareForRoom:id=>this.radioShareForRoom(id)});
     const target=this.register(identity,{enabled:true});if(target.enabled)void this.poll().catch(()=>{});
     return this.snapshot.find(item=>item.uid===identity.uid);
   }
@@ -101,7 +114,7 @@ export class DouyinUserFollow{
     const version=target.generation,controller=new AbortController();target.abort=controller;
     const current=()=>!this.closed&&!this.paused&&target.enabled&&target.generation===version&&this.targets.get(target.uid)===target;
     try{
-      const result=verified||await this.discovery.observe(target.uid,{ownWebRid:target.ownWebRid,signal:AbortSignal.any([controller.signal,AbortSignal.timeout(20000)])});if(!current())return;
+      const result=verified||await this.discovery.observe(target.uid,{ownWebRid:target.ownWebRid,...radioShareDetails(target.radioShare,target.uid),signal:AbortSignal.any([controller.signal,AbortSignal.timeout(20000)])});if(!current())return;
       target.failures=0;target.nextAt=this.now()+(target.active?this.pollMs:30000);this.attachMaterial(target);
       target.streaming=false;
       const ownOffline=result.ownOffline,active=target.active;
@@ -115,13 +128,20 @@ export class DouyinUserFollow{
         }
         target.streaming=true;
         this.recorder.prepareTargetDisk?.(target);
-        if(kind==='self'&&(target.ownWebRid!==m.webRid||target.name!==m.name)){target.ownWebRid=m.webRid;target.name=m.name;this.save();}
+        if(kind==='self'){
+          const next=radioShareDetails(result.radioShare,target.uid,m.roomId).radioShare ??
+            (target.ownWebRid===m.webRid?radioShareDetails(target.radioShare,target.uid,m.roomId).radioShare:undefined);
+          if(target.radioShare?.roomId!==next?.roomId||target.ownWebRid!==m.webRid||target.name!==m.name){
+            target.radioShare=next;target.ownWebRid=m.webRid;target.name=m.name;this.save();
+          }
+        }
         target.lastVerified=this.now();target.exitCount=0;target.exitSince=null;
         if(!target.active||target.active.webRid!==m.webRid||target.active.roomId!==m.roomId){
           const previous=target.active;
           // Start the verified destination before waiting for the old file to close.
-          if(previous?.webRid===m.webRid){await this.finish(target,'直播场次变化');if(!current())return;await this.recorder.acquireFollow(target.uid,m,current);}
-          else {await this.recorder.acquireFollow(target.uid,m,current);if(previous){await this.finish(target,'切换直播间');if(!current()){await this.recorder.releaseFollow(target.uid,m.webRid);return;}}}
+          const destination=kind==='self'&&target.radioShare?{...m,...radioShareDetails(target.radioShare,m.ownerId,m.roomId)}:m;
+          if(previous?.webRid===m.webRid){await this.finish(target,'直播场次变化');if(!current())return;await this.recorder.acquireFollow(target.uid,destination,current);}
+          else {await this.recorder.acquireFollow(target.uid,destination,current);if(previous){await this.finish(target,'切换直播间');if(!current()){await this.recorder.releaseFollow(target.uid,m.webRid);return;}}}
           if(!current()){await this.recorder.releaseFollow(target.uid,m.webRid);return;}
           const id=randomUUID();target.active={id,webRid:m.webRid,roomId:m.roomId,host:m.name,kind,since:this.now()};
           this.store.run('INSERT INTO douyin_follow_intervals(id,uid,name,web_rid,room_id,host,discovered,kind) VALUES(?,?,?,?,?,?,?,?)',id,target.uid,target.name,m.webRid,m.roomId,m.name,this.now(),kind);

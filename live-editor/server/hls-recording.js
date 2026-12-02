@@ -1,7 +1,5 @@
-import {spawn} from 'node:child_process';
-import {Readable} from 'node:stream';
+import {recordingFfmpegPipe} from './recording-ffmpeg-pipe.js';
 import {createHash} from 'node:crypto';
-import {pipeline} from 'node:stream/promises';
 import {setTimeout as delay} from 'node:timers/promises';
 
 const manifestLimit = 1024 * 1024;
@@ -120,7 +118,8 @@ function parsePlaylist(text, resolve) {
       if (variant !== undefined) {
         const codecs = attr(variant,'CODECS');
         const compatible = !codecs || codecs.split(',').every(codec => /^(?:avc[13](?:\.|$)|mp4a(?:\.|$))/i.test(codec.trim()));
-        if (compatible) variants.push({url:resolve(line), audio:attr(variant,'AUDIO'), bandwidth:Number(attr(variant,'BANDWIDTH')) || 0});
+        if (compatible) variants.push({url:resolve(line), audio:attr(variant,'AUDIO'), bandwidth:Number(attr(variant,'BANDWIDTH')) || 0,
+          audioOnly:codecs?codecs.split(',').every(codec=>/^mp4a(?:\.|$)/i.test(codec.trim())):undefined});
         variant = undefined;
       } else {
         const url = resolve(line);
@@ -173,24 +172,24 @@ function parsePlaylist(text, resolve) {
   return {segments,ended,vod,target,variants:variants.filter(item=>!separateAudio.has(item.audio)).sort((a,b)=>b.bandwidth-a.bandwidth)};
 }
 
-async function openPlaylist(io, signal) {
+async function openPlaylist(io, signal, audioOnly) {
   const visited = new Set();
-  async function open(url, depth) {
+  async function open(url, depth, declaredAudioOnly) {
     signal.throwIfAborted();
     if (depth > 3 || visited.size >= 8 || visited.has(url)) throw error('HLS 播放列表嵌套过多或重复。');
     visited.add(url);
     const list = await io.playlist(url);
     if (list.ended || list.vod) throw error('此 HLS 线路已经结束，正在检查其他直播线路。');
-    if (list.segments.length) return {list,url};
+    if (list.segments.length) return {list,url,audioOnly:declaredAudioOnly};
     let lastError;
     for (const variant of list.variants) {
       if (visited.size >= 8) break;
-      try { return await open(variant.url, depth+1); }
+      try { return await open(variant.url, depth+1, variant.audioOnly ?? declaredAudioOnly); }
       catch (cause) { signal.throwIfAborted(); lastError = safeError(cause); }
     }
     throw lastError || error('HLS 暂无可录制的完整音视频分片。');
   }
-  return open(io.root,0);
+  return open(io.root,0,audioOnly);
 }
 
 async function* mediaBytes(io, list, url, signal) {
@@ -235,7 +234,7 @@ async function* mediaBytes(io, list, url, signal) {
 
 // "closed" includes the remote input pump and child lifetime. Cancelling the
 // body or aborting the owning recording interrupts a stalled read as well.
-export async function openHlsRecording({url, signal, headers, validateUrl, validateRedirect, validateResource, request=fetch, ffmpeg}) {
+export async function openHlsRecording({url, signal, headers, validateUrl, validateRedirect, validateResource, request=fetch, ffmpeg, radio=false, audioOnly=false}) {
   if (!ffmpeg) throw error('HLS 录制需要 FFmpeg 组件。');
   signal?.throwIfAborted();
   const lifetime = new AbortController();
@@ -244,7 +243,7 @@ export async function openHlsRecording({url, signal, headers, validateUrl, valid
   const startupDeadline = setTimeout(() => lifetime.abort(error('HLS 线路长时间未提供可录制的画面。')), 20000);
   startupDeadline.unref?.();
   let start;
-  try { start = await openPlaylist(io, combined); }
+  try { start = await openPlaylist(io, combined, audioOnly); }
   catch (cause) {
     clearTimeout(startupDeadline);
     combined.throwIfAborted();
@@ -254,53 +253,15 @@ export async function openHlsRecording({url, signal, headers, validateUrl, valid
   const first = start.list.segments.at(-1);
   const inputFormat = first.map ? 'mov' : 'mpegts';
   const args = ['-nostdin','-hide_banner','-loglevel','error','-protocol_whitelist','pipe','-f',inputFormat,
-    '-analyzeduration','500000','-probesize','512k','-i','pipe:0','-map','0:v:0','-map','0:a:0?',
+    // HLS has no FLV-style track flags. Only an explicit audio rendition may
+    // omit video. Otherwise a temporarily late first frame must not change the layout.
+    '-analyzeduration','500000','-probesize','512k','-i','pipe:0','-map',radio && start.audioOnly?'0:v:0?':'0:v:0','-map','0:a:0?',
     // Force FLV's legacy codec IDs. The muxer rejects HEVC/AV1/other audio
     // before writing its header even if the origin advertised an AVC stream.
     '-c','copy','-tag:v','7','-tag:a','10','-bsf:a','aac_adtstoasc','-flvflags','no_duration_filesize','-flush_packets','1','-f','flv','pipe:1'];
-  const child = spawn(ffmpeg, args, {windowsHide:true, stdio:['pipe','pipe','ignore']});
-  let failure, exited = false;
-  const exit = new Promise(resolve => {
-    child.once('error', () => { failure ??= error('HLS 录制组件无法启动。'); });
-    child.once('close', code => {
-      exited = true;
-      clearTimeout(startupDeadline);
-      if (code !== 0 && !combined.aborted) failure ??= error('HLS 音视频无法转换为当前录像格式。');
-      lifetime.abort();
-      resolve();
-    });
-  });
-  const stop = () => {
-    if (exited) return;
-    // A consumer may stop while stdout is paused with unread buffered output.
-    // Closing our pipe ends lets ChildProcess emit 'close' on every platform.
-    child.stdout.destroy();
-    child.stdin.destroy();
-    child.kill('SIGKILL');
-  };
-  combined.addEventListener('abort', stop, {once:true});
-  async function* input() {
-    try { yield* mediaBytes(io,start.list,start.url,combined); }
-    catch (cause) { if (!combined.aborted) failure = safeError(cause); }
-  }
-  const feeding = pipeline(Readable.from(input()), child.stdin, {signal:combined}).catch(() => {});
-  const closed = Promise.all([feeding,exit]).then(() => { combined.removeEventListener('abort', stop); });
-  const output = child.stdout[Symbol.asyncIterator]();
-  const body = new ReadableStream({
-    async pull(controller) {
-      try {
-        const part = await output.next();
-        if (!part.done) { clearTimeout(startupDeadline); controller.enqueue(part.value); return; }
-        await closed;
-        signal?.throwIfAborted();
-        if (lifetime.signal.reason?.code === 'HLS_SOURCE_ERROR') throw lifetime.signal.reason;
-        if (failure) throw failure;
-        controller.close();
-      } catch (cause) { lifetime.abort(); controller.error(signal?.aborted ? signal.reason : safeError(cause)); }
-    },
-    async cancel() { lifetime.abort(); await closed; },
-  });
-  return {ok:true, status:200, body, closed};
+  return recordingFfmpegPipe({ffmpeg,args,signal,lifetime,startupDeadline,safeError,
+    input:signal=>mediaBytes(io,start.list,start.url,signal),
+    startError:error('HLS 录制组件无法启动。'),processError:error('HLS 音视频无法转换为当前录像格式。')});
 }
 
 function safeError(cause) {

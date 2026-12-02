@@ -1,5 +1,8 @@
 import { DouyinFlv as FlvNormalizer, DouyinStreamChange as StreamChange } from './douyin-flv.js';
 import { openHlsRecording } from './hls-recording.js';
+import { recordingFfmpegPipe } from './recording-ffmpeg-pipe.js';
+import { radioVideoArguments } from './radio-visualization.js';
+import {downloadAvatar,normalizeAvatar,safeAvatarUrl} from './linkmic-avatars.js';
 
 const maxProbeBytes = 12 * 1024 * 1024;
 const maxRoutesPerProtocol = 3;
@@ -41,7 +44,8 @@ function routesForPass(metadata, pass, deferred) {
   // Keep only this broadcast's currently advertised routes. A failed FLV must
   // also yield to a healthy HLS when they are the only two available choices.
   for (const missing of priorities.keys()) deferred.delete(missing);
-  return result.sort((a,b) => a.priority - b.priority);
+  return result.sort((a,b) => a.priority - b.priority ||
+    (metadata.radio ? Number(!!a.candidate.audioOnly)-Number(!!b.candidate.audioOnly) : 0));
 }
 
 async function openFlv(url, {request, streamRedirect}, headers, signal) {
@@ -62,6 +66,84 @@ async function openFlv(url, {request, streamRedirect}, headers, signal) {
   throw new Error('直播服务器跳转次数过多。');
 }
 
+// The header must explicitly declare audio alone. Seeing audio while the
+// first video packet is late is common on ordinary livestreams.
+async function probeFlv(reader,signal,allowAudioOnly=false) {
+  const normalizer=new FlvNormalizer();
+  let prefix=[], prefixChange, probed=0, audioOnly=false;
+  while(normalizer.videoTime===null && !audioOnly) {
+    const {done,value}=await reader.read();
+    signal.throwIfAborted();
+    if(done || (probed+=value.length)>maxProbeBytes)throw new Error('线路未提供有效画面。');
+    let frames;
+    try {frames=normalizer.feed(value);}
+    catch(error) {
+      if(error.code!=='DOUYIN_STREAM_CHANGE' || normalizer.videoTime===null)throw error;
+      frames=error.frames;prefixChange=error;
+    }
+    for(const frame of frames)prefix.push(frame);
+    if(allowAudioOnly && prefix[0]?.[3]===1 && prefix[0][4]===4 && normalizer.videoTime===null &&
+      !normalizer.codecs.has(9) && normalizer.codecs.get(8)?.length>=4) {
+      audioOnly=frames.some(tag=>tag[0]===8 && tag[12]===1 && tag.length>17);
+    }
+  }
+  async function* frames() {
+    yield prefix;
+    prefix=[];
+    if(prefixChange)throw prefixChange;
+    while(true) {
+      let chunk;
+      try {chunk=await reader.read();}
+      catch(cause) {
+        if(cause instanceof StreamChange)throw cause;
+        throw new StreamChange('直播线路中断，重新获取可用画面。');
+      }
+      if(chunk.done)break;
+      let output;
+      try {output=normalizer.feed(chunk.value);}
+      catch(error) {
+        if(error.code==='DOUYIN_STREAM_CHANGE'){if(error.frames.length)yield error.frames;throw error;}
+        throw new StreamChange('直播数据格式发生变化，重新获取兼容线路。');
+      }
+      yield output;
+    }
+    normalizer.finish();
+  }
+  return {audioOnly,normalizer,frames:frames()};
+}
+
+async function visualizeRadio(audio,reader,recorder,avatarUrl,signal) {
+  const {ffmpeg}=recorder;
+  if(!ffmpeg)throw new Error('电台纯音频录制需要 FFmpeg 组件。');
+  let portrait;
+  if(safeAvatarUrl(avatarUrl)) {
+    const bounded=AbortSignal.any([signal,AbortSignal.timeout(1500)]);
+    try {
+      const bytes=await downloadAvatar(avatarUrl,{request:recorder.request,signal:bounded});
+      portrait=await normalizeAvatar(bytes,ffmpeg,bounded);
+    }catch{signal.throwIfAborted();} // Audio can start with the built-in avatar.
+  }
+  async function* packets(processSignal) {
+    const cancel=()=>{reader.cancel().catch(()=>{});};
+    processSignal.addEventListener('abort',cancel,{once:true});
+    try {
+      processSignal.throwIfAborted();
+      for await(const frames of audio.frames)for(const frame of frames) {
+        if(frame[0]===9)throw new StreamChange('电台线路新增视频，重新连接以保留原始画面。');
+        yield frame;
+      }
+    }finally{processSignal.removeEventListener('abort',cancel);}
+  }
+  const processError=new StreamChange('电台音频暂时无法处理，重新获取录制线路。');
+  return recordingFfmpegPipe({ffmpeg,signal,input:packets,processError,portrait,
+    startError:new StreamChange('电台录制组件无法启动。'),
+    safeError:reason=>reason instanceof StreamChange?reason:processError,
+    args:['-nostdin','-hide_banner','-loglevel','error','-protocol_whitelist','pipe','-f','flv',
+      '-analyzeduration','200000','-probesize','64k','-i','pipe:0',
+      ...(portrait?['-protocol_whitelist','pipe','-f','image2pipe','-c:v','png','-i','pipe:3']:[]),
+      ...radioVideoArguments({avatar:!!portrait})]});
+}
+
 // Validate a real video packet before creating files, starting chat or
 // announcing a recording. Keep the accepted prefix for the original writer.
 export async function openRecordingInput(metadata, recorder, parentSignal, pass = 0, deferred) {
@@ -74,57 +156,38 @@ export async function openRecordingInput(metadata, recorder, parentSignal, pass 
     const lifetime = new AbortController();
     const signal = AbortSignal.any([parentSignal,lifetime.signal]);
     const timer = setTimeout(() => lifetime.abort(), isHls ? 25000 : 10000);
-    let response, reader;
-    const cancelRead = () => { reader?.cancel().catch(() => {}); };
-    const close = async () => {
-      signal.removeEventListener('abort', cancelRead);
+    const radio = recorder.platform==='douyin' && metadata.radio===true && candidate.radio===true;
+    const readers=[];
+    let response, visualization;
+    const watchBody=body=>{
+      const reader=body.getReader();
+      readers.push(reader);
+      return reader;
+    };
+    const cancelRead=()=>{for(const reader of readers)reader.cancel().catch(()=>{});};
+    const close=async()=>{
+      signal.removeEventListener('abort',cancelRead);
       lifetime.abort();
-      try { await reader?.cancel(); } catch {}
-      reader?.releaseLock();
-      await response?.closed;
+      await Promise.all(readers.map(reader=>reader.cancel().catch(()=>{})));
+      for(const reader of readers)reader.releaseLock();
+      await Promise.all([response?.closed,visualization?.closed]);
     };
     try {
       response = isHls
-        ? await openHlsRecording({url, headers, signal, request:recorder.request, ffmpeg:recorder.ffmpeg,
+        ? await openHlsRecording({url, headers, signal, request:recorder.request, ffmpeg:recorder.ffmpeg, radio, audioOnly:candidate.audioOnly===true,
           validateUrl:recorder.streamUrl, validateRedirect:recorder.streamRedirect, validateResource:recorder.streamResource})
         : await openFlv(url, recorder, headers, signal);
-      reader = response.body.getReader();
-      signal.addEventListener('abort', cancelRead, {once:true});
+      const reader=watchBody(response.body);
+      signal.addEventListener('abort',cancelRead,{once:true});
       signal.throwIfAborted();
-      const normalizer = new FlvNormalizer();
-      let prefix = [], prefixChange, probed = 0;
-      while (normalizer.videoTime === null) {
-        const {done, value} = await reader.read();
-        signal.throwIfAborted();
-        if (done || (probed += value.length) > maxProbeBytes) throw new Error('线路未提供有效画面。');
-        let frames;
-        try { frames = normalizer.feed(value); }
-        catch (e) {
-          if (e.code !== 'DOUYIN_STREAM_CHANGE' || normalizer.videoTime === null) throw e;
-          frames = e.frames; prefixChange = e;
-        }
-        for (const frame of frames) prefix.push(frame);
+      let input=await probeFlv(reader,signal,radio);
+      if(input.audioOnly) {
+        visualization=await visualizeRadio(input,reader,recorder,metadata.avatarUrl,signal);
+        input=await probeFlv(watchBody(visualization.body),signal);
       }
-      async function* frames() {
-        yield prefix;
-        prefix = [];
-        if (prefixChange) throw prefixChange;
-        while (true) {
-          let chunk;
-          try { chunk = await reader.read(); }
-          catch { throw new StreamChange('直播线路中断，重新获取可用画面。'); }
-          if (chunk.done) break;
-          let output;
-          try { output = normalizer.feed(chunk.value); }
-          catch (e) {
-            if (e.code === 'DOUYIN_STREAM_CHANGE') { if (e.frames.length) yield e.frames; throw e; }
-            throw new StreamChange('直播数据格式发生变化，重新获取兼容线路。');
-          }
-          yield output;
-        }
-        normalizer.finish();
-      }
-      return {candidate, key, normalizer, frames:frames(), close};
+      // A source camera crop belongs to the broadcaster's video, never to the generated canvas.
+      const chosen=visualization && candidate.cameraLayout?{...candidate,cameraLayout:null}:candidate;
+      return {candidate:chosen,key,normalizer:input.normalizer,frames:input.frames,close,...(visualization && {syntheticRadioVideo:true})};
     } catch {
       await close();
       parentSignal.throwIfAborted();

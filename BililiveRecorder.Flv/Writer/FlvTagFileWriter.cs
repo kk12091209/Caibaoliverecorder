@@ -14,6 +14,7 @@ namespace BililiveRecorder.Flv.Writer
         private static readonly byte[] FLV_FILE_HEADER = new byte[] { (byte)'F', (byte)'L', (byte)'V', 1, 0b0000_0101, 0, 0, 0, 9, 0, 0, 0, 0 };
 
         private readonly IFlvWriterTargetProvider targetProvider;
+        private readonly ISpaceCheckedFlvWriterTargetProvider? spaceCheck;
         private readonly IMemoryStreamProvider memoryStreamProvider;
         private readonly ILogger? logger;
 
@@ -30,6 +31,7 @@ namespace BililiveRecorder.Flv.Writer
         public FlvTagFileWriter(IFlvWriterTargetProvider targetProvider, IMemoryStreamProvider memoryStreamProvider, ILogger? logger, Func<IOException, bool>? stopOnOutputError)
         {
             this.targetProvider = targetProvider ?? throw new ArgumentNullException(nameof(targetProvider));
+            this.spaceCheck = targetProvider as ISpaceCheckedFlvWriterTargetProvider;
             this.memoryStreamProvider = memoryStreamProvider ?? throw new ArgumentNullException(nameof(memoryStreamProvider));
             this.logger = logger?.ForContext<FlvTagFileWriter>();
             this.stopOnOutputError = stopOnOutputError;
@@ -201,8 +203,8 @@ namespace BililiveRecorder.Flv.Writer
                 var write = tag switch
                 {
                     Tag { Type: TagType.Script } => this.WriteScriptTagImpl(tag),
-                    Tag header when header.IsHeader() => header.WriteTo(this.stream, 0, this.memoryStreamProvider),
-                    Tag => tag.WriteTo(this.stream, tag.Timestamp, this.memoryStreamProvider),
+                    Tag header when header.IsHeader() => header.WriteTo(this.stream, 0, this.memoryStreamProvider, this.spaceCheck),
+                    Tag => tag.WriteTo(this.stream, tag.Timestamp, this.memoryStreamProvider, this.spaceCheck),
                     _ => Task.CompletedTask,
                 };
                 await write.ConfigureAwait(false);
@@ -241,6 +243,7 @@ namespace BililiveRecorder.Flv.Writer
                 bytes[9] = 0;
                 bytes[10] = 0;
 
+                this.spaceCheck?.CheckBeforeAppend(11 + bodyStream.Length + 4);
                 await this.stream.WriteAsync(bytes, 0, 11).ConfigureAwait(false);
                 await bodyStream.CopyToAsync(this.stream);
 

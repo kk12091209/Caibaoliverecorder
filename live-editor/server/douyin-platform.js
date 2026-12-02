@@ -1,7 +1,7 @@
 import { DouyinRecorder } from './douyin-recorder.js';
 import { isDouyinLink, resolveDouyinLink } from './douyin-room.js';
 import { DouyinUserFollow } from './douyin-user-follow.js';
-import { decimal, isDouyinMonitorLink } from './douyin-user-discovery.js';
+import { decimal, isDouyinMonitorLink, radioShareDetails } from './douyin-user-discovery.js';
 import { roomAnchor } from './recorder-platform.js';
 
 const roomPrefix = 'douyin:';
@@ -75,7 +75,7 @@ export class DouyinPlatform {
   }
 
   async lookupRoom(id, signal) {
-    const room = await this.resolver.room(id, { signal });
+    const room = await this.resolver.room(id, { signal,...radioShareDetails(this.following.radioShareForRoom(id)) });
     return room && { ...room, roomNumber: id, url: 'https://live.douyin.com/' + id };
   }
 
@@ -90,7 +90,8 @@ export class DouyinPlatform {
     if (this.roomTransfers.has(room.webRid)) return this.roomTransfers.get(room.webRid);
 
     const task = (async () => {
-      const identity = { uid: metadata.ownerId, name: metadata.name, ownWebRid: room.webRid, secUid: '', profile: '' };
+      const identity = { uid: metadata.ownerId, name: metadata.name, ownWebRid: room.webRid, secUid: '', profile: '',
+        ...radioShareDetails(room.radioShare,metadata.ownerId,metadata.roomId||room.radioShare?.roomId) };
       const target = this.following.register(identity, { enabled: room.enabled });
       const previousKey = roomPrefix + room.webRid, key = userPrefix + target.uid;
       try {
@@ -124,16 +125,19 @@ export class DouyinPlatform {
   async addAnchor(input, shutdownSignal) {
     const target = await this.following.addAnchor(input.url);
     const room = this.core.entries.get(target.ownWebRid);
+    const radioShare=this.following.targets.get(target.uid)?.radioShare;
+    if (room) Object.assign(room,radioShareDetails(radioShare,room.metadata?.ownerId,room.metadata?.roomId||radioShare?.roomId));
     if (room && !room.followOnly) {
       const signal = AbortSignal.any([shutdownSignal, AbortSignal.timeout(15000)]);
-      const metadata = await this.resolver.room(room.webRid, { signal });
+      const metadata = await this.resolver.room(room.webRid, { signal,...radioShareDetails(radioShare) });
       await this.adoptMonitoredRoom(room, metadata);
     }
     return this.anchors.find(anchor => anchor.key === userPrefix + target.uid);
   }
 
   async addRoom(input) {
-    const room = await resolveDouyinLink(input.url);
+    const signal=AbortSignal.any([this.core.shutdown.signal,AbortSignal.timeout(15000)]);
+    const room = await resolveDouyinLink(input.url,{request:this.core.request,signal});
     return this.core.add(room, input.autoRecord !== false);
   }
 

@@ -3,6 +3,12 @@ import {signRoomQuery} from './douyin-signing.js';
 import {parsePlatformJson} from './linkmic-sei.js';
 
 export function decimal(value){return typeof value==='number'?Number.isSafeInteger(value)&&value>0?String(value):'':typeof value==='string'&&/^[1-9]\d{0,19}$/.test(value)?value:'';}
+// Persist only the two verified identifiers. The page and pull URLs expire.
+export function radioShareDetails(value,ownerId=value?.ownerId,roomId=value?.roomId) {
+  if (typeof value?.ownerId!=='string'||typeof value.roomId!=='string'||!decimal(value.ownerId)||!decimal(value.roomId)||
+      value.ownerId!==ownerId||value.roomId!==roomId) return {};
+  return {radioShare:{ownerId:value.ownerId,roomId:value.roomId}};
+}
 export function selectUserRoom(body,uid){
   if(body?.status_code!==0||!Array.isArray(body.data)||!decimal(uid))return {state:'unknown',reason:'状态接口未返回有效结果'};
   const entries=body.data.flatMap(scene=>Array.isArray(scene.user_live)?scene.user_live:[]).filter(user=>decimal(user.user_id_str??user.user_id)===uid);
@@ -51,11 +57,15 @@ export class DouyinUserDiscovery{
     const secUid=await profileSecUid(input,{request:this.request,signal});
     return this.profileIdentity(secUid,{signal});
   }
-  async monitorIdentity(input,{signal}={}){
+  async monitorIdentity(input,{signal,radioShareForRoom}={}){
     const resolved=await resolveMonitorInput(input,{request:this.request,signal});
     if(resolved.kind==='profile')return this.profileIdentity(resolved.secUid,{signal});
-    const metadata=await this.resolver.room(resolved.webRid,{signal});
-    return this.roomIdentity(metadata);
+    const share=resolved.radioShare??radioShareForRoom?.(resolved.webRid);
+    const metadata=await this.resolver.room(resolved.webRid,{signal,...radioShareDetails(share)});
+    const identity=this.roomIdentity(metadata);
+    const details=radioShareDetails(share,identity.uid,metadata.roomId||share?.roomId);
+    if(identity.ownWebRid!==resolved.webRid||resolved.radioShare&&!details.radioShare)throw Error('分享链接与返回的直播间不一致，请重新复制。');
+    return {...identity,...details};
   }
   roomIdentity(metadata){
     const uid=decimal(metadata?.ownerId),ownWebRid=decimal(metadata?.webRid);
@@ -68,11 +78,11 @@ export class DouyinUserDiscovery{
     if(body?.status_code!==0||!uid||user.sec_uid!==secUid)throw Error('暂时无法核验这个用户的身份，请稍后重试。');
     return {uid,secUid,name:String(user.nickname||'抖音用户').slice(0,100),profile:'https://www.douyin.com/user/'+secUid};
   }
-  async observe(uid,{signal,ownWebRid}={}){
+  async observe(uid,{signal,ownWebRid,radioShare}={}){
     let ownOffline;
     if(decimal(ownWebRid)){
       try{
-        const metadata=await this.resolver.room(ownWebRid,{signal});
+        const metadata=await this.resolver.room(ownWebRid,{signal,...radioShareDetails(radioShare,uid)});
         if(metadata.ownerId===uid&&metadata.webRid===ownWebRid&&decimal(metadata.roomId)&&metadata.streaming)return {state:'self-live',metadata};
         if(metadata.ownerId===uid&&metadata.webRid===ownWebRid&&metadata.streaming===false)
           ownOffline={webRid:ownWebRid,roomId:metadata.roomId};
@@ -84,10 +94,11 @@ export class DouyinUserDiscovery{
     if(candidate.state==='unknown'&&ownOffline)return {...candidate,ownOffline};
     if(candidate.state!=='candidate')return candidate;
     const link=await resolveDouyinLink('https://webcast.amemv.com/douyin/webcast/reflow/'+candidate.roomId,{request:this.request,signal});
-    const metadata=await this.resolver.room(link.webRid,{signal});
-    if(metadata.roomId!==candidate.roomId)return {state:'unknown',reason:'直播间已发生变化，等待重新核验'};
+    const details=radioShareDetails(link.radioShare,uid,candidate.roomId);
+    const metadata=await this.resolver.room(link.webRid,{signal,...details});
+    if(metadata.webRid!==link.webRid||metadata.roomId!==candidate.roomId)return {state:'unknown',reason:'直播间已发生变化，等待重新核验'};
     if(!metadata.streaming)return {state:'unknown',reason:'主直播间暂未确认开播'};
-    if(metadata.ownerId===uid)return {state:'self-live',metadata};
+    if(metadata.ownerId===uid)return {state:'self-live',metadata,...details};
     const people=await this.resolver.linkmic({roomId:metadata.roomId,anchorId:metadata.ownerId,channel:metadata.roomId,version:15,signal});
     if(!people.some(person=>person.id===uid))return {state:'unknown',reason:'未在当前连麦名单中核验到目标，等待确认'};
     return {state:'guest-confirmed',metadata};

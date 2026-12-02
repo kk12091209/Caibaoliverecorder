@@ -36,7 +36,11 @@ namespace BililiveRecorder.Flv
         public static bool IsKeyframeData(this Tag tag)
             => tag.Type == TagType.Video && tag.Flag == TagFlag.Keyframe;
 
-        public static async Task WriteTo(this Tag tag, Stream target, int timestamp, IMemoryStreamProvider? memoryStreamProvider = null)
+        public static Task WriteTo(this Tag tag, Stream target, int timestamp, IMemoryStreamProvider? memoryStreamProvider = null)
+            => tag.WriteTo(target, timestamp, memoryStreamProvider, null);
+
+        internal static async Task WriteTo(this Tag tag, Stream target, int timestamp, IMemoryStreamProvider? memoryStreamProvider,
+            ISpaceCheckedFlvWriterTargetProvider? spaceCheck)
         {
             var buffer = ArrayPool<byte>.Shared.Rent(11);
             var dispose = true;
@@ -100,6 +104,8 @@ namespace BililiveRecorder.Flv
                 buffer[9] = 0;
                 buffer[10] = 0;
 
+                // data reflects any NAL units removed by the processing pipeline.
+                spaceCheck?.CheckBeforeAppend(11 + data.Length + 4);
                 await target.WriteAsync(buffer, 0, 11).ConfigureAwait(false);
                 await data.CopyToAsync(target).ConfigureAwait(false);
 

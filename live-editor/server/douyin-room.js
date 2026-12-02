@@ -27,7 +27,8 @@ export async function readBoundedResponse(response, maxBytes = 8 * 1024 * 1024) 
   }
   return Buffer.concat(chunks).toString('utf8');
 }
-function reflowWebRid(html,url) {
+const validShareId=value=>typeof value==='string'&&/^[1-9]\d{0,19}$/.test(value);
+function reflowRoom(html,url) {
   const roomId=url.hostname==='webcast.amemv.com'&&/^\/douyin\/webcast\/reflow\/([1-9]\d{0,19})\/?$/.exec(url.pathname)?.[1];
   if(!roomId)return '';
   // Mobile shares embed the requested room in React Flight data. Parse only
@@ -37,7 +38,7 @@ function reflowWebRid(html,url) {
     if(chunks.length>=128)return '';
     try{const value=JSON.parse(match[1]);if(value[0]===1&&typeof value[1]==='string')chunks.push(value[1]);}catch{}
   }
-  const ids=new Set();
+  let found=null;
   for(let i=0;i<chunks.length;i++)for(const start of chunks[i].matchAll(/(?:^|\n)[\da-f]+:(?=\[)/gi)) {
     // Flight text records are length-delimited and need not end in a newline.
     // A new script chunk can begin the model record immediately after one.
@@ -48,10 +49,12 @@ function reflowWebRid(html,url) {
       const node=JSON.parse(line),props=node?.[3],room=props?.data?.room;
       if(node?.[0]!=='$'||props.hasError!==false||props.id!==roomId||room?.idStr!==roomId)continue;
       const webRid=room.owner?.webRid;
-      if(typeof webRid==='string'&&/^[1-9]\d{0,19}$/.test(webRid)&&Array.isArray(room.owner?.ownRoom?.roomIdsStr)&&room.owner.ownRoom.roomIdsStr.includes(roomId))ids.add(webRid);
+      if(!validShareId(webRid)||!Array.isArray(room.owner?.ownRoom?.roomIdsStr)||!room.owner.ownRoom.roomIdsStr.includes(roomId))continue;
+      if(found&&(found.owner.webRid!==webRid||found.owner.idStr!==room.owner.idStr||found.status!==room.status))return null;
+      found=room;
     }catch{}
   }
-  return ids.size===1?[...ids][0]:'';
+  return found;
 }
 function isLiveRoomQueryPage(url) {
   if (url.hostname === 'live.douyin.com') return url.pathname === '/' || url.pathname.startsWith('/categorynew/');
@@ -78,8 +81,14 @@ export async function resolveDouyinLink(input, { request = fetch, signal } = {})
     const next = response.headers.get('location');
     if (next) { await response.body?.cancel(); url = safeDouyinLink(new URL(next, url)); continue; }
     const html = await readBoundedResponse(response);
-    const sharedRoom=reflowWebRid(html,url);
-    if(sharedRoom)return resolveDouyinLink('https://live.douyin.com/'+sharedRoom,{request,signal});
+    const sharedRoom=reflowRoom(html,url);
+    if(sharedRoom){
+      const descriptor=await resolveDouyinLink('https://live.douyin.com/'+sharedRoom.owner.webRid,{request,signal});
+      if(sharedRoom.liveTypeAudio===true&&validShareId(sharedRoom.owner.idStr)){
+        descriptor.radioShare={roomId:sharedRoom.idStr,ownerId:sharedRoom.owner.idStr};
+      }
+      return descriptor;
+    }
     // A page can contain recommended rooms. Only an explicit canonical live
     // link identifies the shared room; never pick the first recommendation.
     const canonical=html.match(/<link\b[^>]*rel=["']canonical["'][^>]*href=["'](https:\/\/live\.douyin\.com\/\d{1,20})\/?["']/i)?.[1];
@@ -124,22 +133,23 @@ function parseStreamObject(value) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
 }
 
-export function douyinStreamCandidates(stream) {
+export function douyinStreamCandidates(stream,{radio=false}={}) {
   if (!stream) return [];
   const candidates = [], incompatible = new Set();
   function add(protocol, input, quality, parameters = {}, cameraLayout) {
-    if (typeof input !== 'string' || /^ao$|audio.?only/i.test(quality)) return;
+    const audioOnly=/^ao$|audio.?only/i.test(quality);
+    if (typeof input !== 'string' || (audioOnly&&!radio)) return;
     const url = safeStreamUrl(input);
     if (!url) return;
     const video = parameters.VCodec || parameters.vcodec || parameters.v_codec || parameters.codec || '';
-    const audio = parameters.ACodec || parameters.acodec || '';
+    const audio = parameters.ACodec || parameters.acodec || parameters.a_codec || '';
     // A legacy map sometimes repeats a URL whose SDK description identifies
     // an unsupported codec. Exclude that URL from every alias.
     if (/h\.?265|hevc|bytevc1|av01|av1|vp9/i.test(quality + ' ' + video) || /opus|ac-?3|mp3/i.test(audio)) {
       incompatible.add(url);
       return;
     }
-    candidates.push({ protocol, url, quality, priority:qualityRanks[quality.toLowerCase()] ?? 10,
+    candidates.push({ protocol, url, quality, ...(radio?{radio:true}:{}), ...(audioOnly?{audioOnly:true}:{}), priority:qualityRanks[quality.toLowerCase()] ?? 10,
       bitrate:Number(parameters.vbitrate) || 0, ...(cameraLayout ? {cameraLayout} : {}) });
   }
   function readSdk(pull, cameraLayout) {
@@ -168,7 +178,8 @@ export function douyinStreamCandidates(stream) {
 
   // Keep the existing independent-camera FLV and mixed FLV preferences.
   // Carry the exact crop on each candidate when switching CDNs or protocols.
-  candidates.sort((a, b) => Number(a.protocol === 'hls') - Number(b.protocol === 'hls')
+  candidates.sort((a, b) => Number(!!a.audioOnly) - Number(!!b.audioOnly)
+    || Number(a.protocol === 'hls') - Number(b.protocol === 'hls')
     || Number(Boolean(b.cameraLayout)) - Number(Boolean(a.cameraLayout))
     || b.priority - a.priority || b.bitrate - a.bitrate);
   const seen = new Set(incompatible);
@@ -188,7 +199,7 @@ export function selectDouyinIndependentFlv(stream) {
 }
 
 export class DouyinResolver {
-  constructor({ request = fetch, now = Date.now, credentials } = {}) { this.request = request; this.now = now; this.credentials=credentials;this.visitor = null; this.refreshing = null; }
+  constructor({ request = fetch, now = Date.now, credentials } = {}) { this.request = request; this.now = now; this.credentials=credentials;this.visitor = null; this.refreshing = null;this.endedRadioShares=new Map(); }
   async verifyCookie({cookie=this.credentials?.get('douyin'),signal=AbortSignal.timeout(8000)}={}){
     const query=new URLSearchParams({room_id:'0',aid:'6383',app_name:'douyin_web',live_id:'1',device_platform:'web'});
     const response=await this.request('https://live.douyin.com/webcast/user/me/?'+query,{
@@ -227,31 +238,78 @@ export class DouyinResolver {
     })().finally(() => { this.refreshing = null; });
     return this.refreshing;
   }
-  async room(webRid, { signal } = {}) {
+  async sharedRadio(webRid,share,signal) {
+    const key=webRid+':'+share.roomId+':'+share.ownerId,now=this.now();
+    if(this.endedRadioShares.get(key)>now)return null;
+    const url=new URL('https://webcast.amemv.com/douyin/webcast/reflow/'+share.roomId);
+    const response=await this.request(url,{signal,redirect:'error',cache:'no-store',headers:{'User-Agent':DOUYIN_USER_AGENT}});
+    const gone=response.status===410;
+    let room;
+    if(gone||response.status===404)await response.body?.cancel();
+    else room=reflowRoom(await readBoundedResponse(response),url);
+    const matches=room&&room.owner.webRid===webRid&&room.owner.idStr===share.ownerId;
+    // An old share can still carry status=2 and expired playback addresses.
+    // Live radio pages currently advance lastPingTime about once per minute.
+    const age=this.now()/1000-Number(room?.lastPingTime);
+    if(gone||matches&&([3,4].includes(room.status)||Number(room.streamCloseTime)>0||room.isReplay||(room.lastPingTime>0&&age>1800))){
+      // A new broadcast has a new key and is checked immediately.
+      for(const [old,until] of this.endedRadioShares)if(until<=now)this.endedRadioShares.delete(old);
+      this.endedRadioShares.set(key,now+600000);
+      return null;
+    }
+    if(!matches||room.status!==2||room.liveTypeAudio!==true||Number(room.mosaicStatus)>0||
+      !Number.isFinite(age)||age < -30||age > 180)return null;
+    const media=room.streamUrl||{};
+    const streams=douyinStreamCandidates({
+      flv_pull_url:media.flvPullUrl,flv_pull_url_params:media.flvPullUrlParams,
+      hls_pull_url:media.hlsPullUrl,hls_pull_url_map:media.hlsPullUrlMap,hls_pull_url_params:media.hlsPullUrlParams,
+      live_core_sdk_data:{pull_data:{stream_data:media.liveCoreSdkData?.pullData?.streamData}},
+    },{radio:true});
+    const avatar=avatarUrl({avatar_medium:{url_list:room.owner.avatarMedium?.urlList},avatar_thumb:{url_list:room.owner.avatarThumb?.urlList}});
+    return {platform:'douyin',webRid,roomId:room.idStr,ownerId:share.ownerId,streaming:true,radio:true,
+      title:String(room.title||'抖音电台').slice(0,300),name:String(room.owner.nickname||'抖音直播间').slice(0,100),
+      avatarUrl:avatar,stream:streams[0]??null,streams};
+  }
+  async room(webRid, { signal, radioShare } = {}) {
     if (!/^\d{1,20}$/.test(webRid)) throw new Error('抖音房间编号无效。');
     signal ||= AbortSignal.timeout(15000);
     const login=this.credentials?.get('douyin')||'';
     const visitor=await this.cookie(signal);
-    if(login!==(this.credentials?.get('douyin')||''))return this.room(webRid,{signal});
+    if(login!==(this.credentials?.get('douyin')||''))return this.room(webRid,{signal,radioShare});
     const query = new URLSearchParams({ aid: '6383', app_name: 'douyin_web', live_id: '1', device_platform: 'web',
       language: 'zh-CN', web_rid: webRid, browser_name: 'Chrome', browser_version: '140.0.0.0', browser_language: 'zh-CN',
       browser_platform: 'Win32', is_need_double_stream: 'true', msToken: '' });
     const url = 'https://live.douyin.com/webcast/room/web/enter/?' + query + '&a_bogus=' + encodeURIComponent(signRoomQuery(query.toString(), DOUYIN_USER_AGENT));
     const response = await this.request(url, { signal, redirect:'error', headers: { 'User-Agent': DOUYIN_USER_AGENT, Referer: 'https://live.douyin.com/', Cookie: visitor.cookie } });
     let data; try { data = JSON.parse(await readBoundedResponse(response)); } catch (error) { this.visitor = null; throw new Error('抖音暂时未返回直播信息，请稍后重试。', { cause: error }); }
-    if(login!==(this.credentials?.get('douyin')||''))return this.room(webRid,{signal});
+    if(login!==(this.credentials?.get('douyin')||''))return this.room(webRid,{signal,radioShare});
     if(data.status_code===0&&Array.isArray(data.data?.data)&&data.data.data.length===0){
       // An identified anchor can be offline before a webcast room exists.
       const owner=data.data.user;
+      if(validShareId(radioShare?.roomId)&&validShareId(radioShare?.ownerId)&&radioShare.ownerId===owner?.id_str){
+        const radio=await this.sharedRadio(webRid,radioShare,signal);
+        if(login!==(this.credentials?.get('douyin')||''))return this.room(webRid,{signal,radioShare});
+        if(radio)return {...radio,cookie:visitor.cookie,userUniqueId:visitor.userUniqueId};
+      }
       if(/^\d{1,20}$/.test(owner?.id_str||'')&&BigInt(owner.id_str)>0n&&typeof owner.nickname==='string'&&owner.nickname.trim())return {platform:'douyin',webRid,ownerId:owner.id_str,roomId:'',streaming:false,title:'',name:owner.nickname.slice(0,100),stream:null,cookie:visitor.cookie,userUniqueId:visitor.userUniqueId};
       const error=new Error('未找到抖音直播间。');error.code='ROOM_NOT_FOUND';throw error;
     }
     const room = data?.data?.data?.[0];
     if (data.status_code !== 0 || !room || ![2,3,4].includes(Number(room.status))) throw new Error('抖音直播信息无效，请稍后重试。');
-    const roomId = String(room.id_str || ''), streams = Number(room.status) === 2 ? douyinStreamCandidates(room.stream_url) : [];
+    const roomId=String(room.id_str||''),ownerId=String(room.owner?.id_str||data.data.user?.id_str||'');
+    // Some desktop responses omit live_type_audio for the same verified radio broadcast.
+    const sameShare=validShareId(roomId)&&validShareId(ownerId)&&roomId===radioShare?.roomId&&ownerId===radioShare?.ownerId;
+    const radio=room.live_type_audio===true||room.live_type_audio==null&&sameShare;
+    const streams=Number(room.status)===2?douyinStreamCandidates(room.stream_url,{radio}):[];
     if (!/^\d{1,20}$/.test(roomId)) throw new Error('抖音未返回有效房间编号。');
+    if(radio&&sameShare&&Number(room.status)===2&&!streams.length){
+      const shared=await this.sharedRadio(webRid,radioShare,signal);
+      if(login!==(this.credentials?.get('douyin')||''))return this.room(webRid,{signal,radioShare});
+      if(shared?.stream)return {...shared,cookie:visitor.cookie,userUniqueId:visitor.userUniqueId};
+    }
     return { platform: 'douyin', webRid, roomId, streaming: Number(room.status) === 2,
-      ownerId:String(room.owner?.id_str||data.data.user?.id_str||''),
+      ownerId,
+      ...(radio?{radio:true,avatarUrl:avatarUrl(room.owner)||avatarUrl(data.data.user)}:{}),
       title: String(room.title || '抖音直播').slice(0,300), name: String(room.owner?.nickname || data.data.user?.nickname || '抖音直播间').slice(0,100),
       stream:streams[0] ?? null, streams, cookie: visitor.cookie, userUniqueId: visitor.userUniqueId };
   }

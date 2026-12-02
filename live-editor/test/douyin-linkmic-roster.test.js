@@ -82,17 +82,21 @@ test('network, authentication, malformed responses and rate limits do not fan ou
 });
 
 test('profile-follow discovery confirms a new-mode guest only after exact current-room membership verification',async()=>{
-  let members=[position()],currentRoom=roomId;
+  const webRid='840671433335';
+  let members=[position()],currentRoom=roomId,currentWebRid=webRid,currentOwner=anchorId;
   const {resolver}=fixture(),request=resolver.request;
   resolver.request=async(url,options)=>new URL(url).pathname.endsWith('/v3/')?new Response(JSON.stringify(roster(members))):request(url,options);
-  resolver.room=async()=>({webRid:'840671433335',roomId:currentRoom,ownerId:anchorId,streaming:true,stream:{url:'fixture'}});
+  resolver.room=async()=>({webRid:currentWebRid,roomId:currentRoom,ownerId:currentOwner,streaming:true,stream:{url:'fixture'}});
   const discovery=new DouyinUserDiscovery({resolver,request:async()=>new Response(null,{status:302,headers:{location:'https://live.douyin.com/840671433335'}})});
   discovery.json=async()=>({status_code:0,data:[{user_live:[{user_id_str:uid,live_status:2,room_id_str:roomId}]}]});
   assert.equal((await discovery.observe(uid)).state,'guest-confirmed');
   members=[position('999')];assert.equal((await discovery.observe(uid)).state,'unknown');
   members=[position(uid,{status:0})];assert.equal((await discovery.observe(uid)).state,'unknown');
   members=[position()];currentRoom='999';assert.equal((await discovery.observe(uid)).state,'unknown');
-  currentRoom=roomId;resolver.room=async()=>({roomId,ownerId:uid,streaming:true,stream:{url:'fixture'}});
+  currentRoom=roomId;currentOwner=uid;
   resolver.linkmic=async()=>assert.fail('self live does not require a guest roster');
+  currentWebRid='999';assert.equal((await discovery.observe(uid)).state,'unknown');
+  currentWebRid=undefined;assert.equal((await discovery.observe(uid)).state,'unknown');
+  currentWebRid=webRid;
   assert.equal((await discovery.observe(uid)).state,'self-live');
 });

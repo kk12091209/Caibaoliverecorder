@@ -190,7 +190,7 @@ namespace BililiveRecorder.Core
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     {
-                        this.logger.Error(ex, "原片磁盘已满，已停止录制；暂时无法保存跨重启停止状态。");
+                        this.logger.Error(ex, "原片存储空间不足，已停止录制。暂时无法保存跨重启停止状态。");
                     }
                 }
                 this.SetDiskFullSession(task.SessionId);

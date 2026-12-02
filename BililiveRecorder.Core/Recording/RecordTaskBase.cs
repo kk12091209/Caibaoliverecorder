@@ -41,6 +41,7 @@ namespace BililiveRecorder.Core.Recording
         private readonly FileNameGenerator fileNameGenerator;
         private readonly UserScriptRunner userScriptRunner;
         private readonly RecordingRouteRecovery recovery;
+        private readonly RecordingOutputSpace outputSpace = new();
         private readonly object backupLock = new();
         private BilibiliRecordingSource? activeSource;
         private BilibiliBackupProbe? backupProbe;
@@ -99,11 +100,22 @@ namespace BililiveRecorder.Core.Recording
         public Guid SessionId { get; } = Guid.NewGuid();
         public bool OutputDiskFull { get; private set; }
 
+        protected virtual void CheckOutputSpace(string fullPath, long upcomingBytes, bool opening = false)
+        {
+            try { this.outputSpace.Check(fullPath, upcomingBytes, opening); }
+            catch (RecordingLowSpaceException error)
+            {
+                this.MarkOutputDiskFull(error);
+                throw;
+            }
+        }
+
         // Call only at a primary FLV filesystem operation. A read from the
         // network or an optional diagnostic/sidecar write cannot stop a room.
         protected bool MarkOutputDiskFull(Exception error)
         {
             if (!OutputSpaceError.IsFull(error)) return false;
+            if (this.OutputDiskFull) return true;
             this.OutputDiskFull = true;
             if (this.room is Room owner) owner.StopForDiskFull(this);
             return true;

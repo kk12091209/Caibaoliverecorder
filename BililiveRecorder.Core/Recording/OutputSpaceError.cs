@@ -8,6 +8,7 @@ namespace BililiveRecorder.Core.Recording
     {
         internal static bool IsFull(Exception error)
         {
+            if (error is RecordingLowSpaceException) return true;
             if (error is not IOException io) return false;
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
                 return io.HResult is unchecked((int)0x80070027) or unchecked((int)0x80070070) or unchecked((int)0x8007050F);

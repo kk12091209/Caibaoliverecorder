@@ -616,7 +616,7 @@ namespace BililiveRecorder.Core.Recording
             this.pendingStats = e;
         }
 
-        internal class WriterTargetProvider : IFlvWriterTargetProvider
+        internal class WriterTargetProvider : ISpaceCheckedFlvWriterTargetProvider
         {
             private readonly StandardRecordTask task;
             private readonly Func<(string fullPath, string relativePath), FileStream, RecordFileOpeningEventArgs> OnNewFile;
@@ -637,6 +637,8 @@ namespace BililiveRecorder.Core.Recording
                 try
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(paths.fullPath)!);
+                    // 9-byte FLV header and the initial 4-byte PreviousTagSize.
+                    this.task.CheckOutputSpace(paths.fullPath, 13, opening: true);
                     stream = new FileStream(paths.fullPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read);
                 }
                 catch (IOException ex)
@@ -646,6 +648,11 @@ namespace BililiveRecorder.Core.Recording
                 }
                 try { return (stream, this.currentFile = this.OnNewFile(paths, stream)); }
                 catch { stream.Dispose(); throw; }
+            }
+
+            public void CheckBeforeAppend(long bytes)
+            {
+                if (this.currentFile is { } file) this.task.CheckOutputSpace(file.FullPath, bytes);
             }
 
             public void FileClosed(RecordFileOpeningEventArgs file)

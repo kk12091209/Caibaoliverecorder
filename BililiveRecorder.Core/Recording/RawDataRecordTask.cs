@@ -5,6 +5,7 @@ using BililiveRecorder.Core.Api;
 using BililiveRecorder.Core.Event;
 using BililiveRecorder.Core.Scripting;
 using BililiveRecorder.Core.Templating;
+using Microsoft.Win32.SafeHandles;
 using Serilog;
 
 namespace BililiveRecorder.Core.Recording
@@ -32,6 +33,7 @@ namespace BililiveRecorder.Core.Recording
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+                this.CheckOutputSpace(fullPath, 13, opening: true);
                 file = new FileStream(fullPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read);
             }
             catch (Exception ex) when (this.MarkOutputDiskFull(ex))
@@ -60,8 +62,15 @@ namespace BililiveRecorder.Core.Recording
 
         internal async Task WriteStreamToFileAsync(Stream stream, FileStream file, RecordFileOpeningEventArgs opening)
         {
+            var tail = new RawFlvTail();
+            SafeFileHandle? handle = null;
+            var keepHandle = false;
             try
             {
+                // DisposeAsync can be the first operation to report ENOSPC. Keep access to the
+                // original file through that point even if its directory entry is replaced.
+                handle = file.SafeFileHandle;
+                handle.DangerousAddRef(ref keepHandle);
                 var buffer = new byte[1024 * 8];
 
                 while (!this.ct.IsCancellationRequested)
@@ -82,6 +91,15 @@ namespace BililiveRecorder.Core.Recording
 
                     this.ioDiskStopwatch.Restart();
 
+                    var completeBytes = tail.Observe(buffer.AsSpan(0, bytesRead));
+                    try { this.CheckOutputSpace(opening.FullPath, bytesRead); }
+                    catch (Exception ex) when (this.MarkOutputDiskFull(ex))
+                    {
+                        this.logger.Warning(ex, "原片目录达到空间预留线，正在关闭录制文件");
+                        // A reserve stop still has headroom for the end of a tag already in hand.
+                        if (ex is not RecordingLowSpaceException || completeBytes == 0) break;
+                        bytesRead = completeBytes;
+                    }
                     try
                     {
 #if NET6_0_OR_GREATER
@@ -105,6 +123,7 @@ namespace BililiveRecorder.Core.Recording
                         this.ioDiskWrittenBytes += bytesRead;
                     }
                     this.ioDiskStopwatch.Reset();
+                    if (this.OutputDiskFull) break;
                 }
             }
             catch (OperationCanceledException ex)
@@ -151,13 +170,19 @@ namespace BililiveRecorder.Core.Recording
                     this.logger.Warning(ex, "关闭原片时发生错误");
                 }
 
-                // On a failed buffered write, FileStream.Length can include bytes
-                // that never reached disk. Observe the resulting file after close.
-                if (fileSize < 0)
+                try
                 {
-                    try { fileSize = new FileInfo(opening.FullPath).Length; }
-                    catch (Exception ex) { this.logger.Warning(ex, "无法核对原片落盘大小"); }
+                    if (keepHandle && (this.OutputDiskFull || fileSize < 0))
+                    {
+                        using var borrowed = new SafeFileHandle(handle!.DangerousGetHandle(), ownsHandle: false);
+                        using var original = new FileStream(borrowed, FileAccess.ReadWrite);
+                        fileSize = original.Length;
+                        if (this.OutputDiskFull)
+                            fileSize = tail.TrimIncompleteTag(original);
+                    }
                 }
+                catch (Exception ex) { this.logger.Warning(ex, "无法核对原片收尾"); }
+                finally { if (keepHandle) handle!.DangerousRelease(); }
 
                 try
                 {

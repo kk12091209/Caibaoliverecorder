@@ -8,16 +8,17 @@ import {DouyinPlatform} from '../server/douyin-platform.js';
 import {XiaohongshuPlatform} from '../server/xiaohongshu-platform.js';
 import {FLV_HEADER,Ingestor} from '../server/ingest.js';
 import {Store} from '../server/store.js';
-import {hasRecordingSpace} from '../server/recording-disk-space.js';
+import {hasRecordingSpace, OriginalDiskSpaceGuard} from '../server/recording-disk-space.js';
 import {flvTag} from './helpers/source-stream-fixture.js';
 
 const media=Buffer.concat([FLV_HEADER,flvTag(9,0,24,{header:true}),flvTag(9,0,24,{key:true}),flvTag(9,1000,24,{key:true})]);
 const twoGiB=2n*1024n**3n;
+const reserve=256n*1024n**2n;
 
-async function fixture(t,platform,{code='ENOSPC',failures=1,at='sync',dbCloseFailures=0,denyTrim=false,denyStopSetting=false}={}) {
+async function fixture(t,platform,{code='ENOSPC',failures=1,at='sync',dbCloseFailures=0,denyTrim=false,denyStopSetting=false,available=twoGiB,onCheck,stream=media}={}) {
   const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'caibo-recorder-space-')));
   const roomInfo={webRid:'123',roomId:'456',name:'空间测试',streaming:true,stream:{url:'https://fixture.invalid/live.flv'}};
-  const f={now:Date.now(),attempts:0,checks:[],available:0n,dbAvailable:twoGiB,failures,roomInfo};
+  const f={now:Date.now(),attempts:0,checks:[],available,dbAvailable:twoGiB,failures,roomInfo,onCheck};
   const open=fs.open.bind(fs);
   t.mock.method(fs,'open',async(file,flags,...args)=>{
     const video=file.startsWith(root+path.sep) && file.endsWith('.flv') && flags==='wx';
@@ -52,7 +53,7 @@ async function fixture(t,platform,{code='ENOSPC',failures=1,at='sync',dbCloseFai
   t.mock.method(fs,'statfs',async directory=>{
     assert.ok(directory===root || directory===path.join(root,'originals',platform,'123'));
     f.checks.push(directory);
-    await f.onCheck?.();
+    await f.onCheck?.(f);
     return {bavail:directory===root?f.dbAvailable:f.available,bsize:1n};
   });
   function init() {
@@ -71,7 +72,7 @@ async function fixture(t,platform,{code='ENOSPC',failures=1,at='sync',dbCloseFai
     });
     const settings={chat:{start(){},async stop(){},async close(){}},streamUrl:x=>x,
       now:()=>f.now,pollMs:3600000,resolver:{async room(){if(f.networkLost)throw Error('offline');return roomInfo;}},
-      request:async()=>{f.attempts++;return new Response(media);}};
+      request:async()=>{f.attempts++;return new Response(stream);}};
     f.rec=platform==='douyin'?new DouyinRecorder(f.store,settings):new XiaohongshuPlatform(f.store,{xiaohongshu:{...settings,session:{}}}).core;
     f.rec.start();
   }
@@ -79,10 +80,94 @@ async function fixture(t,platform,{code='ENOSPC',failures=1,at='sync',dbCloseFai
   init();
   await f.rec.add({webRid:'123'});f.room=f.rec.room('123');await f.room.active;
   f.first=f.store.get('SELECT * FROM sources ORDER BY rowid LIMIT 1');
+  f.captureChecks=f.checks.splice(0);
   f.poll=async elapsed=>{f.now+=elapsed;await f.rec.poll(true);await f.room.active;};
   f.restart=async()=>{await f.rec.close();f.store.close();init();f.room=f.rec.entries.get('123');await f.rec.poll();await f.room?.active;};
   return f;
 }
+
+for (const platform of ['douyin','xiaohongshu']) {
+  test(platform+' 原片卷剩余 256 MiB 时在建片前停录，重启后只接受显式手动恢复',async t=>{
+    const f=await fixture(t,platform,{available:reserve,failures:0});
+    assert.equal(f.first,undefined);
+    assert.equal(f.room.storageFullStopped,true);
+    assert.equal(f.captureChecks.length,1);
+    assert.ok(f.captureChecks[0].endsWith(path.join('originals',platform,'123')));
+    f.available=twoGiB;await f.restart();
+    if(!f.room){await f.rec.add({webRid:'123'});f.room=f.rec.room('123');}
+    await f.poll(3600000);
+    assert.equal(f.room.storageFullStopped,true);assert.equal(f.attempts,1);
+    f.available=twoGiB-1n;await assert.rejects(f.rec.startRoom('123'),/2 GiB/);
+    f.available=twoGiB;await f.rec.startRoom('123');await f.room.active;
+    assert.equal(f.room.storageFullStopped,false);
+    assert.deepEqual(await fs.readFile(f.store.get('SELECT path FROM sources').path),media);
+  });
+}
+
+test('单次接收超过 8 MiB 时在同批完整标签之间重新核对空间，随后仍可建立索引',async t=>{
+  const packets=[FLV_HEADER,flvTag(9,0,24,{header:true})];
+  for(let n=0;n<10;n++)packets.push(flvTag(9,n*1000,1024**2,{key:true}));
+  const f=await fixture(t,'douyin',{stream:Buffer.concat(packets),failures:0,onCheck(f){
+    if(f.checks.length===2)f.available=reserve;
+  }});
+  assert.equal(f.captureChecks.length,2);
+  assert.equal(f.room.storageFullStopped,true);assert.equal(f.first.closed,1);
+  assert.deepEqual(await fs.readFile(f.first.path),Buffer.concat(packets.slice(0,10)));
+  const ingest=new Ingestor(f.store);await ingest.tick();
+  assert.equal(f.store.get('SELECT closed FROM sources WHERE id=?',f.first.id).closed,2);
+});
+
+test('已知下一个标签刚好会触及预留线时停在前一个完整标签末尾',async t=>{
+  const first=media.subarray(0,media.length-flvTag(9,1000,24,{key:true}).length);
+  const f=await fixture(t,'xiaohongshu',{available:reserve+BigInt(media.length),failures:0,onCheck(f){
+    if(f.checks.length===2)f.available-=BigInt(first.length);
+  }});
+  assert.equal(f.captureChecks.length,2);
+  assert.equal(f.room.storageFullStopped,true);assert.equal(f.first.closed,1);
+  assert.deepEqual(await fs.readFile(f.first.path),first);
+});
+
+test('临近预留线时释放了空间，再查实际原片卷后保留全部标签',async t=>{
+  const f=await fixture(t,'douyin',{available:reserve+BigInt(media.length),failures:0,onCheck(f){
+    if(f.checks.length===2)f.available=twoGiB;
+  }});
+  assert.equal(f.captureChecks.length,2);
+  assert.equal(f.room.storageFullStopped,false);
+  assert.deepEqual(await fs.readFile(f.first.path),media);
+});
+
+test('写完最后一个完整标签仍比预留线多一字节，整份原片正常收尾',async t=>{
+  const f=await fixture(t,'douyin',{available:reserve+BigInt(media.length)+1n,failures:0});
+  assert.equal(f.captureChecks.length,1);assert.equal(f.room.storageFullStopped,false);
+  assert.deepEqual(await fs.readFile(f.first.path),media);
+});
+
+test('空间查询失败不影响原片，失效查询按时间和字节数限频',async t=>{
+  const f=await fixture(t,'xiaohongshu',{failures:0,onCheck(){throw Object.assign(Error('denied'),{code:'EACCES'});}});
+  assert.equal(f.captureChecks.length,1);assert.equal(f.room.storageFullStopped,false);
+  assert.deepEqual(await fs.readFile(f.first.path),media);
+  const guard=new OriginalDiskSpaceGuard(f.captureChecks[0],()=>f.now);
+  const signal=new AbortController().signal;
+  await guard.check(0,13,signal);
+  f.now+=1999;assert.equal(guard.due(8*1024**2-1,4096),false);
+  f.now++;assert.equal(guard.due(0,4096),true);
+  await guard.check(0,4096,signal);
+  assert.equal(guard.due(8*1024**2,4096),true);
+  f.onCheck=()=>{f.available=reserve;};
+  await assert.rejects(guard.check(8*1024**2,4096,signal),{code:'RECORDING_LOW_SPACE'});
+});
+
+test('正在录制的目录消失时不使用父目录的空间误判当前打开的原片',async t=>{
+  const room=path.resolve('/fixture/originals/room'),queries=[];
+  t.mock.method(fs,'statfs',async directory=>{
+    queries.push(directory);
+    if(directory===room)throw Object.assign(Error('missing'),{code:'ENOENT'});
+    return {bavail:0n,bsize:4096n};
+  });
+  const guard=new OriginalDiskSpaceGuard(room,Date.now);
+  await guard.check(0,13,new AbortController().signal);
+  assert.deepEqual(queries,[room]);
+});
 
 for(const [platform,code,at] of [
   ['douyin','ENOSPC','open'],['douyin','ENOSPC','write'],

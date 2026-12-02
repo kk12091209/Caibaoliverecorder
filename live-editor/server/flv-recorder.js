@@ -5,7 +5,7 @@ import {DouyinStreamChange as StreamChange} from './douyin-flv.js';
 import {deferRecordingRoute, openRecordingInput} from './recording-input.js';
 import {chatRate} from './chat-rules.js';
 import {observeWrittenRecordingFiles,sealWrittenRecordingFiles} from './recording-file-receipts.js';
-import {hasRecordingSpace, isOriginalDiskFull, isRecordingSpaceError} from './recording-disk-space.js';
+import {hasRecordingSpace, isOriginalDiskFull, isRecordingSpaceError, OriginalDiskSpaceGuard} from './recording-disk-space.js';
 import {recordingDiskLatch} from './recording-disk-latch.js';
 
 const diskStopMessage='原片磁盘空间或写入配额不足，录制已停止。腾出空间后请手动开始录制。';
@@ -111,7 +111,10 @@ export class FlvRecorder {
 
   save() {
     const rooms = [...this.entries.values()].filter(room => !room.followOnly)
-      .map(({webRid,name,title,autoRecord,enabled,storageFullStopped}) => ({webRid,name,title,autoRecord,enabled,...(storageFullStopped && {storageFullStopped:true})}));
+      .map(room => {
+        const {webRid,name,title,autoRecord,enabled,storageFullStopped}=room;
+        return {webRid,name,title,autoRecord,enabled,...(storageFullStopped && {storageFullStopped:true}),...this.roomLookupDetails?.(room)};
+      });
     const serialized = JSON.stringify(rooms);
     if (serialized === this.savedRoomsJson) return;
     this.store.setting(this.platform+'-rooms', rooms);
@@ -123,7 +126,7 @@ export class FlvRecorder {
     if(!room || !this.continuesBroadcast(room,metadata))this.policy?.assertAllowed(this.platform,metadata.ownerId);
     if(!room){if(this.entries.size>=64)throw Error(this.label+'监控房间已达上限。');room=this.entry({...metadata,autoRecord:false,enabled:false});room.followOnly=true;this.entries.set(room.webRid,room);}
     if(room.actualRoom&&room.actualRoom!==metadata.roomId)await this.finish(room);
-    this.assertOpen();if(!isCurrent())throw Error('跟随任务已变化。');room.metadata=metadata;room.name=metadata.name;room.title=metadata.title;room.streaming=metadata.streaming;room.followers.set(uid,metadata.roomId);room.nextPoll=this.now()+15000;this.maybeRecord(room);
+    this.assertOpen();if(!isCurrent())throw Error('跟随任务已变化。');Object.assign(room,this.roomLookupDetails?.(metadata));room.metadata=metadata;room.name=metadata.name;room.title=metadata.title;room.streaming=metadata.streaming;room.followers.set(uid,metadata.roomId);room.nextPoll=this.now()+15000;this.maybeRecord(room);
   }
   async releaseFollow(uid,webRid){
     const room=this.entries.get(webRid);if(!room)return;room.followers.delete(uid);
@@ -169,9 +172,10 @@ export class FlvRecorder {
       const scan=async()=>{while(cursor<rooms.length&&!this.closed&&!this.paused){const room=rooms[cursor++];
         try{
           const version=this.credentialVersion;
-          const metadata=await this.resolver.room(room.webRid,{signal:AbortSignal.any([this.shutdown.signal,AbortSignal.timeout(15000)])});
-          if(this.closed||!this.entries.has(room.webRid)||version!==this.credentialVersion)continue;
-          this.validateMetadata?.(room,metadata);
+          const details=this.roomLookupDetails?.(room);
+          const metadata=await this.resolver.room(room.webRid,{signal:AbortSignal.any([this.shutdown.signal,AbortSignal.timeout(15000)]),...details});
+          if(this.closed||this.entries.get(room.webRid)!==room||version!==this.credentialVersion)continue;
+          if(this.validateMetadata?.(room,metadata,details)===false)continue;
           room.metadata=metadata;room.name=metadata.name;room.title=metadata.title;room.streaming=metadata.streaming;if(!room.blocked&&!room.storageFullStopped)room.error='';
           if(room.sourceId)this.chat.update?.(room.sourceId,{cookie:metadata.cookie,userUniqueId:metadata.userUniqueId},{reauthenticate:room.credentialsPending===true});
           room.credentialsPending=false;
@@ -308,6 +312,7 @@ export class FlvRecorder {
     },this.watchdogMs);
     const signal=AbortSignal.any([this.shutdown.signal,abort.signal]);
     const directory=path.join(this.store.root,'originals',this.platform,room.webRid);
+    const spaceGuard=new OriginalDiskSpaceGuard(directory,this.now);
     try{
       input=await openRecordingInput(metadata,this,signal,room.routePass,room.deferredRoutes);
       signal.throwIfAborted();
@@ -321,6 +326,8 @@ export class FlvRecorder {
       const wall=new Date(this.now()).toISOString();
       writingOriginal=true;
       await fs.mkdir(directory,{recursive:true});const file=path.join(directory,wall.replace(/[^\d]/g,'')+'-'+randomUUID()+'.flv');
+      await spaceGuard.check(completeBytes,13,signal); // Standard FLV header and first PreviousTagSize.
+      signal.throwIfAborted();
       flv=await fs.open(file,'wx');
       writingOriginal=false;
       session=room.session&&this.store.session(room.session);
@@ -377,7 +384,10 @@ export class FlvRecorder {
         const started=this.now();let written=0;
         room.progress.inFlightWriteSince=started;
         writingOriginal=true;
-        for(const bytes of frames){await writeAll(flv,bytes);written+=bytes.length;completeBytes+=bytes.length;}
+        for(const bytes of frames){
+          if(spaceGuard.due(completeBytes,bytes.length))await spaceGuard.check(completeBytes,bytes.length,signal);
+          await writeAll(flv,bytes);written+=bytes.length;completeBytes+=bytes.length;
+        }
         writingOriginal=false;
         room.progress.bytes+=written;room.progress.mediaMs=normalizer.duration*1000;
         lastData=this.now();room.progress.writeLatencyMs=Math.max(0,lastData-started);room.progress.inFlightWriteSince=null;room.progress.observedAt=lastData;
@@ -395,7 +405,7 @@ export class FlvRecorder {
     }catch(error){
       recoverable=signal.aborted?(signal.reason?.code==='DOUYIN_STREAM_CHANGE'?signal.reason:null):error.code==='DOUYIN_STREAM_CHANGE'?error:null;
       if(!this.closed&&(!room.abort?.signal.aborted||room.abort.signal.reason?.message==='直播连接超时。'))this.store.diagnostics?.record(this.label+'录制连接',error,{level:'警告'});
-      if(writingOriginal && isOriginalDiskFull(error)){
+      if(writingOriginal && (isOriginalDiskFull(error) || error.code==='RECORDING_LOW_SPACE')){
         spaceError=error;this.stopForFullDisk(room);
         // Each buffer is one complete FLV header or tag. Drop only a short write
         // acknowledged by this writer on its exclusive-create file handle.
