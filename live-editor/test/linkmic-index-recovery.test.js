@@ -97,6 +97,44 @@ test('presentation timestamps beyond the live reordering window are repaired exa
   assert.deepEqual(entries,[[1,false],[1.5,true],[4,false]]);
 });
 
+test('a sealed original with a truncated tag uses complete registered chunks',async t=>{
+  const f=await fixture(t);
+  f.store.setting('linkmic-index:'+f.source.id,{version:14,complete:true});
+  const good=packet(voice(1),1200),fragment=path.join(f.root,'original.flvpart');
+  await fs.writeFile(f.file,Buffer.concat([FLV_HEADER,good,packet(voice(0),1500).subarray(0,60)]));
+  await fs.writeFile(fragment,good);
+  f.store.run('INSERT INTO chunks VALUES(?,?,?,?,?,?)',f.source.id,0,1.2,1.2,fragment,good.length);
+  await f.scan();
+  assert.equal(f.row('complete'),true);
+  assert.equal(f.row('mode'),'chunks');
+  assert.equal(f.index().events(f.session.id)[0].participants[0].speaking,true);
+});
+
+test('if both versions of the media are incomplete the old index remains until the original is usable again',async t=>{
+  const f=await fixture(t);
+  const old=JSON.stringify({participants:[]}),good=packet(voice(1),1200),fragment=path.join(f.root,'first.flvpart');
+  const partial=packet(voice(0),1500).subarray(0,60);
+  const damaged=path.join(f.root,'later.flvpart');
+  f.store.run('INSERT INTO linkmic_frames VALUES(?,?,?,?)',f.source.id,1,3,old);
+  f.store.setting('linkmic-index:'+f.source.id,{version:14,complete:true});
+  await fs.writeFile(f.file,Buffer.concat([FLV_HEADER,good,partial]));
+  await fs.writeFile(fragment,good);
+  await fs.writeFile(damaged,partial);
+  f.store.run('INSERT INTO chunks VALUES(?,?,?,?,?,?)',f.source.id,0,1.2,1.2,fragment,good.length);
+  f.store.run('INSERT INTO chunks VALUES(?,?,?,?,?,?)',f.source.id,1,1.5,1.5,damaged,partial.length);
+  await f.scan();
+  assert.equal(f.row('staging'),true);
+  assert.equal(f.row('seq'),1,'the indexer stops rather than switching repeatedly between invalid sources');
+  assert.equal(f.store.get('SELECT data FROM linkmic_frames WHERE source=?',f.source.id).data,old);
+  await fs.writeFile(f.file,Buffer.concat([FLV_HEADER,good,packet(voice(0),1500)]));
+  await f.rebuild();
+  await f.scan();
+  assert.equal(f.row('complete'),true);
+  assert.equal(f.row('mode'),'original');
+  const entries=f.index().events(f.session.id).map(entry=>[entry.time,entry.participants[0].speaking]);
+  assert.deepEqual(entries,[[1.2,true],[1.5,false]]);
+});
+
 test('an interrupted archival upgrade keeps all old tracks until verified replacement from ordered chunks',async t=>{
   const f=await fixture(t);
   const old=JSON.stringify({participants:[]});

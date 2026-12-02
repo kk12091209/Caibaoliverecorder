@@ -75,6 +75,20 @@ function observeTags(bytes,source,progress,roomId) {
   return {samples,consumed};
 }
 
+async function readBatch(store,source,progress,roomId) {
+  const fromChunks=progress.mode==='chunks';
+  const data=fromChunks?await readChunk(store,source,progress):await readOriginal(source,progress);
+  if(!data)return null;
+  const {samples,consumed}=observeTags(data.bytes,source,progress,roomId);
+  const whole=consumed===data.bytes.length;
+  // Chunk boundaries must always fall between tags. At the end of a sealed
+  // original, a partial tag likewise cannot prove the index is complete.
+  if(!whole&&(fromChunks||(data.more?consumed===0:source.closed===2)))return null;
+  if(fromChunks)progress.seq=data.seq??progress.seq;
+  else progress.pos+=consumed;
+  return {samples,more:data.more,atEnd:whole&&!data.more,advancing:fromChunks?data.seq!==undefined:consumed>0};
+}
+
 export class LinkmicIndex {
   constructor(store,{resolver,ffmpeg,avatars}={}) {
     this.store=store;this.resolver=resolver;this.requested=new Map();this.pending=new Map();this.refreshes=new Map();this.retry=new Map();this.historyCursor=0;this.closed=false;this.abort=new AbortController();
@@ -123,50 +137,45 @@ export class LinkmicIndex {
   async ensure(id) {
     this.request(id);
     for(const source of this.store.sources(id)) {
-      let more=true;
-      while(more&&!this.closed){more=await this.scan(source);if(more)await yieldTurn();}
+      const failedModes=new Set();
+      while(!this.closed){
+        const {more,failedMode}=await this.scan(source,failedModes);
+        if(failedMode)failedModes.add(failedMode);
+        if(!more)break;
+        await yieldTurn();
+      }
     }
   }
-  scan(source) {
+  scan(source,failedModes=new Set()) {
     if(this.pending.has(source.id))return this.pending.get(source.id);
-    const operation=this.read(source).finally(()=>this.pending.delete(source.id));
+    const operation=this.read(source,failedModes).finally(()=>this.pending.delete(source.id));
     this.pending.set(source.id,operation);return operation;
   }
-  async read(source) {
-    if(this.closed||!this.store.session(source.session))return false;
+  async read(source,failedModes) {
+    if(this.closed||!this.store.session(source.session))return {more:false};
     const key='linkmic-index:'+source.id,old=this.store.setting(key);
     const current=old?.version===LINKMIC_INDEX_VERSION;
-    if(current&&old.complete&&source.closed===2)return false;
+    if(current&&old.complete&&source.closed===2)return {more:false};
     const rebuild=current&&old.rebuild&&source.closed===2;
     let progress=current&&!rebuild?old:freshProgress(!!old||source.closed===2);
     const origin=this.store.setting('douyin-session:'+source.session);
     const roomId=origin?.platform==='douyin' && (this.store.setting('linkmic-owner:'+source.id)?.roomId || origin.roomId);
-    if(progress.sorting)return this.sortHistory(source,key,progress,roomId);
+    if(progress.sorting)return {more:this.sortHistory(source,key,progress,roomId)};
 
-    const read=progress.mode==='original'
-      ?await readOriginal(source,progress):await readChunk(this.store,source,progress);
-    let data=read,reset=!current||rebuild;
-    if(!data&&progress.mode==='original'){
-      if(!progress.staging||progress.pos!==13){progress=freshProgress(!!old||source.closed===2);reset=true;}
-      progress.mode='chunks';progress.pos=0;
-      data=await readChunk(this.store,source,progress);
-    }else if(!data&&progress.mode==='chunks'){
-      const replacement=freshProgress(true);
-      data=await readOriginal(source,replacement);
-      if(data){progress=replacement;reset=true;}
+    let data=await readBatch(this.store,source,progress,roomId),reset=!current||rebuild,failedMode;
+    if(!data){
+      failedMode=progress.mode;
+      const alternate=failedMode==='original'?'chunks':'original';
+      if(failedModes.has(alternate))return {more:false};
+      progress=freshProgress(true);
+      if(alternate==='chunks')Object.assign(progress,{mode:alternate,pos:0});
+      data=await readBatch(this.store,source,progress,roomId);reset=true;
     }
-    if(!data||this.closed||!this.store.session(source.session))return false;
+    if(!data||this.closed||!this.store.session(source.session))return {more:false};
 
-    const {samples,consumed}=observeTags(data.bytes,source,progress,roomId);
-    if(progress.mode==='chunks'){
-      if(consumed!==data.bytes.length)return false;
-      progress.seq=data.seq??progress.seq;
-    }else progress.pos+=consumed;
-    // An incomplete or unreadable source cannot publish an empty upgrade.
-    const atEnd=!data.more&&consumed===data.bytes.length;
+    const {samples,more,atEnd,advancing}=data;
     const complete=source.closed===2&&atEnd;
-    const advancing=progress.mode==='chunks'?data.seq!==undefined:consumed>0;
-    if(!advancing&&!(atEnd&&progress.staging)&&!complete)return false;
+    if(!advancing&&!(atEnd&&progress.staging)&&!complete)return {more:false};
 
     if(progress.staging) {
       if(!this.stagingReady){installLinkmicStaging(this.store);this.stagingReady=true;}
@@ -195,7 +204,7 @@ export class LinkmicIndex {
       const frame=frames.at(-1)?.frame;
       if(frame&&frame.layout!=='douyin-radio'&&frame.channel)this.refreshPeople(source,frame);
     }
-    return advancing&&data.more||!!progress.sorting||complete&&!!progress.rebuild;
+    return {more:advancing&&more||!!progress.sorting||complete&&!!progress.rebuild,failedMode};
   }
   sortHistory(source,key,progress,roomId) {
     const rows=this.store.all('SELECT * FROM linkmic_observations WHERE source=? ORDER BY time,sequence LIMIT 256',source.id);

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {ServerResponse} from 'node:http';
 import {PreviewRequests,validatePreviewRequest} from '../server/preview-requests.js';
 import {Media} from '../server/media.js';
 const client='window-preview-0001',other='window-preview-0002';
@@ -105,4 +106,27 @@ test('real windows retain the global limit, while a reloaded page waits for disc
   await flush();assert.equal(jobs.length,3);jobs[0].resolve();await flush();
   assert.equal(jobs.length,4);assert.equal(media.previews.size,3);
   jobs.forEach(job=>job.resolve());await Promise.all([...active,reloaded]);assert.equal(media.previews.size,0);
+});
+
+test('waiting for an encoder keeps the response unsent and a stalled encoder retains its diagnostic',async()=>{
+  const entered=deferred(),release=deferred(),controller=new AbortController();
+  const source={id:'source',session:'material',start:0,duration:120};
+  const response=new ServerResponse({method:'GET'});
+  const media=Object.assign(Object.create(Media.prototype),{
+    closed:false,blockedSessions:new Map(),previews:new Map(),
+    store:{session:()=>({id:source.session}),sources:()=>[source],get:()=>({time:0})},
+    async process() {
+      entered.resolve();
+      await release.promise;
+      throw Object.assign(Error('encoder stalled'),{code:'MEDIA_STALLED'});
+    },
+  });
+  const stalled=assert.rejects(media.preview(source.session,0,response,controller.signal),{code:'MEDIA_STALLED'});
+  await entered.promise;
+  assert.equal(response.headersSent,false);
+  assert.equal(response.getHeader('Content-Type'),'video/mp4');
+  controller.abort();
+  release.resolve();
+  await stalled;
+  assert.equal(media.previews.size,0);
 });
