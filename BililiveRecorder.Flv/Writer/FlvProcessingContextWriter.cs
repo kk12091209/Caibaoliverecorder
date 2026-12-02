@@ -158,6 +158,8 @@ namespace BililiveRecorder.Flv.Writer
 
             if (this.tagWriter.CloseCurrentFile())
             {
+                if (this.tagWriter is FlvTagFileWriter { ClosedFileSize: long size })
+                    eventArgs.FileSize = size;
                 this.lastDuration = 0d;
                 FileClosed?.Invoke(this, eventArgs);
             }

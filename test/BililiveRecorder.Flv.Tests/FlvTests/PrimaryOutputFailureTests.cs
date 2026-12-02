@@ -32,6 +32,57 @@ namespace BililiveRecorder.Flv.Tests.FlvTests
             Assert.Equal(prefix, target.Video.ToArray());
         }
 
+        [Theory]
+        [InlineData(5, false)]
+        [InlineData(5, true)]
+        [InlineData(16, true)]
+        [InlineData(18, true)]
+        public async Task FullDuringWriteAndCloseRepairsTheOriginalHandle(int accepted, bool replacePath)
+        {
+            var root = Directory.CreateTempSubdirectory("caibo-flv-tail-");
+            var path = Path.Combine(root.FullName, "recording.flv");
+            var oldPath = Path.Combine(root.FullName, "recording-original.flv");
+            var replacement = new byte[] { 41, 42, 43 };
+            try
+            {
+                var target = new FileTarget(path);
+                var errors = new List<IOException>();
+                using var writer = new FlvTagFileWriter(target, new TestRecyclableMemoryStreamProvider(), null,
+                    error => { errors.Add(error); return true; });
+                await writer.CreateNewFile();
+                await writer.WriteTag(Audio(1000));
+                target.Output.Flush();
+                var prefix = new byte[new FileInfo(path).Length];
+                using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    await input.ReadExactlyAsync(prefix);
+                Assert.Equal(31, prefix.Length);
+                target.Output.BytesBeforeFailure = accepted;
+                await Assert.ThrowsAsync<IOException>(() => writer.WriteTag(Audio(2000)));
+                Assert.Equal(prefix.Length + accepted, new FileInfo(path).Length);
+                if (replacePath)
+                {
+                    File.Move(path, oldPath);
+                    await File.WriteAllBytesAsync(path, replacement);
+                }
+                Assert.True(writer.CloseCurrentFile());
+                Assert.Equal(2, errors.Count);
+                await Assert.ThrowsAsync<IOException>(() => writer.CreateNewFile());
+                var written = await File.ReadAllBytesAsync(replacePath ? oldPath : path);
+                if (accepted == 18)
+                {
+                    using var expected = new MemoryStream();
+                    await expected.WriteAsync(prefix);
+                    await Audio(2000).WriteTo(expected, 2000);
+                    Assert.Equal(expected.ToArray(), written);
+                }
+                else
+                    Assert.Equal(prefix, written);
+                if (replacePath)
+                    Assert.Equal(replacement, await File.ReadAllBytesAsync(path));
+            }
+            finally { root.Delete(recursive: true); }
+        }
+
         [Fact]
         public async Task FileClosedDurationEndsAtLastCompleteTag()
         {
@@ -119,6 +170,59 @@ namespace BililiveRecorder.Flv.Tests.FlvTests
             public Stream CreateAccompanyingTextLogStream() => this.Log;
             public FlvTagFileWriter Writer(List<IOException> reports) =>
                 new(this, new TestRecyclableMemoryStreamProvider(), null, error => { reports.Add(error); return true; });
+        }
+
+        private sealed class FileTarget : IFlvWriterTargetProvider
+        {
+            private readonly string path;
+            public FaultingFileStream Output { get; private set; } = null!;
+            public FileTarget(string path) => this.path = path;
+            public (Stream stream, object? state) CreateOutputStream() => (this.Output = new FaultingFileStream(this.path), null);
+            public Stream CreateAccompanyingTextLogStream() => Stream.Null;
+        }
+
+        private sealed class FaultingFileStream : FileStream
+        {
+            public int? BytesBeforeFailure { get; set; }
+            private static readonly IOException full = new IOException("isolated video volume full", 28);
+
+            public FaultingFileStream(string path)
+                : base(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete) { }
+
+            public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken token) =>
+                this.WriteAsync(buffer.AsMemory(offset, count), token).AsTask();
+
+            public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken token = default)
+            {
+                if (this.BytesBeforeFailure is not { } remaining)
+                {
+                    base.Write(buffer.Span);
+                    return ValueTask.CompletedTask;
+                }
+
+                var accepted = Math.Min(remaining, buffer.Length);
+                base.Write(buffer.Span[..accepted]);
+                this.BytesBeforeFailure -= accepted;
+                if (this.BytesBeforeFailure == 0)
+                {
+                    // Simulate the accepted prefix landing on disk before ENOSPC.
+                    base.Flush();
+                    throw full;
+                }
+                return ValueTask.CompletedTask;
+            }
+
+            public override void Flush()
+            {
+                if (this.BytesBeforeFailure != null) throw full;
+                base.Flush();
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                base.Dispose(disposing);
+                if (disposing && this.BytesBeforeFailure != null) throw full;
+            }
         }
 
         private sealed class FaultingStream : MemoryStream
