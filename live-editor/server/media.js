@@ -26,7 +26,7 @@ import { savedRecordingStyle, originalRecordingStyle, blockCameraEvents } from '
 import { recordingLayoutFilter } from './recording-layout.js';
 import { chatRate } from './chat-rules.js';
 import { scrollingTracks, danmakuText } from '../shared/danmaku-tracks.js';
-import { PreviewRequests } from './preview-requests.js';
+import { PreviewRequests, previewCancelled } from './preview-requests.js';
 import {PREVIEW_WINDOW_SECONDS,previewSourceAt} from '../shared/preview-position.js';
 import { linkmicAss } from './linkmic.js';
 import { avatarFilter, radioBackdropFilter } from './linkmic-avatars.js';
@@ -414,7 +414,7 @@ export class Media {
     return width===720&&height===1280?videoGeometryFilter(info,width,height)||normal:normal;
   }
   async previewInternal(sessionId, start, response, signal) {
-    if(signal?.aborted)throw Object.assign(new Error('预览已取消。'),{code:'PREVIEW_CANCELLED',status:409});
+    if(signal?.aborted)throw previewCancelled();
     this.assertSessionAvailable(sessionId);
     while(this.previews.size>=3){
       const draining=[...this.previews.values()].filter(item=>item.signal?.aborted||item.controller?.signal?.aborted);
@@ -423,7 +423,7 @@ export class Media {
       // still must finish. Do not mistake those draining jobs for open windows.
       await (this.previewRequests??=new PreviewRequests()).waitForRelease(Promise.race(draining.map(item=>item.done)),signal||new AbortController().signal);
       this.assertSessionAvailable(sessionId);
-      if(signal?.aborted)throw Object.assign(new Error('预览已取消。'),{code:'PREVIEW_CANCELLED',status:409});
+      if(signal?.aborted)throw previewCancelled();
     }
     const token=randomUUID(),controller=new AbortController();
     signal=signal?AbortSignal.any([signal,controller.signal]):controller.signal;
@@ -435,7 +435,7 @@ export class Media {
       let sources=this.store.sources(sessionId);
       if(sources.length>1&&this.store.session(sessionId).room>0){
         await this.store.indexRecordingSeams?.(sessionId);
-        if(signal.aborted)throw Object.assign(new Error('预览已取消。'),{code:'PREVIEW_CANCELLED',status:409});
+        if(signal.aborted)throw previewCancelled();
         this.assertSessionAvailable(sessionId);
         sources=this.store.sources(sessionId);
       }
@@ -450,11 +450,21 @@ export class Media {
       const seamEnd=source.seamToNext?.videoCut<=to?source.seamToNext:undefined;
       const end=Math.min(to,seamEnd?.videoCut??Infinity,source.start+source.duration);
       const previewGeometry=await this.previewVideoGeometry(source,start,end,signal);
-      response.writeHead(200, {'Content-Type':'video/mp4','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
+      if(signal.aborted)throw previewCancelled();
+      this.assertSessionAvailable(sessionId);
+      // Let the first video bytes send the headers. Cancellation can still
+      // happen while waiting for the scheduler's interactive encoder slot.
+      response.setHeader('Content-Type','video/mp4');
+      response.setHeader('Cache-Control','no-store');
+      response.setHeader('X-Content-Type-Options','nosniff');
       await this.process(['-fflags','+genpts','-probesize','1000000','-analyzeduration','1000000','-f','flv','-i','pipe:0','-ss',String(Math.max(0,start-base)),
         '-t',String(PREVIEW_WINDOW_SECONDS),'-map','0:v:0','-map','0:a:0?','-vf',previewGeometry,'-c:v','libx264','-preset','ultrafast','-crf','24','-threads','2','-pix_fmt','yuv420p','-g','30','-bf','0',
         '-c:a','aac','-b:a','128k','-movflags','frag_keyframe+empty_moov+default_base_moof','-flush_packets','1','-f','mp4','pipe:1'],
       {input:ioSignal=>sourceStream(this.store,source.id,readFromHead?source.start:start,to,{follow:true,signal:ioSignal,wholeSource:readFromHead,seamEnd}),output:response,signal,interactive:true});
+    } catch(error) {
+      if(signal.aborted && error?.code!=='PREVIEW_CANCELLED' &&
+        (error?.name==='AbortError'||error?.code==='ABORT_ERR'))throw previewCancelled();
+      throw error;
     } finally { this.previews.delete(token);done.resolve(); }
   }
   async enqueue(id, input, options) {

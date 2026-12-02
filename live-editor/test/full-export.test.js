@@ -91,19 +91,46 @@ test('整场并发命名占位只在内部临时目录，既有单弹幕版本�
 
 test('删除素材先取消预览并等退出，同时阻止新预览和异步排队中的导出',async()=>{
   const {store,session,media}=await setup('cancel');let release,aborted=false;
-  media.process=async(_args,{signal})=>{signal.addEventListener('abort',()=>{aborted=true;},{once:true});await new Promise(resolve=>{release=resolve;});};
+  const encoding=Promise.withResolvers();
+  media.process=async(_args,{signal})=>{
+    signal.addEventListener('abort',()=>{aborted=true;},{once:true});
+    await new Promise(resolve=>{release=resolve;encoding.resolve();});
+    signal.throwIfAborted();
+  };
   try {
-    const pending=media.preview(session.id,.1,{writeHead(){}},new AbortController().signal);assert.equal(media.previews.size,1);
+    const pending=media.preview(session.id,.1,{setHeader(){}},new AbortController().signal);assert.equal(media.previews.size,1);
+    const cancelled=assert.rejects(pending,{code:'PREVIEW_CANCELLED'});
+    await encoding.promise;
     const queued=media.enqueue(session.id,{ranges:[{start:.1,end:1}],mode:'clean'});
     let finished=false;const cancelling=media.cancelPreviews(session.id).then(()=>{finished=true;});
     const secondCancellation=media.cancelPreviews(session.id);
     assert.equal(aborted,true);await Promise.resolve();assert.equal(finished,false);
     await assert.rejects(media.preview(session.id,.1,{},undefined),/删除/);await assert.rejects(media.enqueue(session.id,{ranges:[{start:.1,end:1}]}),/删除/);
     await assert.rejects(queued,/删除/);assert.equal(store.all('SELECT * FROM jobs').length,0);
-    release();await pending;await cancelling;await secondCancellation;assert.equal(media.previews.size,0);
+    release();await cancelled;await cancelling;await secondCancellation;assert.equal(media.previews.size,0);
     media.allowSession(session.id);await assert.rejects(media.enqueue(session.id,{ranges:[{start:.1,end:1}]}),/删除/);
     media.allowSession(session.id);const job=await media.enqueue(session.id,{ranges:[{start:.1,end:1}],mode:'clean'});assert.equal(job.scope,'clips');
   } finally {release?.();media.close();store.close();}
+});
+
+test('删除在预览画面布局计算期间取消请求，不写成功响应或启动编码',async()=>{
+  const {store,session,media}=await setup('cancel-layout');
+  const queried=Promise.withResolvers(),layout=Promise.withResolvers();
+  media.previewVideoGeometry=()=>{queried.resolve();return layout.promise;};
+  media.process=()=>assert.fail('已取消的预览启动了编码');
+  let cancelling;
+  try {
+    const outcome=assert.rejects(media.preview(session.id,.1,{setHeader(){assert.fail('已取消的预览设置了视频响应头');}}),{code:'PREVIEW_CANCELLED',status:409});
+    await queried.promise;
+    cancelling=media.cancelPreviews(session.id);
+    await assert.rejects(media.preview(session.id,.1,{}),/删除/);
+    layout.resolve('null');
+    await outcome;
+    await cancelling;
+    assert.equal(media.previews.size,0);
+  } finally {
+    layout.resolve('null');await cancelling;media.close();store.close();
+  }
 });
 
 test('删除会等待异步素材探测结束，探测结果不会在删除期间重新写入缓存',async()=>{

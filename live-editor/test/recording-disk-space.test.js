@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import {readdirSync,renameSync,writeFileSync} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -15,10 +16,11 @@ const media=Buffer.concat([FLV_HEADER,flvTag(9,0,24,{header:true}),flvTag(9,0,24
 const twoGiB=2n*1024n**3n;
 const reserve=256n*1024n**2n;
 
-async function fixture(t,platform,{code='ENOSPC',failures=1,at='sync',dbCloseFailures=0,denyTrim=false,denyStopSetting=false,available=twoGiB,onCheck,stream=media}={}) {
+async function fixture(t,platform,{code='ENOSPC',failures=1,at='sync',dbCloseFailures=0,denyTrim=false,denyStopSetting=false,available=twoGiB,onCheck,stream=media,failRegistration,replaceDuringRegistration=false}={}) {
   const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'caibo-recorder-space-')));
   const roomInfo={webRid:'123',roomId:'456',name:'空间测试',streaming:true,stream:{url:'https://fixture.invalid/live.flv'}};
-  const f={now:Date.now(),attempts:0,checks:[],available,dbAvailable:twoGiB,failures,roomInfo,onCheck};
+  const directory=path.join(root,'originals',platform,'123');
+  const f={now:Date.now(),attempts:0,checks:[],available,dbAvailable:twoGiB,failures,roomInfo,onCheck,directory,failRegistration};
   const open=fs.open.bind(fs);
   t.mock.method(fs,'open',async(file,flags,...args)=>{
     const video=file.startsWith(root+path.sep) && file.endsWith('.flv') && flags==='wx';
@@ -65,6 +67,15 @@ async function fixture(t,platform,{code='ENOSPC',failures=1,at='sync',dbCloseFai
     });
     const run=f.store.run.bind(f.store);
     t.mock.method(f.store,'run',(sql,...params)=>{
+      if(f.failRegistration && sql.startsWith(f.failRegistration)){
+        if(replaceDuringRegistration){
+          const name=readdirSync(directory).find(name=>name.endsWith('.flv'));
+          const file=path.join(directory,name);
+          renameSync(file,file+'.moved');
+          writeFileSync(file,'a different file with the same name');
+        }
+        throw Object.assign(Error('database full'),{errcode:13});
+      }
       if(dbCloseFailures && sql.startsWith('UPDATE sources SET closed=MAX(closed,?),error=?')){
         dbCloseFailures--;throw Object.assign(Error('database full'),{errcode:13});
       }
@@ -219,6 +230,43 @@ test('SQLite 无法登记满盘也可在重启后阻止试录',async t=>{
   assert.equal(f.store.setting('douyin-rooms')[0].storageFullStopped,undefined);
   f.available=twoGiB;await f.restart();await f.poll(3600000);
   assert.equal(f.attempts,1);assert.equal(f.room.storageFullStopped,true);
+});
+
+for(const point of ['INSERT OR IGNORE INTO sessions','INSERT INTO sources','INSERT INTO source_storage']){
+  test('SQLite 写满发生在 '+point+' 时回滚会话及来源，重启后手动恢复录制',async t=>{
+    const f=await fixture(t,'douyin',{failures:0,failRegistration:point});
+    assert.equal(f.first,undefined);assert.equal(f.store.sessions().length,0);
+    assert.deepEqual(await fs.readdir(f.directory),[]);
+    assert.equal(f.room.storageFullStopped,true);assert.match(f.room.error,/素材数据库空间不足/);
+    f.failRegistration=null;
+    await f.restart();await f.poll(3600000);
+    assert.equal(f.attempts,1);assert.equal(f.store.sessions().length,0);
+    await f.rec.startRoom('123');await f.room.active;
+    assert.equal(f.attempts,2);
+    const [saved]=f.store.all('SELECT * FROM sources');
+    assert.deepEqual(await fs.readFile(saved.path),media);
+  });
+}
+
+test('开录登记失败时保留既有录像，并在空间恢复后结算会话',async t=>{
+  const f=await fixture(t,'douyin',{failures:0});
+  f.failRegistration='INSERT INTO sources';
+  await f.poll(5000);
+  assert.equal(f.attempts,2);assert.equal(f.room.storageFullStopped,true);
+  assert.equal(f.store.sessions().length,1);
+  assert.equal(f.store.sources(f.first.session).length,1);
+  assert.deepEqual(await fs.readFile(f.first.path),media);
+  f.failRegistration=null;
+  await f.poll(3600000);
+  assert.equal(f.attempts,2);assert.equal(f.store.session(f.first.session).status,'finishing');
+});
+
+test('回收未开录文件时用打开的句柄核对同名替代文件',async t=>{
+  const f=await fixture(t,'douyin',{failures:0,failRegistration:'INSERT INTO sources',replaceDuringRegistration:true});
+  const names=await fs.readdir(f.directory);
+  assert.equal(names.length,2);
+  const replacement=names.find(name=>name.endsWith('.flv'));
+  assert.equal(await fs.readFile(path.join(f.directory,replacement),'utf8'),'a different file with the same name');
 });
 
 test('SQLite 同时写满且平台随后断网，恢复空间后仍只补交封口事务',async t=>{

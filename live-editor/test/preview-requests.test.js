@@ -82,8 +82,9 @@ test('real Media preview accounting never reaches the limit for a single page, e
   for(const duration of [12,12600]){
     const source={id:'source',session:'material',start:0,duration};const jobs=[];
     const media=Object.assign(Object.create(Media.prototype),{closed:false,blockedSessions:new Map(),previews:new Map(),previewRequests:new PreviewRequests(),store:{session:()=>({id:source.session,duration}),sources:()=>[source],get:()=>({time:0})},process(_args,{signal}){const work=deferred();jobs.push({...work,signal});return work.promise;}});
-    const calls=[];calls.push(media.preview(source.session,0,{writeHead(){}},undefined,{client,sequence:1}));
-    for(let sequence=2;sequence<=30;sequence++)calls.push(media.preview(source.session,Math.min(sequence/10,duration-.1),{writeHead(){}},undefined,{client,sequence}));
+    const calls=[];calls.push(media.preview(source.session,0,{setHeader(){}},undefined,{client,sequence:1}));
+    await flush();assert.equal(jobs.length,1);
+    for(let sequence=2;sequence<=30;sequence++)calls.push(media.preview(source.session,Math.min(sequence/10,duration-.1),{setHeader(){}},undefined,{client,sequence}));
     const settled=Promise.allSettled(calls);await flush();assert.equal(jobs.length,1);assert.equal(media.previews.size,1);
     jobs[0].resolve();await flush();assert.equal(jobs.length,2);assert.equal(media.previews.size,1);
     jobs[1].resolve();const result=await settled;assert.equal(result.filter(x=>x.status==='fulfilled').length,2);assert.equal(media.previews.size,0);
@@ -95,11 +96,12 @@ test('real windows retain the global limit, while a reloaded page waits for disc
   const jobs=[],source={id:'source',session:'material',start:0,duration:120};
   const media=Object.assign(Object.create(Media.prototype),{closed:false,blockedSessions:new Map(),previews:new Map(),previewRequests:new PreviewRequests(),store:{session:()=>({id:source.session}),sources:()=>[source],get:()=>({time:0})},process(_args,{signal}){const work=deferred();jobs.push({...work,signal});return work.promise;}});
   const signals=Array.from({length:3},()=>new AbortController());
-  const active=signals.map((controller,i)=>media.preview(source.session,0,{writeHead(){}},controller.signal,{client:client+i,sequence:1}));
+  const active=signals.map((controller,i)=>media.preview(source.session,0,{setHeader(){}},controller.signal,{client:client+i,sequence:1}));
   assert.equal(media.previews.size,3);
   await assert.rejects(media.preview(source.session,1,{writeHead(){}},undefined,{client:other,sequence:1}),/同时预览/);
+  await flush();assert.equal(jobs.length,3);
   signals[0].abort();
-  const reloaded=media.preview(source.session,1,{writeHead(){}},undefined,{client:other,sequence:2});
+  const reloaded=media.preview(source.session,1,{setHeader(){}},undefined,{client:other,sequence:2});
   await flush();assert.equal(jobs.length,3);jobs[0].resolve();await flush();
   assert.equal(jobs.length,4);assert.equal(media.previews.size,3);
   jobs.forEach(job=>job.resolve());await Promise.all([...active,reloaded]);assert.equal(media.previews.size,0);

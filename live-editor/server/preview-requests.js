@@ -1,4 +1,5 @@
 const cancelled = () => Object.assign(new Error('预览请求已被取消或替换。'), {name:'AbortError',code:'PREVIEW_CANCELLED',status:409});
+export {cancelled as previewCancelled};
 export function validatePreviewRequest(client, sequence) {
   if (!/^[a-zA-Z0-9_-]{16,80}$/.test(client || '') || !Number.isSafeInteger(sequence) || sequence < 1)
     throw Object.assign(new Error('预览请求标识无效。'), {status:400});
