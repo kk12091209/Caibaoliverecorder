@@ -20,10 +20,20 @@ namespace BililiveRecorder.Core.Event
 
         public long FileSize { get; set; }
 
+        public DiagnosticLogReceipt? DiagnosticLog { get; internal set; }
+        public bool DanmakuFileCreated { get; internal set; }
+
         public double Duration { get; set; }
 
         public DateTimeOffset FileOpenTime { get; set; }
 
         public DateTimeOffset FileCloseTime { get; set; }
+    }
+
+    public sealed class DiagnosticLogReceipt
+    {
+        public string Token { get; } = Guid.NewGuid().ToString("N");
+        public long? FileCreatedUnixMs { get; internal set; }
+        public long? FileSize { get; internal set; }
     }
 }

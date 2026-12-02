@@ -1,6 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { checkedFile, isDesktopMetadataName, pathKey } from './storage-files.js';
+import { retainedFileIsGone } from './retained-files.js';
+export { recordRetainedLocations } from './retained-files.js';
 
 function within(directory, file) {
   if (typeof file !== 'string' || !path.isAbsolute(file)) return false;
@@ -133,6 +135,7 @@ export async function reviewStorageCleanup(store, temporary, { usageIfRetained =
 
 export async function reconcileTemporaryReceipts(store, temporary) {
   temporary.checkRoot();
+  const volumes = new Map();
   for (const {session, paths} of store.all('SELECT session,paths FROM cleanup_retained')) {
     let entries;
     try { entries = JSON.parse(paths); } catch { continue; }
@@ -141,7 +144,7 @@ export async function reconcileTemporaryReceipts(store, temporary) {
     for (const entry of entries) {
       const file = entry?.path;
       if (!within(temporary.root, file) || pathKey(temporary.root) === pathKey(file)) {
-        remaining.push(entry);
+        if (!await retainedFileIsGone(entry, volumes)) remaining.push(entry);
         continue;
       }
       try {

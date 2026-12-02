@@ -8,6 +8,7 @@ import test from 'node:test';
 import {promisify} from 'node:util';
 import {Store} from '../server/store.js';
 import {fingerprint} from '../server/storage-files.js';
+import {writeRecordedSource} from './helpers/recorded-source.js';
 import {createApp, fetch} from './helpers/authenticated-app.js';
 
 async function write(file, contents) {
@@ -16,11 +17,9 @@ async function write(file, contents) {
   return file;
 }
 
-async function recording(store, name) {
-  const session = store.createSession({status:'finished', title:name});
-  const file = await write(path.join(store.root, 'originals', name+'.flv'), name);
-  const source = store.addSource(session.id, file, 0, session.created, true);
-  store.run('UPDATE sources SET closed=2 WHERE id=?', source.id);
+async function recording(store, name, {xml, session=store.createSession({status:'finished', title:name}), seal=false}={}) {
+  const file = path.join(store.root, 'originals', name+'.flv');
+  const source=await writeRecordedSource(store,session,file,{video:name,xml,seal});
   return {id:session.id, file, source};
 }
 
@@ -56,11 +55,19 @@ async function volume(t, base) {
     }
     return stat;
   }
-  const statSync = nativeFs.statSync.bind(nativeFs), lstat = fs.lstat.bind(fs);
+  const statSync = nativeFs.statSync.bind(nativeFs), lstat = fs.lstat.bind(fs), open=fs.open.bind(fs);
   const sync = t.mock.method(nativeFs, 'statSync', (file, options) => onVolume(file, statSync(file, options)));
   const asyncStat = t.mock.method(fs, 'lstat', async (file, options) => onVolume(file, await lstat(file, options)));
+  const handles=t.mock.method(fs,'open',async(file,...args)=>{
+    const handle=await open(file,...args);
+    if(typeof file==='string' && file.startsWith(mount+path.sep)) {
+      const stat=handle.stat.bind(handle);
+      handle.stat=async options=>onVolume(file,await stat(options));
+    }
+    return handle;
+  });
   return {mount, connect:() => fs.rename(parked, mount), disconnect:() => fs.rename(mount, parked),
-    close() { sync.mock.restore(); asyncStat.mock.restore(); }};
+    close() {sync.mock.restore();asyncStat.mock.restore();handles.mock.restore();}};
 }
 
 async function openApp(data, projectRoot) {
@@ -129,12 +136,13 @@ test('一批清理三条真实任务，原盘重连后只补清仍匹配且独�
   });
   disk = await volume(t, base);
   const oldRoot = path.join(disk.mount, 'data'), current = path.join(base, 'current');
-  let offline, replaced, shared, archive;
+  let offline, replaced, shared, archive, notes;
   const old = new Store(oldRoot);
   try {
-    offline = await recording(old, 'offline');
-    replaced = await write(offline.file.replace(/\.flv$/, '.txt'), 'old log');
-    shared = await write(offline.source.xml, '<chat/>');
+    offline = await recording(old, 'offline',{xml:'<chat/>',seal:true});
+    replaced = (await recording(old,'offline-part2',{session:{id:offline.id},seal:true})).file;
+    notes = await write(offline.file.replace(/\.flv$/, '.txt'), 'user timecodes');
+    shared = offline.source.xml;
     archive = await write(path.join(oldRoot, 'archives', 'movie.mp4'), 'archived video');
     old.run('UPDATE sessions SET archive=? WHERE id=?', archive, offline.id);
     const unlink = fs.unlink.bind(fs);
@@ -157,7 +165,7 @@ test('一批清理三条真实任务，原盘重连后只补清仍匹配且独�
     return state.pendingCleanup.map(row => row.id);
   }
   app = await openApp(current, base);
-  const local = await recording(app.store, 'local');
+  const local = await recording(app.store, 'local',{seal:true});
   const manual = await recording(app.store, 'already removed');
   const untouched = await recording(app.store, 'untouched');
   const currentTwin = await write(path.join(current,'originals','offline.flv'), 'new library file');
@@ -211,8 +219,8 @@ test('一批清理三条真实任务，原盘重连后只补清仍匹配且独�
   await tick();
   assert.equal(receipts().length, 4);
   await disk.connect();
-  await fs.rename(replaced, path.join(oldRoot,'previous-log.txt'));
-  await write(replaced, 'replacement log');
+  await fs.rename(replaced, path.join(oldRoot,'previous-recording.flv'));
+  await write(replaced, 'replacement recording');
   const reconnected = new Store(oldRoot);
   try {
     const other = await recording(reconnected, 'old-disk-neighbor');
@@ -220,7 +228,8 @@ test('一批清理三条真实任务，原盘重连后只补清仍匹配且独�
     reconnected.run("INSERT INTO jobs(id,session,status,file,data) VALUES('old-export',?,'done',?,'{}')", offline.id, archive);
     keep.set(other.file,'old-disk-neighbor');
   } finally { reconnected.close(); }
-  keep.set(replaced,'replacement log');
+  keep.set(replaced,'replacement recording');
+  keep.set(notes,'user timecodes');
   keep.set(shared,'<chat/>');
   keep.set(archive,'archived video');
   await tick();
@@ -240,9 +249,9 @@ test('一条任务部分释放后遇到占用，其余任务继续，重启后�
   let app;
   t.after(async () => { await app?.close(); await fs.rm(base, {recursive:true, force:true}); });
   app = await openApp(data, base);
-  const partial = await recording(app.store, 'first');
-  const locked = await write(partial.source.xml, 'companion');
-  const other = await recording(app.store, 'second');
+  const partial = await recording(app.store, 'first',{xml:'companion',seal:true});
+  const locked = partial.source.xml;
+  const other = await recording(app.store, 'second',{seal:true});
   for (const row of [partial,other]) app.store.confirmDeletion(row.id);
   const unlink = fs.unlink.bind(fs);
   const lock = t.mock.method(fs, 'unlink', async file => {

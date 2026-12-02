@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import {observeCoreRecordingFiles} from './recording-file-receipts.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -306,6 +307,12 @@ export class Recorder {
         }
         this.store.run("UPDATE sessions SET status='recording' WHERE id=?",session.id);
       }
+      // New cores report an exclusive XML create result, including on a
+      // close-only recovery. Older cores omit it and keep their original path.
+      if (d.DanmakuFileCreated===false && source.xml && Date.parse(source.wall)===Date.parse(d.FileOpenTime)) {
+        source.xml='';
+        this.store.run("UPDATE sources SET xml='' WHERE id=?",source.id);
+      }
       if(type==='FileOpening'&&Number.isFinite(Date.parse(d.FileOpenTime))){
         const session=this.store.session(source.session);
         if(session?.room===room)this.store.transaction(()=>{
@@ -313,6 +320,8 @@ export class Recorder {
           this.onRecordingOpened?.(session);
         });
       }
+      try { await observeCoreRecordingFiles(this.store,source,type,d); }
+      catch (error) { this.store.diagnostics?.record('素材文件登记',error,{level:'警告'}); }
       if(type==='FileClosed')this.store.run('UPDATE sources SET closed=MAX(closed,1) WHERE id=?',source.id);
     }else if(type==='SessionEnded'){
       this.store.run("UPDATE sessions SET status=? WHERE room=? AND status IN ('recording','waiting')",d.Streaming?'waiting':'finished',room);

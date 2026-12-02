@@ -161,6 +161,8 @@ test('no hardware, unfinished XML, lagging linkmic and multiple codec epochs wai
   await fs.appendFile(f.source.xml,'<d p="20,1,25,16777215">pending</d>');
   assert.equal(await liveMetadataReady(f.store,f.store.sources(f.session.id)),false);
   await f.ingest.readDanmaku(f.store.sources(f.session.id)[0]);assert.equal(await liveMetadataReady(f.store,f.store.sources(f.session.id)),true);
+  f.store.run("UPDATE sources SET xml='' WHERE id=?",f.source.id);
+  assert.equal(await liveMetadataReady(f.store,f.store.sources(f.session.id)),true);
   f.store.setting('linkmic-index:'+f.source.id,{mode:'original',pos:0});assert.equal(await liveMetadataReady(f.store,f.store.sources(f.session.id)),false);
   const next=flvTag(9,250000,24,{header:true});next[16]^=1;
   await fs.appendFile(f.file,Buffer.concat([next,flvTag(9,250000,40,{key:true}),flvTag(9,251000,40,{key:true})]));await f.ingest.tick();

@@ -420,6 +420,8 @@ Windows 使用已准备的 Node、FFmpeg、FFprobe、录制核心和相应环境
 | 缓存提醒出现长小数、显示值与阈值不同 | 明确 GB/GiB 换算和旧值保留，显示与生效数值一致 | `preparation-cache-warning.test.js` |
 | 素材已删，清理面板仍显示普通临时文件或系统索引 | 用旧库和真实导出文件名验证回收。只有能关联已删素材的残留才显示，桌面索引原样保留。覆盖文件解锁后重试、同名替换和含 emoji 的共享文件路径 | `storage-cleanup-upgrade.test.js`、`temporary-cleanup.test.js`、`deletion-maintenance.test.js` |
 | 一批旧素材被离线磁盘卡住 | 同时测试本机残留、手动已删及原盘离线。重启并接回原盘后核对同名文件、共享文件和导出成片。macOS 可设置 `CAIBO_TEST_CLEANUP_DISK_IMAGE=1` 用临时磁盘映像复跑 | `material-cleanup-batch.test.js`、`deferred-cleanup.test.js`、`cleanup-volume.test.js` |
+| 确认删除后首次清点被打断，或原片盘已经离线 | 用确认前已存在、后来移入的同名录像和弹幕复测批量、单条、后台清理。核对录制时保存的文件身份、只读后恢复可写、取消补清、重启持久性，以及成片和用户笔记仍在 | `deletion-sealed-identity.test.js`、`deferred-cleanup-settings.test.js` |
+| Windows 拔盘后盘符消失，或重新接入时换了盘符 | 在有 Storage 模块的管理员 PowerShell 中进入 `live-editor`，设置 `$env:CAIBO_TEST_NATIVE_CLEANUP_VOLUME='1'` 后运行 `node --test test/cleanup-native-volume.test.js`。macOS 用同一环境变量和命令验证临时磁盘映像。测试仅操作各自创建的测试卷 | `cleanup-native-volume.test.js` |
 | 更新下载失败后留下半包，历史扫描重复登记回滚包 | 校验空闲时重试已登记的半包，以及同一路径出现多条旧记录时保留回滚包 | `updates.test.js`、`update-history.test.js` |
 | 宽度、弹窗或新样式引发操作回归 | 验证窄窗口、缩放、键盘、滚动和完整关键操作，不只看静态截图 | 第 8、12 节 |
 

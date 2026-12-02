@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using BililiveRecorder.Core.SimpleWebhook;
 using Newtonsoft.Json;
 
@@ -19,6 +20,24 @@ namespace BililiveRecorder.Core.Event
         public string RelativePath { get; set; } = string.Empty;
 
         public DateTimeOffset FileOpenTime { get; set; }
+
+        /// <summary>Creation times read from the newly created output handles.</summary>
+        public long? FileCreatedUnixMs { get; internal set; }
+        public long? DanmakuCreatedUnixMs { get; internal set; }
+        public bool DanmakuFileCreated { get; internal set; }
+
+        internal DiagnosticLogReceipt? DiagnosticLog { get; set; }
+
+        internal static long? CreatedUnixMs(FileStream stream)
+        {
+#if NET8_0_OR_GREATER
+            try { return new DateTimeOffset(File.GetCreationTimeUtc(stream.SafeFileHandle)).ToUnixTimeMilliseconds(); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (NotSupportedException) { }
+#endif
+            return null;
+        }
 
         /// <summary>
         /// 录制画质 qn 值

@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using BililiveRecorder.Flv.Amf;
@@ -18,6 +19,7 @@ namespace BililiveRecorder.Flv.Writer
         private bool disposedValue;
 
         private WriterState state = WriterState.EmptyFileOrNotOpen;
+        private bool textLogFailed;
 
         private Tag? nextScriptTag = null;
         private Tag? nextAudioHeaderTag = null;
@@ -103,7 +105,16 @@ namespace BililiveRecorder.Flv.Writer
         private async Task LogMessageWithLocation(PipelineLogMessageWithLocationAction logMessageWithLocationAction)
         {
             this.logger?.Debug("写入录制记录，位置：视频时间 {FileDuration} 秒, 文件位置 {FileSize} 字节。\n{Message}", this.lastDuration, this.tagWriter.FileSize, logMessageWithLocationAction.Message);
-            await this.tagWriter.WriteAccompanyingTextLog(this.lastDuration, logMessageWithLocationAction.Message).ConfigureAwait(false);
+            if (this.textLogFailed) return;
+            try
+            {
+                await this.tagWriter.WriteAccompanyingTextLog(this.lastDuration, logMessageWithLocationAction.Message).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                this.textLogFailed = true;
+                this.logger?.Warning(ex, "无法写入本段诊断文本，继续录制视频。");
+            }
         }
 
         private Task OpenNewFile()
@@ -111,6 +122,7 @@ namespace BililiveRecorder.Flv.Writer
             this.CloseCurrentFileImpl();
             // delay open until write
             this.state = WriterState.EmptyFileOrNotOpen;
+            this.textLogFailed = false;
             return Task.CompletedTask;
         }
 

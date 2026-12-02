@@ -130,7 +130,17 @@ async function createManagedApp(options,runtime) {
   catch(error){liveHealth.close();await updates.close();media.close();await recorder.close();await credentials.close();store.close();throw error;}
   const desktopExit=new DesktopExit({runtime,activity,recorder,media,preparation,close:()=>app.close()});
   const deleteMaterial=(id,options)=>deletingSessions.delete(id,options);
-  const deletionMaintenance=new DeletionMaintenance(store,{remove:deleteMaterial,busy:()=>closing||deletingSessions.size>0||ingestor.busy||storage.busy||waveform.active||!!preparation.active||media.previews.size>0||media.hasForegroundWork()||recorder.rooms.some(room=>room.recording)||!!store.get("SELECT id FROM sessions WHERE deleted_at='' AND status<>'finished' LIMIT 1")});
+  function cleanupBusyReason(){
+    if(closing || store.recovery.recovering || autoUpdate?.applying)return '等待后台就绪';
+    if(recorder.rooms.some(room=>room.recording))return '正在录制，空闲后补清';
+    if(deletingSessions.size)return '正在清理素材';
+    if(media.previews.size)return '正在预览，结束后补清';
+    if(media.hasForegroundWork())return '正在处理媒体任务，空闲后补清';
+    if(ingestor.busy || storage.busy || waveform.active || preparation.active ||
+        store.get("SELECT id FROM sessions WHERE deleted_at='' AND status<>'finished' LIMIT 1"))return '等待素材录制或整理结束';
+    return '';
+  }
+  const deletionMaintenance=new DeletionMaintenance(store,{remove:deleteMaterial,busy:()=>!!cleanupBusyReason()});
   autoUpdate=new AutoUpdate({updates,runtime,appRoot,projectRoot,activity,quit:()=>desktopExit.request(false)});
   const publicationUnavailable=()=>closing||store.recovery.recovering||autoUpdate.applying||
     (!options.noRecorder&&recorder.connectionPending);
@@ -160,7 +170,7 @@ async function createManagedApp(options,runtime) {
   const library=workbenchLibrary(store,recorder);
   const snapshot=(summary=false)=>({
     ...workbenchSnapshot({store,recorder,diagnostics,updates,preparation,deletingSessions,root,
-      settingsSnapshot,credentialWarnings:credentials.warnings(),library,summary}),
+      settingsSnapshot,credentialWarnings:credentials.warnings(),library,summary,cleanupBusyReason}),
     autoPost:autoPost.snapshot(),
     bilibiliPublisher:publisher.snapshot(),
     quickPublish:quickPublish.snapshot(),

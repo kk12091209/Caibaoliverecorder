@@ -9,13 +9,13 @@ import { Store } from '../server/store.js';
 import { Media } from '../server/media.js';
 import { prepareDeletion } from '../server/deletion.js';
 import { stopChild } from '../server/child-stop.js';
+import {writeRecordedSource} from './helpers/recorded-source.js';
 
 async function fixture(t) {
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-delete-recovery-')),store=new Store(root);
   t.after(async()=>{store.close();assert.ok(path.basename(root).startsWith('caibo-delete-recovery-'));await fs.rm(root,{recursive:true,force:true});});
   const session=store.createSession({status:'finished'}),file=path.join(root,'originals','test.flv');
-  await fs.mkdir(path.dirname(file),{recursive:true});await fs.writeFile(file,'source');
-  const source=store.addSource(session.id,file,0,session.created,true);store.run('UPDATE sources SET closed=2 WHERE id=?',source.id);
+  const source=await writeRecordedSource(store,session,file,{video:'source'});
   return {root,store,session,source};
 }
 

@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { archiveFile, exportedJobFile } from './output-names.js';
 import { deletionWork } from './deletion-work.js';
+import { recordingLogMatches } from './recording-file-receipts.js';
 
 function absolute(file) {
   if (typeof file !== 'string' || !path.isAbsolute(file) || /[\x00-\x1f]/.test(file)) throw new Error('素材文件路径无效，未执行删除。');
@@ -104,7 +105,7 @@ export async function prepareDeletion(store, id, { control }={}) {
     seen.add(key(file));
     const stat = await checked(root, file);
     control?.progress();
-    if (stat) files.set(key(file), { file, root, dev: stat.dev, ino: stat.ino, size: stat.size, mtimeNs: stat.mtimeNs, birthtimeNs: stat.birthtimeNs });
+    if (stat) files.set(key(file), { file, root, dev: stat.dev, ino: stat.ino, size: stat.size, mtimeNs: stat.mtimeNs, birthtimeNs: stat.birthtimeNs, ctimeNs: stat.ctimeNs });
   }
   let checkedSources=0; control?.count(0,sources.length);
   for (const source of sources) {
@@ -169,7 +170,7 @@ const identityFields = ['dev', 'ino', 'size', 'mtimeNs', 'birthtimeNs'];
 const identityMatches = (stat, entry, fields = identityFields) =>
   fields.every(field => String(stat[field]) === String(entry[field]));
 
-export async function removeDeletionFiles(store, id, plan, { control, completedPaths = new Set(), markComplete = () => {} }={}) {
+export async function removeDeletionFiles(store, id, plan, { control, completedPaths = new Set(), fileWarnings = [], markComplete = () => {} }={}) {
   control?.check();
   let deletedFiles = 0, freedBytes = 0;
   const retained = new Map();
@@ -191,7 +192,7 @@ export async function removeDeletionFiles(store, id, plan, { control, completedP
     // Recheck sharing after async preflight and whenever this connection has
     // changed. A new import/export reference must never be silently deleted.
     if (completedPaths.has(entry.file)) {
-      if (await checked(entry.root,entry.file)) retain(entry.file, '已清理路径出现同名文件，已保留');
+      if (await checked(entry.root,entry.file)) fileWarnings.push({path:entry.file,reason:'已清理路径出现同名文件，已保留'});
       return;
     }
     const protectedPaths=await deletionProtections(store,id,plan.protectionCache);
@@ -199,9 +200,31 @@ export async function removeDeletionFiles(store, id, plan, { control, completedP
     if (protectedPaths.has(key(entry.file))) { plan.preserved.set(key(entry.file), { path: entry.file, reason: protectedPaths.get(key(entry.file)) }); return; }
     const current = await checked(entry.root, entry.file);
     if (!current) { markComplete(entry.file); return; }
-    if (!identityMatches(current, entry)) {
-      retain(entry.file, '文件已被替换或发生变化，已保留');
-      return;
+    const keepChanged = () => fileWarnings.push({path:entry.file,reason:'文件已被替换或发生变化，已保留'});
+    if (!identityMatches(current, entry)) {keepChanged();return;}
+    if (entry.recordingLogToken) {
+      if (!await recordingLogMatches(entry.file,current,entry.recordingLogToken)) {keepChanged();return;}
+      // The verified header came from an open handle. An editor can replace
+      // the pathname or a job can acquire it while the handle is in use.
+      control?.check();
+      await store.checkCleanupDatabase();
+      const version=store.get('PRAGMA data_version').data_version;
+      const references={};
+      const latestPaths=await deletionProtections(store,id,references);
+      const reason=latestPaths.get(key(entry.file));
+      if (reason) {plan.preserved.set(key(entry.file),{path:entry.file,reason});return;}
+      const latest=await checked(entry.root,entry.file);
+      if (!latest) {markComplete(entry.file);return;}
+      // checked() also resolves the full ancestry. Sample the final pathname
+      // again after that asynchronous resolution, immediately before unlink.
+      const final=await fs.lstat(entry.file,{bigint:true});
+      if (!final.isFile() || final.nlink!==1n || !identityMatches(final,current) || final.ctimeNs!==current.ctimeNs) {
+        keepChanged();return;
+      }
+      if (version!==store.get('PRAGMA data_version').data_version ||
+          references.revision!==store.get('SELECT total_changes() AS n').n) {
+        throw Object.assign(new Error('素材文件引用正在变化，请稍后重试删除。'),{code:'EAGAIN'});
+      }
     }
     control?.check();
     try { await fs.unlink(entry.file); }

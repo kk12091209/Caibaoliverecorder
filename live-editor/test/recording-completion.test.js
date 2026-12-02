@@ -14,6 +14,7 @@ import { RenderCache } from '../server/render-cache.js';
 import { TemporaryWorkspaces } from '../server/temp-workspaces.js';
 import { JobDeletion } from '../server/job-deletion.js';
 import { minimalMp4 } from './helpers/mp4-fixture.js';
+import { writeRecordedSource } from './helpers/recorded-source.js';
 import { createHash } from 'node:crypto';
 
 const runtime=path.resolve('..','..','程序组件','runtime','ffmpeg');
@@ -32,11 +33,14 @@ async function setup(t,{sar='1/1'}={}) {
   });
   f.store=new Store(path.join(root,'data'));f.store.projectRoot=root;
   f.session=f.store.createSession({status:'finished',created:'2026-09-29T21:30:00+08:00'});
-  f.file=path.join(f.store.root,'originals','source.flv');await fs.mkdir(path.dirname(f.file),{recursive:true});
+  f.file=path.join(f.store.root,'originals','source.flv');
+  const sample=path.join(root,'generated.flv');
   run(ffmpeg,['-v','error','-f','lavfi','-i','testsrc2=size=320x180:rate=30','-f','lavfi','-i','sine=sample_rate=48000',
-    '-t','2.4','-vf',`setsar=${sar}`,'-c:v','libx264','-preset','veryfast','-crf','20','-pix_fmt','yuv420p','-g','30','-bf','2','-c:a','aac','-y',f.file]);
-  f.source=f.store.addSource(f.session.id,f.file,0,f.session.created,true);
-  await fs.writeFile(f.source.xml,'<i><d p="0.4,1,25,16777215,0,0,0,0">comment</d></i>');
+    '-t','2.4','-vf',`setsar=${sar}`,'-c:v','libx264','-preset','veryfast','-crf','20','-pix_fmt','yuv420p','-g','30','-bf','2','-c:a','aac','-y',sample]);
+  f.source=await writeRecordedSource(f.store,f.session,f.file,{
+    video:await fs.readFile(sample),xml:'<i><d p="0.4,1,25,16777215,0,0,0,0">comment</d></i>'
+  });
+  f.store.run('UPDATE sources SET closed=1 WHERE id=?',f.source.id);
   const ingest=new Ingestor(f.store);for(let n=0;n<3;n++)await ingest.tick();
   attach(f);return f;
 }

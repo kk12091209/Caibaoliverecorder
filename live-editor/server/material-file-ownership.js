@@ -1,0 +1,139 @@
+import path from 'node:path';
+import { checkedFile, inside, pathKey as sourcePathKey } from './storage-files.js';
+import { recordingFileReceipts } from './recording-file-receipts.js';
+
+// Some legacy confirmations predate deletion inventories. Use identities
+// written by ingest/compaction; an existing pathname alone proves nothing.
+function registeredMedia(store,session,dataRoot=store.root) {
+  const originals=path.join(dataRoot,'originals'), archives=path.join(dataRoot,'archives');
+  const registered=new Map();
+  function add(file,root,identity,{primary=false,volume,recordingLogToken}={}) {
+    if (typeof file!=='string' || !path.isAbsolute(file)) return;
+    const key=sourcePathKey(file);
+    if (!registered.has(key)) registered.set(key,{file,root,identity,primary,volume,recordingLogToken});
+  }
+  const hasReceipts=store.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_file_receipts'");
+  const receipts=new Map((hasReceipts ? recordingFileReceipts(store,session.id) : []).map(row=>[sourcePathKey(row.path),row]));
+  const sources=store.all('SELECT s.id,s.path,s.xml,st.fingerprint FROM sources s LEFT JOIN source_storage st ON st.source=s.id WHERE s.session=?',session.id);
+  for (const source of sources) {
+    const original=receipts.get(sourcePathKey(source.path)), xml=source.xml && receipts.get(sourcePathKey(source.xml));
+    add(source.path,originals,original?.fingerprint || source.fingerprint,{primary:true,volume:original?.volume});
+    if (/\.flv$/i.test(source.path)) {
+      const file=source.path.replace(/\.flv$/i,'.txt'),log=receipts.get(sourcePathKey(file));
+      if (log?.source===source.id && validLogToken(log.recordingLogToken)) add(file,originals,log.fingerprint,log);
+    }
+    if (source.xml && sourcePathKey(source.xml)===sourcePathKey(source.path.replace(/\.flv$/i,'.xml'))) {
+      add(source.xml,originals,xml?.fingerprint,{volume:xml?.volume});
+    }
+  }
+  add(session.archive,archives);
+  const chunks=store.all(`SELECT c.path,c.seq,c.source,i.fingerprint FROM chunks c JOIN sources s ON s.id=c.source
+    LEFT JOIN chunk_identities i ON i.source=c.source AND i.seq=c.seq WHERE s.session=?
+    UNION ALL SELECT c.path,c.seq,c.source,c.fingerprint FROM compact_chunks c JOIN sources s ON s.id=c.source
+    WHERE s.session=? AND c.deleted=0`,session.id,session.id);
+  for (const chunk of chunks) {
+    const folder=path.join(dataRoot,'chunks',chunk.source);
+    const expected=path.join(folder,String(chunk.seq).padStart(8,'0')+'.flvpart');
+    if (/^[\w-]+$/.test(chunk.source) && typeof chunk.path==='string' && sourcePathKey(chunk.path)===sourcePathKey(expected)) {
+      const existing=registered.get(sourcePathKey(expected));
+      if (existing && !existing.identity) existing.identity=chunk.fingerprint;
+      else add(chunk.path,folder,chunk.fingerprint);
+    } else add(chunk.path,null);
+  }
+  return registered;
+}
+
+const receiptFields=['dev','ino','size','mtimeNs','ctimeNs'];
+const validLogToken=token=>typeof token==='string' && /^[a-f0-9]{32}$/.test(token);
+const unchecked='缺少可核对的文件凭据，已保留。';
+
+function recordedEntry(row,started) {
+  if (!row?.identity || !row.root || !inside(row.root,row.file) || started!==null && !Number.isFinite(started)) return null;
+  let fields;
+  try {fields=JSON.parse(row.identity);} catch {return null;}
+  if (!receiptFields.every(key=>typeof fields?.[key]==='string' && /^-?\d+$/.test(fields[key])) ||
+      BigInt(fields.ino)<=0n || Number.isFinite(started) && BigInt(fields.ctimeNs)>=BigInt(started+1)*1000000n) return null;
+  return {file:row.file,root:row.root,...Object.fromEntries(receiptFields.map(key=>[key,fields[key]])),
+    ...(row.volume && {volume:row.volume}),
+    ...(validLogToken(row.recordingLogToken) && {recordingLog:true,recordingLogToken:row.recordingLogToken})};
+}
+
+export function sealedInventory(store,session,dataRoot) {
+  const started=Date.parse(session.purge_started_at);
+  if (!Number.isFinite(started)) return [];
+  const files=[];
+  for (const row of registeredMedia(store,session,dataRoot).values()) {
+    const record=recordedEntry(row,started);
+    if (record) files.push(record);
+  }
+  return files;
+}
+
+export function savedLogReceipts(store,session,files) {
+  if (!files.some(entry=>entry.recordingLogToken)) return new Map();
+  const records=sealedInventory(store,session,store.root);
+  return new Map(records.filter(record=>record.recordingLogToken).map(record=>[sourcePathKey(record.file),record]));
+}
+
+export function unownedRecorderNote(root,entry,logs) {
+  if (!inside(path.join(root,'originals'),entry.file) || !/\.txt$/i.test(entry.file)) return false;
+  const record=logs?.get(sourcePathKey(entry.file));
+  return !record || record.recordingLogToken!==entry.recordingLogToken || !receiptFields.every(k=>record[k]===String(entry[k]));
+}
+
+// An observed file has a pathname and today's metadata. Only a producer
+// receipt can bind it to a confirmation whose inventory never completed.
+export function reconcileFirstInventory(store,session,plan,requireReceipt) {
+  const rows=registeredMedia(store,session),retained=[], files=[],observed=new Set(plan.preserved.keys());
+  const started=session.purge_started_at ? Date.parse(session.purge_started_at) : null;
+  const originals=path.join(store.root,'originals');
+  const archive=session.archive && inside(path.join(store.root,'archives'),session.archive)
+    ? plan.files.find(entry=>sourcePathKey(entry.file)===sourcePathKey(session.archive)) : null;
+  for (const entry of plan.files) {
+    const key=sourcePathKey(entry.file),row=rows.get(key),record=recordedEntry(row,started);
+    observed.add(key);
+    // Creating our archive hard link changes ctime without changing content.
+    const archivedOriginal=archive && row?.primary && entry.dev===archive.dev && entry.ino===archive.ino &&
+      entry.birthtimeNs===archive.birthtimeNs;
+    const sameReceipt=record && receiptFields.every(k=>record[k]===String(entry[k]) || k==='ctimeNs' && archivedOriginal);
+    if (unownedRecorderNote(store.root,entry) && !record?.recordingLogToken) {
+      retained.push({path:entry.file,reason:'同名文本缺少录制器创建凭据，已保留。'});
+    } else if (record && record.dev!==store.cleanupStorage[0]) {
+      // The original volume might already be detached with an unrelated
+      // same-name file visible under its mount point. Keep the old identity.
+      files.push(record);
+    } else if (sameReceipt || !requireReceipt && !row?.identity && !inside(originals,entry.file)) {
+      if (record?.recordingLogToken) {entry.recordingLog=true;entry.recordingLogToken=record.recordingLogToken;}
+      files.push(entry);
+    } else {
+      retained.push({path:entry.file,reason:record?'文件与录制时的记录不符，已保留。':unchecked});
+    }
+  }
+  for (const [key,row] of rows) {
+    if (observed.has(key) || !row.root || !inside(row.root,row.file)) continue;
+    const receipt=recordedEntry(row,started);
+    if (receipt && receipt.dev!==store.cleanupStorage[0]) files.push(receipt);
+    else if (row.primary && !receipt) retained.push({path:row.file,reason:'原位置未找到文件，缺少原盘凭据，无法核实。'});
+  }
+  plan.files=files;
+  if (requireReceipt) plan.directories=[]; // A later directory at this path is not part of the old confirmation.
+  return retained;
+}
+
+export async function legacyBatchFiles(store,session,control,dataRoot) {
+  const files=[],retained=[];
+  let missingFiles=0;
+  const started=Date.parse(session.purge_started_at);
+  for (const row of registeredMedia(store,session,dataRoot).values()) {
+    control?.progress();
+    const record=recordedEntry(row,started);
+    if (record) {files.push(record);continue;}
+    if (row.root && inside(row.root,row.file)) {
+      try {
+        if (!await checkedFile(row.root,row.file,{missing:true}) && !row.primary) {missingFiles++;continue;}
+      } catch (error) {if (error.code) throw error;}
+    }
+    retained.push({path:row.file,reason:unchecked});
+  }
+  return {plan:{storageRoot:store.root,storageIdentity:store.cleanupStorage,files,directories:[]},missingFiles,retained};
+}

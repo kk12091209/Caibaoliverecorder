@@ -6,15 +6,16 @@ import path from 'node:path';
 import {Store} from '../server/store.js';
 import {Ingestor} from '../server/ingest.js';
 import {DensityService} from '../server/density.js';
+import {writeRecordedSource} from './helpers/recorded-source.js';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
 
 async function fixture(t) {
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'bili-chat-density-'));
   const store=new Store(root);
-  store.createSession({id:'one',status:'finished'});
-  await fs.mkdir(path.join(root,'originals'),{recursive:true});
-  const original=path.join(root,'originals','sample.flv'); await fs.writeFile(original,'test original');
-  const source=store.addSource('one',original,12.5,new Date().toISOString(),2);
+  const session=store.createSession({id:'one',status:'finished'});
+  const original=path.join(root,'originals','sample.flv');
+  const source=await writeRecordedSource(store,session,original,{video:'test original'});
+  store.run('UPDATE sources SET start=12.5 WHERE id=?',source.id);
   const ingestor=new Ingestor(store);
   t.after(async()=>{store.close();assert.ok(path.basename(root).startsWith('bili-chat-density-'));await fs.rm(root,{recursive:true,force:true});});
   return{root,store,source,ingestor,read:()=>ingestor.readDanmaku(store.get('SELECT * FROM sources WHERE id=?',source.id))};

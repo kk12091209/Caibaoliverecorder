@@ -8,6 +8,7 @@ import { Store } from '../server/store.js';
 import { RenderCache } from '../server/render-cache.js';
 import { acquireReader, sourceReaderCount } from '../server/storage-files.js';
 import { minimalMp4 } from './helpers/mp4-fixture.js';
+import { writeRecordedSource, writeRecordedChunk } from './helpers/recorded-source.js';
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'bili-cache-deletion-test-'));
 const stores = new Set(), caches = new Set(), leases = new Set();
@@ -22,12 +23,13 @@ async function setup(name) {
   const store = new Store(path.join(root, name, 'data')); stores.add(store);
   const session = store.createSession({ title: name, status: 'finished' });
   store.run('UPDATE sessions SET duration=120 WHERE id=?', session.id);
-  const original = await write(path.join(store.root, 'originals', 'room', 'source.flv'), 'original video bytes');
-  const xml = await write(original.replace(/\.flv$/, '.xml'), '<i>original chat</i>');
-  const source = store.addSource(session.id, original, 0, session.created, true);
-  store.run('UPDATE sources SET closed=2,duration=120 WHERE id=?', source.id);
-  const chunk = await write(path.join(store.root, 'chunks', source.id, '00000000.flvpart'), 'indexed video bytes');
-  store.run('INSERT INTO chunks VALUES(?,?,?,?,?,?)', source.id, 0, 0, 120, chunk, (await fs.stat(chunk)).size);
+  const original = path.join(store.root, 'originals', 'room', 'source.flv');
+  const source = await writeRecordedSource(store,session,original,{video:'original video bytes',xml:'<i>original chat</i>'});
+  const xml = source.xml;
+  store.run('UPDATE sources SET duration=120 WHERE id=?', source.id);
+  const chunk = path.join(store.root, 'chunks', source.id, '00000000.flvpart');
+  await writeRecordedChunk(store,source,0,chunk,'indexed video bytes');
+  store.run('UPDATE chunks SET end=120 WHERE source=? AND seq=0',source.id);
   store.run('INSERT INTO keyframes VALUES(?,?,?,?)', source.id, 0, 0, 0);
   const id = 'chat-' + randomUUID();
   store.run('INSERT INTO danmaku VALUES(?,?,?,?,?,?,?,?)', id, session.id, source.id, 1, 'viewer', 'chat', 'd', '16777215');

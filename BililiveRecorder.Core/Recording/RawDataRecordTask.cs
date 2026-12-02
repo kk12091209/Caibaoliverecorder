@@ -35,20 +35,21 @@ namespace BililiveRecorder.Core.Recording
             { Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!); }
             catch (Exception) { }
 
+            var file = new FileStream(fullPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read);
             this.fileOpeningEventArgs = new RecordFileOpeningEventArgs(this.room)
             {
                 SessionId = this.SessionId,
                 FullPath = fullPath,
                 RelativePath = relativePath,
                 FileOpenTime = DateTimeOffset.Now,
+                FileCreatedUnixMs = RecordFileOpeningEventArgs.CreatedUnixMs(file),
                 Qn = this.qn,
                 QnDescription = StreamQualityNumber.MapToString(this.qn),
             };
-            this.OnRecordFileOpening(this.fileOpeningEventArgs);
+            try { this.OnRecordFileOpening(this.fileOpeningEventArgs); }
+            catch { file.Dispose(); throw; }
 
             this.logger.Information("新建录制文件 {Path}", fullPath);
-
-            var file = new FileStream(fullPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read);
 
             _ = Task.Run(async () => await this.WriteStreamToFileAsync(stream, file).ConfigureAwait(false));
         }
@@ -119,6 +120,7 @@ namespace BililiveRecorder.Core.Recording
                         FullPath = openingEventArgs.FullPath,
                         RelativePath = openingEventArgs.RelativePath,
                         FileOpenTime = openingEventArgs.FileOpenTime,
+                        DanmakuFileCreated = openingEventArgs.DanmakuFileCreated,
                         FileCloseTime = DateTimeOffset.Now,
                         Duration = 0,
                         FileSize = file.Length,

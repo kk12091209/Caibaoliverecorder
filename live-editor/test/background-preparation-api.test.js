@@ -11,6 +11,7 @@ import { Media } from '../server/media.js';
 import {createApp,fetch} from './helpers/authenticated-app.js';
 import { FLV_HEADER, Ingestor } from '../server/ingest.js';
 import { minimalMp4 } from './helpers/mp4-fixture.js';
+import { writeRecordedSource } from './helpers/recorded-source.js';
 
 // These integration tests use the real HTTP controller and scheduler, with a
 // fake block producer. No recorder, FFmpeg, production database or port is used.
@@ -37,8 +38,7 @@ async function waitFor(promise, message) {
 async function seedSource(store, id, status = 'finished') {
   const session = store.createSession({ id, title: id, status, created: '2026-09-01T00:00:00Z' });
   const original = path.join(store.root, 'originals', id + '.flv');
-  await fs.mkdir(path.dirname(original), { recursive: true }); await fs.writeFile(original, FLV_HEADER);
-  const source = store.addSource(id, original, 0, session.created, true);
+  const source = await writeRecordedSource(store, session, original, {video:FLV_HEADER, seal:status==='finished'});
   store.run('UPDATE sessions SET duration=120 WHERE id=?', id);
   store.run('UPDATE sources SET closed=?,duration=120 WHERE id=?', status === 'finished' ? 2 : 0, source.id);
   store.run('INSERT INTO keyframes VALUES(?,?,?,?)', source.id, 0, 0, 0);

@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { Store } from '../server/store.js';
+import {writeRecordedSource} from './helpers/recorded-source.js';
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'bili-delete-test-'));
 const stores = [];
@@ -12,9 +13,9 @@ async function missing(file) { await assert.rejects(fs.access(file), error => er
 async function setup(name, { external = false, archive = true } = {}) {
   const store = new Store(path.join(root, name, 'data')); stores.push(store);
   const session = store.createSession({ title: name, status: 'finished' });
-  const original = await write(path.join(external ? path.join(root, name, 'external') : path.join(store.root, 'originals', '42'), 'original.flv'), 'original video bytes');
-  const xml = await write(original.replace('.flv', '.xml'), '<i>original chat</i>');
-  const source = store.addSource(session.id, original, 0, new Date().toISOString(), true);
+  const original = path.join(external ? path.join(root, name, 'external') : path.join(store.root, 'originals', '42'), 'original.flv');
+  const source=await writeRecordedSource(store,session,original,{video:'original video bytes',xml:'<i>original chat</i>'});
+  const xml=source.xml;
   store.run('UPDATE sources SET closed=2,duration=3 WHERE id=?', source.id);
   store.run('UPDATE sessions SET duration=3 WHERE id=?', session.id);
   const chunk = await write(path.join(store.root, 'chunks', source.id, '00000000.flvpart'), 'indexed video');
@@ -39,6 +40,7 @@ test('确认后释放自有原片、弹幕、内部片段和旧归档，保留�
   const exported = await write(path.join(f.store.root, 'exports', 'final.mp4'), 'finished export');
   const neighbor = await write(path.join(path.dirname(f.archivePath), 'another.flv'), 'another session');
   const roomNeighbor = await write(path.join(path.dirname(f.original), 'another.flv'), 'another recording');
+  const notes = await write(f.original.replace(/\.flv$/,'.txt'), '用户自己的时间点笔记');
   f.store.run('INSERT INTO jobs(id,session,status,mode,file,data) VALUES(?,?,?,?,?,?)', 'exported', f.session.id, 'done', 'clean', exported, '{}');
   await assert.rejects(f.store.deleteSession(f.session.id, false), /确认/); await fs.access(f.original);
   const expectedBytes = (await Promise.all([f.original,f.xml,f.chunk,f.orphan,f.archiveXml,f.manifest].map(file => fs.stat(file)))).reduce((sum, stat) => sum + stat.size, 0);
@@ -46,6 +48,7 @@ test('确认后释放自有原片、弹幕、内部片段和旧归档，保留�
   assert.equal(result.ok, true); assert.equal(result.deletedFiles, 7); assert.equal(result.freedBytes, expectedBytes); assert.equal(result.externalFilesPreserved, 0);
   for (const file of [f.original,f.xml,f.chunk,f.orphan,f.archivePath,f.archiveXml,f.manifest,path.dirname(f.chunk)]) await missing(file);
   for (const file of [exported,neighbor,roomNeighbor,path.dirname(f.original),path.dirname(f.archivePath)]) await fs.access(file);
+  assert.equal(await fs.readFile(notes,'utf8'),'用户自己的时间点笔记');
   assert.equal(f.store.session(f.session.id), undefined); assert.equal(f.store.pendingCleanup().length, 0); assert.equal(f.store.get('SELECT * FROM sessions WHERE id=?', f.session.id),undefined);
   assert.deepEqual(f.store.sources(f.session.id),[]);assert.equal(f.store.get('SELECT id FROM sources WHERE path=?',f.original),undefined);
   assert.equal(f.store.wasSourceDeleted(f.original),true);assert.equal(f.store.get('SELECT session FROM jobs WHERE id=?','exported').session,null);

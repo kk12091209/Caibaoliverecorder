@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {Store} from '../server/store.js';
-import {inspectRelocatedFiles,saveDeferredCleanup,retryDeferredCleanup} from '../server/deferred-cleanup.js';
+import {cancelDeferredCleanup,ensureDeferredCleanupSchema,inspectRelocatedFiles,saveDeferredCleanup,retryDeferredCleanup} from '../server/deferred-cleanup.js';
+import {fingerprint} from '../server/storage-files.js';
+import {observeCoreRecordingFiles} from '../server/recording-file-receipts.js';
+import {sealedInventory} from '../server/material-file-ownership.js';
 
 async function fixture(t) {
   const base=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'caibo-deferred-')));
@@ -24,6 +27,174 @@ async function original(root,name) {
   const stat=await fs.stat(file,{bigint:true});
   return {file,root,...Object.fromEntries(['dev','ino','size','mtimeNs','birthtimeNs'].map(k=>[k,String(stat[k])]))};
 }
+
+function ticketFor(store,session,entry,extras={}) {
+  return {session:session.id,confirmed:session.purge_started_at,root:store.root,device:store.cleanupStorage[0],
+    inode:store.cleanupStorage[1],local:true,databaseInode:store.cleanupDatabase[1],title:session.title,entry,...extras};
+}
+const reasons=store=>store.all('SELECT reason FROM deferred_cleanup ORDER BY path').map(row=>row.reason);
+
+test('只读、暂时 I/O 和占用可跨重启重试，恢复可写后才移除凭据',async t=>{
+  const {store,session,root}=await fixture(t);
+  const entry=await original(root,'readonly.flv');
+  saveDeferredCleanup(store,session.id,[ticketFor(store,session,entry)]);
+  store.run('DELETE FROM sessions WHERE id=?',session.id);
+  const reopen=new Store(store.root);
+  try {
+    for (const [code,expected] of [['EROFS','readonly'],['EIO','unavailable'],['EBUSY','busy']]) {
+      const denied=t.mock.method(fs,'unlink',async()=>{throw Object.assign(new Error(code),{code});});
+      try {
+        assert.equal((await retryDeferredCleanup(reopen)).deletedFiles,0);
+        assert.deepEqual(reasons(reopen),[expected]);
+        assert.equal(await fs.readFile(entry.file,'utf8'),'readonly.flv');
+      } finally {denied.mock.restore();}
+    }
+    assert.equal((await retryDeferredCleanup(reopen)).deletedFiles,1);
+    assert.deepEqual(reasons(reopen),[]);
+  } finally {reopen.close();}
+});
+
+test('旧表迁移后保留同名笔记，损坏的记录可见且可安全停止',async t=>{
+  const {store,session,root}=await fixture(t);
+  const entry=await original(root,'recording.txt');
+  store.db.exec('DROP TABLE deferred_cleanup; CREATE TABLE deferred_cleanup(session TEXT,path TEXT,receipt TEXT,PRIMARY KEY(session,path))');
+  store.run('INSERT INTO deferred_cleanup VALUES(?,?,?)',session.id,entry.file,JSON.stringify(ticketFor(store,session,entry)));
+  store.run('INSERT INTO deferred_cleanup VALUES(?,?,?)',session.id,'unknown','not-json');
+  ensureDeferredCleanupSchema(store);
+  const first=await retryDeferredCleanup(store);
+  assert.equal(first.deletedFiles,0);assert.equal(first.retained[0].path,entry.file);
+  assert.deepEqual(reasons(store),['invalid']);const version=store.deferredCleanupVersion;
+  await retryDeferredCleanup(store);
+  assert.equal(store.deferredCleanupVersion,version);
+  assert.equal(await cancelDeferredCleanup(store,session.id),1);
+  assert.equal(await cancelDeferredCleanup(store,session.id),0);
+  assert.equal(await fs.readFile(entry.file,'utf8'),'recording.txt');
+});
+
+test('盘符的文件系统根也无法访问时，缺失的根进入后台补清',async t=>{
+  const {store,session,base}=await fixture(t);
+  const other=path.join(base,'other-drive'),media=path.join(other,'originals');
+  await fs.mkdir(media,{recursive:true});const entry=await original(media,'other.flv');
+  const dev=String((await fs.stat(other,{bigint:true})).dev), fsRoot=path.parse(other).root;
+  const originalLstat=fs.lstat.bind(fs);
+  const detached=t.mock.method(fs,'lstat',async (file,...args)=>{
+    if (file===fsRoot || other===file || other.startsWith(file+path.sep)) {
+      throw Object.assign(new Error('disconnected drive'),{code:'ENOENT'});
+    }
+    return originalLstat(file,...args);
+  });
+  try {
+    const result=await inspectRelocatedFiles(store,session,{storageRoot:other,storageIdentity:[dev,'111'],files:[entry]});
+    assert.equal(result.missingFiles,0);assert.equal(result.deferred.length,1);assert.equal(result.waiting.length,0);
+  } finally {detached.mock.restore();}
+});
+
+test('原库的封口凭据和实际文件头均匹配才补清诊断日志，老清单附加标志不能授权笔记',async t=>{
+  const {store,root,base}=await fixture(t);
+  const current=new Store(path.join(base,'relocated'));t.after(()=>current.close());
+  const session=store.createSession({status:'finished'});
+  const flv=await original(root,'stream.flv');
+  const source=store.addSource(session.id,flv.file);
+  const token='c5cd2a94ea754d53ad206676d64cf6ed';
+  const file=path.join(root,'stream.txt');
+  await fs.writeFile(file,'Caibo-Recorder-Log: '+token+'\nrecorder diagnostics',{flag:'wx'});
+  const stat=await fs.stat(file,{bigint:true});
+  const event={SessionId:session.id,FileOpenTime:session.created,FileSize:Number(flv.size),
+    FileCreatedUnixMs:Number(BigInt(flv.birthtimeNs)/1000000n),
+    DiagnosticLog:{Token:token,FileCreatedUnixMs:Number(stat.birthtimeNs/1000000n),FileSize:Number(stat.size)}};
+  await observeCoreRecordingFiles(store,source,'FileOpening',event);
+  await observeCoreRecordingFiles(store,source,'FileClosed',event);
+  store.run('UPDATE sources SET closed=2 WHERE id=?',source.id);
+  store.confirmDeletion(session.id);
+  const confirmed=store.get('SELECT * FROM sessions WHERE id=?',session.id);
+  const log=sealedInventory(store,confirmed,store.root).find(entry=>entry.file===file);
+  assert.equal(log?.recordingLogToken,token);
+  // A legacy inventory might include the correct path, identity and even a
+  // copied marker, but the old library has no corresponding producer receipt.
+  const note=path.join(root,'my-notes.txt');
+  await fs.writeFile(note,'Caibo-Recorder-Log: '+token+'\na personal reference copy');
+  const other={...log,...JSON.parse(fingerprint(await fs.stat(note,{bigint:true}))),file:note};
+  const plan={storageRoot:store.root,storageIdentity:store.cleanupStorage,files:[log,other]};
+  store.run('UPDATE sessions SET purge_plan=? WHERE id=?',JSON.stringify(plan),session.id);
+  saveDeferredCleanup(current,session.id,plan.files.map(entry=>ticketFor(store,confirmed,entry,{local:false})));
+  const done=await retryDeferredCleanup(current);
+  assert.equal(done.deletedFiles,1,JSON.stringify({retained:done.retained,waiting:reasons(current)}));
+  assert.deepEqual(done.retained.map(r=>r.path),[note]);assert.deepEqual(reasons(current),[]);
+  await assert.rejects(fs.stat(file),{code:'ENOENT'});
+  assert.match(await fs.readFile(note,'utf8'),/personal reference copy/);
+});
+
+test('本库已收起任务后，旧版布尔标记或没有录制器文件头的文本均保留',async t=>{
+  const {store,session,root}=await fixture(t);
+  const [withoutToken,withoutHeader]=await Promise.all(['old.txt','new.txt'].map(name=>original(root,name)));
+  const entries=await Promise.all([withoutToken,withoutHeader].map(async entry=>({...entry,recordingLog:true,
+    ctimeNs:String((await fs.stat(entry.file,{bigint:true})).ctimeNs)})));
+  entries[1].recordingLogToken='8ae9c60b02e848059721a468723dcd98';
+  saveDeferredCleanup(store,session.id,entries.map(entry=>ticketFor(store,session,entry)));
+  store.run('DELETE FROM sessions WHERE id=?',session.id);
+  const done=await retryDeferredCleanup(store);
+  assert.equal(done.deletedFiles,0);assert.equal(done.retained.length,2);assert.deepEqual(reasons(store),[]);
+  assert.equal(await fs.readFile(withoutToken.file,'utf8'),'old.txt');
+  assert.equal(await fs.readFile(withoutHeader.file,'utf8'),'new.txt');
+});
+
+test('核对期间停止补清，之后即使确认原盘也不会开始删除',async t=>{
+  const {store,session,root}=await fixture(t);
+  const entry=await original(root,'keep.flv');
+  const volume='darwin:'+ '9'.repeat(64),start=Promise.withResolvers(),release=Promise.withResolvers();
+  saveDeferredCleanup(store,session.id,[ticketFor(store,session,entry,{volume})]);
+  const operation=retryDeferredCleanup(store,{readVolume:async()=>{start.resolve();await release.promise;return volume;}});
+  await start.promise;
+  assert.equal(await cancelDeferredCleanup(store,session.id),1);
+  release.resolve();
+  assert.equal((await operation).deletedFiles,0);assert.equal(await fs.readFile(entry.file,'utf8'),'keep.flv');
+});
+
+test('累计多页的旧凭据逐组处理，坏记录不妨碍下一页可确认的文件',async t=>{
+  const {store,session,root}=await fixture(t);
+  const entry=await original(root,'last.flv');
+  store.transaction(()=>{
+    for (let n=0;n<135;n++) store.run('INSERT INTO deferred_cleanup(session,path,receipt) VALUES(?,?,?)',
+      '000-old-group',String(n).padStart(3,'0'),'invalid JSON');
+    saveDeferredCleanup(store,session.id,[ticketFor(store,session,entry)]);
+  });
+  assert.equal((await retryDeferredCleanup(store)).deletedFiles,1);
+  assert.deepEqual(reasons(store),Array(135).fill('invalid'));
+});
+
+test('停止补清等待已提交的文件操作结算，尚未发出的文件保持原样',async t=>{
+  const {store,session,root}=await fixture(t);
+  const [one,two]=await Promise.all(['a.flv','b.flv'].map(name=>original(root,name)));
+  saveDeferredCleanup(store,session.id,[one,two].map(entry=>ticketFor(store,session,entry)));
+  const start=Promise.withResolvers(),release=Promise.withResolvers(),unlink=fs.unlink.bind(fs);
+  t.mock.method(fs,'unlink',async file=>{if(file===one.file){start.resolve();await release.promise;}return unlink(file);});
+  const work=retryDeferredCleanup(store);await start.promise;
+  const stop=cancelDeferredCleanup(store,session.id);
+  release.resolve();
+  assert.equal(await stop,1); assert.equal((await work).deletedFiles,1);
+  await assert.rejects(fs.stat(one.file),{code:'ENOENT'});assert.equal(await fs.readFile(two.file,'utf8'),'b.flv');
+});
+
+test('确认后首次清点前迁移库，原卷自身的生产者凭据仍须匹配',async t=>{
+  const {store,root,base}=await fixture(t);
+  const current=new Store(path.join(base,'new-library'));t.after(()=>current.close());
+  const entry=await original(root,'original.flv');
+  const session=store.createSession({status:'finished'});
+  const source=store.addSource(session.id,entry.file,0,session.created,true);
+  store.run('UPDATE sources SET closed=2 WHERE id=?',source.id);
+  const stat=await fs.stat(entry.file,{bigint:true}), sealed=JSON.parse(fingerprint(stat));
+  store.run('INSERT INTO source_storage(source,fingerprint) VALUES(?,?)',source.id,JSON.stringify(sealed));
+  // The old library's confirmation succeeded but the app exited before it
+  // could list files. Keep the origin and confirmation in both libraries.
+  store.confirmDeletion(session.id);
+  const confirmed=store.get('SELECT * FROM sessions WHERE id=?',session.id);
+  current.createSession({id:session.id,status:'finished'});
+  current.run('UPDATE sessions SET deleted_at=?, purge_started_at=?, purge_plan=? WHERE id=?',
+    confirmed.deleted_at,confirmed.purge_started_at,confirmed.purge_plan,session.id);
+  const plan={storageRoot:store.root,storageIdentity:store.cleanupStorage,pending:true,files:[{file:entry.file,root,...sealed}]};
+  const outcome=await inspectRelocatedFiles(current,confirmed,plan);
+  assert.equal(outcome.deletedFiles,1);await assert.rejects(fs.stat(entry.file),{code:'ENOENT'});
+});
 
 test('素材库在线但 originals 子盘离线时保留补清票据，解锁后重试且不动新共享引用',async t=>{
   const {store,session,root}=await fixture(t);

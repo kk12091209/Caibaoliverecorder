@@ -50,6 +50,7 @@ export async function liveMetadataReady(store,sources,signal) {
       const latest=store.get('SELECT MAX(seq) AS seq FROM chunks WHERE source=?',source.id);
       if((progress.seq??0)<=(latest?.seq??-1))return false;
     }
+    if (!source.xml) continue; // This recorder explicitly did not create a chat file.
     let file;
     try {
       file=await fs.open(source.xml,'r');

@@ -4,6 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {DouyinStreamChange as StreamChange} from './douyin-flv.js';
 import {deferRecordingRoute, openRecordingInput} from './recording-input.js';
 import {chatRate} from './chat-rules.js';
+import {sealWrittenRecordingFiles} from './recording-file-receipts.js';
 
 export const xmlText=value=>String(value??'').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g,'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&apos;');
 export async function writeAll(file, bytes, position = null) {
@@ -169,6 +170,10 @@ export class FlvRecorder {
     const metadata=room.metadata,abort=new AbortController();room.abort=abort;room.openingRoomId=metadata.roomId;
     let input,flv,xml,source,session,normalizer;
     let chatWriteBlocked=false;
+    const reportChatFileError=(stage,error)=>{
+      room.chatError='弹幕文件'+stage+'失败。';
+      this.store.diagnostics?.record(this.label+'弹幕',`房间 ${room.webRid}：${room.chatError}${error.code?'（'+error.code+'）':''}`,{level:'警告'});
+    };
     let lastData=this.now(),lastMedia=lastData,lastVideo=lastData,mediaValue=-1,videoValue=null,recordError,recoverable;
     let openedAt, stable=false, endedByInput=false;
     const watchdog=setInterval(()=>{
@@ -196,12 +201,23 @@ export class FlvRecorder {
       if(!session){session=this.store.createSession({room:0,title:metadata.title||metadata.name,created:wall});room.session=session.id;this.store.setting(this.platform+'-session:'+session.id,{platform:this.platform,webRid:room.webRid,roomId:metadata.roomId,hostName:metadata.name});}
       room.actualRoom=metadata.roomId;
       const start=Math.max(0,session.duration,(Date.parse(wall)-Date.parse(session.created))/1000);
-      source=this.store.addSource(session.id,file,start,wall);this.store.run('INSERT INTO source_storage(source,eligible) VALUES(?,1)',source.id);
+      try {
+        xml=await openChatXml(file.replace(/\.flv$/i,'.xml'));
+        await appendChatXml(xml,`<?xml version="1.0" encoding="utf-8"?>\n<i><CaibaoRecordInfo platform="${this.platform}" roomid="${metadata.roomId}" web_rid="${room.webRid}" start_time="${wall}" title="${xmlText(metadata.title)}"/>\n`);
+      } catch (error) {
+        chatWriteBlocked=true;
+        reportChatFileError('初始化',error);
+      }
+      source=this.store.addSource(session.id,file,start,wall);
+      if (!xml) {
+        // The recorder never owned a file at the derived XML path.
+        source.xml='';
+        this.store.run("UPDATE sources SET xml='' WHERE id=?",source.id);
+      }
+      this.store.run('INSERT INTO source_storage(source,eligible) VALUES(?,1)',source.id);
       this.store.setting('linkmic-owner:'+source.id,{id:metadata.ownerId||'',name:metadata.name,roomId:metadata.roomId});
       if(input.candidate.cameraLayout)this.store.setting('recording-camera:'+source.id,input.candidate.cameraLayout);
       room.sourceId=source.id;
-      xml=await openChatXml(source.xml);
-      await appendChatXml(xml,`<?xml version="1.0" encoding="utf-8"?>\n<i><CaibaoRecordInfo platform="${this.platform}" roomid="${metadata.roomId}" web_rid="${room.webRid}" start_time="${wall}" title="${xmlText(metadata.title)}"/>\n`);
       this.store.run("UPDATE sessions SET status='recording',error='' WHERE id=?",session.id);room.recording=true;this.followCaptured?.(room);this.store.diagnostics?.record(this.label+'录制',`房间 ${room.webRid}：开始写入录像；素材 ${source.id}`);
       try {
         room.recordingAnchorKey ??= this.anchorKeyForRecording?.(room, metadata);
@@ -225,7 +241,7 @@ export class FlvRecorder {
           const event=this.chatStatusMessage(room.webRid,status,detail);if(event)this.store.diagnostics?.record(this.label+'弹幕',event.message,{level:event.level});
         }});
       };
-      void startChat().catch(()=>{
+      if (!chatWriteBlocked) void startChat().catch(()=>{
         if(signal.aborted||room.sourceId!==source.id)return;
         room.chatError='弹幕暂时无法连接。';this.store.diagnostics?.record(this.label+'弹幕',`房间 ${room.webRid}：弹幕采集未能启动。`,{level:'警告'});
       });
@@ -259,9 +275,17 @@ export class FlvRecorder {
       if(source){
         try { await this.chat.stop(source.id); }
         catch { this.store.diagnostics?.record(this.label+'弹幕',`房间 ${room.webRid}：弹幕收尾失败。`,{level:'警告'}); }
-        try{if(xml){await appendChatXml(xml,'</i>\n');await xml.sync();}await flv.sync();
+        if (xml) {
+          try {
+            if (!chatWriteBlocked) await appendChatXml(xml,'</i>\n');
+            await xml.sync();
+          } catch (error) {reportChatFileError('收尾',error);}
+        }
+        try{await flv.sync();
           if((await flv.stat()).size<13)recordError??=new Error('本次录制未收到完整画面。');
         }catch(error){recordError??=error;room.blocked=true;room.error='录像保存失败，请检查磁盘。';}
+        try { await sealWrittenRecordingFiles(this.store,source,[flv,xml]); }
+        catch (error) { this.store.diagnostics?.record('素材文件登记',error,{level:'警告'}); }
       }
       await Promise.allSettled([xml?.close(),flv?.close()]);
       if(source){

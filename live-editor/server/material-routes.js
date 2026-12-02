@@ -1,5 +1,6 @@
 import {readSeamOverlay} from './overlay-seams.js';
 import {cleanPendingMaterials} from './material-cleanup-batch.js';
+import {cancelDeferredCleanup} from './deferred-cleanup.js';
 import {jobSummaries} from './workbench-snapshot.js';
 import { json, body } from './http-response.js';
 import {messageFeed} from './message-feed.js';
@@ -24,6 +25,12 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
   let match;
   if(p==='/api/sessions/cleanup-batch'&&req.method==='POST'){
     return json(res,await cleanPendingMaterials(store,deletingSessions,await body(req)));
+  }
+  if((match=/^\/api\/sessions\/([\w-]+)\/stop-deferred-cleanup$/.exec(p))&&req.method==='POST'){
+    if((await body(req))?.confirmed!==true) return json(res,{error:'请确认停止这条素材的后台补清。'},400);
+    const stopped=await cancelDeferredCleanup(store,match[1]);
+    if(stopped) store.diagnostics?.record('素材删除',`用户停止原盘补清，已取消 ${stopped} 个待补清文件。`);
+    return json(res,{stopped});
   }
   if(p==='/api/sessions'&&req.method==='GET'){
     const created=url.searchParams.get('before'),id=url.searchParams.get('id');

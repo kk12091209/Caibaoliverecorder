@@ -69,9 +69,9 @@ namespace BililiveRecorder.Core.Danmaku
         }
 
         [SuppressMessage("Usage", "VSTHRD002", Justification = "The writer lifecycle is synchronous; all drain awaits use ConfigureAwait(false) and hold the writer semaphore.")]
-        public void EnableWithPath(string path, IRoom room)
+        public (bool Created, long? CreatedUnixMs) EnableWithPath(string path, IRoom room)
         {
-            if (this.disposedValue) return;
+            if (this.disposedValue) return (false, null);
 
             this.semaphoreSlim.Wait();
             try
@@ -81,15 +81,29 @@ namespace BililiveRecorder.Core.Danmaku
                 this.DisableCore();
 
                 try { Directory.CreateDirectory(Path.GetDirectoryName(path)!); } catch (Exception) { }
-                var stream = File.Open(path, FileMode.Create, FileAccess.Write, FileShare.Read);
+                FileStream stream;
+                try { stream = File.Open(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read); }
+                catch (IOException) when (File.Exists(path))
+                {
+                    this.logger.Warning("同名弹幕文件已存在，保留现有文件并继续录制视频。");
+                    return (false, null);
+                }
 
                 this.config = room.RoomConfig;
 
-                this.xmlWriter = XmlWriter.Create(stream, xmlWriterSettings);
+                try { this.xmlWriter = XmlWriter.Create(stream, xmlWriterSettings); }
+                catch { stream.Dispose(); throw; }
                 WriteStartDocument(this.xmlWriter, room);
                 this.dmTime.Restart();
                 this.writeCount = 0;
                 this.generation = this.pending.Begin();
+                return (true, Event.RecordFileOpeningEventArgs.CreatedUnixMs(stream));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                this.DisableCore();
+                this.logger.Warning(ex, "无法打开本段弹幕文件，继续录制视频。");
+                return (false, null);
             }
             finally
             {
@@ -107,10 +121,14 @@ namespace BililiveRecorder.Core.Danmaku
             try
             {
                 this.DrainLockedAsync(true).GetAwaiter().GetResult();
-                this.DisableCore();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                this.logger.Warning(ex, "无法写完本段弹幕文件。");
             }
             finally
             {
+                this.DisableCore();
                 this.semaphoreSlim.Release();
             }
         }
@@ -266,10 +284,22 @@ namespace BililiveRecorder.Core.Danmaku
                 }
             }
             catch (Exception ex) { this.logger.Warning(ex, "写入弹幕密度时发生错误"); this.DisableCore(); return; }
-            foreach (var message in batch.Items.OrderBy(item => item.Time))
-                if(message.GiftXml != null) await this.xmlWriter.WriteRawAsync(message.GiftXml).ConfigureAwait(false);
-                else if(message.Model is null) await this.WriteCommentLockedAsync(message).ConfigureAwait(false);
-                else await this.WriteLockedAsync(message.Model, message.Time).ConfigureAwait(false);
+            try
+            {
+                foreach (var message in batch.Items.OrderBy(item => item.Time))
+                {
+                    if (this.xmlWriter is null) return;
+                    if (message.GiftXml != null) await this.xmlWriter.WriteRawAsync(message.GiftXml).ConfigureAwait(false);
+                    else if (message.Model is null) await this.WriteCommentLockedAsync(message).ConfigureAwait(false);
+                    else await this.WriteLockedAsync(message.Model, message.Time).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                this.logger.Warning(ex, "写入弹幕时发生错误");
+                this.DisableCore();
+                return;
+            }
             if (batch.Items.Count > 0 && this.xmlWriter != null)
             {
                 try { await this.xmlWriter.FlushAsync().ConfigureAwait(false); }

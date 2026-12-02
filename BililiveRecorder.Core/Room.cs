@@ -587,7 +587,7 @@ namespace BililiveRecorder.Core
         private void RecordTask_RecordFileOpening(object? sender, RecordFileOpeningEventArgs e)
         {
             if (this.RoomConfig.RecordDanmaku)
-                this.basicDanmakuWriter.EnableWithPath(Path.ChangeExtension(e.FullPath, "xml"), this);
+                (e.DanmakuFileCreated, e.DanmakuCreatedUnixMs) = this.basicDanmakuWriter.EnableWithPath(Path.ChangeExtension(e.FullPath, "xml"), this);
             else
                 this.basicDanmakuWriter.Disable();
 
@@ -616,9 +616,9 @@ namespace BililiveRecorder.Core
 
                 var targetPath = Path.ChangeExtension(flvFullPath, "cover" + Path.GetExtension(coverUrl));
 
-                var stream = await coverDownloadHttpClient.GetStreamAsync(coverUrl).ConfigureAwait(false);
-                using var file = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None);
-                await stream.CopyToAsync(file).ConfigureAwait(false);
+                if (File.Exists(targetPath)) return;
+                using var stream = await coverDownloadHttpClient.GetStreamAsync(coverUrl).ConfigureAwait(false);
+                if (!await WriteStreamCoverAsync(targetPath, stream).ConfigureAwait(false)) return;
 
                 this.logger.Debug("直播间封面已成功从 {CoverUrl} 保存到 {FilePath}", coverUrl, targetPath);
             }
@@ -631,6 +631,26 @@ namespace BililiveRecorder.Core
                 }
 
                 this.logger.Warning(ex, "保存直播间封面时出错");
+            }
+        }
+
+        internal static async Task<bool> WriteStreamCoverAsync(string targetPath, Stream source)
+        {
+            var pendingPath = Path.Combine(Path.GetDirectoryName(targetPath)!, Path.GetRandomFileName());
+            var pending = new FileStream(pendingPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            var published = false;
+            try
+            {
+                using (pending)
+                    await source.CopyToAsync(pending).ConfigureAwait(false);
+                try { File.Move(pendingPath, targetPath); }
+                catch (IOException) when (File.Exists(targetPath)) { return false; }
+                published = true;
+                return true;
+            }
+            finally
+            {
+                if (!published) File.Delete(pendingPath);
             }
         }
 

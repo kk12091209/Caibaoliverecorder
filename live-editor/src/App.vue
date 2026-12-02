@@ -23,6 +23,7 @@ import RecordingTimestamp from './components/RecordingTimestamp.vue';
 import RecordingSettings from './components/RecordingSettings.vue';
 import SettingsGroup from './components/SettingsGroup.vue';
 import StorageCleanupPanel from './components/StorageCleanupPanel.vue';
+import DeferredCleanupPanel from './components/DeferredCleanupPanel.vue';
 import RecorderStatus from './components/RecorderStatus.vue';
 import WorkbenchThemePicker from './components/WorkbenchThemePicker.vue';
 import { DEFAULT_WORKBENCH_THEME, isWorkbenchTheme } from '../shared/workbench-theme.js';
@@ -713,6 +714,33 @@ async function deleteRecording(id){
 const cleanupRequests=ref(new Set());
 const finishCleanupId=ref('');
 const cleanupBatchSize=ref(0);
+const stoppingDeferred=ref('');
+const reviewingRetained=ref(false);
+async function reviewRetainedFiles() {
+  if (reviewingRetained.value) return;
+  reviewingRetained.value=true;
+  try {
+    await api('storage/cleanup/review?usage=if-retained',{});
+    await refresh();
+  } catch (error) {
+    tell(error.message);
+  } finally {
+    reviewingRetained.value=false;
+  }
+}
+async function stopDeferredCleanup(session) {
+  if (stoppingDeferred.value || !state.value.deferredCleanup?.groups.some(group => group.session === session)) return;
+  stoppingDeferred.value=session;
+  try {
+    const {stopped}=await api('sessions/'+encodeURIComponent(session)+'/stop-deferred-cleanup',{confirmed:true});
+    tell(stopped ? ui.workbench.已停止补清(stopped) : ui.workbench.这场已无待补清文件,'success');
+  } catch (error) {
+    tell(error.message);
+  } finally {
+    await refresh();
+    stoppingDeferred.value='';
+  }
+}
 async function cleanVisibleMaterials(event){
   if(event.detail>1||cleanupBatchSize.value||cleanupRequests.value.size||!pendingCleanup.value.length)return;
   const batch=pendingCleanup.value;
@@ -1307,7 +1335,7 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
             <div class="setting-info"><span>{{ ui.workbench.完整原始录像与弹幕 }}</span><code>{{ state.paths?.originals }}</code><button class="text-button" @click="openFolder({kind:'originals'})">{{ ui.workbench.打开原始素材文件夹 }}</button></div>
             <section v-if="pendingCleanup.length||cleanupBatchSize" class="cleanup-settings" :aria-label="ui.workbench.素材清理进度">
               <strong>{{ ui.workbench.素材清理进度素材清理进度 }}{{ pendingCleanup.length }}）</strong>
-              <p id="cleanup-batch-description" class="muted">{{ ui.workbench.批量清理范围说明 }}</p>
+              <p id="cleanup-batch-description" class="muted" :title="ui.workbench.清理大小说明">{{ ui.workbench.批量清理范围说明 }}</p>
               <button type="button" class="button primary" aria-describedby="cleanup-batch-description" :disabled="!!cleanupBatchSize||!!cleanupRequests.size" @click="cleanVisibleMaterials">
                 {{ cleanupBatchSize?ui.workbench.正在清理几条素材(cleanupBatchSize):ui.workbench.清理这几条素材(pendingCleanup.length) }}
               </button>
@@ -1339,7 +1367,20 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
               </template>
             </section>
             <StorageCleanupPanel v-if="expandedSettings.storage" :format-bytes="formatBytes" :cleanup-revision="storageCleanupRevision" @changed="refresh"/>
-            <details v-if="state.retainedCleanup?.length" class="cleanup-settings"><summary>{{ ui.workbench.已保留的清理文件 }}</summary><div v-for="item in state.retainedCleanup" :key="item.session"><strong>{{ item.title }}</strong><p v-for="entry in item.retained" :key="entry.path"><code>{{ entry.path }}</code></p></div></details>
+            <DeferredCleanupPanel v-if="expandedSettings.storage && state.deferredCleanup?.count>0"
+              :queue="state.deferredCleanup" :stopping="stoppingDeferred" :format-date="date" @stop="stopDeferredCleanup"/>
+            <details v-if="state.retainedCleanup?.length" class="cleanup-settings">
+              <summary>{{ ui.workbench.清理时的保留记录 }}</summary>
+              <button class="button small" type="button" :disabled="reviewingRetained" @click="reviewRetainedFiles">
+                {{ reviewingRetained?ui.storageCleanup.正在核对磁盘:ui.storageCleanup.重新检查 }}
+              </button>
+              <div v-for="item in state.retainedCleanup" :key="item.session">
+                <strong>{{ item.title }}</strong>
+                <p v-for="entry in item.retained" :key="entry.path"><code>{{ entry.path }}</code><br v-if="entry.reason">
+                  <small v-if="entry.reason">{{ entry.reason }}</small>
+                </p>
+              </div>
+            </details>
           </SettingsGroup>
           <SettingsGroup name="advanced" :title="ui.workbench.设置高级" v-model:open="expandedSettings.advanced">
             <section class="preparation-settings" :aria-label="ui.workbench.自动预处理设置">

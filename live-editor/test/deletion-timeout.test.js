@@ -1,4 +1,5 @@
 import test from 'node:test';
+import {writeRecordedSource,writeRecordedChunk} from './helpers/recorded-source.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -19,10 +20,9 @@ async function application(t){
 }
 async function material(app,{chunks=1}={}){
   const session=app.store.createSession({status:'finished',room:42}),original=path.join(app.root,'originals',session.id+'.flv');
-  await fs.mkdir(path.dirname(original),{recursive:true});await fs.writeFile(original,'original');await fs.writeFile(original.replace('.flv','.xml'),'<i/>');
-  const source=app.store.addSource(session.id,original,0,session.created,true);app.store.run('UPDATE sources SET closed=2 WHERE id=?',source.id);
+  const source=await writeRecordedSource(app.store,session,original,{video:'original',xml:'<i/>'});
   const folder=path.join(app.root,'chunks',source.id);await fs.mkdir(folder,{recursive:true});
-  for(let n=0;n<chunks;n++)await fs.writeFile(path.join(folder,String(n).padStart(8,'0')+'.flvpart'),'chunk');
+  for(let n=0;n<chunks;n++)await writeRecordedChunk(app.store,source,n,path.join(folder,String(n).padStart(8,'0')+'.flvpart'),'chunk');
   return {session,original,source,folder};
 }
 const remove=(app,id,options={})=>fetch(app.runtime.origin+`/api/sessions/${id}/delete`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{"confirmed":true}',...options});

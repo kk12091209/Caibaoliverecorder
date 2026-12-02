@@ -132,7 +132,8 @@ namespace BililiveRecorder.Core.Templating
                     fullPath += ".flv";
             }
 
-            if (!skipFullPath && File.Exists(fullPath))
+            if (!skipFullPath && (File.Exists(fullPath) || File.Exists(Path.ChangeExtension(fullPath, "xml")) ||
+                File.Exists(Path.ChangeExtension(fullPath, "txt"))))
             {
                 this.logger.Warning("录制文件名冲突，将写入到默认路径。");
                 status = FileNameTemplateStatus.FileConflict;

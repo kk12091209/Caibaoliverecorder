@@ -9,6 +9,7 @@ import { RenderCache } from '../server/render-cache.js';
 import { TemporaryWorkspaces } from '../server/temp-workspaces.js';
 import { temporaryCleanupOptions, reviewStorageCleanup } from '../server/storage-cleanup.js';
 import { minimalMp4 } from './helpers/mp4-fixture.js';
+import { writeRecordedSource, writeRecordedChunk } from './helpers/recorded-source.js';
 
 async function write(file, contents) {
   await fs.mkdir(path.dirname(file), {recursive:true});
@@ -41,12 +42,9 @@ async function pendingMaterial(t) {
   const session = f.store.createSession({status:'finished', title:'旧清理任务'});
   f.id = session.id;
   f.original = path.join(root, 'originals', 'old.flv');
-  await write(f.original, 'old recording');
-  const source = f.store.addSource(f.id, f.original, 0, session.created, true);
-  f.store.run('UPDATE sources SET closed=2 WHERE id=?', source.id);
+  const source = await writeRecordedSource(f.store,session,f.original,{video:'old recording'});
   f.chunk = path.join(root, 'chunks', source.id, '00000000.flvpart');
-  await write(f.chunk, 'old chunk');
-  f.store.run('INSERT INTO chunks VALUES(?,?,?,?,?,?)', source.id, 0, 0, 1, f.chunk, 9);
+  await writeRecordedChunk(f.store,source,0,f.chunk,'old chunk');
   f.exported = path.join(base, 'exports', 'finished.mp4');
   await write(f.exported, 'finished export');
   f.store.run("INSERT INTO jobs(id,session,status,file,data) VALUES('done',?,'done',?,'{}')", f.id, f.exported);
@@ -177,10 +175,12 @@ test('刚确认删除、还没扫描文件就退出，重启到另一目录后�
 test('r3 只写入 new 确认标记时，重试会保留无法核对的同名原片', async t => {
   const f = await pendingMaterial(t);
   f.store.run("UPDATE sessions SET purge_plan='new' WHERE id=?", f.id);
+  f.store.run('DELETE FROM source_file_receipts WHERE source IN (SELECT id FROM sources WHERE session=?)',f.id);
   await write(f.original, 'keep');
   const result = await f.retry();
-  assert.equal(result.pending, true);
-  assert.ok(result.retained.some(entry => entry.path === f.original));
+  assert.equal(result.pending, false);
+  assert.ok(f.store.retainedCleanup().some(row => row.session === f.id &&
+    row.retained.some(entry => entry.path === f.original && entry.reason)));
   assert.equal(await fs.readFile(f.original, 'utf8'), 'keep');
 });
 
@@ -206,8 +206,9 @@ for (const legacyMarker of ['new','']) test(`旧计划只有 ${legacyMarker || '
     await f.temp.cleanupStale();
     assert.equal(await fs.readFile(staged,'utf8'),'new staged video');
     const result = await f.retry();
-    assert.equal(result.pending,true);
-    assert.equal((await f.deletion.start(f.id,{keepRetained:true}).done).pending,false);
+    assert.equal(result.pending,false);
+    assert.ok(f.store.retainedCleanup().some(row => row.session === f.id &&
+      row.retained.some(entry => entry.path === f.original && entry.reason)));
     await f.close();
     f.open();
     await f.temp.cleanupStale();

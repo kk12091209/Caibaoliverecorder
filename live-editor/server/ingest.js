@@ -200,6 +200,24 @@ export class Ingestor {
     } finally {health.writeLatencyMs=Math.max(0,this.now()-started);health.inFlightWriteSince=null;}
   }
   async readDanmaku(source) {
+    if (!source.xml) {
+      this.xmlStates.set(source.id,{complete:true});
+      return;
+    }
+    const previous=this.xmlStates.get(source.id);
+    if (previous?.ioRetryAt>this.now()) return;
+    try {
+      await this.readAvailableDanmaku(source);
+      if (previous?.ioRetryAt) delete previous.ioRetryAt;
+    } catch (error) {
+      const state=this.xmlStates.get(source.id);
+      if (!state || !['EACCES','EPERM','EBUSY','EIO','ESTALE','ENODEV','ENXIO','EMFILE','ENFILE','ETIMEDOUT','EISDIR'].includes(error.code)) throw error;
+      if (!state.ioRetryAt) this.store.diagnostics?.record('弹幕索引',`素材 ${source.id} 的弹幕文件暂时无法读取（${error.code}），稍后重试。`,{level:'警告'});
+      state.complete=false;
+      state.nextCheck=state.ioRetryAt=this.now()+this.xmlRetryMs;
+    }
+  }
+  async readAvailableDanmaku(source) {
     const previous = this.xmlStates.get(source.id);
     if (source.closed === 2 && (previous?.complete || previous?.nextCheck > this.now())) return;
     if (!this.store.session(source.session)) return;

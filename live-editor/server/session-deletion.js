@@ -46,9 +46,10 @@ export class SessionDeletion {
     task.done.catch(() => {});
     return task;
   }
-  async delete(id, { signal } = {}) {
-    if (this.has(id)) return this.tasks.get(id).accepted;
-    const task = this.start(id);
+  async delete(id, { signal,...options } = {}) {
+    const running=this.has(id);
+    const task = this.start(id,options);
+    if (running) return task.accepted;
     const abort = () => task.control.stop();
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();
@@ -108,8 +109,8 @@ export class SessionDeletion {
       control.check();
       if (location.status === 'rejected') throw location.reason;
       const failed = results.find(result => result.status === 'rejected'); if (failed) throw failed.reason;
-      if (location.value) return await store.deleteSession(id, true, {control, keepRetained, manualRetry, locationCheckOnly:true,batch});
-      return await store.deleteSession(id, true, { control, resourcesStopped: true, keepRetained, manualRetry,batch });
+      if (location.value) return await store.deleteSession(id, true, {control, keepRetained, manualRetry, locationCheckOnly:true,newlyConfirmed,batch});
+      return await store.deleteSession(id, true, { control, resourcesStopped: true, keepRetained, manualRetry,newlyConfirmed,batch });
     } finally {
       density.drop(id);
       for (const owner of stopped) owner.allowSession(id);

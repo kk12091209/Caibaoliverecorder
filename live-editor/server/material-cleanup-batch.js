@@ -18,7 +18,7 @@ export async function cleanPendingMaterials(store, deletion, input) {
       pendingIds.add(id);
     }
   });
-  const summary = {completed:0, pending:0, failed:0, freedBytes:0, deletedFiles:0, deferredFiles:0, results:[]};
+  const summary = {completed:0, pending:0, failed:0, freedBytes:0, deletedFiles:0, deferredFiles:0, retainedFiles:0, results:[]};
   for (const id of ids) {
     let result;
     if (!pendingIds.has(id)) {
@@ -37,6 +37,7 @@ export async function cleanPendingMaterials(store, deletion, input) {
     summary.freedBytes += freedBytes;
     summary.deletedFiles += deletedFiles;
     summary.deferredFiles += deferredFiles;
+    summary.retainedFiles += new Set((result.retained || []).map(entry=>entry.path)).size;
     summary.results.push({id, pending, freedBytes, deletedFiles, deferredFiles, ...(result.alreadyFinished && {alreadyFinished:true}),
       ...(failed && {failed:true, error:result.error})});
   }

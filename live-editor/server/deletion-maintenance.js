@@ -29,7 +29,7 @@ export class DeletionMaintenance {
     if (this.closed || this.busy()) return;
     const recovered=await retryDeferredCleanup(this.store,{shouldStop:()=>this.closed || this.busy()});
     if (recovered.deletedFiles || recovered.missingFiles || recovered.retained.length) {
-      this.store.diagnostics?.record('素材删除',`原盘补清：删除 ${recovered.deletedFiles} 个文件，释放 ${recovered.freedBytes} 字节，已不存在 ${recovered.missingFiles} 个，保留 ${recovered.retained.length} 个。`);
+      this.store.diagnostics?.record('素材删除',`原盘补清：删除 ${recovered.deletedFiles} 个文件，合计 ${recovered.freedBytes} 字节，已不存在 ${recovered.missingFiles} 个，保留 ${recovered.retained.length} 个。`);
     }
     if (!this.closed && !this.busy()) this.reclaimEmptyDatabase();
   }

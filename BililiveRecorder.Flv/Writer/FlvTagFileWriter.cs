@@ -108,6 +108,7 @@ namespace BililiveRecorder.Flv.Writer
             if (this.disposedValue)
                 throw new ObjectDisposedException(nameof(FlvTagFileWriter));
 
+            if (this.stream is null) return;
             if (this.textFile is null || !this.textFile.BaseStream.CanWrite)
             {
                 this.textFile = new StreamWriter(this.targetProvider.CreateAccompanyingTextLogStream(), Encoding.UTF8);

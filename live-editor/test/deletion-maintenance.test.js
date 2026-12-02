@@ -10,6 +10,7 @@ import { SessionDeletion } from '../server/session-deletion.js';
 import { cleanPendingMaterials } from '../server/material-cleanup-batch.js';
 import { TemporaryWorkspaces } from '../server/temp-workspaces.js';
 import { minimalMp4 } from './helpers/mp4-fixture.js';
+import {writeRecordedSource,writeRecordedChunk} from './helpers/recorded-source.js';
 
 async function setup(t) {
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'bili-delete-maintenance-'));
@@ -46,14 +47,11 @@ test('批量确认先登记整组，重开后只按用户选过的范围继续�
 });
 const missing=file=>assert.rejects(fs.stat(file),{code:'ENOENT'});
 async function recording(f) {
-  const s=f.store.createSession({status:'finished'}),file=await write(path.join(f.root,'originals','room',s.id+'.flv'));
-  const source=f.store.addSource(s.id,file,0,s.created,true);
-  f.store.run('UPDATE sources SET closed=2 WHERE id=?',source.id);
-  const xml=await write(source.xml),log=await write(file.replace('.flv','.txt'));
-  const chunk=await write(path.join(f.root,'chunks',source.id,'00000000.flvpart'));
-  f.store.run('INSERT INTO chunks VALUES(?,?,?,?,?,?)',source.id,0,0,1,chunk,7);
+  const s=f.store.createSession({status:'finished'}),file=path.join(f.root,'originals','room',s.id+'.flv');
+  const source=await writeRecordedSource(f.store,s,file,{xml:'fixture'});
+  const chunk=await writeRecordedChunk(f.store,source,0,path.join(f.root,'chunks',source.id,'00000000.flvpart'));
   f.store.run("INSERT INTO source_storage(source,status) VALUES(?,'blocked')",source.id);
-  return {s,source,file,xml,log,chunk};
+  return {s,source,file,xml:source.xml,chunk};
 }
 function cache(f) { const c=new RenderCache(f.root,{statfs:async()=>({bavail:100*2**30,bsize:1})});f.caches.push(c);f.store.renderCache=c;return c; }
 
@@ -69,7 +67,7 @@ test('文件占用保留清理记录，重启空闲时重试；不处理未确�
   const maintenance=new DeletionMaintenance(f.store,{busy:()=>busy,now:()=>clock});
   await maintenance.tick();await fs.stat(r.file);
   busy=false;await maintenance.tick();
-  for(const file of [r.file,r.xml,r.log,path.dirname(r.chunk)])await missing(file);
+  for(const file of [r.file,r.xml,path.dirname(r.chunk)])await missing(file);
   await fs.stat(untouched.file);assert.equal(f.store.pendingCleanup().length,0);
   assert.equal(f.store.wasSourceDeleted(r.file),true);
   await maintenance.close();clock+=60001;await maintenance.tick();await fs.stat(untouched.file);
@@ -119,7 +117,7 @@ test('已确认的清理重试移除数据库行，成片、配置、备份保�
   f.store.confirmDeletion(r.s.id);
   const maintenance=new DeletionMaintenance(f.store);await maintenance.tick();await maintenance.close();
   assert.equal(f.store.all('SELECT * FROM sources').length,0);
-  for(const file of [r.file,r.log,r.chunk])await missing(file);
+  for(const file of [r.file,r.chunk])await missing(file);
   assert.equal(await fs.readFile(config,'utf8'),'settings');assert.equal(await fs.readFile(backup,'utf8'),'backup');await fs.stat(output);
   assert.equal(f.store.get("SELECT session FROM jobs WHERE id='clean'").session,null);
 });
@@ -224,7 +222,8 @@ test('历史未完成任务遇到同名文件时自动重试保留它', async t 
   await maintenance.tick();
   await maintenance.close();
   assert.equal(await fs.readFile(r.file,'utf8'),'a different recording');
-  assert.equal(f.store.pendingCleanup()[0].canKeep,true);
+  assert.equal(f.store.pendingCleanup().length,0);
+  assert.ok(f.store.retainedCleanup().some(item=>item.session===r.s.id && item.retained.some(entry=>entry.path===r.file)));
 });
 
 test('可保留的残留允许结束任务，但不删除未知文件', async t => {

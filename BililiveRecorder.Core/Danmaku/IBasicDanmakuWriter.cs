@@ -7,7 +7,7 @@ namespace BililiveRecorder.Core.Danmaku
     internal interface IBasicDanmakuWriter : IDisposable
     {
         void Disable();
-        void EnableWithPath(string path, IRoom room);
+        (bool Created, long? CreatedUnixMs) EnableWithPath(string path, IRoom room);
         Task WriteAsync(DanmakuModel danmakuModel);
     }
 }

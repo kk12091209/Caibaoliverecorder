@@ -5,6 +5,7 @@ using System.IO;
 using System.IO.Pipelines;
 using System.Linq;
 using System.Runtime.ExceptionServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using BililiveRecorder.Core.Api;
@@ -34,7 +35,7 @@ namespace BililiveRecorder.Core.Recording
         private readonly IFlvProcessingContextWriterFactory writerFactory;
         private readonly ProcessingDelegate pipeline;
 
-        private readonly IFlvWriterTargetProvider targetProvider;
+        private readonly WriterTargetProvider targetProvider;
         private readonly StatsRule statsRule;
         private readonly SplitRule splitFileRule;
 
@@ -90,7 +91,7 @@ namespace BililiveRecorder.Core.Recording
                 .AddRemoveFillerDataRule()
                 .Build();
 
-            this.targetProvider = new WriterTargetProvider(this, paths =>
+            this.targetProvider = new WriterTargetProvider(this, (paths, stream) =>
             {
                 this.logger.ForContext(LoggingContext.RoomId, this.room.RoomConfig.RoomId).Information("新建录制文件 {Path}", paths.fullPath);
 
@@ -99,6 +100,7 @@ namespace BililiveRecorder.Core.Recording
                     SessionId = this.SessionId,
                     FullPath = paths.fullPath,
                     RelativePath = paths.relativePath,
+                    FileCreatedUnixMs = RecordFileOpeningEventArgs.CreatedUnixMs(stream),
                     FileOpenTime = DateTimeOffset.Now,
                     Qn = this.qn,
                     QnDescription = StreamQualityNumber.MapToString(this.qn),
@@ -227,15 +229,18 @@ namespace BililiveRecorder.Core.Recording
             this.writer.FileClosed += (sender, e) =>
             {
                 var openingEventArgs = (RecordFileOpeningEventArgs)e.State!;
+                this.targetProvider.FileClosed(openingEventArgs);
                 this.OnRecordFileClosed(new RecordFileClosedEventArgs(this.room)
                 {
                     SessionId = this.SessionId,
                     FullPath = openingEventArgs.FullPath,
                     RelativePath = openingEventArgs.RelativePath,
                     FileOpenTime = openingEventArgs.FileOpenTime,
+                    DanmakuFileCreated = openingEventArgs.DanmakuFileCreated,
                     FileCloseTime = DateTimeOffset.Now,
                     Duration = e.Duration,
                     FileSize = e.FileSize,
+                    DiagnosticLog = openingEventArgs.DiagnosticLog,
                 });
             };
 
@@ -604,11 +609,11 @@ namespace BililiveRecorder.Core.Recording
         internal class WriterTargetProvider : IFlvWriterTargetProvider
         {
             private readonly StandardRecordTask task;
-            private readonly Func<(string fullPath, string relativePath), object> OnNewFile;
+            private readonly Func<(string fullPath, string relativePath), FileStream, RecordFileOpeningEventArgs> OnNewFile;
 
-            private string last_path = string.Empty;
+            private RecordFileOpeningEventArgs? currentFile;
 
-            public WriterTargetProvider(StandardRecordTask task, Func<(string fullPath, string relativePath), object> onNewFile)
+            public WriterTargetProvider(StandardRecordTask task, Func<(string fullPath, string relativePath), FileStream, RecordFileOpeningEventArgs> onNewFile)
             {
                 this.task = task ?? throw new ArgumentNullException(nameof(task));
                 this.OnNewFile = onNewFile ?? throw new ArgumentNullException(nameof(onNewFile));
@@ -622,25 +627,61 @@ namespace BililiveRecorder.Core.Recording
                 { _ = Directory.CreateDirectory(Path.GetDirectoryName(paths.fullPath)!); }
                 catch (Exception) { }
 
-                this.last_path = paths.fullPath;
-                var state = this.OnNewFile(paths);
-
                 var stream = new FileStream(paths.fullPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read);
-                return (stream, state);
+                try { return (stream, this.currentFile = this.OnNewFile(paths, stream)); }
+                catch { stream.Dispose(); throw; }
+            }
+
+            public void FileClosed(RecordFileOpeningEventArgs file)
+            {
+                if (this.currentFile == file) this.currentFile = null;
             }
 
             public Stream CreateAccompanyingTextLogStream()
             {
-                var path = string.IsNullOrWhiteSpace(this.last_path)
-                    ? Path.ChangeExtension(this.task.CreateFileName().fullPath, "txt")
-                    : Path.ChangeExtension(this.last_path, "txt");
+                var path = Path.ChangeExtension(this.currentFile?.FullPath ?? this.task.CreateFileName().fullPath, "txt");
 
                 try
                 { _ = Directory.CreateDirectory(Path.GetDirectoryName(path)!); }
                 catch (Exception) { }
 
-                var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
-                return stream;
+                var receipt = new DiagnosticLogReceipt();
+                DiagnosticLogStream stream;
+                try { stream = new DiagnosticLogStream(path, receipt); }
+                catch (IOException) when (File.Exists(path))
+                {
+                    this.task.logger.Warning("同名诊断文本已存在，保留现有文件。");
+                    return Stream.Null;
+                }
+                try
+                {
+                    var header = Encoding.ASCII.GetBytes("Caibo-Recorder-Log: " + receipt.Token + "\n");
+                    stream.Write(header, 0, header.Length);
+                    receipt.FileCreatedUnixMs = RecordFileOpeningEventArgs.CreatedUnixMs(stream);
+                    if (this.currentFile is not null) this.currentFile.DiagnosticLog = receipt;
+                    return stream;
+                }
+                catch { stream.Dispose(); throw; }
+            }
+
+            private sealed class DiagnosticLogStream : FileStream
+            {
+                private readonly DiagnosticLogReceipt receipt;
+                public DiagnosticLogStream(string path, DiagnosticLogReceipt receipt)
+                    : base(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read) => this.receipt = receipt;
+
+                protected override void Dispose(bool disposing)
+                {
+                    try
+                    {
+                        if (disposing && this.CanWrite)
+                        {
+                            this.Flush();
+                            this.receipt.FileSize = this.Position;
+                        }
+                    }
+                    finally { base.Dispose(disposing); }
+                }
             }
         }
     }
