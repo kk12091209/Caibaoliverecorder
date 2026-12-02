@@ -250,7 +250,7 @@ export async function deletionStorageIdentity(root) {
 
 // Plans through 0.4.10-r3 stored absolute managed roots on their entries.
 // An external source path is not evidence of a previous data directory.
-function savedDataRoot(plan) {
+export function savedDataRoot(plan) {
   if (plan.storageRoot) return absolute(plan.storageRoot);
   const root = plan.directories?.[0]?.root || plan.files?.[0]?.root;
   if (!root || !path.isAbsolute(root)) return null;
@@ -260,28 +260,49 @@ function savedDataRoot(plan) {
   return null;
 }
 
+function legacyDevice(plan) {
+  const root = savedDataRoot(plan);
+  if (!root || !Array.isArray(plan.files) || !Array.isArray(plan.directories)) return null;
+  let device;
+  for (const entry of [...plan.files, ...plan.directories]) {
+    if (!entry || typeof entry.root !== 'string' || !path.isAbsolute(entry.root) ||
+        typeof entry.file !== 'string' || !path.isAbsolute(entry.file) || !inside(entry.root,entry.file) ||
+        typeof entry.dev !== 'string' || !/^-?\d+$/.test(entry.dev) || typeof entry.ino !== 'string' || !/^\d+$/.test(entry.ino)) return null;
+    const parts=path.relative(key(root),key(entry.root)).split(path.sep);
+    if (!(parts.length===1 && ['originals','chunks','archives'].includes(parts[0]) ||
+          parts.length===2 && parts[0]==='chunks' && parts[1]!=='.' && parts[1]!=='..')) return null;
+    if (device!==undefined && device!==entry.dev) return null;
+    device=entry.dev;
+  }
+  return device ?? null;
+}
+
 export function matchesDeletionLocation(plan, root, current) {
   if (!plan) return true;
   const previousRoot = savedDataRoot(plan);
   return (!previousRoot || key(previousRoot) === key(root)) &&
-    (!plan.storageIdentity || JSON.stringify(plan.storageIdentity) === JSON.stringify(current));
+    JSON.stringify(plan.storageIdentity) === JSON.stringify(current);
 }
 
 // Called for mismatched plans only. When the device changed, a copied index
 // alone cannot distinguish migration from an unplugged volume.
 export async function canSettleRelocatedPlan(plan, root, current) {
   const previous = plan.storageIdentity;
-  if (!Array.isArray(previous) || previous.length !== 2 ||
-      !previous.every(id => typeof id === 'string' && /^-?\d+$/.test(id))) return false;
-  if (previous[0] === current[0]) return true;
   let directory = savedDataRoot(plan);
+  // Entries without a root inode can establish a move to another path on a
+  // known device, but cannot authenticate a replacement at the original path.
+  if (previous !== undefined && !(Array.isArray(previous) && previous.length === 2 &&
+      previous.every(id=>typeof id==='string' && /^-?\d+$/.test(id)))) return false;
+  const device = previous ? previous[0] : legacyDevice(plan);
+  if (!device) return false;
+  if (device === current[0] && (previous || directory && key(directory)!==key(root))) return true;
   if (!directory || key(directory) === key(root)) return false;
   // The old folder may have been removed. Its nearest accessible ancestor
   // must still be on the recorded device; an empty mount point is insufficient.
   while (true) {
     try {
       const stat = await fs.lstat(directory, {bigint:true});
-      return stat.isDirectory() && String(stat.dev) === previous[0] && key(await fs.realpath(directory)) === key(directory);
+      return stat.isDirectory() && String(stat.dev) === device && key(await fs.realpath(directory)) === key(directory);
     } catch (error) {
       if (error.code !== 'ENOENT') return false;
       const parent = path.dirname(directory);

@@ -19,7 +19,8 @@ export function temporaryCleanupOptions(store) {
     // Parse it once, on encountering its workspace, not for every file.
     if (oldTasks.delete(id)) {
       const plan = store.get('SELECT purge_plan FROM sessions WHERE id=?', id)?.purge_plan;
-      if (plan && plan !== 'new') {
+      if (!plan || plan === 'new') foreignTasks.add(id);
+      else {
         try { if (!matchesDeletionLocation(JSON.parse(plan), store.root, store.cleanupStorage)) foreignTasks.add(id); }
         catch { foreignTasks.add(id); }
       }

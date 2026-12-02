@@ -147,3 +147,60 @@ test('HTTP 重试只恢复已确认的清理，释放占用后可在原进程结
   await until(()=>!app.store.pendingCleanup().length);
   await fs.stat(other.original);
 });
+
+test('三条旧任务等原盘时，只结束用户明确选择的那一条，文件和导出全部保留',async t=>{
+  const app=await application(t);
+  app.deletionMaintenance.next=Infinity;
+  app.deletingSessions.idleMs=5000;
+  const fixtures=[];
+  const origin=app.runtime.origin;
+  const post=(id,action,input)=>fetch(origin+'/api/sessions/'+id+'/'+action,{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify(input)});
+  const state=async()=>(await fetch(origin+'/api/state')).json();
+  for(let i=0;i<3;i++){
+    const f=await material(app);
+    fixtures.push(f);
+    app.store.confirmDeletion(f.session.id);
+    const stat=await fs.stat(f.original,{bigint:true});
+    const oldDev=String(stat.dev+1n);
+    const plan={storageIdentity:[oldDev,app.store.cleanupStorage[1]],directories:[],files:[
+      {root:path.dirname(f.original),file:f.original,dev:oldDev,ino:String(stat.ino),size:String(stat.size),
+        mtimeNs:String(stat.mtimeNs),birthtimeNs:String(stat.birthtimeNs)}]};
+    app.store.run('UPDATE sessions SET title=?,purge_plan=? WHERE id=?','一起来开手机店',JSON.stringify(plan),f.session.id);
+    assert.equal((await post(f.session.id,'retry-cleanup',{})).status,202);
+    await until(()=>!app.deletingSessions.has(f.session.id));
+  }
+  const before=await state();
+  assert.equal(before.pendingCleanup.length,3);
+  assert.ok(before.pendingCleanup.every(row=>row.canFinishWithoutFiles));
+  const chosen=fixtures[1],id=chosen.session.id;
+  assert.equal((await post(id,'finish-cleanup',{})).status,400);
+  const output=path.join(app.root,'kept-export.mp4');
+  await fs.writeFile(output,'published video');
+  app.store.run("INSERT INTO jobs(id,session,status,file,data) VALUES('kept',?,'done',?,'{}')",id,output);
+
+  const hold=deferred(),remove=app.store.deleteSession;
+  app.store.deleteSession=async function(...args){await hold.promise;return remove.apply(this,args);};
+  try {
+    assert.equal((await post(id,'retry-cleanup',{})).status,202);
+    assert.equal((await post(id,'finish-cleanup',{confirmed:true})).status,409);
+  } finally {hold.resolve();app.store.deleteSession=remove;}
+  await until(()=>!app.deletingSessions.has(id));
+  for(let i=0;i<2;i++){
+    const res=await post(id,'finish-cleanup',{confirmed:true});
+    assert.equal(res.status,200);
+    const result=await res.json();
+    assert.equal(result.filesPreserved,true);
+    assert.equal(result.deletedFiles,0);
+    assert.equal(result.freedBytes,0);
+  }
+  const after=await state();
+  assert.deepEqual(new Set(after.pendingCleanup.map(row=>row.id)),new Set([fixtures[0].session.id,fixtures[2].session.id]));
+  assert.equal((await(await fetch(origin+'/api/sessions/'+id+'/cleanup-result')).json()).filesPreserved,true);
+  for(const f of fixtures){
+    assert.equal(await fs.readFile(f.original,'utf8'),'original');
+    assert.equal(await fs.readFile(path.join(f.folder,'00000000.flvpart'),'utf8'),'chunk');
+  }
+  assert.equal(await fs.readFile(output,'utf8'),'published video');
+  assert.equal(app.store.get("SELECT session FROM jobs WHERE id='kept'").session,null);
+});

@@ -66,11 +66,18 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
     return json(res,saved);
   }
   if((match=/^\/api\/sessions\/([\w-]+)\/cleanup-result$/.exec(p))&&req.method==='GET'){
-    return json(res,{storageChanged:!!store.get('SELECT 1 FROM cleanup_relocated WHERE session=?',match[1])});
+    const row=store.get(`SELECT r.session, k.session AS kept FROM cleanup_relocated r
+      LEFT JOIN cleanup_retained k ON k.session=r.session WHERE r.session=?`,match[1]);
+    return json(res,{storageChanged:!!row,filesPreserved:!!row?.kept});
   }
   if((match=/^\/api\/sessions\/([\w-]+)\/retry-cleanup$/.exec(p))&&req.method==='POST'){
     const input=await body(req);
     return json(res,deletingSessions.start(match[1],{retry:true,keepRetained:input.keepRetained===true}).accepted,202);
+  }
+  if((match=/^\/api\/sessions\/([\w-]+)\/finish-cleanup$/.exec(p))&&req.method==='POST'){
+    const input=await body(req);
+    if(input.confirmed!==true)throw new Error('请先确认仅结束这条清理任务并保留文件。');
+    return json(res,await deletingSessions.start(match[1],{finishWithoutFiles:true}).done);
   }
   if((match=/^\/api\/sessions\/([\w-]+)\/delete$/.exec(p))&&req.method==='POST'){
     const input=await body(req),id=match[1];

@@ -35,6 +35,13 @@ test('formatted copy preserves names, counters and all export summary fields',()
   assert.match(ui.messageEditor.编辑文本限制('昵称',200),/昵称不能为空，最多 200 个字符/);
 });
 
+test('仅结束单条素材清理任务说明文件保留、原盘重连和磁盘空间',()=>{
+  assert.equal(ui.workbench.仅结束任务保留文件,'仅结束任务，保留文件');
+  assert.equal(ui.workbench.确认结束这条清理任务('第 3 场'),'仅结束「第 3 场」的清理任务？');
+  assert.match(ui.workbench.仅结束清理说明,/文件都会保留.*不会释放磁盘空间.*重新接回原磁盘.*不会再自动清理/s);
+  assert.equal(ui.workbench.已结束单条清理任务('第 3 场'),'「第 3 场」的清理任务已结束，文件已保留。');
+});
+
 test('分 P 重试展示已传部分、倒计时及离线或让位状态', () => {
   const retry = {part:2, completedParts:1, attempt:2, maxAttempts:3, retryAt:31000, offline:false};
   assert.equal(publicationRetryLabel(retry,1000), 'P1 已上传，P2 30 秒后自动重试（第 2/3 次）');

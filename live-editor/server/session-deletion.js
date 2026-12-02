@@ -15,10 +15,11 @@ export class SessionDeletion {
       detail: task.control.signal.aborted ? `等待${task.control.detail || '文件操作'}结束后自动重试` : task.control.detail,
       completed: task.control.completed || 0, total: task.control.total || 0, attempt: task.attempt }));
   }
-  start(id, { retry = false, keepRetained = false } = {}) {
+  start(id, { retry = false, keepRetained = false, finishWithoutFiles = false } = {}) {
     if (this.closed) throw new Error('后台正在退出，请稍后重试。');
     const running = this.tasks.get(id);
     if (running) {
+      if (finishWithoutFiles) throw Object.assign(new Error('这条清理任务正在运行，请等待本次操作结束。'), {status:409});
       if (retry) running.manualRetry = true;
       if (keepRetained) running.keepRetained = true;
       return running;
@@ -26,11 +27,12 @@ export class SessionDeletion {
     if (retry && !this.store.get("SELECT id FROM sessions WHERE id=? AND deleted_at<>'' AND purge_started_at<>''",id)) {
       return {accepted:{accepted:true,pending:false,id},done:Promise.resolve({ok:true,pending:false,id})};
     }
-    this.store.confirmDeletion(id);
+    const newlyConfirmed = !finishWithoutFiles && this.store.confirmDeletion(id);
     const task = { control: new DeletionControl({ idleMs: this.idleMs }), attempt: 1,
       accepted: { accepted: true, pending: true, id }, keepRetained, manualRetry: retry, done: null };
     this.tasks.set(id, task);
-    task.done = this.run(id, task).finally(() => { this.tasks.delete(id); task.control.close(); });
+    const work = finishWithoutFiles ? this.store.finishCleanupWithoutFiles(id, {control:task.control}) : this.run(id, task, newlyConfirmed);
+    task.done = work.finally(() => { this.tasks.delete(id); task.control.close(); });
     // Background submissions have no waiting HTTP handler to observe failure.
     task.done.catch(() => {});
     return task;
@@ -44,11 +46,11 @@ export class SessionDeletion {
     try { return await task.control.respond(task.done); }
     finally { signal?.removeEventListener('abort', abort); }
   }
-  async run(id, task) {
+  async run(id, task, newlyConfirmed) {
     for (;;) {
       const { keepRetained, manualRetry } = task;
       try {
-        const result = await this.remove(id, task.control, keepRetained, manualRetry);
+        const result = await this.remove(id, task.control, keepRetained, manualRetry, newlyConfirmed);
         if (result.pending && task.keepRetained && !keepRetained) continue;
         return result;
       }
@@ -63,10 +65,10 @@ export class SessionDeletion {
         await new Promise(resolve => setTimeout(resolve, this.retryMs));
         if (this.closed) throw error;
         task.control.close(); task.control = new DeletionControl({ idleMs: this.idleMs }); task.attempt++;
-      }
+      } finally { newlyConfirmed = false; }
     }
   }
-  async remove(id, control, keepRetained, manualRetry) {
+  async remove(id, control, keepRetained, manualRetry, newlyConfirmed) {
     const { store, storage, waveform, media, density } = this;
     const resources = [
       ['素材整理', storage, () => storage.blockSession(id)],
@@ -76,21 +78,30 @@ export class SessionDeletion {
       ['缓存读取', store.renderCache, () => store.renderCache.cancelSession(id)]
     ].filter(([, owner]) => owner);
     const pending = new Set(resources.map(([name]) => name));
+    const stopped = new Set();
     control.stage('resources', [...pending].join('、'));
+    const checkLocation = store.cleanupNeedsLocationCheck(id);
     try {
-      // Call every stopper synchronously before awaiting any of them.
-      const results = await Promise.allSettled(resources.map(([name,, stop]) => {
-        try { return Promise.resolve(stop()).finally(() => {
+      const stopping = resources.map(async ([name, owner, stop]) => {
+        // A fresh confirmation stops its live readers immediately. Producers
+        // that discard files, and all resources of an older task, wait for the disk check.
+        if ((!newlyConfirmed || (owner !== waveform && owner !== media)) && await checkLocation) return;
+        control.check();
+        stopped.add(owner);
+        try { await stop(); } finally {
           pending.delete(name);
           if (!control.signal.aborted) { control.detail = [...pending].join('、'); control.progress(); }
-        }); } catch (error) { return Promise.reject(error); }
-      }));
+        }
+      });
+      const [location,...results] = await Promise.allSettled([checkLocation,...stopping]);
       control.check();
+      if (location.status === 'rejected') throw location.reason;
       const failed = results.find(result => result.status === 'rejected'); if (failed) throw failed.reason;
+      if (location.value) return await store.deleteSession(id, true, {control, keepRetained, manualRetry, locationCheckOnly:true});
       return await store.deleteSession(id, true, { control, resourcesStopped: true, keepRetained, manualRetry });
     } finally {
       density.drop(id);
-      for (const [, owner] of resources) owner.allowSession(id);
+      for (const owner of stopped) owner.allowSession(id);
     }
   }
   async close() {

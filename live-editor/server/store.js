@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { assertDeletable, prepareDeletion, removeDeletionFiles, deletionStorageIdentity, matchesDeletionLocation, canSettleRelocatedPlan } from './deletion.js';
+import { assertDeletable, prepareDeletion, removeDeletionFiles, deletionStorageIdentity, matchesDeletionLocation, canSettleRelocatedPlan, savedDataRoot } from './deletion.js';
 import { checkedFile, sourceReaderCount } from './storage-files.js';
 import { isStickerPlaceholder } from './chat-filter.js';
 import { ChatRuleIndex } from './chat-rules.js';
@@ -15,6 +15,14 @@ import {validateMessageEdits} from '../shared/message-edits.js';
 import {indexRecordingSeams} from './recording-seams.js';
 import {installLotteryRecords} from './lottery-records.js';
 const sourcePathKey = file => process.platform==='win32'?path.resolve(file).toLowerCase():path.resolve(file);
+const unverifiedCleanupLocation='无法核实原存储位置，等待原磁盘连接';
+// Existing releases persisted this error alone or with the checking phase.
+const canFinishWithoutFiles=error=>error===unverifiedCleanupLocation || error===unverifiedCleanupLocation+'（正在核对素材文件）';
+function checkCleanupReaders(store,id) {
+  if (store.storage?.currentSession===id || store.sourceRows(id).some(source=>sourceReaderCount(store,source.id))) {
+    throw new Error('素材仍在读取或整理，请等待结束后再删除。');
+  }
+}
 
 export class Store {
   constructor(root) {
@@ -126,7 +134,7 @@ export class Store {
   }
   pendingCleanup() {
     return this.all("SELECT id,title,created,status,duration,purge_started_at,purge_error,purge_retained FROM sessions WHERE deleted_at!='' AND purge_started_at!='' AND purged_at='' ORDER BY purge_started_at DESC")
-      .map(({purge_retained,...item})=>({...item,canKeep:!!purge_retained,retained:purge_retained?JSON.parse(purge_retained):[]}));
+      .map(({purge_retained,...item})=>({...item,canKeep:!!purge_retained,canFinishWithoutFiles:canFinishWithoutFiles(item.purge_error),retained:purge_retained?JSON.parse(purge_retained):[]}));
   }
   retainedCleanup() {
     return this.all('SELECT session,title,paths FROM cleanup_retained ORDER BY rowid DESC')
@@ -134,15 +142,26 @@ export class Store {
   }
   confirmDeletion(id) {
     const session = assertDeletable(this, id);
-    if (session.purge_started_at) return;
+    if (session.purge_started_at) return false;
     const now = new Date().toISOString();
     // Capture the root with the confirmation, even if the process exits
     // before it can inventory the files. Older clients can read an empty list.
     const origin = {storageRoot:this.root, storageIdentity:this.cleanupStorage, pending:true, files:[], directories:[]};
     this.run("UPDATE sessions SET deleted_at=?,purge_started_at=?,purge_plan=?,purge_error='' WHERE id=?",now,now,JSON.stringify(origin),id);
     this.materialListVersion = randomUUID();
+    return true;
   }
-  async deleteSession(id, confirmed, { control, resourcesStopped = false, keepRetained = false, manualRetry = false }={}) {
+  async cleanupNeedsLocationCheck(id) {
+    const row=this.get('SELECT purge_started_at,purge_plan FROM sessions WHERE id=?',id);
+    if (!row?.purge_started_at) return false;
+    if (!row.purge_plan || row.purge_plan==='new') return true;
+    try {
+      const current=await deletionStorageIdentity(this.root);
+      return JSON.stringify(current)!==JSON.stringify(this.cleanupStorage) ||
+        !matchesDeletionLocation(JSON.parse(row.purge_plan),this.root,current);
+    } catch {return true;}
+  }
+  async deleteSession(id, confirmed, { control, resourcesStopped = false, keepRetained = false, manualRetry = false, locationCheckOnly = false }={}) {
     if (confirmed !== true) throw new Error('请先确认是否删除这份素材。');
     this.deletions??=new Set();
     if(this.deletions.has(id))throw new Error('这份素材正在删除，请稍候。');
@@ -152,54 +171,56 @@ export class Store {
     try {
       control?.check();
       const session=assertDeletable(this,id);
-      if(this.preparation&&!resourcesStopped){preparationBlocked=true;await wait(this.preparation.cancelSession(id));}
-      if(this.renderCache&&!resourcesStopped){cacheBlocked=true;this.renderCache.blockSession(id);await wait(this.renderCache.cancelSession(id));}
-      if(this.storage?.currentSession===id||this.sources(id).some(source=>sourceReaderCount(this,source.id)))throw new Error('素材仍在读取或整理，请等待结束后再删除。');
       control?.stage('checking', '正在核对素材文件');
       const storageIdentity=await wait(deletionStorageIdentity(this.root));
       const origin=session.purge_plan && session.purge_plan!=='new' ? JSON.parse(session.purge_plan) : null;
       if (JSON.stringify(storageIdentity) !== JSON.stringify(this.cleanupStorage)) {
         throw Object.assign(new Error('当前素材库连接已变化，请接回原盘。已迁移资料库时，请重新打开软件。'), {code:'CLEANUP_STORAGE'});
       }
+      if (!origin && session.purge_started_at) {
+        // The legacy confirmation predates both the directory identity and the
+        // file inventory. Never discover ownership by scanning today's paths.
+        const paths=new Set(this.sourceRows(id).map(source=>source.path).filter(file=>typeof file==='string' && path.isAbsolute(file)));
+        if (!paths.size) paths.add('原数据目录未记录');
+        const retained=[...paths].map(file=>({path:file,reason:'旧任务无法确认文件归属，已保留'}));
+        await wait(this.checkCleanupDatabase());
+        if (keepRetained && session.purge_retained) {
+          await this.finishDeletionRecords(session,retained,control,true);
+          return {ok:true,pending:false,filesPreserved:true,deletedFiles:0,freedBytes:0,retained,preserved:[],message:'清理任务已结束，原位置的文件保留。'};
+        }
+        this.run('UPDATE sessions SET purge_error=?,purge_retained=? WHERE id=?',retained[0].reason,JSON.stringify(retained),id);
+        return {ok:false,pending:true,deletedFiles:0,freedBytes:0,retained,preserved:[],message:retained[0].reason};
+      }
       if (!matchesDeletionLocation(origin, this.root, storageIdentity)) {
         if (!await wait(canSettleRelocatedPlan(origin, this.root, storageIdentity))) {
-          throw Object.assign(new Error('无法核实原存储位置，等待原磁盘连接'), {code:'CLEANUP_STORAGE'});
+          throw Object.assign(new Error(unverifiedCleanupLocation), {code:'CLEANUP_STORAGE'});
         }
         if (!manualRetry || !session.deleted_at || !session.purge_started_at) {
           throw Object.assign(new Error('原存储位置已变化，点击「重试清理」可结束这条任务。'), {code:'CLEANUP_RELOCATED'});
         }
         // Settle a copied queue only in the readable database opened at startup.
         // Never follow the old plan into either directory on this path.
-        await wait(fs.promises.access(this.root, fs.constants.R_OK | fs.constants.X_OK));
-        const databaseFile = path.join(this.root, 'editor.sqlite');
-        const dbStat = await wait(checkedFile(this.root, databaseFile, {missing:true}));
-        if (dbStat) await wait(fs.promises.access(databaseFile, fs.constants.R_OK | fs.constants.W_OK));
-        const currentRoot = await wait(deletionStorageIdentity(this.root));
-        if (!dbStat || String(dbStat.dev) !== this.cleanupDatabase[0] || String(dbStat.ino) !== this.cleanupDatabase[1] ||
-            JSON.stringify(currentRoot) !== JSON.stringify(storageIdentity)) {
-          throw Object.assign(new Error('当前素材库暂时不可用，等待原磁盘连接'), {code:'CLEANUP_STORAGE'});
-        }
+        await wait(this.checkCleanupDatabase());
         await this.finishDeletionRecords(session, [], control, true);
         const message = '原存储位置已变化，清理任务已结束。';
         this.diagnostics?.record('素材删除', `素材 ${id}；${message} 本次释放 0 字节。`);
         return {ok:true, pending:false, storageChanged:true, deletedFiles:0, freedBytes:0, retained:[], preserved:[], externalFilesPreserved:0, message};
       }
+      if (locationCheckOnly) throw new Error('原存储位置已恢复，请重试清理。');
+      if(this.preparation&&!resourcesStopped){preparationBlocked=true;await wait(this.preparation.cancelSession(id));}
+      if(this.renderCache&&!resourcesStopped){cacheBlocked=true;this.renderCache.blockSession(id);await wait(this.renderCache.cancelSession(id));}
+      checkCleanupReaders(this,id);
       const savedPlan = origin?.pending ? null : origin;
       const plan=await wait(prepareDeletion(this,id,{control}));
-      const legacy=!origin && !!session.purge_started_at;
       const retained=[];
-      if (legacy) {
-        retained.push(...plan.files.map(({file})=>({path:file,reason:'旧任务无法确认文件归属，已保留'})));
-        plan.files=[];
-        // Only an empty directory can be removed without an older identity.
-      } else if (savedPlan) {
+      if (savedPlan) {
         const originalPaths=new Set(savedPlan.files.map(({file})=>sourcePathKey(file)));
         retained.push(...plan.files.filter(({file})=>!originalPaths.has(sourcePathKey(file)))
           .map(({file})=>({path:file,reason:'首次清理后出现的文件，已保留'})));
         plan.files=savedPlan.files;
         plan.directories=savedPlan.directories;
       }
-      const serialized=savedPlan||legacy?session.purge_plan:JSON.stringify(
+      const serialized=savedPlan?session.purge_plan:JSON.stringify(
         {storageRoot:this.root,storageIdentity,files:plan.files,directories:plan.directories},(_,value)=>typeof value==='bigint'?String(value):value
       );
       this.transaction(()=>{
@@ -261,6 +282,43 @@ export class Store {
       this.deletions.delete(id);
     }
   }
+  async checkCleanupDatabase() {
+    await fs.promises.access(this.root, fs.constants.R_OK | fs.constants.X_OK);
+    const databaseFile = path.join(this.root, 'editor.sqlite');
+    const dbStat = await checkedFile(this.root, databaseFile, {missing:true});
+    if (dbStat) await fs.promises.access(databaseFile, fs.constants.R_OK | fs.constants.W_OK);
+    const currentRoot = await deletionStorageIdentity(this.root);
+    if (!dbStat || String(dbStat.dev) !== this.cleanupDatabase[0] || String(dbStat.ino) !== this.cleanupDatabase[1] ||
+        JSON.stringify(currentRoot) !== JSON.stringify(this.cleanupStorage)) {
+      throw Object.assign(new Error('当前素材库暂时不可用，等待原磁盘连接'), {code:'CLEANUP_STORAGE'});
+    }
+  }
+  async finishCleanupWithoutFiles(id,{control}={}) {
+    this.deletions??=new Set();
+    if (this.deletions.has(id)) throw new Error('素材正在清理，请稍后重试。');
+    this.deletions.add(id);
+    try {
+      control?.stage('checking','正在核对当前素材库');
+      // This action reads only the active database location. Even if the old
+      // disk was reconnected while the dialog was open, no cleanup runs on it.
+      await this.checkCleanupDatabase();
+      control?.check();
+      const receipt=this.get('SELECT paths FROM cleanup_retained JOIN cleanup_relocated USING(session) WHERE session=?',id);
+      let retained;
+      if (receipt) {
+        retained=JSON.parse(receipt.paths);
+      } else {
+        const session=assertDeletable(this,id);
+        if (!session.deleted_at || !session.purge_started_at || !canFinishWithoutFiles(session.purge_error) ||
+            !session.purge_plan || session.purge_plan==='new') throw new Error('当前任务不可仅结束记录，请刷新后重试。');
+        const root=savedDataRoot(JSON.parse(session.purge_plan));
+        retained=[{path:root || '原数据目录未记录',reason:'已手动结束任务，原位置的文件保留。'}];
+        await this.finishDeletionRecords(session,retained,control,true);
+        this.diagnostics?.record('素材删除',`素材 ${id}；手动结束清理任务，原位置的文件保留。本次释放 0 字节。`);
+      }
+      return {ok:true,pending:false,filesPreserved:true,deletedFiles:0,freedBytes:0,retained,message:'清理任务已结束，原位置的文件保留。'};
+    } finally {this.deletions.delete(id);}
+  }
   async finishDeletionRecords(session, remaining, control, storageChanged = false) {
     const id = session.id;
     control?.stage('records', '正在清理编辑记录');
@@ -268,7 +326,9 @@ export class Store {
       control?.check();
       if (storageChanged) {
         const pending = assertDeletable(this, id);
-        if (!pending.deleted_at || !pending.purge_started_at || pending.purge_plan !== session.purge_plan) throw new Error('清理任务已变化，请重新检查。');
+        checkCleanupReaders(this,id);
+        if (!pending.deleted_at || !pending.purge_started_at || pending.purge_plan !== session.purge_plan ||
+            pending.purge_error !== session.purge_error) throw new Error('清理任务已变化，请重新检查。');
         this.run('INSERT INTO cleanup_relocated(session) VALUES(?)', id);
       }
       if (remaining.length) this.run('INSERT OR REPLACE INTO cleanup_retained VALUES(?,?,?)',id,session.title,JSON.stringify(remaining));

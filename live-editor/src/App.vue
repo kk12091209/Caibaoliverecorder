@@ -503,9 +503,9 @@ function resetSelection(){
   clearDraftMarks();
 }
 async function notifyCleanupFinished(id, title, retained) {
-  if (retained) return tell(ui.workbench.清理结束已保留文件, 'success');
   const result = await api('sessions/'+id+'/cleanup-result').catch(() => null);
-  const message = result?.storageChanged ? ui.workbench.原存储位置已变化清理任务已结束 :
+  const message = result?.filesPreserved ? ui.workbench.已结束单条清理任务(title) :
+    retained ? ui.workbench.清理结束已保留文件 : result?.storageChanged ? ui.workbench.原存储位置已变化清理任务已结束 :
     result ? ui.workbench.素材清理完成(title) : ui.workbench.清理任务已结束;
   tell(message, 'success');
 }
@@ -707,6 +707,38 @@ async function deleteRecording(id){
   return api('sessions/'+id+'/delete',{confirmed:true,background:true},{signal:AbortSignal.timeout(15000)});
 }
 const cleanupRequests=ref(new Set());
+const finishCleanupId=ref('');
+const finishCleanupItem=computed(()=>pendingCleanup.value.find(item=>item.id===finishCleanupId.value && item.canFinishWithoutFiles===true && !item.task));
+watch([modal,finishCleanupItem],([view,item])=>{if(view!=='settings'||!item)finishCleanupId.value='';});
+function requestFinishCleanup(id){
+  finishCleanupId.value=id;
+  void nextTick(()=>document.getElementById('cancel-finish-cleanup-'+id)?.focus());
+}
+function cancelFinishCleanup(){
+  const id=finishCleanupId.value;
+  if(cleanupRequests.value.has(id))return;
+  finishCleanupId.value='';
+  void nextTick(()=>document.getElementById('finish-cleanup-'+id)?.focus());
+}
+async function confirmFinishCleanup(){
+  const item=finishCleanupItem.value;
+  if(!item||modal.value!=='settings'||cleanupRequests.value.has(item.id))return;
+  cleanupRequests.value.add(item.id);
+  // A completion snapshot can arrive before the POST returns. This action owns its notice.
+  const wasTracked=requestedDeletions.delete(item.id);
+  try{
+    await api('sessions/'+encodeURIComponent(item.id)+'/finish-cleanup',{confirmed:true});
+    state.value.pendingCleanup=(state.value.pendingCleanup||[]).filter(pending=>pending.id!==item.id);
+    finishCleanupId.value='';
+    tell(ui.workbench.已结束单条清理任务(item.title),'success');
+  }catch(error){
+    if(wasTracked && pendingCleanup.value.some(pending=>pending.id===item.id))requestedDeletions.set(item.id,item.title);
+    tell(error.message);
+  }finally{
+    cleanupRequests.value.delete(item.id);
+    void refresh();
+  }
+}
 async function retryCleanup(item,keepRetained=false){
   if(cleanupRequests.value.has(item.id))return;
   cleanupRequests.value.add(item.id);
@@ -1247,7 +1279,36 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
             <div class="directory-settings"><label class="field-label">{{ ui.workbench.默认导出根目录 }}<div class="path-picker"><input v-model="exportDirectory" :aria-label="ui.workbench.默认导出文件夹" :placeholder="ui.workbench.填写完整的文件夹路径" :disabled="modalBusy" @change="commitExportDirectory" @keydown.enter.prevent="commitExportDirectory"/><button v-if="isDesktop" type="button" class="button" :disabled="modalBusy" @click="browseFolder"><FolderOpen :size="16"/>{{ ui.workbench.选择 }}</button></div></label><p class="muted">{{ ui.workbench.导出目录说明 }}</p><div class="export-destinations"><span>{{ ui.workbench.完整素材 }}</span><code>{{ categoryPath(exportDirectory,'完整素材') }}</code><span>{{ ui.workbench.导出片段 }}</span><code>{{ categoryPath(exportDirectory,'导出片段') }}</code></div><div class="directory-actions"><button class="button" type="button" @click="openFolder({kind:'exports'})"><FolderOpen :size="16"/>{{ ui.workbench.打开文件目录 }}</button></div></div>
             <div v-if="state.recovery?.safeMode" class="setting-info"><span>{{ ui.workbench.安全启动前的旧录像已保留 }}</span><code>{{ state.paths?.retained }}</code><button class="button" @click="openFolder({kind:'retained'})"><FolderOpen :size="16"/>{{ ui.workbench.查看旧录像 }}</button><p class="muted">{{ ui.workbench.旧素材索引异常 }}</p></div>
             <div class="setting-info"><span>{{ ui.workbench.完整原始录像与弹幕 }}</span><code>{{ state.paths?.originals }}</code><button class="text-button" @click="openFolder({kind:'originals'})">{{ ui.workbench.打开原始素材文件夹 }}</button></div>
-            <section v-if="pendingCleanup.length" class="cleanup-settings" :aria-label="ui.workbench.素材清理进度"><strong>{{ ui.workbench.素材清理进度素材清理进度 }}{{ pendingCleanup.length }}）</strong><p class="muted">{{ ui.workbench.文件占用释放后自动重试 }}</p><div v-for="item in pendingCleanup" :key="item.id" class="cleanup-row"><div><strong>{{ item.title }}</strong><small>{{ date(item.created) }} · {{ format(item.duration) }}</small><p role="status">{{ cleanupLabel(item) }}</p><small v-if="item.task?.detail">{{ item.task.detail }}</small><p v-if="item.purge_error&&!item.task" class="cleanup-error">{{ item.purge_error }}</p></div><button class="button small danger" :disabled="!!item.task||cleanupRequests.has(item.id)" @click="retryCleanup(item)">{{ item.task?ui.workbench.清理中:ui.workbench.重试清理 }}</button><div v-if="item.canKeep&&!item.task"><details><summary>{{ ui.workbench.查看保留位置 }}</summary><p v-for="entry in item.retained" :key="entry.path"><code>{{ entry.path }}</code></p></details><button type="button" class="button small" :disabled="cleanupRequests.has(item.id)" @click="retryCleanup(item,true)">{{ ui.workbench.保留文件并结束清理 }}</button></div></div></section>
+            <section v-if="pendingCleanup.length" class="cleanup-settings" :aria-label="ui.workbench.素材清理进度">
+              <strong>{{ ui.workbench.素材清理进度素材清理进度 }}{{ pendingCleanup.length }}）</strong>
+              <p class="muted">{{ ui.workbench.文件占用释放后自动重试 }}</p>
+              <template v-for="item in pendingCleanup" :key="item.id">
+                <div class="cleanup-row">
+                  <div>
+                    <strong>{{ item.title }}</strong><small>{{ date(item.created) }} · {{ format(item.duration) }}</small>
+                    <p role="status">{{ cleanupLabel(item) }}</p><small v-if="item.task?.detail">{{ item.task.detail }}</small>
+                    <p v-if="item.purge_error&&!item.task" class="cleanup-error">{{ item.purge_error }}</p>
+                    <button v-if="item.canFinishWithoutFiles===true && !item.task" :id="'finish-cleanup-'+item.id" type="button" class="text-button"
+                      :disabled="cleanupRequests.has(item.id)" :aria-expanded="finishCleanupId===item.id" @click="requestFinishCleanup(item.id)">{{ ui.workbench.仅结束任务保留文件 }}</button>
+                  </div>
+                  <button class="button small danger" :disabled="!!item.task||cleanupRequests.has(item.id)" @click="retryCleanup(item)">{{ item.task?ui.workbench.清理中:ui.workbench.重试清理 }}</button>
+                  <div v-if="item.canKeep&&!item.task">
+                    <details><summary>{{ ui.workbench.查看保留位置 }}</summary><p v-for="entry in item.retained" :key="entry.path"><code>{{ entry.path }}</code></p></details>
+                    <button type="button" class="button small" :disabled="cleanupRequests.has(item.id)" @click="retryCleanup(item,true)">{{ ui.workbench.保留文件并结束清理 }}</button>
+                  </div>
+                </div>
+                <div v-if="finishCleanupItem?.id===item.id" role="alertdialog" :aria-label="ui.workbench.确认结束这条清理任务(item.title)"
+                  :aria-describedby="'finish-cleanup-details-'+item.id" @keydown.esc.stop.prevent="cancelFinishCleanup">
+                  <strong>{{ ui.workbench.确认结束这条清理任务(item.title) }}</strong>
+                  <small>{{ date(item.created) }} · {{ format(item.duration) }}</small>
+                  <p :id="'finish-cleanup-details-'+item.id">{{ ui.workbench.仅结束清理说明 }}</p>
+                  <div class="confirm-actions">
+                    <button type="button" :id="'cancel-finish-cleanup-'+item.id" class="button small" :disabled="cleanupRequests.has(item.id)" @click="cancelFinishCleanup">{{ ui.common.取消 }}</button>
+                    <button type="button" class="button small" :disabled="cleanupRequests.has(item.id)" @click="confirmFinishCleanup">{{ ui.workbench.确认结束任务 }}</button>
+                  </div>
+                </div>
+              </template>
+            </section>
             <StorageCleanupPanel v-if="expandedSettings.storage" :format-bytes="formatBytes" :cleanup-revision="storageCleanupRevision" @changed="refresh"/>
             <details v-if="state.retainedCleanup?.length" class="cleanup-settings"><summary>{{ ui.workbench.已保留的清理文件 }}</summary><div v-for="item in state.retainedCleanup" :key="item.session"><strong>{{ item.title }}</strong><p v-for="entry in item.retained" :key="entry.path"><code>{{ entry.path }}</code></p></div></details>
           </SettingsGroup>
