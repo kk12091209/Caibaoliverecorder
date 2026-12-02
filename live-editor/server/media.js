@@ -11,7 +11,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { sourceStream, seekBase } from './ingest.js';
 import {readSeamOverlay} from './overlay-seams.js';
 import {recordingSeamKey} from './recording-seams.js';
-import {sourceExportPlan,copyOriginal,connectedClip,clipDecodeInput,clipPreroll,exportSegments,availableSegments} from './export-plan.js';
+import {sourceExportPlan,copyOriginal,connectedClip,clipDecodeInput,clipPreroll,exportSegments,availableSegments,exportPictureSize} from './export-plan.js';
 import { validateRanges } from './store.js';
 import { directories, writableDirectory, exportScopeDirectory } from './directories.js';
 import { outputSpan, reserveClip, reserveFull, clipFile } from './output-names.js';
@@ -29,7 +29,8 @@ import { scrollingTracks, danmakuText } from '../shared/danmaku-tracks.js';
 import { PreviewRequests } from './preview-requests.js';
 import {PREVIEW_WINDOW_SECONDS,previewSourceAt} from '../shared/preview-position.js';
 import { linkmicAss } from './linkmic.js';
-import { avatarFilter } from './linkmic-avatars.js';
+import { avatarFilter, radioBackdropFilter } from './linkmic-avatars.js';
+import { isRadioStage } from '../shared/linkmic-labels.js';
 import { MediaScheduler } from './media-scheduler.js';
 import { IdleRenderPolicy } from './idle-render-policy.js';
 import {ExportCheckpoints} from './export-checkpoints.js';
@@ -399,6 +400,17 @@ export class Media {
     if(client)return this.previewRequests.run(client,sequence,sessionId,signal,activeSignal=>this.previewInternal(sessionId,start,response,activeSignal));
     return this.previewInternal(sessionId,start,response,signal);
   }
+  async previewVideoGeometry(source,start,end,signal) {
+    const normal="scale=w='min(1280,iw)':h=-2";
+    if(!this.store.linkmic)return normal;
+    const cached=this.store.setting('metadata:'+source.id);
+    if(cached && (cached.width!==cached.height||cached.width>360))return normal;
+    const events=this.store.linkmic.events(source.session,start,end);
+    if(!events.some(event=>event.source===source.id&&isRadioStage(event)))return normal;
+    const info=await this.probeSource(source,start,{signal,interactive:true});
+    const {width,height}=exportPictureSize(info,[source],events,[{start,end}]);
+    return height===1280&&info.height<=360?videoGeometryFilter(info,width,height):normal;
+  }
   async previewInternal(sessionId, start, response, signal) {
     if(signal?.aborted)throw Object.assign(new Error('预览已取消。'),{code:'PREVIEW_CANCELLED',status:409});
     this.assertSessionAvailable(sessionId);
@@ -434,9 +446,11 @@ export class Media {
       if(base===undefined)throw new Error('正在等待关键帧。');
       const to=start+PREVIEW_WINDOW_SECONDS;
       const seamEnd=source.seamToNext?.videoCut<=to?source.seamToNext:undefined;
+      const end=Math.min(to,seamEnd?.videoCut??Infinity,source.start+source.duration);
+      const previewGeometry=await this.previewVideoGeometry(source,start,end,signal);
       response.writeHead(200, {'Content-Type':'video/mp4','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
       await this.process(['-fflags','+genpts','-probesize','1000000','-analyzeduration','1000000','-f','flv','-i','pipe:0','-ss',String(Math.max(0,start-base)),
-        '-t',String(PREVIEW_WINDOW_SECONDS),'-map','0:v:0','-map','0:a:0?','-vf',"scale=w='min(1280,iw)':h=-2",'-c:v','libx264','-preset','ultrafast','-crf','24','-threads','2','-pix_fmt','yuv420p','-g','30','-bf','0',
+        '-t',String(PREVIEW_WINDOW_SECONDS),'-map','0:v:0','-map','0:a:0?','-vf',previewGeometry,'-c:v','libx264','-preset','ultrafast','-crf','24','-threads','2','-pix_fmt','yuv420p','-g','30','-bf','0',
         '-c:a','aac','-b:a','128k','-movflags','frag_keyframe+empty_moov+default_base_moof','-flush_packets','1','-f','mp4','pipe:1'],
       {input:ioSignal=>sourceStream(this.store,source.id,readFromHead?source.start:start,to,{follow:true,signal:ioSignal,wholeSource:readFromHead,seamEnd}),output:response,signal,interactive:true});
     } finally { this.previews.delete(token);done.resolve(); }
@@ -1013,7 +1027,7 @@ export class Media {
     const output=job.mode==='danmaku'?clipFile(job.output.file,'danmaku'):job.output.file;
     const first=segments[0]?.source;if(!first)throw new Error('选段中没有已录制的画面。');
     const info=sourcePlan.entries[0].info;
-    const width=Math.max(2,Math.floor(info.width/2)*2),height=Math.max(2,Math.floor(info.height/2)*2);
+    const {width,height}=exportPictureSize(info,sources,job.linkmicEvents,job.ranges);
     const layoutFont=job.font?.id?await this.fonts.selection(job.font.id):job.font;
     const chatLayout=dual||bakedOnly?await this.renderer.layout(job.session,undefined,job.danmakuPerSecond??chatRate(this.store),{width,height,style:job.danmakuStyle,font:layoutFont,highlightStyle:job.highlightStyle,highlighted:job.highlighted||[],messageEdits:job.messageEdits||{}}):null;
     const giftTrack=job.giftLayoutVersion===GIFT_LAYOUT_VERSION&&job.gifts?.length
@@ -1053,7 +1067,7 @@ export class Media {
       if(base===undefined)throw new Error('选段没有可用关键帧。');
       const fps=normalizedDanmakuStyle(job.danmakuStyle).fps;
       const labels=(job.linkmicEvents||[]).filter(event=>event.source===source.id&&event.participants.length&&event.time<to&&event.end>from);
-      const compatibleFull=!prepared.disableStreamCopy&&sourcePlan.canCopyStreams&&singlePart&&canCopyFullSource(job,sources,sourceInfo,base);
+      const compatibleFull=!prepared.disableStreamCopy&&sourcePlan.canCopyStreams&&singlePart&&canCopyFullSource(job,sources,sourceInfo,base,{keepUnspecifiedAspect:labels.some(isRadioStage)});
       let copyClean=!bakedOnly&&!labels.length&&compatibleFull&&sourcePlan.canCopyOriginal;
       let copyAudio=compatibleFull&&sourceInfo.audioStreams===1&&sourceInfo.audioCodec==='aac'&&!job.audioStreamCopyFallback;
       const splitKey=hashRender([source.id,from,to]);
@@ -1078,7 +1092,8 @@ export class Media {
           {sourceWidth:sourceInfo.width,sourceHeight:sourceInfo.height,base,from:start,to:end,fallback:videoGeometryFilter(sourceInfo,width,height)||'null'});
         // Apply the selection on the source clock before resampling; a nearby
         // outside frame must not be chosen for the first or last output slot.
-        const filter=trimMixedClip?`trim=start=${Math.max(0,start-base)}:end=${end-base},${geometry||'null'}`:geometry;
+        const filter=[trimMixedClip?`trim=start=${Math.max(0,start-base)}:end=${end-base}`:'',geometry||'null',
+          radioBackdropFilter(shownLabels,{base,from:start,to:end})].filter(Boolean).join(',');
         const cardOptions={base,from:start,to:end,sourceWidth:sourceInfo.width,sourceHeight:sourceInfo.height};
         if(shownLabels.length)await fs.writeFile(path.join(workDir,labelFile),linkmicAss(shownLabels,width,height,cardOptions));
         const withNames=async prefix=>[await avatarFilter(this.store,shownLabels,width,height,workDir,{...cardOptions,prefix}),shownLabels.length?`ass=${labelFile}`:''].filter(Boolean).join(',');

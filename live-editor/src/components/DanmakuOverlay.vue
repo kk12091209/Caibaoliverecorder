@@ -247,4 +247,4 @@ onBeforeUnmount(() => {
 </script>
 
 <template><canvas ref="canvas" class="danmaku-canvas" aria-hidden="true" /></template>
-<style scoped>.danmaku-canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;contain:strict}</style>
+<style scoped>.danmaku-canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;contain:strict;z-index:2}</style>

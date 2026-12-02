@@ -120,11 +120,17 @@ export class DouyinUserFollow{
       const ownOffline=result.ownOffline,active=target.active;
       const ownBroadcastEnded=ownOffline&&active?.kind==='self'&&ownOffline.webRid===active.webRid&&
         (ownOffline.roomId===''||ownOffline.roomId===active.roomId);
+      const guestLeft=result.state==='guest-absent'&&active?.kind==='guest'&&active.webRid===result.webRid&&active.roomId===result.roomId;
       if(result.state==='guest-confirmed'||result.state==='self-live'&&result.metadata){
         const m=result.metadata,kind=result.state==='self-live'?'self':'guest';if(!decimal(m?.webRid)||!decimal(m?.roomId)||!m.streaming||(m.ownerId===target.uid)!==(kind==='self'))throw Error('invalid verified room');
-        if(this.recorder.policy?.blocked('douyin',target.uid)&&
-          (active?.webRid!==m.webRid||active.roomId!==m.roomId||!this.continuesBroadcast(target))){
+        const sameBroadcast=active?.webRid===m.webRid&&active.roomId===m.roomId;
+        if(this.recorder.policy?.blocked('douyin',target.uid)&&(!sameBroadcast||!this.continuesBroadcast(target))){
           await this.removeRestricted(target);return;
+        }
+        if(kind==='guest'&&this.recorder.policy?.blocked('douyin',m.ownerId)&&(!sameBroadcast||!this.continuesBroadcast(target))){
+          if(active)await this.finish(target,'已切换到限制录制的直播间');
+          if(current())target.state='当前连麦房间受录制规则限制，继续监控';
+          return;
         }
         target.streaming=true;
         this.recorder.prepareTargetDisk?.(target);
@@ -135,7 +141,6 @@ export class DouyinUserFollow{
             target.radioShare=next;target.ownWebRid=m.webRid;target.name=m.name;this.save();
           }
         }
-        target.lastVerified=this.now();target.exitCount=0;target.exitSince=null;
         if(!target.active||target.active.webRid!==m.webRid||target.active.roomId!==m.roomId){
           const previous=target.active;
           // Start the verified destination before waiting for the old file to close.
@@ -146,6 +151,7 @@ export class DouyinUserFollow{
           const id=randomUUID();target.active={id,webRid:m.webRid,roomId:m.roomId,host:m.name,kind,since:this.now()};
           this.store.run('INSERT INTO douyin_follow_intervals(id,uid,name,web_rid,room_id,host,discovered,kind) VALUES(?,?,?,?,?,?,?,?)',id,target.uid,target.name,m.webRid,m.roomId,m.name,this.now(),kind);
         }
+        target.lastVerified=this.now();target.exitCount=0;target.exitSince=null;
         this.attachMaterial(target);
         if (!m.stream && !this.recorder.entries.get(m.webRid)?.recording) {
           target.state=kind==='self'?'本人开播，等待可录制画面':'已确认连麦，等待可录制画面';
@@ -153,7 +159,7 @@ export class DouyinUserFollow{
           target.state=kind==='self'?'本人直播中':'连麦跟录中';
         }
         target.nextAt=this.now()+this.pollMs;
-      }else if(result.state==='offline-observation'||result.state==='self-live'||ownBroadcastEnded){
+      }else if(result.state==='offline-observation'||result.state==='self-live'||ownBroadcastEnded||guestLeft){
         target.exitCount=(target.exitCount||0)+1;target.exitSince??=this.now();
         const monitoring=result.state==='self-live'?'本人开播，等待可录制画面':'监控中，等待开播或连麦';
         target.state=monitoring;

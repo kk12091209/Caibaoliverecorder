@@ -6,6 +6,16 @@
 
 ## 数据来源和定位
 
+### 抖音电台的多人语音麦位
+
+2026-12-03 的同场实录中，平台视频可以是 256×256 的纯色画面。H.264 内仍有带媒体时间的 SEI，`app_data.ver=3`、`interactive_scene=5`、`ui_layout=27`，声明的显示画布是 360×640。这个布局用 `grids[].p` 表示麦位，0 为房主，1 到 8 为下方两行四列。每个在麦成员都有 `uid_str` 连麦编号。有人下麦时，其余人仍在各自的原位。
+
+同场的公开 `linkmic_audience/list/v2` 名单包含连麦编号、账号、昵称、头像和静音状态。按场次和连麦编号核对身份，按视频时间决定哪一刻显示谁。`talk` 是发声标记，嘉宾暂时安静时仍可处于开麦状态。历史录像若只保留了视频，仍可从这些 SEI 恢复当时有人的位置及其变化。昵称和头像的恢复取决于该场是否保存了相应身份资料。
+
+部分电台同时在媒体里发送 `audio_subtitle.subtitles`。其中 `user_id` 与同场的连麦编号对应，`sequence` 和 `definite` 用于表示平台正在修订或已经确定的字幕。字幕到达的时间取自该视频包。说话高亮、静音状态和字幕分别取各自的数据，某句字幕可能在人已停顿时才最终送达。 历史原片会重建字幕索引。新修订整句替换旧文本，草稿与定稿各自计数。换场或离开麦位时清除，最后一次有效字幕最多显示 2.5 秒。
+
+### 其他布局
+
 - B 站：读取 H.264 SEI type 5 的 `LIVE_SEI_CHANNEL` / `LIVE_MULTI_VIDEO_LINK`。用 `members.position` 匹配 `interact_template.layout_data.cells.position`，按 layout 的宽高归一化坐标；不按成员数组顺序、不按人数猜测分区。姓名取 `uname`，ID 优先用字符串字段。空座位不标注。0.2.9 补充：麦位缺少宽高时继承 `default_cell`；只有布局编号时，使用已核对的官方第 17 版视频布局，包含双人、左右多人、四格、九格及视频连麦小窗。缺少 `uname` 时尝试 `display_name`，再回退 ID；重复座位跳过。明确结束状态清除名牌，未知布局版本且没有内嵌坐标时不猜测位置。
 - 抖音：读取 SEI type 100 的 `app_data`，支持平台当前双人 `ver=2` 和多人 `ver=6` 的明确矩形。双人模式使用 `live_crop.crop_y/crop_h/stride_h` 定位真实视频中的连麦区，保留原始上下留白。通过匿名访客 `GET /webcast/linkmic/list/` 获取名单，以同一频道的 `linkmic_id_str` 精确匹配 `grids.uid_str`。双人协议仅发送远端矩形，本房主播按该协议的左右各半布局补在左侧，身份来自本次录制的房间信息。游戏画面/摄像头复合裁剪尚不标注。
 - 抖音普通观众上麦：已实测 `ver=15 / interactive_scene=8 / ui_layout=7` 的右下角悬浮小窗，视频与语音用户均可标注。`p=-1` 为默认本房主画面座位，身份优先按名单及明确的聚焦信息匹配；`p=0..5` 为从下向上的小窗。读取 `GET /webcast/linkmic_audience/list/v2/` 名单，仍以连麦 ID 匹配身份，不用名单顺序或 `user_position` 推测 SEI 座位。尺寸依据平台 [VideoRoom 布局样式](https://lf-webcast-platform.bytetos.com/obj/webcast-platform-cdn/webcast/douyin_live/client-entry~1.bc037bea.css) 中 `HLzCnPol`，并与原始录像、网页边界交叉核对。语音麦位（`grids.type=2`）补充圆形抖音头像、半透明深灰背景与昵称；切回视频（`type=1`）立即去掉头像卡片，换位按 SEI 时间轴同步。头像读取同一用户的 `avatar_medium / avatar_thumb`。不通过画面内容推测摄像头状态，不覆盖主主播或视频麦位。礼物计分、动画及其他观众布局尚未重建。

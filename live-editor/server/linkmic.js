@@ -2,10 +2,12 @@ import fs from 'node:fs/promises';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { platformSei, linkmicFrames, cameraFrames } from './linkmic-sei.js';
 import { cameraLayout } from '../shared/recording-style.js';
-import { labelGeometry } from '../shared/linkmic-labels.js';
 import { LinkmicAvatars } from './linkmic-avatars.js';
 
-const VERSION=9,TTL=6,CAMERA_TTL=10;
+import {observeRadioSubtitle,withRadioSubtitles,RADIO_SUBTITLE_TTL} from './radio-subtitles.js';
+import {RadioRosterCapture,radioParticipants,mergeRadioTimeline} from './radio-roster.js';
+
+const VERSION=11,TTL=6,CAMERA_TTL=10;
 const stamp=tag=>(tag.readUIntBE(4,3)+tag[7]*16777216)/1000;
 
 // Both timelines coalesce repeated SEI frames, but keep separate expiry windows
@@ -28,6 +30,20 @@ export class LinkmicIndex {
   constructor(store,{resolver,ffmpeg,avatars}={}) {
     this.store=store;this.resolver=resolver;this.requested=new Map();this.pending=new Map();this.refreshes=new Map();this.retry=new Map();this.historyCursor=0;this.closed=false;this.abort=new AbortController();
     this.avatars=avatars||new LinkmicAvatars(store,{ffmpeg});
+    this.radioCaptures=new Map();
+  }
+  watchRadio(source,metadata,options){
+    if(this.closed || !metadata.roomId || !metadata.ownerId)return null;
+    try{
+      const capture=new RadioRosterCapture(this.store,source,metadata,{...options,signal:AbortSignal.any([this.abort.signal,options.signal]),resolver:this.resolver,avatars:this.avatars});
+      this.radioCaptures.set(source.id,capture);
+      return capture;
+    }catch(error){this.store.diagnostics?.record('电台连麦名单',error,{level:'警告'});return null;}
+  }
+  finishRadio(id){
+    const capture=this.radioCaptures.get(id);
+    this.radioCaptures.delete(id);
+    try{capture?.close();}catch(error){this.store.diagnostics?.record('电台连麦名单',error,{level:'警告'});}
   }
   request(id){
     const cursor=this.requested.get(id)||'';this.requested.delete(id);this.requested.set(id,cursor);
@@ -75,6 +91,7 @@ export class LinkmicIndex {
       // timestamps that were previously stored separately.
       this.store.run('DELETE FROM linkmic_frames WHERE source=?',source.id);
       this.store.run('DELETE FROM camera_frames WHERE source=?',source.id);
+      this.store.run('DELETE FROM radio_subtitles WHERE source=?',source.id);
       progress={version:VERSION,pos:13,seq:0,lengthSize:4,mode:'original'};
     }
     if(progress.complete&&source.closed===2)return false;
@@ -101,7 +118,9 @@ export class LinkmicIndex {
       if(!chunk){if(source.closed===2){progress.complete=true;this.store.setting('linkmic-index:'+source.id,progress);}return false;}
       bytes=await fs.readFile(chunk.path);progress.seq=chunk.seq+1;more=true;
     }
-    const frames=[],cameras=[];let consumed=0;
+    const origin=this.store.setting('douyin-session:'+source.session);
+    const roomId=origin?.platform==='douyin' && (this.store.setting('linkmic-owner:'+source.id)?.roomId || origin.roomId);
+    const frames=[],cameras=[],subtitles=[];let consumed=0;
     while(consumed+15<=bytes.length) {
       const length=bytes.readUIntBE(consumed+1,3)+15;
       if(length>16*1024*1024)break;
@@ -112,7 +131,14 @@ export class LinkmicIndex {
       if(tag[12]===0&&tag.length>20){progress.lengthSize=(tag[20]&3)+1;continue;}
       const composition=tag.readIntBE(13,3)/1000,time=Math.max(source.start,source.start+stamp(tag)+composition);
       const payloads=platformSei(tag,progress.lengthSize);
-      for(const data of linkmicFrames(payloads))frames.push({time,data});
+      for(const payload of payloads){
+        const [frame]=linkmicFrames([payload]);
+        if(frame)frames.push({time,data:frame});
+        if(roomId && payload.platform==='douyin'){
+          const cue=observeRadioSubtitle(progress.radioSubtitleState??={},time,frame,payload.value,roomId);
+          if(cue)subtitles.push(cue);
+        }
+      }
       for(const data of cameraFrames(payloads))cameras.push({time,data});
     }
     if(progress.mode==='original')progress.pos+=consumed;
@@ -120,10 +146,14 @@ export class LinkmicIndex {
     this.store.transaction(()=>{
       recordFrames(this.store,source.id,frames,progress,{table:'linkmic_frames',ttl:TTL,active:'active',signature:'signature',seen:'seen'});
       recordFrames(this.store,source.id,cameras,progress,{table:'camera_frames',ttl:CAMERA_TTL,active:'cameraActive',signature:'cameraSignature',seen:'cameraSeen'});
+      recordFrames(this.store,source.id,subtitles,progress,{table:'radio_subtitles',ttl:RADIO_SUBTITLE_TTL,active:'subtitleActive',signature:'subtitleSignature',seen:'subtitleSeen'});
       this.store.setting('linkmic-index:'+source.id,progress);
     });
     const frame=frames.at(-1)?.data;
-    if(frame?.platform==='douyin'&&frame.channel&&source.closed===0)this.refreshPeople(source,frame);
+    if(source.closed===0){
+      for(const sample of frames)if(sample.data.platform==='douyin')this.radioCaptures.get(source.id)?.confirmSei(sample.data);
+      if(frame?.platform==='douyin' && frame.layout!=='douyin-radio' && frame.channel)this.refreshPeople(source,frame);
+    }
     return consumed>0&&more;
   }
   refreshPeople(source,frame) {
@@ -151,16 +181,36 @@ export class LinkmicIndex {
   events(id,from=0,to=Infinity) {
     const sources=new Map(this.store.sources(id).map(source=>[source.id,source]));
     const people=new Map(this.store.all('SELECT p.* FROM linkmic_people p JOIN sources s ON s.id=p.source WHERE s.session=?',id).map(p=>[p.source+':'+p.channel+':'+p.link_id,p]));
-    return this.store.all('SELECT f.* FROM linkmic_frames f JOIN sources s ON s.id=f.source WHERE s.session=? AND f.time<? AND f.end>? ORDER BY f.time',id,to,from).map(row=>{
+    const sei=this.store.all('SELECT f.* FROM linkmic_frames f JOIN sources s ON s.id=f.source WHERE s.session=? AND f.time<? AND f.end>? ORDER BY f.time',id,to,from).map(row=>{
       const source=sources.get(row.source),frame=JSON.parse(row.data),owner=this.store.setting('linkmic-owner:'+row.source);
+      const end=Math.min(row.end,source.start+source.duration);
+      if(frame.layout==='douyin-radio')return {source:row.source,time:row.time,end,layout:frame.layout,channel:frame.channel,seatCount:frame.seatCount,participants:frame.participants};
       const participants=frame.participants.map(person=>{
         const found=people.get(row.source+':'+frame.channel+':'+person.linkId);
         const identity=person.owner&&owner?{id:owner.id,name:owner.name}:found?{id:found.id,name:found.name,...(found.avatar?{avatar:found.avatar,avatarUrl:`/api/sessions/${id}/linkmic-avatars/${row.source}/${found.avatar}.png`}:{})}:{};
         const isOwner=frame.platform==='douyin'&&owner?.id&&identity.id===owner.id;
         return {...person,...identity,...(isOwner?{owner:true,name:owner.name||identity.name}:{}),...(frame.platform==='douyin'&&(person.main||person.owner||isOwner)?{labelAlign:'left'}:{})};
       });
-      return {source:row.source,time:row.time,end:Math.min(row.end,source.start+source.duration),participants};
+      return {source:row.source,time:row.time,end,participants};
     }).filter(event=>event.end>event.time);
+    const rosters=this.store.all('SELECT r.* FROM radio_rosters r JOIN sources s ON s.id=r.source WHERE s.session=? AND r.time<? AND r.end>? ORDER BY r.time',id,to,from);
+    if(!rosters.length && !sei.some(e=>e.layout==='douyin-radio'))return sei;
+    const captions=this.store.all('SELECT f.* FROM radio_subtitles f JOIN sources s ON s.id=f.source WHERE s.session=? AND f.time<? AND f.end>? ORDER BY f.time',id,to,from);
+    const subtitleRows=Map.groupBy(captions.map(row=>({...row,data:JSON.parse(row.data)})),row=>row.source);
+    const bySource=Map.groupBy(sei,e=>e.source), byRoster=Map.groupBy(rosters,r=>r.source),result=[];
+    for(const source of sources.values()){
+      const frames=bySource.get(source.id)||[], rows=byRoster.get(source.id)||[];
+      if(!rows.length && !frames.some(e=>e.layout==='douyin-radio')){for(const event of frames)result.push(event);continue;}
+      const radio=this.store.setting('recording-radio:'+source.id)||{};
+      const snapshots=rows.map(row=>{
+        const data=JSON.parse(row.data);
+        return {time:Math.max(from,row.time),end:Math.min(row.end,source.start+source.duration),channel:data.channel,seatCount:data.seatCount,participants:radioParticipants(data,source.id,id,people)};
+      }).filter(e=>e.end>e.time);
+      const first=Math.min(frames[0]?.time??Infinity,snapshots[0]?.time??Infinity);
+      const previous=Number.isFinite(first)&&snapshots.length?this.store.get('SELECT data FROM linkmic_frames WHERE source=? AND time<? ORDER BY time DESC LIMIT 1',source.id,first):null;
+      for(const event of mergeRadioTimeline(withRadioSubtitles(frames,subtitleRows.get(source.id)||[]),snapshots,source.id,radio,previous&&JSON.parse(previous.data)))result.push(event);
+    }
+    return result.sort((a,b)=>a.time-b.time);
   }
   cameraEvents(id,from=0,to=Infinity) {
     const sources=this.store.sources(id),byId=new Map(sources.map(s=>[s.id,s]));
@@ -177,24 +227,8 @@ export class LinkmicIndex {
     }
     return events.filter(e=>e.end>e.time&&e.layout).sort((a,b)=>a.time-b.time);
   }
-  async close(){this.closed=true;this.abort.abort();await Promise.allSettled([...this.pending.values(),...this.refreshes.values()]);}
+  async close(){this.closed=true;this.abort.abort();for(const id of this.radioCaptures.keys())this.finishRadio(id);await Promise.allSettled([...this.pending.values(),...this.refreshes.values()]);}
 }
 
-function assTime(time) {
-  const cs=Math.max(0,Math.round(time*100)),s=Math.floor(cs/100);
-  return `${Math.floor(s/3600)}:${String(Math.floor(s/60)%60).padStart(2,'0')}:${String(s%60).padStart(2,'0')}.${String(cs%100).padStart(2,'0')}`;
-}
-const assEscape=text=>text.replace(/\\/g,'＼').replace(/{/g,'｛').replace(/}/g,'｝').replace(/\r|\n/g,' ');
-export function linkmicAss(events,width,height,{base=0,from=0,to=Infinity,sourceWidth=width,sourceHeight=height}={}) {
-  const lines=[];
-  for(const event of events) {
-    const start=Math.max(from,event.time),end=Math.min(to,event.end);
-    if(end<=start)continue;
-    for(const person of event.participants) {
-      const g=labelGeometry(person,width,height,sourceWidth,sourceHeight);
-      if(!g?.text)continue;
-      lines.push(`Dialogue: 2,${assTime(start-base)},${assTime(end-base)},Anchor,,0,0,0,,{\\an${g.align==='left'?1:3}\\pos(${g.x.toFixed(2)},${g.y.toFixed(2)})\\fs${g.size.toFixed(2)}\\clip(${Math.ceil(g.left)},${Math.ceil(g.top)},${Math.floor(g.right)},${Math.floor(g.bottom)})}${assEscape(g.text)}\n`);
-    }
-  }
-  return `[Script Info]\nScriptType: v4.00+\nPlayResX: ${width}\nPlayResY: ${height}\nWrapStyle: 2\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Anchor,Microsoft YaHei,16,&H00FFFFFF,&H00FFFFFF,&H80000000,&H90000000,0,0,0,0,100,100,0,0,1,1,1,3,0,0,0,1\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n`+lines.join('');
-}
+
+export {linkmicAss} from './linkmic-captions.js';

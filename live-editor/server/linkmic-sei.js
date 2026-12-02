@@ -69,6 +69,27 @@ function audienceFrame(app) {
     participants.unshift({x:0,y:0,w:1,h:1,linkId:'',owner:true,main:true});
   return {...empty,participants};
 }
+function radioFrame(app) {
+  const unknown={platform:'douyin',participants:[]};
+  const channel=identifier(app.channel_id);
+  if(!/^[1-9]\d{0,19}$/.test(channel)||app.hide_micseat===1||app.hide_micseat===true||app.show_player===true||
+    app.game_clip||app.game_full_v2||app.camera_clip||
+    app.canvas?.width!==360||app.canvas?.height!==640||!Array.isArray(app.grids)||app.grids.length>9)return unknown;
+  const participants=[],occupied=new Set(),links=new Set();
+  for(const grid of app.grids) {
+    const position=grid?.p,linkId=identifier(grid?.uid_str);
+    if(!Number.isInteger(position)||position<0||position>8||!linkId||grid.type!==2||grid.visible===0||grid.visible===false||
+      grid.w>0||grid.h>0||
+      occupied.has(position)||links.has(linkId))return unknown;
+    occupied.add(position);links.add(linkId);
+    // Seat zero is the main microphone. Identity and mute state come from the
+    // same-room roster; a silent moment in the mixed audio is not a mute.
+    participants.push({position,linkId,audioOnly:true,...(position===0?{host:true}:{}),
+      ...([0,1].includes(grid.talk)?{speaking:grid.talk===1}:{})});
+  }
+  participants.sort((a,b)=>a.position-b.position);
+  return {platform:'douyin',layout:'douyin-radio',channel,version:3,scene:5,seatCount:8,participants};
+}
 function douyinGridParticipants(app,crop,{numberedSeats=false}={}) {
   const participants=[],focus=app.anchor_interact_info?.layout_type?identifier(app.anchor_interact_info.focus_id):'';
   const double=app.ver===2&&!numberedSeats;
@@ -94,6 +115,7 @@ function douyinFrame(value) {
   if(!Object.hasOwn(value||{},'app_data'))return null;
   let app;try{app=typeof value.app_data==='string'?parsePlatformJson(value.app_data):value.app_data;}catch{return null;}
   if(!app)return {platform:'douyin',participants:[]};
+  if(app.ver===3&&app.ui_layout===27&&app.interactive_scene===5&&app.sub_scene===5)return radioFrame(app);
   const videoLinkmic=app.interactive_scene===DOUYIN_VIDEO_LINKMIC_SCENE&&Number.isInteger(app.ui_layout)&&app.ui_layout>0;
   if(!videoLinkmic&&app.ver===15)return audienceFrame(app);
   if(!videoLinkmic&&![2,6].includes(app.ver))return {platform:'douyin',participants:[]};

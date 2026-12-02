@@ -8,7 +8,11 @@ export function liveLayoutWithinBudget(store,id) {
   if(comments>50000)return false;
   const frames=store.get('SELECT COUNT(*) AS count FROM (SELECT 1 FROM linkmic_frames f JOIN sources s ON s.id=f.source WHERE s.session=? LIMIT 10001)',id).count;
   const cameras=store.get('SELECT COUNT(*) AS count FROM (SELECT 1 FROM camera_frames f JOIN sources s ON s.id=f.source WHERE s.session=? LIMIT 10001)',id).count;
-  return frames+cameras<=10000;
+  if(frames+cameras>10000)return false;
+  const rosters=store.get('SELECT COUNT(*) AS count FROM (SELECT 1 FROM radio_rosters r JOIN sources s ON s.id=r.source WHERE s.session=? LIMIT ?)',id,10001-frames-cameras).count;
+  if(frames+cameras+rosters>10000)return false;
+  const subtitles=store.get('SELECT COUNT(*) AS count FROM (SELECT 1 FROM radio_subtitles f JOIN sources s ON s.id=f.source WHERE s.session=? LIMIT ?)',id,10001-frames-cameras-rosters).count;
+  return frames+cameras+rosters+subtitles<=10000;
 }
 
 // Only sealed full blocks may run while the writer is active. The tail is a

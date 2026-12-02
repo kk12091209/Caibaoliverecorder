@@ -294,7 +294,7 @@ export class FlvRecorder {
   }
   async capture(room){
     const metadata=room.metadata,abort=new AbortController();room.abort=abort;room.openingRoomId=metadata.roomId;
-    let input,flv,xml,source,session,normalizer,spaceError,writingOriginal=false;
+    let input,flv,xml,source,session,normalizer,radioCapture,spaceError,writingOriginal=false;
     let completeBytes=0;
     let chatWriteBlocked=false;
     const reportChatFileError=(stage,error)=>{
@@ -350,6 +350,7 @@ export class FlvRecorder {
       this.store.run('INSERT INTO source_storage(source,eligible) VALUES(?,1)',source.id);
       this.store.setting('linkmic-owner:'+source.id,{id:metadata.ownerId||'',name:metadata.name,roomId:metadata.roomId});
       if(input.candidate.cameraLayout)this.store.setting('recording-camera:'+source.id,input.candidate.cameraLayout);
+      if(this.platform==='douyin')radioCapture=this.store.linkmic?.watchRadio?.(source,metadata,{now:this.now,signal,syntheticRadioVideo:input.syntheticRadioVideo===true});
       room.sourceId=source.id;
       await observeWrittenRecordingFiles(this.store,source,[flv,xml]);
       this.store.run("UPDATE sessions SET status='recording',error='' WHERE id=?",session.id);room.recording=true;this.followCaptured?.(room);this.store.diagnostics?.record(this.label+'录制',`房间 ${room.webRid}：开始写入录像；素材 ${source.id}`);
@@ -390,6 +391,7 @@ export class FlvRecorder {
         }
         writingOriginal=false;
         room.progress.bytes+=written;room.progress.mediaMs=normalizer.duration*1000;
+        radioCapture?.advance(start+normalizer.duration);
         lastData=this.now();room.progress.writeLatencyMs=Math.max(0,lastData-started);room.progress.inFlightWriteSince=null;room.progress.observedAt=lastData;
         if(room.progress.mediaMs>mediaValue){mediaValue=room.progress.mediaMs;lastMedia=this.now();}
         if(normalizer.videoTime!==null&&(videoValue===null||normalizer.videoTime>videoValue)){
@@ -421,6 +423,7 @@ export class FlvRecorder {
       else if(!this.closed&&!abort.signal.aborted)room.error='直播连接中断，正在重试。';
     }finally{
       clearInterval(watchdog);if(!signal.aborted)abort.abort();
+      if(radioCapture)this.store.linkmic.finishRadio(source.id);
       try {await input?.close();} catch(error){this.store.diagnostics?.record(this.label+'关闭直播连接',error,{level:'警告'});}
       if(source){
         try { await this.chat.stop(source.id); }

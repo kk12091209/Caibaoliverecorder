@@ -5,6 +5,7 @@ import {canCopyFullSource} from './export-encoding.js';
 import {codecHeaderSignature,stableSourceRangeStatus} from './source-range-identity.js';
 import {cameraLayout} from '../shared/recording-style.js';
 import {videoReadStart} from './render-sequence.js';
+import {isRadioStage} from '../shared/linkmic-labels.js';
 
 // Select by the saved wall clock. Only a proved media overlap can bridge a
 // delay between file openings when the selection has footage on both sides.
@@ -72,6 +73,32 @@ export function availableSegments(sources,range) {
   return projectSegments(sources,recordedSegments(sources,range,false).result);
 }
 
+// Some Douyin radio rooms deliver a small square placeholder while the SEI
+// describes a portrait stage. Choose one canvas for the selected pictures;
+// missing or conflicting stage evidence keeps the ordinary source dimensions.
+export function exportPictureSize(info,sources,events=[],ranges) {
+  const original={width:Math.max(2,Math.floor(info.width/2)*2),height:Math.max(2,Math.floor(info.height/2)*2)};
+  if(info.width!==info.height||info.width>360||!events.some(isRadioStage))return original;
+  const segments=ranges?ranges.flatMap(r=>availableSegments(sources,r)):
+    sources.map(source=>({source,from:source.start,to:source.start+source.duration}));
+  if(!segments.length)return original;
+  const bySource=Map.groupBy(events,event=>event.source);
+  for(const {source,from,to} of segments){
+    let through=from;
+    for(const event of bySource.get(source.id)||[]){
+      if(event.end<=from||event.time>=to)continue;
+      // On stream opening the layout's presentation timestamp can follow
+      // the first decoding timestamp by one frame. Only the canvas changes
+      // ahead of it; portraits and backdrops still use the exact event range.
+      const lead=through===from&&from===source.start&&info.fps>0?Math.min(.1,Math.ceil(1000/info.fps)/1000):0;
+      if(!isRadioStage(event)||event.time>through+lead+.000001)return original;
+      through=Math.max(through,event.end);
+    }
+    if(through<to-.000001)return original;
+  }
+  return {width:720,height:1280};
+}
+
 export function exportSegments(sources,ranges,scope) {
   return ranges.flatMap(range=>{
     const {result,cursor}=recordedSegments(sources,range,scope!=='full');
@@ -82,7 +109,9 @@ export function exportSegments(sources,ranges,scope) {
 
 export async function sourceExportPlan(media,job,sources,firstInfo) {
   const segments=exportSegments(sources,job.ranges,job.scope),entries=[];
-  const keepUnspecifiedAspect=segments.some(segment=>segment.seamEnd);
+  // Radio seats force a video redraw. An unspecified video SAR does not
+  // invalidate the original AAC track in an otherwise compatible full export.
+  const keepUnspecifiedAspect=segments.some(segment=>segment.seamEnd)||job.linkmicEvents?.some(isRadioStage)===true;
   for(const segment of segments){
     const {source,from,to}=segment;
     const info=entries.length?await media.probeSource(source,from):firstInfo||await media.probeSource(source,from);

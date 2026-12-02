@@ -94,11 +94,20 @@ export class DouyinUserDiscovery{
     if(candidate.state==='unknown'&&ownOffline)return {...candidate,ownOffline};
     if(candidate.state!=='candidate')return candidate;
     const link=await resolveDouyinLink('https://webcast.amemv.com/douyin/webcast/reflow/'+candidate.roomId,{request:this.request,signal});
-    const details=radioShareDetails(link.radioShare,uid,candidate.roomId);
+    // The distribution response names the broadcast, which may belong to a guest's host.
+    // Use its official share only to resolve that broadcast; membership needs a separate check.
+    const details=radioShareDetails(link.radioShare,link.radioShare?.ownerId,candidate.roomId);
     const metadata=await this.resolver.room(link.webRid,{signal,...details});
-    if(metadata.webRid!==link.webRid||metadata.roomId!==candidate.roomId)return {state:'unknown',reason:'直播间已发生变化，等待重新核验'};
+    if(metadata.webRid!==link.webRid||metadata.roomId!==candidate.roomId||
+       (details.radioShare&&metadata.ownerId!==details.radioShare.ownerId))return {state:'unknown',reason:'直播间已发生变化，等待重新核验'};
     if(!metadata.streaming)return {state:'unknown',reason:'主直播间暂未确认开播'};
     if(metadata.ownerId===uid)return {state:'self-live',metadata,...details};
+    if(metadata.radio){
+      const roster=await this.resolver.radioRoster({roomId:metadata.roomId,anchorId:metadata.ownerId,signal});
+      if(!roster||roster.channel!==metadata.roomId)return {state:'unknown',reason:'电台麦位名单暂时无法核验'};
+      if(!roster.participants.some(person=>person.id===uid))return {state:'guest-absent',webRid:metadata.webRid,roomId:metadata.roomId,reason:'当前场次的完整麦位名单中没有该主播'};
+      return {state:'guest-confirmed',metadata:{...metadata,...details}};
+    }
     const people=await this.resolver.linkmic({roomId:metadata.roomId,anchorId:metadata.ownerId,channel:metadata.roomId,version:15,signal});
     if(!people.some(person=>person.id===uid))return {state:'unknown',reason:'未在当前连麦名单中核验到目标，等待确认'};
     return {state:'guest-confirmed',metadata};

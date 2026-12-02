@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { RenderPipeline, renderBlocks, hashRender } from '../server/render-plan.js';
+import { exportPictureSize } from '../server/export-plan.js';
 import { liveRenderBlocks, blockLinkmicEvents, liveMetadataReady, liveLayoutWithinBudget } from '../server/render-live-state.js';
 import { transportFixture, flvTag } from './helpers/source-stream-fixture.js';
 import { normalizedDanmakuStyle } from '../shared/danmaku-style.js';
@@ -114,6 +115,36 @@ test('future link-mic end extension preserves old blocks while nickname and avat
   assert.deepEqual(blockLinkmicEvents([{source,time:-2,end:200,participants:[{name:'x'}]}],source,0,60).map(e=>[e.time,e.end]),[[0,60]]);
 });
 
+test('small square sources use the portrait radio canvas only for confirmed selected pictures',()=>{
+  const video={width:256,height:256,fps:15},native={width:256,height:256},portrait={width:720,height:1280};
+  const sources=[{id:'square',start:0,duration:12}];
+  const person={id:'guest',position:1,audioOnly:true};
+  const stage={source:'square',time:.041,end:12,mode:'radio',layout:'douyin-radio',participants:[person]};
+  assert.deepEqual(exportPictureSize(video,sources,[stage]),portrait);
+  assert.deepEqual(exportPictureSize(video,sources,[{...stage,layout:undefined}]),native,'room identity cannot prove a native video is a placeholder');
+  assert.deepEqual(exportPictureSize(video,sources,[{...stage,layout:undefined,syntheticRadioVideo:true}]),portrait);
+  const partlyRadio=[{...stage,end:5},{...stage,time:7}];
+  assert.deepEqual(exportPictureSize(video,sources,partlyRadio),native,'unknown or real pictures inside the output keep their original canvas');
+  assert.deepEqual(exportPictureSize(video,sources,partlyRadio,[{start:7,end:11}]),portrait);
+  assert.deepEqual(exportPictureSize(video,sources,[{...stage,end:5},{...stage,time:5,mode:'video'}]),native);
+  assert.deepEqual(exportPictureSize({width:1920,height:1080},sources,[stage]),{width:1920,height:1080});
+});
+
+test('a roster identity, seat move or mute at the same count changes only the affected block signature',async t=>{
+  const f=await fixture(t),source=f.source.id;
+  const unchanged={source,time:0,end:60,mode:'radio',layout:'douyin-radio',seatCount:8,
+    participants:[{id:'one',position:1,audioOnly:true}]};
+  const event={...unchanged,time:60,end:120};
+  f.events=[unchanged,event];
+  const initial=await plan(f),original=await Promise.all(initial.blocks.map(block=>f.renderer.spec(initial,block)));
+  for(const changes of [{id:'two'},{position:2},{muted:true},{speaking:true},{avatar:'f'.repeat(64)}]){
+    f.events[1]={...event,participants:[{...event.participants[0],...changes}]};
+    const candidate=await plan(f),updated=await Promise.all(candidate.blocks.map(block=>f.renderer.spec(candidate,block)));
+    assert.deepEqual(original[0],updated[0]);
+    assert.notEqual(original[1].assHash,updated[1].assHash);
+  }
+});
+
 test('late comments at a block boundary invalidate every affected canonical block',async t=>{
   const f=await fixture(t),before=await plan(f),keys=await Promise.all(before.blocks.map(b=>f.renderer.spec(before,b)));
   f.comment('late',58.5);const after=await plan(f),changed=await Promise.all(after.blocks.map(b=>f.renderer.spec(after,b)));
@@ -190,10 +221,11 @@ test('live cancellation releases operation tracking without publishing a partial
 });
 
 test('large layouts defer before probing or sorting while preserving every row and the complete post-record path',async t=>{
-  for(const kind of ['comments','linkmic']) {
+  for(const kind of ['comments','linkmic','radio']) {
     const f=await fixture(t),limit=kind==='comments'?50000:10000;
+    const table=kind==='radio'?'radio_rosters':'linkmic_frames';
     const add=i=>kind==='comments'?f.comment('large-'+i,i/50,'message '+i):
-      f.store.run('INSERT INTO linkmic_frames(source,time,end,data) VALUES(?,?,?,?)',f.source.id,i,i+1,'{}');
+      f.store.run(`INSERT INTO ${table}(source,time,end,data) VALUES(?,?,?,?)`,f.source.id,i,i+1,'{}');
     f.store.transaction(()=>{for(let i=0;i<limit;i++)add(i);});
     assert.equal(liveLayoutWithinBudget(f.store,f.session.id),true);
     add(limit);assert.equal(liveLayoutWithinBudget(f.store,f.session.id),false);
@@ -204,7 +236,7 @@ test('large layouts defer before probing or sorting while preserving every row a
     assert.equal(result.waiting,'layout-budget');assert.equal(result.retryAfterMs,30000);
     assert.equal(layoutCalls,0);assert.equal(f.renders,0);
     const count=kind==='comments'?f.store.get('SELECT COUNT(*) AS count FROM danmaku WHERE session=?',f.session.id).count:
-      f.store.get('SELECT COUNT(*) AS count FROM linkmic_frames WHERE source=?',f.source.id).count;
+      f.store.get(`SELECT COUNT(*) AS count FROM ${table} WHERE source=?`,f.source.id).count;
     assert.equal(count,limit+1,'no comments or link-mic data are discarded by the live limit');
     f.media.probeSource=probe;await finish(f);await plan(f,false);
     assert.equal(layoutCalls,1,'finished material still takes the unrestricted canonical layout path');

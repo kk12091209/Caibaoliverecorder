@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { labelGeometry } from '../shared/linkmic-labels.js';
+import { isRadioStage, linkmicCards, radioColors } from '../shared/linkmic-labels.js';
+import {radioSeatBasesAss} from './linkmic-captions.js';
 
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 const LIMIT=1024*1024;
@@ -75,20 +76,33 @@ export class LinkmicAvatars {
 
 // A filter fragment with one open video input/output, usable in both -vf and
 // complex dual-export graphs. Group repeated SEI intervals to decode each image once.
+export function radioBackdropFilter(events,{base=0,from=0,to=Infinity}={}) {
+  const intervals=events.filter(isRadioStage).map(event=>[Math.max(from,event.time)-base,Math.min(to,event.end)-base]).filter(([a,b])=>b>a);
+  if(!intervals.length)return '';
+  return `drawbox=x=0:y=0:w=iw:h=ih:color=0x${radioColors.background.slice(1)}:t=fill:enable='${overlayTimeExpression(intervals,4)}'`;
+}
 export async function avatarFilter(store,events,width,height,workDir,{base=0,from=0,to=Infinity,sourceWidth=width,sourceHeight=height,prefix='mic'}={}) {
   const cards=new Map();
-  for(const event of events)for(const person of event.participants) {
-    const g=labelGeometry(person,width,height,sourceWidth,sourceHeight),start=Math.max(from,event.time)-base,end=Math.min(to,event.end)-base;
+  for(const event of events)for(const g of linkmicCards(event,width,height,sourceWidth,sourceHeight)) {
+    const start=Math.max(from,event.time)-base,end=Math.min(to,event.end)-base;
     if(!g?.audioOnly||end<=start)continue;
-    const key=JSON.stringify([event.source,person.avatar,g.left,g.top,g.right,g.bottom]);
-    if(!cards.has(key))cards.set(key,{g,source:event.source,avatar:person.avatar,intervals:[]});
+    const avatar=g.person?.avatar;
+    if(g.radio&&!avatar)continue;
+    const key=JSON.stringify([event.source,avatar,g.radio,g.left,g.top,g.right,g.bottom]);
+    if(!cards.has(key))cards.set(key,{g,source:event.source,avatar,intervals:[]});
     const intervals=cards.get(key).intervals,last=intervals.at(-1);
     if(last&&start<=last[1]+.001)last[1]=Math.max(last[1],end);else intervals.push([start,end]);
   }
   const filters=[];let n=0;
+  const bases=radioSeatBasesAss(events,width,height,{base,from,to,sourceWidth,sourceHeight});
+  if(bases){
+    const file=prefix+'-radio-bases.ass';
+    await fs.writeFile(path.join(workDir,file),bases);
+    filters.push('ass='+file);
+  }
   for(const {g,source,avatar,intervals} of cards.values()) {
     const enable=overlayTimeExpression(intervals,4);
-    filters.push(`drawbox=x=${Math.round(g.left)}:y=${Math.round(g.top)}:w=${Math.round(g.right-g.left)}:h=${Math.round(g.bottom-g.top)}:color=0x35353d@0.80:t=fill:enable='${enable}'`);
+    if(!g.radio)filters.push(`drawbox=x=${Math.round(g.left)}:y=${Math.round(g.top)}:w=${Math.round(g.right-g.left)}:h=${Math.round(g.bottom-g.top)}:color=0x35353d@0.80:t=fill:enable='${enable}'`);
     const png=/^[a-f0-9]{64}$/.test(avatar||'')?store.get('SELECT png FROM linkmic_avatars WHERE source=? AND hash=?',source,avatar)?.png:null;
     if(!png)continue;
     const file=`avatar-${avatar}.png`,id=prefix+(n++);

@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { sourceStream, seekBase } from './ingest.js';
-import {availableSegments,exportSegments,sourceExportPlan,copyOriginal,connectedClip,clipDecodeInput,clipPreroll} from './export-plan.js';
+import {availableSegments,exportSegments,exportPictureSize,sourceExportPlan,copyOriginal,connectedClip,clipDecodeInput,clipPreroll} from './export-plan.js';
 import {copyFullAudio,audioSourceStream} from './export-audio.js';
 import {cachedVideoIndex,splitCachedVideo} from './cached-video-slice.js';
 import {sequenceEligible,renderRendezvous} from './render-sequence.js';
@@ -17,7 +17,8 @@ import { clipFile } from './output-names.js';
 import {danmakuAssSize} from './danmaku-font.js';
 import { savedDanmakuStyle, normalizedDanmakuStyle, danmakuGeometry, danmakuDuration } from '../shared/danmaku-style.js';
 import { linkmicAss } from './linkmic.js';
-import { avatarFilter } from './linkmic-avatars.js';
+import { avatarFilter, radioBackdropFilter } from './linkmic-avatars.js';
+import { isRadioStage } from '../shared/linkmic-labels.js';
 import { scrollingTracks, scrollingTrackEvents } from '../shared/danmaku-tracks.js';
 import {chatRate,validateChatRate} from './chat-rules.js';
 import { stableSourceFingerprint, stableSourceRangeStatus, codecHeaderSignature } from './source-range-identity.js';
@@ -314,7 +315,6 @@ export class RenderPipeline {
     }
     if(options.ranges && !allBlocks.length)return {blocks:[]};
     const info=await this.media.probeSource(sources[0],sources[0].start,{...options,...(live?{fresh:true}:{})});
-    const width=Math.max(2,Math.floor(info.width/2)*2),height=Math.max(2,Math.floor(info.height/2)*2);
     let selected=encoder||await this.encoder(options);
     if(options.cpuCheckpoints&&snapshot.autoPost&&!selected.hardware)selected={...selected,threads:Math.min(2,selected.threads)};
     if(live&&(!selected.hardware||!['h264_videotoolbox','h264_nvenc','h264_qsv','h264_amf'].includes(selected.id)))return {waiting:'codec',live:true,blocks:[],allBlocks};
@@ -327,6 +327,14 @@ export class RenderPipeline {
     if(!live&&!Object.hasOwn(snapshot,'linkmicEvents'))await this.store.linkmic?.ensure(id);
     if(live&&!await liveMetadataReady(this.store,sources,options.signal))return {waiting:'metadata',live:true,blocks:[],allBlocks};
     const linkmicEvents=structuredClone(snapshot.linkmicEvents??this.store.linkmic?.events(id)??[]);
+    const ranges=options.ranges?.filter(r=>r.selected!==false)??(snapshot.mode?snapshot.ranges:undefined);
+    let pictureInfo=info;
+    if(sources.length>1&&ranges?.length&&linkmicEvents.some(isRadioStage)){
+      const first=ranges.flatMap(range=>availableSegments(sources,range))[0];
+      if(first&&first.source.id!==sources[0].id&&linkmicEvents.some(e=>e.source===first.source.id&&e.time<first.to&&e.end>first.from&&isRadioStage(e)))
+        pictureInfo=await this.media.probeSource(first.source,first.from,options);
+    }
+    const {width,height}=exportPictureSize(pictureInfo,sources,linkmicEvents,ranges);
     const recordingStyle=Object.hasOwn(snapshot,'mode')?normalizedRecordingStyle(snapshot.recordingStyle??originalRecordingStyle()):savedRecordingStyle(this.store);
     const cameraEvents=recordingStyle.cameraPosition==='original'?[]:structuredClone(snapshot.cameraEvents??(Object.hasOwn(snapshot,'mode')?[]:this.store.linkmic?.cameraEvents?.(id)??[]));
     const profile={font:font?.id||null,assFontScale:danmakuAssSize(1,font),danmakuStyle,highlightStyle,danmakuPerSecond,version:RENDER_VERSION,width,height,fps:danmakuStyle.fps,encoder:selected,arguments:options.cpuCheckpoints?checkpointEncoderArguments(selected):preparedEncoderArguments(selected,this.media.idlePolicy?.threads||2),...(options.cpuCheckpoints?{checkpointSeconds:CPU_CHECKPOINT_SECONDS,cleanClock:'output-v1'}:{})};
@@ -402,11 +410,12 @@ export class RenderPipeline {
       const geometry=recordingLayoutFilter(blockCameraEvents(plan.cameraEvents,source.id,span.from,span.to),plan.recordingStyle??originalRecordingStyle(),plan.profile.width,plan.profile.height,
         {sourceWidth:sourceInfo.width,sourceHeight:sourceInfo.height,from:span.from,to:span.to,fallback:videoGeometryFilter(sourceInfo,plan.profile.width,plan.profile.height)||'null'});
       const labels=(plan.linkmicEvents||[]).filter(e=>e.source===source.id&&e.time<span.to&&e.end>span.from&&e.participants.length);
+      const backdrop=radioBackdropFilter(labels,{from:span.from,to:span.to});
       if(labels.length)await fs.writeFile(path.join(workDir,'names.ass'),linkmicAss(labels,plan.profile.width,plan.profile.height,{from:span.from,to:span.to,sourceWidth:sourceInfo.width,sourceHeight:sourceInfo.height}));
       const cards=await avatarFilter(this.store,labels,plan.profile.width,plan.profile.height,workDir,{from:span.from,to:span.to,sourceWidth:sourceInfo.width,sourceHeight:sourceInfo.height});
       const phase=seamFramePhase(plan.sources,source,fps);
       const phasing=Math.abs(phase)>.000001?[`settb=AVTB`,`setpts=PTS+(${phase})/TB`]:[];
-      const chain=[`setpts=PTS+${base}/TB`,geometry,...phasing,'format=yuv420p',`tpad=stop_mode=clone:stop_duration=${plan.cleanVideo?Math.max(.1,2/fps):.1}`,`fps=fps=${plan.profile.fps}:start_time=${span.from}:round=near`,plan.cleanVideo?'':`ass=part-0.ass${fontDirectory?':fontsdir='+fontDirectory:''}`,cards,labels.length?'ass=names.ass':'',`trim=start=${span.from}:end=${span.to}`,'setpts=PTS-STARTPTS'].filter(Boolean).join(',');
+      const chain=[`setpts=PTS+${base}/TB`,geometry,backdrop,...phasing,'format=yuv420p',`tpad=stop_mode=clone:stop_duration=${plan.cleanVideo?Math.max(.1,2/fps):.1}`,`fps=fps=${plan.profile.fps}:start_time=${span.from}:round=near`,plan.cleanVideo?'':`ass=part-0.ass${fontDirectory?':fontsdir='+fontDirectory:''}`,cards,labels.length?'ass=names.ass':'',`trim=start=${span.from}:end=${span.to}`,'setpts=PTS-STARTPTS'].filter(Boolean).join(',');
       const threads=String(m.idlePolicy?.threads||2);
       let frames=0;const cuts=spans.slice(0,-1).map(s=>(frames+=s.frames));
       // These are local intermediate blocks, read by seeking. Faststart only
@@ -837,7 +846,7 @@ export class RenderPipeline {
       const labelFile=`clean-names-${i}.ass`;
       if(labels.length)await fs.writeFile(path.join(workDir,labelFile),linkmicAss(labels,plan.profile.width,plan.profile.height,{base,from,to,sourceWidth:info.width,sourceHeight:info.height}));
       const cards=await avatarFilter(this.store,labels,plan.profile.width,plan.profile.height,workDir,{base,from,to,sourceWidth:info.width,sourceHeight:info.height});
-      const filters=[geometry,cards,labels.length?`ass=${labelFile}`:''].filter(Boolean).join(',');
+      const filters=[geometry,radioBackdropFilter(labels,{base,from,to}),cards,labels.length?`ass=${labelFile}`:''].filter(Boolean).join(',');
       if(exact)await this.media.encodeConnectedClip(exact,info,encoder,workDir,name,{withAudio:false,videoFilter:filters});
       else await this.media.processExportVideo(['-copyts','-threads','2','-f','flv','-i','pipe:0','-ss',String(Math.max(0,span.from-base)),'-t',String(span.duration),'-map','0:v:0','-an',
         ...(filters?['-vf',filters]:[]),...preparedEncoderArguments(encoder),'-r',String(plan.sourceExport.cleanFps),'-movflags','+faststart','-y',name],

@@ -19,7 +19,7 @@ const packets=(file,stream)=>JSON.parse(run(ffprobe,['-v','error','-select_strea
 const inspect=file=>JSON.parse(run(ffprobe,['-v','error','-count_frames','-show_entries','stream=codec_type,r_frame_rate,nb_read_frames,start_time,duration:format=duration','-of','json',file]));
 const frameHashes=file=>run(ffmpeg,['-v','error','-i',file,'-map','0:v:0','-f','framemd5','-']).split('\n').filter(line=>line&&!line.startsWith('#')).map(line=>line.split(',').at(-1).trim());
 
-async function fixture(t,{mismatch=false,silent=false,count=2,bframes=2,delay=.12,managed=false}={}){
+async function fixture(t,{mismatch=false,silent=false,count=2,bframes=2,delay=.12,managed=false,radio=false}={}){
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'bili-source-export-'));
   const store=new Store(path.join(root,'data'));store.projectRoot=root;
   const session=store.createSession({status:'finished'}),ingest=new Ingestor(store);
@@ -29,9 +29,10 @@ async function fixture(t,{mismatch=false,silent=false,count=2,bframes=2,delay=.1
   for(let i=0;i<count;i++){
     const directory=managed?path.join(store.root,'originals'):root;await fs.mkdir(directory,{recursive:true});
     const file=path.join(directory,`source-${i}.flv`);files.push(file);
-    run(ffmpeg,['-v','error','-f','lavfi','-i',`testsrc2=size=${mismatch&&i?'192x108':'160x90'}:rate=30`,
+    const size=radio?'256x256':mismatch&&i?'192x108':'160x90';
+    run(ffmpeg,['-v','error','-f','lavfi','-i',`testsrc2=size=${size}:rate=30`,
       ...(!silent?['-itsoffset',String(delay),'-f','lavfi','-i',`sine=frequency=${440+i*220}:sample_rate=48000`]:[]),
-      '-t','3.4','-c:v','libx264','-preset','veryfast','-g','30','-bf',String(bframes),'-pix_fmt','yuv420p',...(!silent?['-c:a','aac']:['-an']),'-y',file]);
+      ...(radio?['-vf','setsar=0']:[]),'-t','3.4','-c:v','libx264','-preset','veryfast','-g','30','-bf',String(bframes),'-pix_fmt','yuv420p',...(!silent?['-c:a','aac']:['-an']),'-y',file]);
     const source=store.addSource(session.id,file,i?store.session(session.id).duration+5:0,session.created,true);
     await fs.writeFile(source.xml,'<i><d p="0.3,1,25,16777215,0,0,0,0">reconnect boundary</d></i>');
     for(let n=0;n<3;n++)await ingest.tick();
@@ -41,6 +42,20 @@ async function fixture(t,{mismatch=false,silent=false,count=2,bframes=2,delay=.1
   const prepare=async()=>{for(let i=0;i<20;i++)if((await media.prepareNext(session.id,{})).done)return;assert.fail('preparation did not finish');};
   return {root,store,session,media,files,calls,process,exported,prepare};
 }
+
+test('a square radio source without declared video SAR redraws its portrait stage while retaining original AAC packets',async t=>{
+  const f=await fixture(t,{count:1,radio:true}),[source]=f.store.sources(f.session.id);
+  const info=await f.media.probeSource(source);
+  assert.equal(info.sampleAspectRatio,null);
+  const event={source:source.id,time:0,end:source.duration,mode:'radio',layout:'douyin-radio',seatCount:8,
+    participants:[{position:1,name:'Radio',audioOnly:true}]};
+  f.store.linkmic={ensure:async()=>{},events:()=>[event]};
+  const {file}=await f.exported('clean');
+  const video=JSON.parse(run(ffprobe,['-v','error','-select_streams','v:0','-show_entries','stream=width,height','-of','json',file])).streams[0];
+  assert.deepEqual(video,{width:720,height:1280});
+  const expected=packets(f.files[0],'a:0');
+  assert.deepEqual(packets(file,'a:0').map(p=>p.data_hash),expected.map(p=>p.data_hash));
+});
 
 test('multi-source original export copies video/AAC payloads, omits the real outage and preserves delay at the reconnect',async t=>{
   const f=await fixture(t),result=await f.exported(),sources=f.store.sources(f.session.id);
