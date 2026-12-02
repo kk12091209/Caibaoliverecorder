@@ -1,7 +1,7 @@
 import {readSeamOverlay} from './overlay-seams.js';
 import {cleanPendingMaterials} from './material-cleanup-batch.js';
 import {cancelDeferredCleanup} from './deferred-cleanup.js';
-import {jobSummaries} from './workbench-snapshot.js';
+import {exportJobListColumns,exportJobListIndex,jobSummaries} from './export-job-summary.js';
 import { json, body } from './http-response.js';
 import {messageFeed} from './message-feed.js';
 import {giftHistoryStart,giftMessages} from './gifts.js';
@@ -41,7 +41,10 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
     const id=match[1],cursor=Number(url.searchParams.get('before')||0);
     if(!Number.isSafeInteger(cursor)||cursor<0)return json(res,{error:'导出历史位置无效。'},400);
     if(!store.session(id))return json(res,{error:'录像不存在。'},404);
-    const rows=store.all("SELECT rowid AS seq,* FROM jobs WHERE session=? AND status IN ('done','cancelled','canceled') AND (?=0 OR rowid<?) ORDER BY rowid DESC LIMIT 100",id,cursor,cursor);
+    const rows=store.all(`SELECT ${exportJobListColumns},summary.details FROM jobs INDEXED BY ${exportJobListIndex}
+      LEFT JOIN export_job_summaries summary ON summary.job=jobs.id
+      WHERE jobs.session=? AND jobs.status IN ('done','cancelled','canceled') AND (?=0 OR jobs.rowid<?)
+      ORDER BY jobs.rowid DESC LIMIT 100`,id,cursor,cursor);
     return json(res,{jobs:jobSummaries(store,rows),next:rows.length===100?rows.at(-1).seq:0});
   }
   if((match=/^\/api\/sessions\/([\w-]+)$/.exec(p))&&req.method==='GET'){

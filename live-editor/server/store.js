@@ -21,6 +21,7 @@ import {validateSenderFilter} from '../shared/sender-filter.js';
 import {validateMessageEdits} from '../shared/message-edits.js';
 import {indexRecordingSeams} from './recording-seams.js';
 import {installLotteryRecords} from './lottery-records.js';
+import {installExportJobSummaries} from './export-job-summary.js';
 const sourcePathKey = file => process.platform==='win32'?path.resolve(file).toLowerCase():path.resolve(file);
 const unverifiedCleanupLocation='无法核实原存储位置，等待原磁盘连接';
 // Existing releases persisted this error alone or with the checking phase.
@@ -119,6 +120,7 @@ export class Store {
     if (!this.all('PRAGMA table_info(sessions)').some(c => c.name === 'deleted_at')) this.db.exec("ALTER TABLE sessions ADD COLUMN deleted_at TEXT NOT NULL DEFAULT ''");
     for (const name of ['purged_at','purge_started_at','purge_error','purge_plan','purge_retained']) if (!this.all('PRAGMA table_info(sessions)').some(c => c.name === name)) this.db.exec(`ALTER TABLE sessions ADD COLUMN ${name} TEXT NOT NULL DEFAULT ''`);
     if (!this.all('PRAGMA table_info(jobs)').some(c => c.name === 'mode')) this.db.exec("ALTER TABLE jobs ADD COLUMN mode TEXT NOT NULL DEFAULT 'clean'");
+    installExportJobSummaries(this.db);
     if (!this.all('PRAGMA table_info(source_storage)').some(c => c.name === 'eligible')) this.db.exec('ALTER TABLE source_storage ADD COLUMN eligible INTEGER NOT NULL DEFAULT 0');
     // Older Bilibili sources only acquired eligibility on an observed live opening.
     if (!this.all('PRAGMA table_info(sources)').some(c => c.name === 'live_opened')) this.transaction(()=>{
@@ -635,7 +637,7 @@ export class Store {
   repairRecords() {
     // SQLite identifies invalid JSON without loading the complete media index.
     for(const row of this.all('SELECT key FROM settings WHERE NOT json_valid(value)'))this.setting(row.key);
-    for(const row of this.all("SELECT * FROM jobs WHERE NOT json_valid(data) OR CASE WHEN json_valid(data) THEN json_type(data)<>'object' ELSE 0 END"))this.jobDetails(row);
+    for(const row of this.all('SELECT jobs.* FROM export_job_summaries summary JOIN jobs ON jobs.id=summary.job WHERE summary.details IS NULL'))this.jobDetails(row);
   }
   close() { this.closed=true;this.giftIcons?.close(); this.chatRules?.close(); this.db.close(); }
 }

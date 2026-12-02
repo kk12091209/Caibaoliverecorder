@@ -1,0 +1,114 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
+import {execFileSync} from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {Store} from '../server/store.js';
+import {Media} from '../server/media.js';
+import {Ingestor} from '../server/ingest.js';
+import {workbenchLibrary} from '../server/workbench-snapshot.js';
+import {restoreLinkmicEvents} from '../server/export-linkmic-snapshot.js';
+
+test('export history projects the required fields, recovers old rows and tracks writes from another connection', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(),'caibo-job-summary-'));
+  let store = new Store(root);
+  t.after(async () => {store.close();await fs.rm(root,{recursive:true,force:true});});
+  const session = store.createSession({status:'finished'});
+  const details = {scope:'full',clipIndex:1,clipCount:3,autoPost:{enabled:true},
+    output:{danmakuFile:'danmaku.mp4'},processingRecovery:{completedSteps:5},
+    pendingPublication:{directory:'stage'},outputRoot:'exports',canRetrySave:true,
+    automaticRetries:2,resumedExportSteps:3, linkmicEvents:[{participants:[{name:'人物'.repeat(400_000)}]}]};
+  store.run("INSERT INTO jobs(id,session,status,mode,file,data) VALUES('legacy',?,'interrupted','dual','clean.mp4',?)",session.id,JSON.stringify(details));
+  store.run("DELETE FROM export_job_summaries WHERE job='legacy'"); // Row from an earlier schema.
+  assert.equal(store.get("SELECT job FROM export_job_summaries WHERE job='legacy'"),undefined);
+  store.close();
+  store = new Store(root);
+  assert.ok(store.get("SELECT length(details) AS bytes FROM export_job_summaries WHERE job='legacy'").bytes<512);
+  const read = workbenchLibrary(store,{bilibili:{rooms:[]},materialOrigins:rows=>rows});
+  const originalDetails = store.jobDetails.bind(store);
+  store.jobDetails = () => assert.fail('the list must not materialize job payloads');
+  const initial = read().jobs[0];
+  assert.deepEqual({scope:initial.scope,clipIndex:initial.clipIndex,clipCount:initial.clipCount,autoPostExport:initial.autoPostExport,
+    danmaku:initial.danmaku_file,retained:initial.hasRetainedFiles,recovery:initial.hasProcessingRecovery,savedSteps:initial.savedExportSteps,
+    retries:initial.automaticRetries,resumed:initial.resumedExportSteps,root:initial.exportDirectory,retrySave:initial.canRetrySave,retryExport:initial.canRetryExport},
+  {scope:'full',clipIndex:1,clipCount:3,autoPostExport:true,danmaku:'danmaku.mp4',retained:true,recovery:true,savedSteps:5,
+    retries:2,resumed:3,root:'exports',retrySave:true,retryExport:true});
+  assert.ok(store.get("SELECT length(details) AS bytes FROM export_job_summaries WHERE job='legacy'").bytes<512);
+  assert.deepEqual(read().jobs[0],initial);
+  const second = new DatabaseSync(path.join(root,'editor.sqlite'));
+  try {
+    second.prepare("UPDATE jobs SET data=?,status='done' WHERE id='legacy'").run(JSON.stringify({output:{danmakuFile:'new.mp4'},automaticRetries:3}));
+  } finally {second.close();}
+  const refreshed = read().jobs[0];
+  assert.equal(refreshed.danmaku_file,'new.mp4');
+  assert.equal(refreshed.scope,'clips');
+  assert.equal(refreshed.canRetrySave,false);
+  assert.equal(refreshed.canRetryExport,false);
+  assert.equal(refreshed.hasRetainedFiles,false);
+  assert.equal(refreshed.automaticRetries,3);
+  store.jobDetails = originalDetails;
+  store.run("UPDATE jobs SET data=? WHERE id='legacy'",JSON.stringify({id:'other'}));
+  const invalid = read().jobs[0];
+  assert.equal(invalid.status,'failed');
+  assert.equal(invalid.canRetryExport,false);
+  assert.equal(store.get("SELECT count(*) AS n FROM recovery_records WHERE record_key='legacy'").n,1);
+  store.run("DELETE FROM jobs WHERE id='legacy'");
+  assert.equal(store.get("SELECT job FROM export_job_summaries WHERE job='legacy'"),undefined);
+});
+
+test('a compact clip snapshot is restored after restart and renders the same decoded video as its legacy job', async t => {
+  const ffmpeg=process.env.FFMPEG_PATH||'ffmpeg', ffprobe=process.env.FFPROBE_PATH||'ffprobe';
+  const root = await fs.mkdtemp(path.join(os.tmpdir(),'caibo-frozen-clip-'));
+  const input = path.join(root,'isolated.flv'), data = path.join(root,'data'), output = path.join(root,'exports');
+  let store = new Store(data), media;
+  store.projectRoot=root;
+  t.after(async () => {media?.close();await media?.waitForSaves();store.close();await fs.rm(root,{recursive:true,force:true});});
+  execFileSync(ffmpeg,['-v','error','-f','lavfi','-i','color=black:size=320x180:rate=30','-t','4','-c:v','libx264','-g','30','-bf','0','-f','flv',input]);
+  const session = store.createSession({status:'finished'}), source = store.addSource(session.id,input,0,undefined,true);
+  const ingest = new Ingestor(store);
+  for (let i=0;i<4;i++) await ingest.tick();
+  media = new Media(store,{ffmpeg,ffprobe,exportAcceleration:'software'});
+  media.work = async () => {};
+
+  const host = {id:'1',x:0,y:0,w:.5,h:1,owner:true,name:'FROZEN HOST NAME'};
+  const guest = {id:'2',x:.5,y:0,w:.5,h:1,name:'FROZEN GUEST NAME'};
+  const frames = Array.from({length:12},(_,i) => ({source:source.id,time:i/4,end:(i+1)/4,
+    participants:[host,i<6?guest:{...guest,name:'SWITCHED FROZEN GUEST'}]}));
+  const reads = [];
+  store.linkmic = {async ensure(){},events(id,from,to){reads.push([id,from,to]);return frames.filter(frame=>frame.end>from&&frame.time<to);}};
+  const ranges = [{start:1,end:2.5}];
+  const enqueued = await media.enqueue(session.id,{mode:'clean',ranges,exportDirectory:output});
+  assert.deepEqual(reads,[[session.id,1,2.5]]);
+  const row = store.get('SELECT * FROM jobs WHERE id=?',enqueued.id), frozen = JSON.parse(row.data);
+  assert.equal(Object.hasOwn(frozen,'linkmicEvents'),false);
+  assert.equal(frozen.linkmicTimeline.people.length,3);
+  const originalEvents = JSON.stringify(enqueued.linkmicEvents);
+  restoreLinkmicEvents(frozen);
+  assert.equal(JSON.stringify(frozen.linkmicEvents),originalEvents,'checkpoint hash input survives packing');
+  assert.equal(JSON.stringify(frozen),row.data,'restored events remain compact in subsequent writes');
+  const legacy = {...frozen,linkmicEvents:structuredClone(frozen.linkmicEvents)};
+  delete legacy.linkmicTimeline;
+  const legacyOutput = await media.reserveOutput(legacy,store.session(session.id),store.sources(session.id));
+  legacy.id='legacy';
+  legacy.output=legacyOutput;
+  store.saveEdit(session.id,{...store.edit(session.id),ranges:[{start:0,end:.5}]});
+  media.suspendForExit();
+  store.close();
+
+  store = new Store(data);
+  store.projectRoot=root;
+  store.linkmic = {async ensure(){assert.fail('an existing export has its own layout');},events(){assert.fail('do not re-read the live layout');}};
+  media = new Media(store,{ffmpeg,ffprobe,exportAcceleration:'software'});
+  await media.recoverInterruptedExports();
+  await media.work();
+  await media.waitForSaves();
+  const completed = store.get('SELECT * FROM jobs WHERE id=?',enqueued.id), persisted = JSON.parse(completed.data);
+  assert.equal(completed.status,'done',completed.error);
+  assert.deepEqual(persisted.linkmicTimeline,JSON.parse(row.data).linkmicTimeline);
+  assert.deepEqual(persisted.ranges,ranges);
+  const oldOutput = await media.exportJob(legacy);
+  const framesAt = file => execFileSync(ffmpeg,['-v','error','-xerror','-i',file,'-map','0:v','-f','framemd5','pipe:1'],{encoding:'utf8'});
+  assert.equal(framesAt(completed.file),framesAt(oldOutput));
+});

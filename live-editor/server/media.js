@@ -29,6 +29,7 @@ import { scrollingTracks, danmakuText } from '../shared/danmaku-tracks.js';
 import { PreviewRequests, previewCancelled } from './preview-requests.js';
 import {PREVIEW_WINDOW_SECONDS,previewSourceAt} from '../shared/preview-position.js';
 import { linkmicAss } from './linkmic.js';
+import {freezeLinkmicEvents,restoreLinkmicEvents} from './export-linkmic-snapshot.js';
 import { avatarFilter, radioBackdropFilter } from './linkmic-avatars.js';
 import { hasLinkmicOverlay, isRadioStage } from '../shared/linkmic-labels.js';
 import { CHORUS_SCENE } from '../shared/radio-layout.js';
@@ -488,8 +489,6 @@ export class Media {
     const superChatEnabled=mode!=='clean'&&(input.superChatEnabled??giftStyle.scExport);
     if (superChatEnabled) await prepareSuperChats(this.store,id);
     await this.store.linkmic?.ensure(id);
-    const linkmicEvents=this.store.linkmic?.events(id)||[];
-    const cameraEvents=this.store.linkmic?.cameraEvents?.(id)||[];
     // Reserve the entire selection before publishing any task. A failed batch
     // must not leave an invisible subset exporting in the background.
     const batchId=randomUUID(),jobs=(scope==='full'?[ranges]:ranges.map(range=>[range])).map((part,index)=>({id:randomUUID(),session:id,ranges:part,excluded:[...edit.excluded],highlighted:[...(edit.highlighted||[])],highlightStyle:savedHighlightStyle(this.store),messageEdits:edit.messageEdits||{},filterLottery:edit.filterLottery!==false,revision:edit.revision,font:this.fonts.selected(),danmakuStyle:savedDanmakuStyle(this.store),danmakuPerSecond:chatRate(this.store),mode,scope,batchId,clipIndex:index+1,clipCount:scope==='full'?1:ranges.length}));
@@ -499,12 +498,15 @@ export class Media {
       // from the next file. Freeze each clip's overlays on those pictures.
       const segments=job.ranges.flatMap(range=>availableSegments(sources,range));
       const pictures=presentationSegments(segments);
-      const selectedEvent=job.scope==='full'
-        ? event=>event.time<session.duration&&event.end>0
-        : event=>pictures.some(({source,from,to})=>event.source===source.id&&event.time<to&&event.end>from);
-      job.linkmicEvents=linkmicEvents.filter(event=>hasLinkmicOverlay(event)&&selectedEvent(event));
+      const eventsFor=(read)=>job.scope==='full'
+        ? (read(0,session.duration)||[]).filter(event=>event.time<session.duration&&event.end>0)
+        : pictures.flatMap(({source,from,to})=>(read(from,to)||[])
+          .filter(event=>event.source===source.id&&event.time<to&&event.end>from)).sort((a,b)=>a.time-b.time);
+      freezeLinkmicEvents(job,eventsFor((from,to)=>this.store.linkmic?.events(id,from,to))
+        .filter(hasLinkmicOverlay));
       job.recordingStyle=savedRecordingStyle(this.store);
-      job.cameraEvents=cameraEvents.filter(selectedEvent);
+      const readCameras=(from,to)=>this.store.linkmic?.cameraEvents?.(id,from,to);
+      job.cameraEvents=eventsFor(readCameras);
       if(giftsEnabled || superChatEnabled){
         job.giftStyle={...giftStyle,export:giftsEnabled,scExport:superChatEnabled};
         job.giftLayoutVersion=GIFT_LAYOUT_VERSION;
@@ -515,7 +517,7 @@ export class Media {
           includeGifts:giftsEnabled,includeSuperChat:superChatEnabled})).filter(g=>!excluded.has(g.id));
         // Keep the submitted text style and render checkpoints for older jobs.
         if(job.gifts.some(gift=>gift.type==='sc'))job.giftStyle.outlineSuperChats=true;
-        job.giftCameras=cameraEvents.filter(event=>event.time<to&&event.end>from);
+        job.giftCameras=(readCameras(from,to)||[]).filter(event=>event.time<to&&event.end>from);
         const artwork=job.gifts.filter(g=>g.type!=='sc'&&g.time<to).sort((a,b)=>Number(a.time<job.ranges[0].start)-Number(b.time<job.ranges[0].start));
         job.giftIcons=await this.store.giftIcons?.snapshot(artwork)||{};
       }
@@ -878,6 +880,7 @@ export class Media {
     try {
     if(this.closed)throw new Error('视频服务已关闭。');
     this.assertSessionAvailable(job.session);
+    restoreLinkmicEvents(job);
     const handoff=this.preparationHandoffs?.get(job.id);
     if(handoff){
       const signal=this.exportSignal();
