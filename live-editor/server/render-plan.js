@@ -18,7 +18,7 @@ import {danmakuAssSize} from './danmaku-font.js';
 import { savedDanmakuStyle, normalizedDanmakuStyle, danmakuGeometry, danmakuDuration } from '../shared/danmaku-style.js';
 import { linkmicAss } from './linkmic.js';
 import { avatarFilter, radioBackdropFilter } from './linkmic-avatars.js';
-import { isRadioStage } from '../shared/linkmic-labels.js';
+import { hasLinkmicOverlay, isRadioStage } from '../shared/linkmic-labels.js';
 import { scrollingTracks, scrollingTrackEvents } from '../shared/danmaku-tracks.js';
 import {chatRate,validateChatRate} from './chat-rules.js';
 import { stableSourceFingerprint, stableSourceRangeStatus, codecHeaderSignature } from './source-range-identity.js';
@@ -409,7 +409,7 @@ export class RenderPipeline {
       const fontDirectory=plan.cleanVideo?null:await m.fonts.stage(plan.font,workDir);
       const geometry=recordingLayoutFilter(blockCameraEvents(plan.cameraEvents,source.id,span.from,span.to),plan.recordingStyle??originalRecordingStyle(),plan.profile.width,plan.profile.height,
         {sourceWidth:sourceInfo.width,sourceHeight:sourceInfo.height,from:span.from,to:span.to,fallback:videoGeometryFilter(sourceInfo,plan.profile.width,plan.profile.height)||'null'});
-      const labels=(plan.linkmicEvents||[]).filter(e=>e.source===source.id&&e.time<span.to&&e.end>span.from&&e.participants.length);
+      const labels=(plan.linkmicEvents||[]).filter(e=>e.source===source.id&&e.time<span.to&&e.end>span.from&&hasLinkmicOverlay(e));
       const backdrop=radioBackdropFilter(labels,{from:span.from,to:span.to});
       if(labels.length)await fs.writeFile(path.join(workDir,'names.ass'),linkmicAss(labels,plan.profile.width,plan.profile.height,{from:span.from,to:span.to,sourceWidth:sourceInfo.width,sourceHeight:sourceInfo.height}));
       const cards=await avatarFilter(this.store,labels,plan.profile.width,plan.profile.height,workDir,{from:span.from,to:span.to,sourceWidth:sourceInfo.width,sourceHeight:sourceInfo.height});
@@ -444,7 +444,7 @@ export class RenderPipeline {
   }
   sequenceAllowed(plan,parts){
     if(this.media.sequenceRendering===false||!sequenceEligible(plan,parts)||!this.store.all)return false;
-    if((plan.linkmicEvents||[]).some(e=>e.source===parts[0].source.id&&e.time<parts.at(-1).to&&e.end>parts[0].from&&e.participants.length))return false;
+    if((plan.linkmicEvents||[]).some(e=>e.source===parts[0].source.id&&e.time<parts.at(-1).to&&e.end>parts[0].from&&hasLinkmicOverlay(e)))return false;
     const rows=this.store.all('SELECT DISTINCT header FROM chunk_identities WHERE source=?',parts[0].source.id);
     return rows.length>0&&new Set(rows.map(row=>codecHeaderSignature(row.header))).size===1;
   }
@@ -835,7 +835,7 @@ export class RenderPipeline {
       const info=source.id===plan.sources[0].id?plan.info:await this.media.probeSource(source,from);
       const exact=job.scope==='clips'&&segments.length===1&&info.bFrames!==0?clipDecodeInput(this.store,plan.sources,[segments[i]],info):null;
       const base=exact?.base??seekBase(this.store,source.id,from);
-      const labels=(plan.linkmicEvents||[]).filter(e=>e.source===source.id&&e.time<to&&e.end>from&&e.participants.length);
+      const labels=(plan.linkmicEvents||[]).filter(e=>e.source===source.id&&e.time<to&&e.end>from&&hasLinkmicOverlay(e));
       if(!labels.length&&(plan.sourceExport?.canCopyOriginal??true)&&canCopyFullSource(job,plan.sources,info,base)) {
         await this.media.process(['-copyts','-f','flv','-i','pipe:0','-map','0:v:0','-an','-c:v','copy','-movflags','+faststart','-y',name],
           {cwd:workDir,input:sourceStream(this.store,source.id,from,to)});

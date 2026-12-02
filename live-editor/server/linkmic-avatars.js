@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isRadioStage, linkmicCards, radioColors } from '../shared/linkmic-labels.js';
+import {radioIdentity} from '../shared/radio-layout.js';
 import {radioSeatBasesAss} from './linkmic-captions.js';
 
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -79,8 +80,23 @@ export class LinkmicAvatars {
 export function radioBackdropFilter(events,{base=0,from=0,to=Infinity}={}) {
   const intervals=events.filter(isRadioStage).map(event=>[Math.max(from,event.time)-base,Math.min(to,event.end)-base]).filter(([a,b])=>b>a);
   if(!intervals.length)return '';
-  return `drawbox=x=0:y=0:w=iw:h=ih:color=0x${radioColors.background.slice(1)}:t=fill:enable='${overlayTimeExpression(intervals,4)}'`;
+  const enable=overlayTimeExpression(intervals,4);
+  return [`drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable='${enable}'`,
+    `drawbox=x='max(0,(iw-ih*9/16)/2)':y='max(0,(ih-iw*16/9)/2)':w='min(iw,ih*9/16)':h='min(ih,iw*16/9)':color=0x${radioColors.background.slice(1)}:t=fill:enable='${enable}'`].join(',');
 }
+
+// Keep one PNG decoder for an avatar at a given size. Moves only change the
+// two overlay coordinates, even when the same picture moves many times.
+function avatarCoordinate(spans,key) {
+  const changes=spans.filter((span,index)=>!index||span[key]!==spans[index-1][key]);
+  function build(start,end){
+    if(end-start===1)return String(changes[start][key]);
+    const middle=Math.floor((start+end)/2);
+    return `if(lt(t,${changes[middle].start.toFixed(4)}),${build(start,middle)},${build(middle,end)})`;
+  }
+  return build(0,changes.length);
+}
+
 export async function avatarFilter(store,events,width,height,workDir,{base=0,from=0,to=Infinity,sourceWidth=width,sourceHeight=height,prefix='mic'}={}) {
   const cards=new Map();
   for(const event of events)for(const g of linkmicCards(event,width,height,sourceWidth,sourceHeight)) {
@@ -88,26 +104,33 @@ export async function avatarFilter(store,events,width,height,workDir,{base=0,fro
     if(!g?.audioOnly||end<=start)continue;
     const avatar=g.person?.avatar;
     if(g.radio&&!avatar)continue;
-    const key=JSON.stringify([event.source,avatar,g.radio,g.left,g.top,g.right,g.bottom]);
-    if(!cards.has(key))cards.set(key,{g,source:event.source,avatar,intervals:[]});
-    const intervals=cards.get(key).intervals,last=intervals.at(-1);
-    if(last&&start<=last[1]+.001)last[1]=Math.max(last[1],end);else intervals.push([start,end]);
+    const size=Math.max(1,Math.round(g.avatarSize));
+    const key=JSON.stringify(g.radio?[event.source,avatar,radioIdentity(g.person)||g.position,size]:
+      [event.source,avatar,g.left,g.top,g.right,g.bottom]);
+    if(!cards.has(key))cards.set(key,{g,source:event.source,avatar,size,spans:[]});
+    const spans=cards.get(key).spans,last=spans.at(-1),x=Math.round(g.avatarX),y=Math.round(g.avatarY);
+    if(last&&start<=last.end+.00001&&last.x===x&&last.y===y)last.end=Math.max(last.end,end);
+    else spans.push({start,end,x,y});
   }
-  const filters=[];let n=0;
+  const filters=[],written=new Set();let n=0;
   const bases=radioSeatBasesAss(events,width,height,{base,from,to,sourceWidth,sourceHeight});
   if(bases){
     const file=prefix+'-radio-bases.ass';
     await fs.writeFile(path.join(workDir,file),bases);
     filters.push('ass='+file);
   }
-  for(const {g,source,avatar,intervals} of cards.values()) {
-    const enable=overlayTimeExpression(intervals,4);
+  for(const {g,source,avatar,size,spans} of cards.values()) {
+    const enable=overlayTimeExpression(spans.map(({start,end})=>[start,end]),4);
     if(!g.radio)filters.push(`drawbox=x=${Math.round(g.left)}:y=${Math.round(g.top)}:w=${Math.round(g.right-g.left)}:h=${Math.round(g.bottom-g.top)}:color=0x35353d@0.80:t=fill:enable='${enable}'`);
-    const png=/^[a-f0-9]{64}$/.test(avatar||'')?store.get('SELECT png FROM linkmic_avatars WHERE source=? AND hash=?',source,avatar)?.png:null;
-    if(!png)continue;
+    if(!/^[a-f0-9]{64}$/.test(avatar||''))continue;
     const file=`avatar-${avatar}.png`,id=prefix+(n++);
-    await fs.writeFile(path.join(workDir,file),png);
-    filters.push(`null[${id}v];movie=${file},scale=${Math.round(g.avatarSize)}:${Math.round(g.avatarSize)}[${id}a];[${id}v][${id}a]overlay=x=${Math.round(g.avatarX)}:y=${Math.round(g.avatarY)}:eof_action=repeat:enable='${enable}'`);
+    if(!written.has(file)){
+      const png=store.get('SELECT png FROM linkmic_avatars WHERE source=? AND hash=?',source,avatar)?.png;
+      if(!png)continue;
+      await fs.writeFile(path.join(workDir,file),png);
+      written.add(file);
+    }
+    filters.push(`null[${id}v];movie=${file}:dec_threads=1,scale=${size}:${size}[${id}a];[${id}v][${id}a]overlay=x='${avatarCoordinate(spans,'x')}':y='${avatarCoordinate(spans,'y')}':eof_action=repeat:enable='${enable}'`);
   }
   return filters.join(',');
 }

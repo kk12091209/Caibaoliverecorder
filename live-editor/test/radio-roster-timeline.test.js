@@ -6,6 +6,7 @@ import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {Store} from '../server/store.js';
 import {LinkmicIndex} from '../server/linkmic.js';
+import {mergeRadioTimeline} from '../server/radio-roster.js';
 import {DouyinRecorder} from '../server/douyin-recorder.js';
 import {FLV_HEADER} from '../server/ingest.js';
 import {flvTag} from './helpers/source-stream-fixture.js';
@@ -14,6 +15,22 @@ import {seiTag} from './helpers/linkmic-sei.js';
 const meta={roomId:'111',ownerId:'1234',webRid:'567',radio:true,streaming:true,name:'房主',stream:{url:'https://fixture.invalid/video.flv'}};
 const roster=(id='201',linkId='1_a',name='甲')=>({channel:'111',seatCount:8,participants:[{id,linkId,name,position:1,muted:true,avatarUrl:'https://images.douyinpic.com/'+id+'.jpg?signature=ephemeral'}]});
 const radio=(linkId,time,grids)=>seiTag({app_data:{ver:3,interactive_scene:5,sub_scene:5,ui_layout:27,canvas:{width:360,height:640},channel_id:'111',grids:grids??[{p:1,type:2,uid_str:linkId,talk:1}]}},100,time);
+
+test('a new layout needs matching room, layout and seats before it can replace the native picture',()=>{
+  const main={position:0,linkId:'owner',host:true},guest={position:29,linkId:'new',speaking:true};
+  const frame={time:2,end:4,layout:'douyin-radio',layoutId:77,channel:'111',participants:[main,guest]};
+  const old={time:0,end:8,layoutId:27,channel:'111',seatCount:8,participants:[main]};
+  const current={...old,time:2,end:3,layoutId:77,seatCount:29,participants:[main,{...guest,linkId:'previous',name:'旧嘉宾'}]};
+  const options={verifiedRoom:true};
+  const unrelated=mergeRadioTimeline([frame],[old],'source',options);
+  assert.ok(unrelated.every(event=>event.end<=2));
+  const merged=mergeRadioTimeline([frame],[current],'source',options);
+  assert.equal(merged.length,1);
+  assert.equal(merged[0].seatCount,29);
+  assert.equal(merged[0].end,3);
+  assert.equal(merged[0].participants[1].name,undefined);
+  assert.deepEqual(mergeRadioTimeline([frame],[{...current,participants:[]}],'source',options),[]);
+});
 async function fixture(t){
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-radio-timeline-'));
   const store=new Store(root),requests=[];

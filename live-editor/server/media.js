@@ -30,7 +30,8 @@ import { PreviewRequests } from './preview-requests.js';
 import {PREVIEW_WINDOW_SECONDS,previewSourceAt} from '../shared/preview-position.js';
 import { linkmicAss } from './linkmic.js';
 import { avatarFilter, radioBackdropFilter } from './linkmic-avatars.js';
-import { isRadioStage } from '../shared/linkmic-labels.js';
+import { hasLinkmicOverlay, isRadioStage } from '../shared/linkmic-labels.js';
+import { CHORUS_SCENE } from '../shared/radio-layout.js';
 import { MediaScheduler } from './media-scheduler.js';
 import { IdleRenderPolicy } from './idle-render-policy.js';
 import {ExportCheckpoints} from './export-checkpoints.js';
@@ -403,13 +404,14 @@ export class Media {
   async previewVideoGeometry(source,start,end,signal) {
     const normal="scale=w='min(1280,iw)':h=-2";
     if(!this.store.linkmic)return normal;
+    const events=this.store.linkmic.events(source.session,start,end).filter(event=>event.source===source.id);
+    const stages=events.filter(isRadioStage);
+    if(!stages.length)return normal;
     const cached=this.store.setting('metadata:'+source.id);
-    if(cached && (cached.width!==cached.height||cached.width>360))return normal;
-    const events=this.store.linkmic.events(source.session,start,end);
-    if(!events.some(event=>event.source===source.id&&isRadioStage(event)))return normal;
+    if(cached&&(cached.width!==cached.height||cached.width>360)&&!stages.some(event=>event.scene===CHORUS_SCENE))return normal;
     const info=await this.probeSource(source,start,{signal,interactive:true});
     const {width,height}=exportPictureSize(info,[source],events,[{start,end}]);
-    return height===1280&&info.height<=360?videoGeometryFilter(info,width,height):normal;
+    return width===720&&height===1280?videoGeometryFilter(info,width,height)||normal:normal;
   }
   async previewInternal(sessionId, start, response, signal) {
     if(signal?.aborted)throw Object.assign(new Error('预览已取消。'),{code:'PREVIEW_CANCELLED',status:409});
@@ -490,7 +492,7 @@ export class Media {
       const selectedEvent=job.scope==='full'
         ? event=>event.time<session.duration&&event.end>0
         : event=>pictures.some(({source,from,to})=>event.source===source.id&&event.time<to&&event.end>from);
-      job.linkmicEvents=linkmicEvents.filter(event=>event.participants.length&&selectedEvent(event));
+      job.linkmicEvents=linkmicEvents.filter(event=>hasLinkmicOverlay(event)&&selectedEvent(event));
       job.recordingStyle=savedRecordingStyle(this.store);
       job.cameraEvents=cameraEvents.filter(selectedEvent);
       if(giftsEnabled || superChatEnabled){
@@ -981,7 +983,7 @@ export class Media {
   connectedCleanClip(job,sources,segments,info) {
     const needsClean=job.mode==='clean'||job.mode==='dual';
     const originalCamera=!job.cameraEvents?.length||!job.recordingStyle||job.recordingStyle.cameraPosition==='original';
-    return needsClean&&job.scope==='clips'&&originalCamera&&!job.linkmicEvents?.some(e=>e.participants.length)&&connectedClip(this.store,sources,segments,info);
+    return needsClean&&job.scope==='clips'&&originalCamera&&!job.linkmicEvents?.some(hasLinkmicOverlay)&&connectedClip(this.store,sources,segments,info);
   }
   async encodeConnectedClip(plan,info,encoder,workDir,file,{withAudio=true,videoFilter}={}) {
     const width=Math.max(2,Math.floor(info.width/2)*2),height=Math.max(2,Math.floor(info.height/2)*2);
@@ -1066,7 +1068,7 @@ export class Media {
       const base=seekBase(this.store,source.id,from);
       if(base===undefined)throw new Error('选段没有可用关键帧。');
       const fps=normalizedDanmakuStyle(job.danmakuStyle).fps;
-      const labels=(job.linkmicEvents||[]).filter(event=>event.source===source.id&&event.participants.length&&event.time<to&&event.end>from);
+      const labels=(job.linkmicEvents||[]).filter(event=>event.source===source.id&&hasLinkmicOverlay(event)&&event.time<to&&event.end>from);
       const compatibleFull=!prepared.disableStreamCopy&&sourcePlan.canCopyStreams&&singlePart&&canCopyFullSource(job,sources,sourceInfo,base,{keepUnspecifiedAspect:labels.some(isRadioStage)});
       let copyClean=!bakedOnly&&!labels.length&&compatibleFull&&sourcePlan.canCopyOriginal;
       let copyAudio=compatibleFull&&sourceInfo.audioStreams===1&&sourceInfo.audioCodec==='aac'&&!job.audioStreamCopyFallback;

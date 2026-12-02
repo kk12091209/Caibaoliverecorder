@@ -31,7 +31,7 @@ export function observeRadioSubtitle(state, time, frame, value, roomId) {
     if (state.showing && !state.seats.some(p => p.linkId === state.showing && p.position === state.position)) clear = true;
   }
   const items = value?.audio_subtitle?.subtitles;
-  if (Array.isArray(items) && items.length <= 9 && state.seats?.length) {
+  if (Array.isArray(items) && state.seats?.length) {
     // Revisions replace the whole sentence. Final and draft counters are
     // distinct per speaker; neither is an ordering across different seats.
     let chosen;

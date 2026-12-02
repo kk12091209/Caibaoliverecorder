@@ -4,18 +4,21 @@ import { ui } from '../../shared/ui-copy.js';
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
 import { isRadioStage, linkmicCards, linkmicEventAt, radioColors } from '../../shared/linkmic-labels.js';
 import { containedVideoFrame } from '../../shared/video-geometry.js';
+import { RADIO_HEIGHT, RADIO_WIDTH, radioIdentity } from '../../shared/radio-layout.js';
 
 const props=defineProps({session:String,video:Object,base:{type:Number,default:0},loading:Boolean});
 const emit=defineEmits(['cameras']);
 const surface=ref(null),events=ref([]),time=ref(0),size=ref({width:0,height:0});
 let player,observer,timer,request,disposed=false,frame=0,generation=0;
 const playbackEvents=['timeupdate','seeking','seeked','loadedmetadata','loadeddata','resize','play','pause','ended','emptied'];
+const current=computed(()=>linkmicEventAt(events.value,time.value));
+const radioStage=computed(()=>isRadioStage(current.value));
 const frameBox=computed(()=>{
   const video=props.video,{width,height}=size.value;
   if(props.loading||!video?.videoWidth||video.readyState<2||!width||!height)return null;
+  if(radioStage.value)return containedVideoFrame(width,height,RADIO_WIDTH,RADIO_HEIGHT);
   return containedVideoFrame(width,height,video.videoWidth,video.videoHeight);
 });
-const current=computed(()=>linkmicEventAt(events.value,time.value));
 const geometry=computed(()=>frameBox.value?linkmicCards(current.value,frameBox.value.width,frameBox.value.height).filter(g=>g.text):[]);
 const frameStyle=computed(()=>{
   const r=frameBox.value;
@@ -56,10 +59,12 @@ onBeforeUnmount(()=>{disposed=true;request?.abort();clearInterval(timer);observe
 </script>
 
 <template>
-  <div v-if="frameBox&&isRadioStage(current)" class="radio-stage-background" :style="[frameStyle,{background:radioColors.background}]" aria-hidden="true"/>
+  <div v-if="frameBox&&radioStage" class="radio-stage-matte" aria-hidden="true">
+    <div class="radio-stage-background" :style="[frameStyle,{background:radioColors.background}]"/>
+  </div>
   <div ref="surface" class="linkmic-overlay" :aria-label="ui.linkmic.连麦主播名牌">
    <div v-if="frameBox" class="linkmic-frame" :style="frameStyle">
-    <div v-for="(label,index) in geometry" :key="index" class="linkmic-tile" :class="{'linkmic-audio':label.audioOnly&&!label.radio}" :style="styleFor(label)">
+    <div v-for="(label,index) in geometry" :key="label.radio&&!label.textOnly ? 'radio-'+(radioIdentity(label.person)||'seat-'+label.position) : index" class="linkmic-tile" :class="{'linkmic-audio':label.audioOnly&&!label.radio}" :style="styleFor(label)">
       <span v-if="label.radio&&!label.textOnly" class="radio-avatar" :style="[avatarStyle(label),{
         background:label.occupied?radioColors.avatar:radioColors.empty,
         boxShadow:'0 0 0 '+(label.avatarSize*(label.speaking ? 0.05 : 0.018))+'px '+(label.speaking?radioColors.speaking:radioColors.border)}]" aria-hidden="true">
@@ -77,7 +82,7 @@ onBeforeUnmount(()=>{disposed=true;request?.abort();clearInterval(timer);observe
 <style scoped>
 .linkmic-overlay{position:absolute;inset:0;pointer-events:none;overflow:hidden;z-index:3}
 .linkmic-frame,.radio-stage-background{position:absolute;overflow:hidden;pointer-events:none}
-.radio-stage-background{z-index:1}
+.radio-stage-matte{position:absolute;inset:0;z-index:1;pointer-events:none;background:#000}
 .linkmic-tile{position:absolute;overflow:hidden}
 .linkmic-audio{background:rgba(53,53,61,.8)}
 .linkmic-avatar{position:absolute;object-fit:contain;border-radius:50%}

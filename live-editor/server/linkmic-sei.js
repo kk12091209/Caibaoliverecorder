@@ -1,4 +1,5 @@
 import { validRect, labelText } from '../shared/linkmic-labels.js';
+import { archivedRadioCapacity, CHORUS_SCENE, RADIO_SCENE, validRadioLayoutId } from '../shared/radio-layout.js';
 import { BILI_LAYOUTS, BILI_LAYOUT_VERSION } from './bilibili-layouts.js';
 import { biliCameraLayout, douyinCameraLayout } from './recording-layout.js';
 
@@ -72,23 +73,33 @@ function audienceFrame(app) {
 function radioFrame(app) {
   const unknown={platform:'douyin',participants:[]};
   const channel=identifier(app.channel_id);
+  const chorus=app.interactive_scene===CHORUS_SCENE;
+  const {width,height}=app.canvas||{};
+  const portrait=chorus?Number.isSafeInteger(width)&&width>0&&height===width*16/9:width===360&&height===640;
   if(!/^[1-9]\d{0,19}$/.test(channel)||app.hide_micseat===1||app.hide_micseat===true||app.show_player===true||
     app.game_clip||app.game_full_v2||app.camera_clip||
-    app.canvas?.width!==360||app.canvas?.height!==640||!Array.isArray(app.grids)||app.grids.length>9)return unknown;
+    !portrait||!Array.isArray(app.grids))return unknown;
   const participants=[],occupied=new Set(),links=new Set();
   for(const grid of app.grids) {
     const position=grid?.p,linkId=identifier(grid?.uid_str);
-    if(!Number.isInteger(position)||position<0||position>8||!linkId||grid.type!==2||grid.visible===0||grid.visible===false||
-      grid.w>0||grid.h>0||
-      occupied.has(position)||links.has(linkId))return unknown;
-    occupied.add(position);links.add(linkId);
-    // Seat zero is the main microphone. Identity and mute state come from the
-    // same-room roster; a silent moment in the mixed audio is not a mute.
-    participants.push({position,linkId,audioOnly:true,...(position===0?{host:true}:{}),
+    const visible=grid?.visible!==0&&grid?.visible!==false,hasVideo=grid?.w>0||grid?.h>0;
+    if(hasVideo||grid?.type===1)return unknown;
+    if(!chorus){
+      if(!Number.isSafeInteger(position)||position<0)return unknown;
+      // An explicitly hidden microphone with no identity is an empty slot.
+      if(!grid.uid_str&&!grid.uid&&grid.type===2&&!visible)continue;
+      if(occupied.has(position))return unknown;
+      occupied.add(position);
+    }
+    if(!linkId||grid.type!==(chorus?0:2)||!visible||links.has(linkId))return unknown;
+    links.add(linkId);
+    // Chorus SEI identifies active links without numbering the microphones.
+    participants.push({linkId,audioOnly:true,...(chorus?{}:{position,...(position===0?{host:true}:{})}),
       ...([0,1].includes(grid.talk)?{speaking:grid.talk===1}:{})});
   }
-  participants.sort((a,b)=>a.position-b.position);
-  return {platform:'douyin',layout:'douyin-radio',channel,version:3,scene:5,seatCount:8,participants};
+  participants.sort(chorus?(a,b)=>a.linkId.localeCompare(b.linkId):(a,b)=>a.position-b.position);
+  const layoutId=app.ui_layout,seatCount=chorus?undefined:archivedRadioCapacity(layoutId);
+  return {platform:'douyin',layout:'douyin-radio',layoutId,channel,version:3,scene:app.interactive_scene,seatCount,participants};
 }
 function douyinGridParticipants(app,crop,{numberedSeats=false}={}) {
   const participants=[],focus=app.anchor_interact_info?.layout_type?identifier(app.anchor_interact_info.focus_id):'';
@@ -115,7 +126,9 @@ function douyinFrame(value) {
   if(!Object.hasOwn(value||{},'app_data'))return null;
   let app;try{app=typeof value.app_data==='string'?parsePlatformJson(value.app_data):value.app_data;}catch{return null;}
   if(!app)return {platform:'douyin',participants:[]};
-  if(app.ver===3&&app.ui_layout===27&&app.interactive_scene===5&&app.sub_scene===5)return radioFrame(app);
+  const radio=app.interactive_scene===RADIO_SCENE ||
+    app.interactive_scene===CHORUS_SCENE&&app.event_params?.func_type==='chorus';
+  if(radio&&app.ver===3&&app.interactive_scene===app.sub_scene&&validRadioLayoutId(app.ui_layout))return radioFrame(app);
   const videoLinkmic=app.interactive_scene===DOUYIN_VIDEO_LINKMIC_SCENE&&Number.isInteger(app.ui_layout)&&app.ui_layout>0;
   if(!videoLinkmic&&app.ver===15)return audienceFrame(app);
   if(!videoLinkmic&&![2,6].includes(app.ver))return {platform:'douyin',participants:[]};

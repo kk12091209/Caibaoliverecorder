@@ -3,6 +3,7 @@ import {isPublicMediaIp} from './public-media-ip.js';
 import { signRoomQuery } from './douyin-signing.js';
 import { DOUYIN_VIDEO_LINKMIC_SCENE, parsePlatformJson } from './linkmic-sei.js';
 import { labelText } from '../shared/linkmic-labels.js';
+import { archivedRadioCapacity, RADIO_SCENE, validRadioLayoutId } from '../shared/radio-layout.js';
 import { avatarUrl } from './linkmic-avatars.js';
 import { douyinCameraLayout } from './recording-layout.js';
 
@@ -28,17 +29,22 @@ export async function readBoundedResponse(response, maxBytes = 8 * 1024 * 1024) 
   return Buffer.concat(chunks).toString('utf8');
 }
 const validShareId=value=>typeof value==='string'&&/^[1-9]\d{0,19}$/.test(value);
-function radioParticipants(result,roomId,anchorId) {
+function radioParticipants(result,roomId,anchorId,expectedLayout,scene) {
   const data=result?.data,layout=data?.linker_base_info;
-  if(result?.status_code!==0||String(data?.room_id)!==roomId||layout?.scene!==5||layout.ui_layout!==27||layout.MaxMemberCount!==9||
-    data.has_more!==false||!Array.isArray(data.user)||data.user.length>9||data.total_count!==data.user.length||
-    !Array.isArray(data.positions)||data.positions.length!==9||data.locked_positions?.length)return null;
-  // In this layout even occupied slots have status 0. Occupancy comes from
-  // data.user, while positions describes the visible nine-slot configuration.
-  if(data.positions.some(seat=>!seat||seat.client_ui_position!==seat.position||seat.status!==0||
-    seat.is_masked!==false||seat.hide_status!==0||seat.position_type!==0))return null;
-  const seats=new Set(data.positions.map(seat=>seat?.position));
-  if(seats.size!==9||![...seats].every(p=>Number.isInteger(p)&&p>=0&&p<=8))return null;
+  const layoutId=layout?.ui_layout,capacity=layout?.MaxMemberCount;
+  if(result?.status_code!==0||String(data?.room_id)!==roomId||layout?.scene!==scene||!validRadioLayoutId(layoutId)||
+    (expectedLayout===undefined?scene!==RADIO_SCENE||!archivedRadioCapacity(layoutId):layoutId!==expectedLayout)||
+    !Number.isSafeInteger(capacity)||capacity<2||
+    data.has_more!==false||!Array.isArray(data.user)||data.user.length>capacity||data.total_count!==data.user.length||
+    !Array.isArray(data.positions)||data.positions.length!==capacity)return null;
+  // Keep the original position of every occupied microphone for identity and subtitles.
+  if(data.locked_positions?.length||
+    data.positions.some(seat=>!seat||!Number.isSafeInteger(seat.position)||seat.position<0||seat.position>=capacity||
+    seat.client_ui_position!==seat.position||seat.status!==0||
+    seat.is_masked!==false||seat.position_type!==0||
+    (seat.hide_status!==0&&!(seat.position===0&&seat.hide_status===2))))return null;
+  const seats=new Set(data.positions.map(seat=>seat.position));
+  if(seats.size!==capacity)return null;
   const participants=[],seenIds=new Set(),seenLinks=new Set();
   for(const entry of data.user) {
     const id=String(entry?.user?.id_str||''),linkId=entry?.linkmic_id_str,position=entry?.user_position;
@@ -51,7 +57,7 @@ function radioParticipants(result,roomId,anchorId) {
       ...([0,1].includes(entry.silence_status)?{muted:entry.silence_status===1}:{})});
   }
   participants.sort((a,b)=>a.position-b.position);
-  return {channel:roomId,seatCount:8,participants};
+  return {channel:roomId,layoutId,seatCount:capacity-1,participants,...(scene===RADIO_SCENE?{}:{scene})};
 }
 function reflowRoom(html,url) {
   const roomId=url.hostname==='webcast.amemv.com'&&/^\/douyin\/webcast\/reflow\/([1-9]\d{0,19})\/?$/.exec(url.pathname)?.[1];
@@ -344,14 +350,14 @@ export class DouyinResolver {
       {signal,redirect:'error',headers:{'User-Agent':DOUYIN_USER_AGENT,Referer:'https://live.douyin.com/',Cookie:cookie}});
     return parsePlatformJson(await readBoundedResponse(response,2*1024*1024));
   }
-  async radioRoster({roomId,anchorId,signal}) {
+  async radioRoster({roomId,anchorId,layoutId,scene=RADIO_SCENE,signal}) {
     if(!validShareId(roomId)||!validShareId(anchorId))return null;
     signal=signal?AbortSignal.any([signal,AbortSignal.timeout(12000)]):AbortSignal.timeout(12000);
     const query=new URLSearchParams({aid:'6383',app_name:'douyin_web',live_id:'1',device_platform:'web',room_id:roomId,anchor_id:anchorId});
     try {
       const {cookie}=await this.cookie(signal);
       const result=await this.requestRoster('/webcast/linkmic_audience/list/v2/',query,cookie,signal);
-      return radioParticipants(result,roomId,anchorId);
+      return radioParticipants(result,roomId,anchorId,layoutId,scene);
     } catch(error) {
       if(signal.aborted)throw error;
       return null;

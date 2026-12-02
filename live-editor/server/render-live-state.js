@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import {hasLinkmicOverlay,isRadioStage} from '../shared/linkmic-labels.js';
 
 // Canonical layout still sorts/clones a whole session before its cooperative
 // yields. Keep that work bounded while a recorder shares this event loop.
@@ -36,8 +37,9 @@ export function liveRenderBlocks(sources,blocks,{tailSeconds=90,blockSeconds=60,
 // Normalize precisely the interval which ASS and avatarFilter render. A live
 // SEI frame whose end is extended beyond this block must not invalidate it.
 export function blockLinkmicEvents(events=[],source,from,to) {
-  return events.filter(event=>event.source===source&&event.time<to&&event.end>from&&event.participants?.length)
-    .map(event=>({...event,time:Math.max(from,event.time),end:Math.min(to,event.end)}));
+  return events.filter(event=>event.source===source&&event.time<to&&event.end>from&&hasLinkmicOverlay(event))
+    .map(event=>({...event,time:Math.max(from,event.time),end:Math.min(to,event.end),
+      ...(isRadioStage(event)?{radioStageVersion:5}:{})}));
 }
 
 export async function liveMetadataReady(store,sources,signal) {

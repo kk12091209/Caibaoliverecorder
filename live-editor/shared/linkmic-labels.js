@@ -1,5 +1,6 @@
 import { ui } from './ui-copy.js';
 import { containedVideoFrame } from './video-geometry.js';
+import { CHORUS_SCENE, RADIO_HEIGHT, RADIO_WIDTH, radioIdentity, radioSeats } from './radio-layout.js';
 
 // Coordinates are relative to the encoded video, including its own padding.
 // Browser letterboxing and export letterboxing are applied only at rendering.
@@ -44,11 +45,14 @@ export function linkmicEventAt(events,time) {
 export const labelsAt=(events,time)=>linkmicEventAt(events,time)?.participants??[];
 
 export function isRadioStage(event) {
-  if(event?.mode!=='radio'||!event.participants?.length)return false;
+  if(event?.mode!=='radio')return false;
+  if(event.layout==='douyin-radio'&&event.scene===CHORUS_SCENE)return event.seatCount>0;
+  if(!event.participants?.length)return false;
   if(event.layout==='douyin-radio')return true;
   return event.syntheticRadioVideo===true && (event.seatCount>0 ||
     event.participants.some(p=>!p.owner && !p.host && (p.position>0 || p.id || p.name || p.linkId)));
 }
+export const hasLinkmicOverlay=event=>!!event.participants?.length||isRadioStage(event);
 
 export const radioColors=Object.freeze({background:'#10213f',avatar:'#314d70',empty:'#263953',
   border:'#58728b',speaking:'#68dccb',silhouette:'#aac7d8',caption:'#afc4d3'});
@@ -64,12 +68,11 @@ function fitText(name,size,space) {
   return text;
 }
 
-function radioSubtitleCards(event,width,height) {
-  const cue=event.radioSubtitle;
-  if(!cue?.linkId || !Number.isInteger(cue.position) || cue.position<0 || cue.position>8)return [];
-  const occupants=event.participants.filter(person=>person.position===cue.position);
-  const speaker=occupants[0],text=labelText(cue.text);
-  if(!text || occupants.length!==1 || speaker.linkId!==cue.linkId || speaker.empty===true)return [];
+function radioSubtitleCards(cue,cards,width,height) {
+  if(!cue?.linkId||!Number.isSafeInteger(cue.position)||cue.position<0)return [];
+  const card=cards.find(({person})=>person?.position===cue.position&&person.linkId===cue.linkId);
+  const text=labelText(cue.text);
+  if(!card||!text)return [];
   const left=width*.661,right=width*.976,maxWidth=right-left,size=Math.min(width,height)*.030;
   const lines=[];
   let line='',units=0;
@@ -83,8 +86,8 @@ function radioSubtitleCards(event,width,height) {
     line+=char;units+=next;
   }
   if(line)lines.push(line);
-  const role=speaker.owner?'房主':cue.position===0?'主麦':cue.position+' 号麦';
-  const heading=labelText(speaker.name)||role;
+  const role=card.person.owner?'房主':card.position===0?'主麦':card.position+' 号麦';
+  const heading=labelText(card.person.name)||role;
   const step=size*1.38,top=height*.295-step*(lines.length+1)/2;
   return [fitText(heading,size*.85,maxWidth),...lines].map((text,i)=>{
     const y=top+(i+1)*step;
@@ -93,27 +96,11 @@ function radioSubtitleCards(event,width,height) {
   });
 }
 
-// The screen template supplies fixed positions. The roster supplies identity;
-// its array order is never used to assign a microphone or choose a host.
 function radioCards(event,width,height) {
-  const people=event.participants;
-  const mainSeat=people.filter(p=>p.position===0);
-  const mainCandidates=mainSeat.length?mainSeat:people.filter(p=>p.position==null && (p.host||p.owner));
-  const head=mainCandidates.length===1?mainCandidates[0]:null;
-  const seats=new Map(),unplaced=[];
-  for(const person of people){
-    if(person===head||person.position===0)continue;
-    if(!Number.isInteger(person.position)||person.position<1||person.position>8){
-      if(person.name)unplaced.push(labelText(person.name));
-      continue;
-    }
-    // A conflicting report cannot identify either occupant of this microphone.
-    seats.set(person.position,seats.has(person.position)?null:person);
-  }
-  const cards=[],unit=Math.min(width,height);
-  function card(person,position,cx,cy,size) {
-    const host=position===0,occupied=!!person && person.empty!==true;
-    const avatarSize=host?Math.min(width*.25,height*.20):Math.min(width*.145,height*.113);
+  const motion=new Map(event.radioMotion),scale=width/RADIO_WIDTH;
+  const cards=radioSeats(event.participants).map(({person,position,anchor})=>{
+    const [cx,cy,avatarSize,size,maxWidth]=(motion.get(radioIdentity(person))||anchor).map(value=>value*scale);
+    const host=position===0,occupied=!!person;
     const avatarX=cx-avatarSize/2,avatarY=cy-avatarSize/2;
     const name=occupied?(labelText(person.name)||(person.id?'ID '+labelText(String(person.id)):'')):'';
     const seat=host?(person?.owner?'房主':'主麦'):position+' 号麦';
@@ -121,37 +108,32 @@ function radioCards(event,width,height) {
     const notes=[];
     if(name)notes.push(seat);
     if(!host && person?.owner)notes.push('房主');
-    if(person?.empty===true)notes.push('空麦');
     if(occupied && person.muted===true)notes.push('已闭麦');
     else if(occupied && person.speaking===true)notes.push('正在发言');
-    const maxWidth=host?width*.72:width*.215;
     const labelY=cy+avatarSize/2+size*1.34;
-    cards.push({person,radio:true,position,occupied,speaking:occupied&&person.speaking===true&&person.muted!==true,
+    return {person,radio:true,position,occupied,speaking:occupied&&person.speaking===true&&person.muted!==true,
       text:fitText(text,size,maxWidth),size,x:cx,y:labelY,align:'center',maxWidth,
       caption:notes.join(' · '),captionSize:size*.73,captionY:labelY+size*.98,
       left:cx-maxWidth/2,right:cx+maxWidth/2,top:avatarY-size*.24,bottom:labelY+size*1.12,
-      avatarSize,avatarX,avatarY,avatar:occupied?person.avatarUrl:'',audioOnly:true});
-  }
-  if(mainCandidates.length)card(head,0,width*.5,height*.295,unit*.047);
-  const capacity=Number.isInteger(event.seatCount)?Math.min(8,Math.max(0,event.seatCount)):0;
-  for(let position=1;position<=8;position++){
-    if(position>capacity&&!seats.has(position))continue;
-    const index=position-1;
-    card(seats.get(position),position,width*(.155+.23*(index%4)),height*(.568+.195*Math.floor(index/4)),unit*.035);
-  }
-  if(unplaced.length){
-    const size=unit*.031,maxWidth=width*.92;
-    cards.push({radio:true,textOnly:true,align:'center',text:fitText('连麦中 · '+unplaced.join('、'),size,maxWidth),
-      size,maxWidth,x:width/2,y:height*.985,left:width*.04,right:width*.96,top:height*.985-size*1.3,bottom:height});
-  }
-  return cards.concat(radioSubtitleCards(event,width,height));
+      avatarSize,avatarX,avatarY,avatar:occupied?person.avatarUrl:'',audioOnly:true};
+  });
+  return cards.concat(radioSubtitleCards(event.radioSubtitle,cards,width,height));
 }
 
 // Preview passes the visible video rectangle. Export passes the full output
 // canvas; ordinary video rectangles remain relative to their encoded source.
 export function linkmicCards(event,width,height,sourceWidth=width,sourceHeight=height) {
   if(!event||!(width>0 && height>0))return [];
-  if(event.mode==='radio')return isRadioStage(event)?radioCards(event,width,height):[];
+  if(event.mode==='radio'){
+    if(!isRadioStage(event))return [];
+    const stage=containedVideoFrame(width,height,RADIO_WIDTH,RADIO_HEIGHT);
+    const cards=radioCards(event,stage.width,stage.height);
+    for(const card of cards){
+      for(const key of ['x','left','right','avatarX'])if(Number.isFinite(card[key]))card[key]+=stage.left;
+      for(const key of ['y','top','bottom','avatarY','captionY'])if(Number.isFinite(card[key]))card[key]+=stage.top;
+    }
+    return cards;
+  }
   return event.participants.flatMap(person=>{
     const geometry=labelGeometry(person,width,height,sourceWidth,sourceHeight);
     return geometry?[{...geometry,person}]:[];

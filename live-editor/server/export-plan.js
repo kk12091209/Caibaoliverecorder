@@ -5,7 +5,8 @@ import {canCopyFullSource} from './export-encoding.js';
 import {codecHeaderSignature,stableSourceRangeStatus} from './source-range-identity.js';
 import {cameraLayout} from '../shared/recording-style.js';
 import {videoReadStart} from './render-sequence.js';
-import {isRadioStage} from '../shared/linkmic-labels.js';
+import {hasLinkmicOverlay,isRadioStage} from '../shared/linkmic-labels.js';
+import {CHORUS_SCENE} from '../shared/radio-layout.js';
 
 // Select by the saved wall clock. Only a proved media overlap can bridge a
 // delay between file openings when the selection has footage on both sides.
@@ -73,12 +74,13 @@ export function availableSegments(sources,range) {
   return projectSegments(sources,recordedSegments(sources,range,false).result);
 }
 
-// Some Douyin radio rooms deliver a small square placeholder while the SEI
-// describes a portrait stage. Choose one canvas for the selected pictures;
+// Douyin voice rooms can deliver square or 4:3 video behind a portrait stage.
+// Choose a portrait canvas only when the entire selection is a verified stage;
 // missing or conflicting stage evidence keeps the ordinary source dimensions.
 export function exportPictureSize(info,sources,events=[],ranges) {
   const original={width:Math.max(2,Math.floor(info.width/2)*2),height:Math.max(2,Math.floor(info.height/2)*2)};
-  if(info.width!==info.height||info.width>360||!events.some(isRadioStage))return original;
+  const squarePlaceholder=info.width===info.height&&info.width<=360;
+  if(!events.some(event=>isRadioStage(event)&&(squarePlaceholder||event.scene===CHORUS_SCENE)))return original;
   const segments=ranges?ranges.flatMap(r=>availableSegments(sources,r)):
     sources.map(source=>({source,from:source.start,to:source.start+source.duration}));
   if(!segments.length)return original;
@@ -150,7 +152,7 @@ export async function sourceExportPlan(media,job,sources,firstInfo) {
     }
   }
   const canCopyStreams=!reason;
-  if(!reason&&(job.linkmicEvents||[]).some(e=>e.participants.length))reason='需要把连麦标注绘入画面。';
+  if(!reason&&(job.linkmicEvents||[]).some(hasLinkmicOverlay))reason='需要把连麦标注绘入画面。';
   if(!reason&&job.recordingStyle&&job.recordingStyle.cameraPosition!=='original'&&(job.cameraEvents||[]).some(e=>cameraLayout(e.layout)&&segments.some(s=>s.source.id===e.source&&s.from<e.end&&s.to>e.time)))reason='需要按录制样式调整独立摄像头。';
   // A clean re-encode uses one output clock across all selected sources.
   // A lower first rate would discard distinct frames after a reconnect.

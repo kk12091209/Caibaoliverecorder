@@ -6,8 +6,9 @@ import { LinkmicAvatars } from './linkmic-avatars.js';
 
 import {observeRadioSubtitle,withRadioSubtitles,RADIO_SUBTITLE_TTL} from './radio-subtitles.js';
 import {RadioRosterCapture,radioParticipants,mergeRadioTimeline} from './radio-roster.js';
+import {RADIO_MOTION_SECONDS,withRadioMotion} from './radio-motion.js';
 
-const VERSION=11,TTL=6,CAMERA_TTL=10;
+const VERSION=14,TTL=6,CAMERA_TTL=10;
 const stamp=tag=>(tag.readUIntBE(4,3)+tag[7]*16777216)/1000;
 
 // Both timelines coalesce repeated SEI frames, but keep separate expiry windows
@@ -179,12 +180,14 @@ export class LinkmicIndex {
     this.refreshes.set(key,operation);
   }
   events(id,from=0,to=Infinity) {
+    const scanFrom=Math.max(0,from-RADIO_MOTION_SECONDS-.04);
     const sources=new Map(this.store.sources(id).map(source=>[source.id,source]));
     const people=new Map(this.store.all('SELECT p.* FROM linkmic_people p JOIN sources s ON s.id=p.source WHERE s.session=?',id).map(p=>[p.source+':'+p.channel+':'+p.link_id,p]));
-    const sei=this.store.all('SELECT f.* FROM linkmic_frames f JOIN sources s ON s.id=f.source WHERE s.session=? AND f.time<? AND f.end>? ORDER BY f.time',id,to,from).map(row=>{
+    const sei=this.store.all('SELECT f.* FROM linkmic_frames f JOIN sources s ON s.id=f.source WHERE s.session=? AND f.time<? AND f.end>? ORDER BY f.time',id,to,scanFrom).map(row=>{
       const source=sources.get(row.source),frame=JSON.parse(row.data),owner=this.store.setting('linkmic-owner:'+row.source);
       const end=Math.min(row.end,source.start+source.duration);
-      if(frame.layout==='douyin-radio')return {source:row.source,time:row.time,end,layout:frame.layout,channel:frame.channel,seatCount:frame.seatCount,participants:frame.participants};
+      if(frame.layout==='douyin-radio')return {source:row.source,time:row.time,end,layout:frame.layout,layoutId:frame.layoutId,scene:frame.scene,
+        channel:frame.channel,seatCount:frame.seatCount,participants:frame.participants};
       const participants=frame.participants.map(person=>{
         const found=people.get(row.source+':'+frame.channel+':'+person.linkId);
         const identity=person.owner&&owner?{id:owner.id,name:owner.name}:found?{id:found.id,name:found.name,...(found.avatar?{avatar:found.avatar,avatarUrl:`/api/sessions/${id}/linkmic-avatars/${row.source}/${found.avatar}.png`}:{})}:{};
@@ -193,9 +196,9 @@ export class LinkmicIndex {
       });
       return {source:row.source,time:row.time,end,participants};
     }).filter(event=>event.end>event.time);
-    const rosters=this.store.all('SELECT r.* FROM radio_rosters r JOIN sources s ON s.id=r.source WHERE s.session=? AND r.time<? AND r.end>? ORDER BY r.time',id,to,from);
-    if(!rosters.length && !sei.some(e=>e.layout==='douyin-radio'))return sei;
-    const captions=this.store.all('SELECT f.* FROM radio_subtitles f JOIN sources s ON s.id=f.source WHERE s.session=? AND f.time<? AND f.end>? ORDER BY f.time',id,to,from);
+    const rosters=this.store.all('SELECT r.* FROM radio_rosters r JOIN sources s ON s.id=r.source WHERE s.session=? AND r.time<? AND r.end>? ORDER BY r.time',id,to,scanFrom);
+    if(!rosters.length && !sei.some(e=>e.layout==='douyin-radio'))return sei.filter(event=>event.end>from);
+    const captions=this.store.all('SELECT f.* FROM radio_subtitles f JOIN sources s ON s.id=f.source WHERE s.session=? AND f.time<? AND f.end>? ORDER BY f.time',id,to,scanFrom);
     const subtitleRows=Map.groupBy(captions.map(row=>({...row,data:JSON.parse(row.data)})),row=>row.source);
     const bySource=Map.groupBy(sei,e=>e.source), byRoster=Map.groupBy(rosters,r=>r.source),result=[];
     for(const source of sources.values()){
@@ -204,13 +207,15 @@ export class LinkmicIndex {
       const radio=this.store.setting('recording-radio:'+source.id)||{};
       const snapshots=rows.map(row=>{
         const data=JSON.parse(row.data);
-        return {time:Math.max(from,row.time),end:Math.min(row.end,source.start+source.duration),channel:data.channel,seatCount:data.seatCount,participants:radioParticipants(data,source.id,id,people)};
+        return {time:Math.max(scanFrom,row.time),end:Math.min(row.end,source.start+source.duration),
+          channel:data.channel,layoutId:data.layoutId,scene:data.scene,seatCount:data.seatCount,participants:radioParticipants(data,source.id,id,people)};
       }).filter(e=>e.end>e.time);
       const first=Math.min(frames[0]?.time??Infinity,snapshots[0]?.time??Infinity);
       const previous=Number.isFinite(first)&&snapshots.length?this.store.get('SELECT data FROM linkmic_frames WHERE source=? AND time<? ORDER BY time DESC LIMIT 1',source.id,first):null;
-      for(const event of mergeRadioTimeline(withRadioSubtitles(frames,subtitleRows.get(source.id)||[]),snapshots,source.id,radio,previous&&JSON.parse(previous.data)))result.push(event);
+      const timeline=mergeRadioTimeline(withRadioSubtitles(frames,subtitleRows.get(source.id)||[]),snapshots,source.id,radio,previous&&JSON.parse(previous.data));
+      for(const event of withRadioMotion(timeline))if(event.end>from)result.push(event);
     }
-    return result.sort((a,b)=>a.time-b.time);
+    return result.filter(event=>event.end>from).sort((a,b)=>a.time-b.time);
   }
   cameraEvents(id,from=0,to=Infinity) {
     const sources=this.store.sources(id),byId=new Map(sources.map(s=>[s.id,s]));
