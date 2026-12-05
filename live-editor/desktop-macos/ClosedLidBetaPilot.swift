@@ -2,12 +2,12 @@ import CryptoKit
 import Darwin
 import Foundation
 
-// The ad-hoc test build uses explicit macOS authorization for one bounded
-// local run. A normally signed build continues to use the signed XPC helper.
+// The ad-hoc test build uses explicit macOS authorization for a local
+// session that expires when the desktop heartbeat stops.
 struct ClosedLidBetaPilot: Sendable {
-    static let duration = 900
     private static let folder = "/private/var/db/io.github.kk12091209.caibo.power-pilot"
     private static let control = folder + "/stop-request"
+    private static let pulseFile = folder + "/heartbeat"
     private let directory: URL
     private let scriptHash: String
     private let binaryHash: String
@@ -56,6 +56,19 @@ struct ClosedLidBetaPilot: Sendable {
                 throw problem("合盖试验尚未启动。请确认已批准 macOS 管理员授权，且没有其他合盖试验正在运行。")
             }
         }.value
+    }
+
+    func heartbeat() throws {
+        let fd = Darwin.open(Self.pulseFile, O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw problem("无法续约合盖保护。") }
+        defer { Darwin.close(fd) }
+        var info = stat()
+        var pulse = DispatchTime.now().uptimeNanoseconds
+        let size = MemoryLayout.size(ofValue: pulse)
+        guard fstat(fd, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFREG,
+              pwrite(fd, &pulse, size, 0) == size else {
+            throw problem("无法续约合盖保护。")
+        }
     }
 
     func stop() async throws {

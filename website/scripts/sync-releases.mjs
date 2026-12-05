@@ -12,6 +12,7 @@ import {
   betaVersionOf,
   cachedAsset,
   compareBetaVersions,
+  latestRecorderMacBeta,
   planRecorderBeta,
   planRelease,
   publishProduct,
@@ -26,7 +27,10 @@ const config = validateConfig(
 )
 const dryRun = process.argv.includes('--dry-run')
 const betaTag = process.argv.find((arg) => arg.startsWith('--recorder-beta='))?.slice('--recorder-beta='.length)
+const macBeta = process.argv.includes('--recorder-mac-beta')
 if (betaTag !== undefined) betaVersionOf(betaTag)
+if (betaTag && macBeta) throw new Error('请选择一个测试发布渠道')
+const previewOnly = !!betaTag || macBeta
 const stateDir = resolve(process.env.SYNC_STATE_DIR || join(root, '.release-state'))
 const catalogPath = resolve(
   process.env.RELEASE_CATALOG || join(root, 'public/releases/catalog.json'),
@@ -214,15 +218,15 @@ try {
     await mkdir(stateDir, { recursive: true, mode: 0o700 })
   }
   const token = await githubToken()
-  const catalog = betaTag ? null : await readCatalog(catalogPath)
-  const products = betaTag ? config.products.filter((product) => product.slug === 'caibo-recorder') : config.products
+  const catalog = previewOnly ? null : await readCatalog(catalogPath)
+  const products = previewOnly ? config.products.filter((product) => product.slug === 'caibo-recorder') : config.products
   if (!products.length) throw new Error('缺少录包机发布配置')
-  const betaPath = join(dirname(catalogPath), 'caibo-recorder-beta-update.json')
-  if (betaTag) {
+  const betaPath = join(dirname(catalogPath), macBeta ? 'caibo-recorder-mac-beta-update.json' : 'caibo-recorder-beta-update.json')
+  let previousTag
+  if (previewOnly) {
     try {
       const previous = readSignedManifest(JSON.parse(await readFile(betaPath, 'utf8')))
-      const previousTag = previous.channel === 'beta' ? `v${previous.version}-beta.${previous.revision}` : 'v' + previous.version
-      if (compareBetaVersions(betaTag, previousTag) < 0) throw new Error('拒绝将测试镜像回退到旧版')
+      previousTag = previous.channel === 'beta' ? `v${previous.version}-beta.${previous.revision}` : 'v' + previous.version
     } catch (error) {
       if (error.code !== 'ENOENT') throw error
     }
@@ -232,10 +236,13 @@ try {
   let failures = 0
   for (const product of products) {
     try {
-      const endpoint = betaTag ? 'tags/' + betaTag : 'latest'
-      const release = await api(`/repos/${product.repository}/releases/${endpoint}`, token)
-      const plan = betaTag
-        ? planRecorderBeta(product, release, baseUrl, betaTag)
+      const endpoint = macBeta ? '?per_page=30' : betaTag ? '/tags/' + betaTag : '/latest'
+      const response = await api(`/repos/${product.repository}/releases${endpoint}`, token)
+      const release = macBeta ? latestRecorderMacBeta(response, product) : response
+      if (previewOnly && previousTag && compareBetaVersions(release.tag_name, previousTag) < 0)
+        throw new Error('拒绝将测试镜像回退到旧版')
+      const plan = previewOnly
+        ? planRecorderBeta(product, release, baseUrl, release.tag_name, { macOnly: macBeta })
         : planRelease(product, release, baseUrl, catalog.products[product.slug])
       if (dryRun) {
         log('plan', {
@@ -284,7 +291,7 @@ try {
         },
       )
       if (desktopEnvelope)
-        await atomicJson(betaTag ? betaPath : join(dirname(catalogPath), `${product.slug}-update.json`), desktopEnvelope)
+        await atomicJson(previewOnly ? betaPath : join(dirname(catalogPath), `${product.slug}-update.json`), desktopEnvelope)
       if (catalog && JSON.stringify(catalog.products[product.slug]) !== JSON.stringify(published)) {
         catalog.products[product.slug] = published
         changed = true

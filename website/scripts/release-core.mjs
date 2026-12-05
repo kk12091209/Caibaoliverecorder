@@ -69,16 +69,40 @@ export function compareBetaVersions(a, b) {
   return compareVersions(left, right) || Math.sign(Number(leftBeta) - Number(rightBeta))
 }
 
-export function planRecorderBeta(product, release, baseUrl, tag) {
+export function planRecorderBeta(product, release, baseUrl, tag, { macOnly = false } = {}) {
   const version = betaVersionOf(tag)
   if (product.slug !== 'caibo-recorder' || release.tag_name !== tag || release.draft !== false || release.prerelease !== true)
     throw new Error('测试镜像仅接受已公开的录包机预发布版')
-  const files = product.files.filter((file) => ['win-setup', 'mac-dmg'].includes(file.id))
-  if (files.length !== 2) throw new Error('测试镜像需要两端安装包')
+  const wanted = macOnly ? ['mac-dmg'] : ['win-setup', 'mac-dmg']
+  const files = product.files.filter((file) => wanted.includes(file.id))
+  if (files.length !== wanted.length) throw new Error(macOnly ? '测试镜像缺少 Mac 安装包配置' : '测试镜像需要两端安装包')
   const baseVersion = version.split('-beta.')[0]
   const assetVersion = files.every(file => release.assets.some(asset => asset.name === file.name.replaceAll('{version}', baseVersion)))
     ? baseVersion : version
-  return planReleaseAssets({ ...product, slug: 'caibo-recorder/beta', files, sources: [] }, release, baseUrl, version, null, true, assetVersion)
+  return {
+    ...planReleaseAssets({ ...product, slug: 'caibo-recorder/beta', files, sources: [] }, release, baseUrl, version, null, true, assetVersion),
+    ...(macOnly ? { macOnly } : {}),
+  }
+}
+
+export function latestRecorderMacBeta(releases, product) {
+  if (!Array.isArray(releases)) throw new Error('Mac 测试发布列表无效')
+  const macFile = product.files.find((file) => file.id === 'mac-dmg')
+  if (!macFile) throw new Error('Mac 测试镜像缺少安装包配置')
+  let result
+  for (const release of releases) {
+    if (release?.draft !== false || release.prerelease !== true || !Array.isArray(release.assets)) continue
+    let version
+    try { version = betaVersionOf(release.tag_name) } catch { continue }
+    const baseVersion = version.split('-beta.')[0]
+    const names = release.assets.filter(asset => asset.state === 'uploaded').map(asset => asset.name)
+    if (!names.includes('caibao-update.json') ||
+        !names.includes(macFile.name.replaceAll('{version}', baseVersion)) ||
+        names.some(name => /-win-x64-setup\.exe$/.test(name))) continue
+    if (!result || compareBetaVersions(release.tag_name, result.tag_name) > 0) result = release
+  }
+  if (!result) throw new Error('尚未找到已公开的 Mac 独立测试版')
+  return result
 }
 
 function planReleaseAssets(product, release, baseUrl, version, previous, prerelease = false, assetVersion = version) {

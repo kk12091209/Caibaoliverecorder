@@ -7,7 +7,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { Store } from '../server/store.js';
-import { Updates, CAIBAO_UPDATE_URL, CAIBAO_BETA_UPDATE_URL, UPDATE_REPOSITORY, packageName, caibaoFetch, validateMirrorUpdate } from '../server/updates.js';
+import { Updates, CAIBAO_UPDATE_URL, CAIBAO_BETA_UPDATE_URL, CAIBAO_MAC_BETA_UPDATE_URL, UPDATE_REPOSITORY, packageName, caibaoFetch, validateMirrorUpdate } from '../server/updates.js';
 import { UPDATE_KEY_ID } from '../server/update-trust.js';
 
 const keys = generateKeyPairSync('ed25519');
@@ -86,10 +86,12 @@ test('同一构建转正只刷新签名清单，两端都不下载或安装', as
     let stable = { ...f.manifest,version:'0.2.2',platforms:Object.fromEntries(
       Object.entries(f.manifest.platforms).map(([id,item])=>[id,{...item,name:packageName('0.2.2',id)}]),
     ) };
+    const betaUrl=platform==='darwin-arm64'?CAIBAO_MAC_BETA_UPDATE_URL:CAIBAO_BETA_UPDATE_URL;
     f.updates.fetcher = async url => {
       f.calls.push(url);
-      assert.ok([CAIBAO_UPDATE_URL,CAIBAO_BETA_UPDATE_URL].includes(url));
-      return Response.json(signed(url===CAIBAO_UPDATE_URL?stable:preview));
+      assert.ok([CAIBAO_UPDATE_URL,betaUrl].includes(url));
+      return Response.json(signed(url===CAIBAO_UPDATE_URL?stable:
+        platform==='darwin-arm64'?{...preview,platforms:{[platform]:preview.platforms[platform]}}:preview));
     };
     await f.updates.check();
     assert.deepEqual(f.calls,[CAIBAO_UPDATE_URL]);
@@ -115,6 +117,57 @@ test('同一构建转正只刷新签名清单，两端都不下载或安装', as
     assert.equal(restarted.snapshot().current.channel,'stable');
     await restarted.close();
   }
+});
+
+test('Mac 官网清单已核对时跳过 GitHub，包括同构建和清单比本地旧',async t=>{
+  for(const installedRevision of [1,2,3]){
+    const platform='darwin-arm64';
+    const installed={version:'0.2.3',revision:installedRevision,buildId:`0.2.3-r${installedRevision}`,channel:'beta'};
+    const f=await fixture(t,platform,installed);
+    f.updates.retryAt=900000;
+    f.updates.fetcher=async url=>{
+      f.calls.push(url);
+      if(url===CAIBAO_UPDATE_URL)return Response.json(signed(f.manifest));
+      assert.equal(url,CAIBAO_MAC_BETA_UPDATE_URL);
+      return Response.json(signed({...f.manifest,revision:2,buildId:'0.2.3-r2',channel:'beta',
+        platforms:{[platform]:f.manifest.platforms[platform]}}));
+    };
+    const result=await f.updates.setBetaEnabled(true);
+    assert.equal(result.retryAt,0);
+    assert.equal(result.status,installedRevision<2?'available':'current');
+    assert.equal(result.candidate?.key,installedRevision<2?'0.2.3-r2':undefined);
+    assert.deepEqual(f.calls,[CAIBAO_UPDATE_URL,CAIBAO_MAC_BETA_UPDATE_URL]);
+  }
+});
+
+test('Mac 测试源失败时检查未完成，短时重复检查保留提示，恢复后清除限流',async t=>{
+  const installed={version:'0.2.3',revision:1,buildId:'0.2.3-r1',channel:'beta'};
+  const f=await fixture(t,'darwin-arm64',installed);
+  let available=false;
+  f.updates.fetcher=async url=>{
+    f.calls.push(url);
+    if(url===CAIBAO_UPDATE_URL)return Response.json(signed(f.manifest));
+    if(url===CAIBAO_MAC_BETA_UPDATE_URL){
+      if(!available)return new Response(null,{status:503});
+      return Response.json(signed({...f.manifest,...installed,
+        platforms:{'darwin-arm64':f.manifest.platforms['darwin-arm64']}}));
+    }
+    assert.ok(url.startsWith('https://api.github.com/'));
+    return new Response(null,{status:429,headers:{'retry-after':'3600'}});
+  };
+  const incomplete=await f.updates.setBetaEnabled(true);
+  assert.equal(incomplete.status,'incomplete');
+  assert.match(incomplete.checkNotice,/暂时无法检查测试版本/);
+  assert.ok(incomplete.retryAt);
+  assert.equal((await f.updates.check()).checkNotice,incomplete.checkNotice);
+  await f.updates.check();
+  assert.equal(f.calls.length,3);
+  available=true;
+  f.advance(61000);
+  const recovered=await f.updates.check();
+  assert.equal(recovered.status,'current');
+  assert.equal(recovered.retryAt,0);
+  assert.equal(f.calls.filter(url=>url.startsWith('https://api.github.com/')).length,1);
 });
 
 test('新构建走正常下载，正式版查成功时独立显示测试通道失败', async t => {

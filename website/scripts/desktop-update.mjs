@@ -21,10 +21,13 @@ export function verifyDesktopUpdate(envelope, plan, publicKey) {
     manifest.notes.some((note) => typeof note !== 'string' || note.length > 500)
   )
     throw new Error('桌面更新版本、源码或说明无效')
-  for (const [platform, id] of [
+  if (plan.macOnly && (!plan.prerelease || Object.keys(manifest.platforms ?? {}).length !== 1 ||
+      !Object.hasOwn(manifest.platforms, 'darwin-arm64'))) throw new Error('Mac 测试更新清单只允许一个 Mac 安装包')
+  const targets = [
     ['win32-x64', 'win-setup'],
     ['darwin-arm64', 'mac-dmg'],
-  ]) {
+  ];
+  for (const [platform, id] of plan.macOnly ? targets.slice(1) : targets) {
     const item = manifest.platforms?.[platform],
       file = plan.assets.find((asset) => asset.id === id)
     if (

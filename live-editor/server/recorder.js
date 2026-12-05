@@ -65,9 +65,13 @@ export class Recorder {
     if(this.closed||this.quitting)return Promise.resolve(false);
     this.monitoring=true;this.schedule();return this.ensureReady();
   }
+  get lowPowerWaiting(){
+    return this.standby.watching&&this.online&&!this.rooms.some(room=>room.recording||room.streaming&&room.recordingEnabled!==false);
+  }
   schedule(){
     if(this.closed||this.quitting||!this.monitoring||this.timer)return;
-    this.timer=setTimeout(async()=>{this.timer=null;try{await this.poll();}catch(error){this.failed(error);}finally{this.schedule();}},this.lifecycle.healthMs);
+    const interval=this.lowPowerWaiting?Math.max(this.lifecycle.healthMs,5000):this.lifecycle.healthMs;
+    this.timer=setTimeout(async()=>{this.timer=null;try{await this.poll();}catch(error){this.failed(error);}finally{this.schedule();}},interval);
   }
   failed(error){
     // A health request can finish after an intentional stop has begun.
@@ -239,7 +243,8 @@ export class Recorder {
           });
         }else if(room&&!room.recording&&!room.streaming){this.store.run("UPDATE sessions SET status='finished' WHERE id=?",session.id);this.store.run('UPDATE sources SET closed=1 WHERE session=? AND closed=0',session.id);}
       }
-      if(!this.lastScan||Date.now()-this.lastScan>10000){
+      const scanInterval=this.lowPowerWaiting?60000:10000;
+      if(!this.lastScan||Date.now()-this.lastScan>scanInterval){
         try{await this.reconcile();if(!this.closed)this.lastScan=Date.now();}
         catch(e){if(!this.closed)this.error=`素材同步失败：${e.message}`;}
       }

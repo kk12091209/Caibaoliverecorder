@@ -88,13 +88,14 @@ private final class PowerGuard {
     private(set) var state = "idle"
     private(set) var reason = ""
     private var supply: Bool?
+    private var verifySettingAt = ContinuousClock.now
 
     init() throws {
         journal = try SleepRestoreJournal()
         if (try? journal.pending()) != false { stop("restarted") }
     }
 
-    func start(session: UUID, user: uid_t, seconds: Int, recording: Bool) -> String? {
+    func start(session: UUID, user: uid_t, seconds: Int?, recording: Bool) -> String? {
         inspect()
         guard lease == nil else { return "busy" }
         guard state != "restoring" else { return "restoreFailed" }
@@ -120,10 +121,11 @@ private final class PowerGuard {
             }
         }
         supply = sample.onAC
+        verifySettingAt = .now.advanced(by: .seconds(30))
         lease = ClosedLidLease(session: session, user: user, wall: Date(), now: .now, seconds: seconds,
                               owned: !originallyDisabled, hasRecording: recording)
         state = "active"; reason = ""
-        powerLog.notice("Closed-lid protection applied, duration \(seconds) seconds")
+        powerLog.notice("Closed-lid protection applied, continuous: \(seconds == nil)")
         return nil
     }
 
@@ -145,12 +147,13 @@ private final class PowerGuard {
         guard consoleUID() == value.user else { stop("console"); return }
         let sample = ClosedLidPower.sensors()
         if let reason = sample.stopReason(starting: false) { stop(reason); return }
-        if let reason = value.expiry(wall: Date(), now: .now) { stop(reason); return }
-        guard let disabled = readSleep() else { stop("powerRead"); return }
-        if !disabled { stop("override"); return }
-        if sample.onAC != supply {
-            powerLog.notice("Power source changed, sleep setting verified")
+        let now = ContinuousClock.now
+        if let reason = value.expiry(wall: Date(), now: now) { stop(reason); return }
+        if sample.onAC != supply || now >= verifySettingAt {
+            guard let disabled = readSleep() else { stop("powerRead"); return }
+            if !disabled { stop("override"); return }
             supply = sample.onAC
+            verifySettingAt = now.advanced(by: .seconds(30))
         }
         state = value.finishing ? "finishing" : "active"
         lease = value
@@ -186,6 +189,8 @@ private final class PowerGuard {
                   let id = xpc_dictionary_get_string(request, "session"),
                   let session = UUID(uuidString: String(cString: id)) {
             switch String(cString: action) {
+            case "startContinuous":
+                error = start(session: session, user: user, seconds: nil, recording: false)
             case "start":
                 let seconds = xpc_dictionary_get_int64(request, "seconds")
                 if (Int64(ClosedLidLimits.minimumSeconds)...Int64(ClosedLidLimits.maximumSeconds)).contains(seconds) {
@@ -196,9 +201,9 @@ private final class PowerGuard {
                 renew(session: session, user: user, recording: xpc_dictionary_get_bool(request, "recording"))
             case "extend":
                 inspect()
-                if let previous = lease, previous.session == session, previous.user == user {
+                if let previous = lease, previous.session == session, previous.user == user, let deadline = previous.deadline {
                     let seconds = min(ClosedLidLimits.maximumSeconds,
-                                      max(0, Int(previous.deadline.timeIntervalSinceNow.rounded(.up))) + 3600)
+                                      max(0, Int(deadline.timeIntervalSinceNow.rounded(.up))) + 3600)
                     lease = ClosedLidLease(session: session, user: user, wall: Date(), now: .now, seconds: seconds,
                                            owned: previous.owned, hasRecording: xpc_dictionary_get_bool(request, "recording"))
                     state = "active"
@@ -212,9 +217,11 @@ private final class PowerGuard {
                 error = "protocol"
             }
             if let value = lease, value.session == session && value.user == user {
-                let until = state == "finishing"
-                    ? value.deadline.addingTimeInterval(Double(ClosedLidLimits.finishSeconds)) : value.deadline
-                xpc_dictionary_set_double(reply, "until", until.timeIntervalSince1970)
+                if let deadline = value.deadline {
+                    let until = state == "finishing"
+                        ? deadline.addingTimeInterval(Double(ClosedLidLimits.finishSeconds)) : deadline
+                    xpc_dictionary_set_double(reply, "until", until.timeIntervalSince1970)
+                }
                 xpc_dictionary_set_bool(reply, "owned", value.owned)
             } else if lease != nil { error = "busy" }
         } else { error = "protocol" }
@@ -276,16 +283,46 @@ private final class PowerGuard {
     private static let pilotLabel = "io.github.kk12091209.caibo.power-pilot"
     private static let pilotFolder = "/private/var/db/\(pilotLabel)"
 
+    private struct PilotOwner: Equatable {
+        let startSeconds: UInt64
+        let startMicros: UInt64
+        let executable: String
+
+        static func inspect(pid: Int32, user: uid_t) -> Self? {
+            guard pid > 1 else { return nil }
+            var info = proc_bsdinfo()
+            let bytes = Int32(MemoryLayout<proc_bsdinfo>.size)
+            var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, bytes) == bytes, info.pbi_uid == user,
+                  proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return nil }
+            return Self(startSeconds: info.pbi_start_tvsec, startMicros: info.pbi_start_tvusec,
+                        executable: String(cString: path))
+        }
+    }
+
     // Only the job started by the beta uses this control file. Its parent is
     // root-owned. Unprivileged writes can request a stop but cannot rearm it.
-    private static func pilotStopRequested() -> Bool {
+    private static func pilotStopRequested(user: uid_t) -> Bool {
         var info = stat()
-        return lstat("\(pilotFolder)/stop-request", &info) != 0 || info.st_size > 0
+        return lstat("\(pilotFolder)/stop-request", &info) != 0
+            || info.st_uid != user || info.st_mode & S_IFMT != S_IFREG || info.st_size > 0
+    }
+
+    private static func pilotHeartbeat(user: uid_t) -> UInt64? {
+        let fd = open("\(pilotFolder)/heartbeat", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        var pulse: UInt64 = 0
+        let size = MemoryLayout.size(ofValue: pulse)
+        guard fstat(fd, &info) == 0, info.st_uid == user, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size == size, pread(fd, &pulse, size, 0) == size else { return nil }
+        return pulse
     }
 
     private static func cleanAppPilot() {
         unlink("/Library/LaunchDaemons/\(pilotLabel).plist")
-        for name in ["stop-request", "owner-pid", "stdout.log", "stderr.log", "CaiboPowerPilot"] {
+        for name in ["stop-request", "owner-pid", "heartbeat", "stdout.log", "stderr.log", "CaiboPowerPilot"] {
             unlink("\(pilotFolder)/\(name)")
         }
         rmdir(pilotFolder)
@@ -305,23 +342,24 @@ private final class PowerGuard {
         let marker = URL(fileURLWithPath: "/var/db/\(ClosedLidPower.daemon)/pilot-started")
         guard arguments.count == 3 || arguments.count == 4, arguments[1] == "--pilot",
               let startBy = TimeInterval(arguments[2]) else { return }
-        let appOwned = arguments.count == 4
-        let owner = appOwned ? Int32(arguments[3]).flatMap(OwnedProcess.inspect) : nil
+        let ownerPID = arguments.count == 4 ? Int32(arguments[3]) ?? 0 : nil
+        let appOwned = ownerPID != nil
         let run = Data(arguments[2].utf8)
         guard let user = consoleUID(), Date().timeIntervalSince1970 >= startBy - 60,
-              Date().timeIntervalSince1970 <= startBy, (try? Data(contentsOf: marker)) != run,
-              !appOwned || owner != nil && !pilotStopRequested() else {
+              Date().timeIntervalSince1970 <= startBy, (try? Data(contentsOf: marker)) != run else {
             if appOwned { cleanAppPilot() }
             return
         }
+        let owner = ownerPID.flatMap { PilotOwner.inspect(pid: $0, user: user) }
+        if appOwned && (owner == nil || pilotStopRequested(user: user)) { cleanAppPilot(); return }
         // Atomic run-once marker prevents a crash/restart from rearming the test.
         try run.write(to: marker, options: .atomic)
         let session = UUID()
-        if let error = guardState.start(session: session, user: user, seconds: 900, recording: false) {
+        if let error = guardState.start(session: session, user: user, seconds: appOwned ? nil : 900, recording: false) {
             powerLog.error("Pilot not armed: \(error, privacy: .public)")
             exit(guardState.state == "idle" ? EX_UNAVAILABLE : EX_IOERR)
         }
-        print("Pilot armed for 900 seconds"); fflush(stdout)
+        print("Pilot armed"); fflush(stdout)
         signal(SIGTERM, SIG_IGN)
         let shutdown = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         func finishIfRestored() {
@@ -336,10 +374,18 @@ private final class PowerGuard {
         }
         shutdown.resume()
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + 5, repeating: .seconds(5))
+        timer.schedule(deadline: .now() + 5, repeating: .seconds(5), leeway: .seconds(1))
+        var previousHeartbeat: UInt64 = 0
         timer.setEventHandler {
-            if appOwned && (owner?.unchanged != true || pilotStopRequested()) {
-                guardState.stop("pilotOwnerEnded")
+            if let ownerPID {
+                if PilotOwner.inspect(pid: ownerPID, user: user) != owner || pilotStopRequested(user: user) {
+                    guardState.stop("pilotOwnerEnded")
+                } else if let pulse = pilotHeartbeat(user: user), pulse > previousHeartbeat {
+                    previousHeartbeat = pulse
+                    guardState.renew(session: session, user: user, recording: false)
+                } else {
+                    guardState.inspect()
+                }
             } else {
                 guardState.renew(session: session, user: user, recording: false)
             }

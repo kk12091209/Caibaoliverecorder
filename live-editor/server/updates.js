@@ -14,6 +14,7 @@ const RELEASE_API = RELEASES_API + '/latest';
 const PRERELEASE_API = RELEASES_API + '?per_page=30';
 export const CAIBAO_UPDATE_URL = 'https://caibao.media/releases/caibo-recorder-update.json';
 export const CAIBAO_BETA_UPDATE_URL = 'https://caibao.media/releases/caibo-recorder-beta-update.json';
+export const CAIBAO_MAC_BETA_UPDATE_URL = 'https://caibao.media/releases/caibo-recorder-mac-beta-update.json';
 const DOWNLOAD_ORIGIN = 'https://download.caibao.media';
 const COS_ORIGIN = 'https://caibao-releases-1393257344.cos.ap-singapore.myqcloud.com';
 const DAY = 86400000, MAX_PACKAGE = 512 * 1024 * 1024;
@@ -87,8 +88,9 @@ export function validateUpdate(release, manifest, current, platform, { beta = fa
   return newer?candidate:null;
 }
 
-export function validateMirrorUpdate(envelope, current, platform, publicKey = UPDATE_PUBLIC_KEY, {beta=false,observeBuild} = {}) {
+export function validateMirrorUpdate(envelope, current, platform, publicKey = UPDATE_PUBLIC_KEY, {beta=false,macBeta=false,observeBuild} = {}) {
   const manifest = readSignedManifest(envelope, publicKey);
+  if(macBeta&&(!beta||platform!=='darwin-arm64'||!macOnlyPreview(manifest)))fail('Mac 测试版清单的发布类型无效。');
   const tag=publicationTag(manifest);
   const targets=beta&&macOnlyPreview(manifest)?['darwin-arm64']:['win32-x64','darwin-arm64'];
   const assets = targets.map(id => {
@@ -107,7 +109,7 @@ export async function caibaoFetch(url, { fetcher = fetch, signal } = {}) {
   const betaParts=betaPath.exec(start.pathname);
   const isBetaPackage=betaParts&&[betaParts[1],betaParts[1]+betaParts[2]].some(version=>
     ['win32-x64','darwin-arm64'].some(platform=>packageName(version,platform)===betaParts[3]));
-  const isManifest = [CAIBAO_UPDATE_URL, CAIBAO_BETA_UPDATE_URL].includes(start.href);
+  const isManifest = [CAIBAO_UPDATE_URL, CAIBAO_BETA_UPDATE_URL, CAIBAO_MAC_BETA_UPDATE_URL].includes(start.href);
   if (!isManifest && (start.origin !== DOWNLOAD_ORIGIN || !(packagePath.test(start.pathname) || isBetaPackage))) fail('菜包更新地址不受信任。');
   const expectedPath = start.pathname;
   for (let redirects = 0; redirects <= 3; redirects++) {
@@ -242,7 +244,7 @@ export class Updates {
     if(!this.mirror&&this.retryAt>this.now())return Promise.resolve(this.snapshot());
     const interval=this.lastCheckSucceeded?CHECK_CACHE_MS:FAILED_CHECK_RETRY_MS;
     if(this.lastAttempt!==undefined&&this.now()-this.lastAttempt<interval){
-      this.checkNotice=this.lastCheckSucceeded?'刚刚已检查，显示最近的检查结果。':'上次检查未成功，请过几秒再试。';
+      if(!this.betaCheckIncomplete) this.checkNotice=this.lastCheckSucceeded?'刚刚已检查，显示最近的检查结果。':'上次检查未成功，请过几秒再试。';
       return Promise.resolve(this.snapshot());
     }
     this.lastAttempt=this.now();this.status='checking';this.error='';this.checkNotice='';
@@ -277,7 +279,10 @@ export class Updates {
       }catch{}
     }
     signal.throwIfAborted();
-    this.candidate=next;this.status=next?(this.ready?'ready':'available'):'current';this.checkedAt=this.now();
+    this.betaCheckIncomplete=this.platform==='darwin-arm64'&&!!betaError;
+    this.candidate=next;
+    this.status=next?(this.ready?'ready':'available'):this.betaCheckIncomplete?'incomplete':'current';
+    this.checkedAt=this.now();
     this.error='';
     if(betaError)this.checkNotice=next?'暂时无法检查测试版本，仍可更新正式版。':'已核对正式版本，暂时无法检查测试版本。';
     this.lastCheckSucceeded=true;this.retryAt=betaError?.retryAt||0;this.store.setting('update-retry-at',this.retryAt);
@@ -290,12 +295,12 @@ export class Updates {
       try{
         const timeout=beta?Math.min(2500,this.mirrorTimeoutMs):this.mirrorTimeoutMs;
         const primarySignal=AbortSignal.any([signal,AbortSignal.timeout(timeout)]);
-        const url=beta?CAIBAO_BETA_UPDATE_URL:CAIBAO_UPDATE_URL;
+        const macBeta=beta&&this.platform==='darwin-arm64';
+        const url=macBeta?CAIBAO_MAC_BETA_UPDATE_URL:beta?CAIBAO_BETA_UPDATE_URL:CAIBAO_UPDATE_URL;
         const response=await caibaoFetch(url,{fetcher:this.fetcher,signal:primarySignal});
         received=true;
         const envelope=JSON.parse((await boundedBytes(response,131072)).toString('utf8'));
-        const mirrored=validateMirrorUpdate(envelope,baseline,this.platform,this.mirrorPublicKey,{beta,observeBuild});
-        if(mirrored||!beta||this.platform!=='darwin-arm64')return mirrored;
+        return validateMirrorUpdate(envelope,baseline,this.platform,this.mirrorPublicKey,{beta,macBeta,observeBuild});
       }catch(error){
         if(signal.aborted||this.closed||received||error.trustFailure)throw error;
       }

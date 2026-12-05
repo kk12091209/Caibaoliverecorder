@@ -192,7 +192,7 @@ enum RecordingPowerStatus {
             reachability.start(queue: DispatchQueue(label: "caibo.bilibili.network"))
             logStartup("开始启动；应用路径：\(Bundle.main.bundleURL.path)")
             Task { await connect() }
-            timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in Task { @MainActor in await self?.poll() } }
+            updatePollTimer()
         } catch { showError(error); terminating = true; NSApp.terminate(nil) }
     }
     func buildMenu() {
@@ -277,14 +277,25 @@ enum RecordingPowerStatus {
         statusItem.menu = menu
     }
 
+    func updatePollTimer() {
+        let interval: TimeInterval = closedLid.quietWaiting ? 5 : 2
+        if timer?.timeInterval == interval { return }
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) {
+            [weak self] _ in Task { @MainActor in await self?.poll() }
+        }
+        timer?.tolerance = closedLid.quietWaiting ? 1 : 0
+    }
+
     func updateClosedLidMenu() {
-        let snapshot = closedLid.snapshot()
-        let until = (snapshot["until"] as? String).flatMap { ISO8601DateFormatter.caibo.date(from: $0) }
-        let end = until.map { " · 至 " + DateFormatter.localizedString(from: $0, dateStyle: .none, timeStyle: .short) } ?? ""
+        updatePollTimer()
         let label: String
         switch closedLid.phase {
-        case "active": label = "合盖守播中" + end
-        case "finishing": label = "当前直播收尾中" + end
+        case "waiting": label = "合盖守播 · 待播"
+        case "connecting": label = "合盖守播 · 正在取流"
+        case "recording": label = "合盖守播 · 正在录制"
+        case "finishing": label = "合盖守播 · 正在处理"
+        case "reconnecting": label = "合盖守播 · 正在重连"
         case "pilot": label = "本机合盖试验中"
         case "restoring", "unconfirmed": label = "正在核实系统休眠"
         default: label = closedLid.notice.isEmpty ? "合盖守播未开启" : closedLid.notice
@@ -393,7 +404,8 @@ enum RecordingPowerStatus {
         guard !polling, (!choosing || fontPanelOpen), !connectionInFlight, !backend.connecting, !backend.exitRequested, !terminating else { return }
         polling = true; defer { polling = false }
         backend.readEndpoint()
-        if let status = await backend.heartbeat(closedLidWatching: closedLid.watching, bilibiliRescan: bilibiliRescan), status["stopping"] as? Bool != true {
+        if let status = await backend.heartbeat(closedLidWatching: closedLid.watching, bilibiliRescan: bilibiliRescan),
+           status["stopping"] as? Bool != true {
             lastStatus = status; updateSleep(status)
             await closedLid.heartbeat(ClosedLidRooms(status))
             // A backend timeout is different from an exhausted WebKit retry.
@@ -630,12 +642,18 @@ enum RecordingPowerStatus {
         logStartup("系统已唤醒：恢复后台检查，休眠期间无法录制")
         Task { await poll() }
     }
+    func needsSleepProtection(_ status: [String: Any]) -> Bool {
+        guard status["stopping"] as? Bool != true else { return false }
+        let work = status["sleepWork"] as? Bool ?? (status["background"] as? Bool == true)
+        return work && ClosedLidPower.sensors().permitsWorkAssertion
+    }
     func updateSleep(_ status: [String: Any]) {
-        let busy = status["background"] as? Bool == true && status["stopping"] as? Bool != true
+        let busy = needsSleepProtection(status)
         if busy && !hasSleepAssertion {
-            hasSleepAssertion = IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "菜播正在监控直播或处理视频" as CFString, &sleepAssertion) == kIOReturnSuccess
-            logStartup(hasSleepAssertion ? "监控或任务运行中：已请求防止系统空闲休眠（允许关闭屏幕）" : "请求休眠保护失败，请检查系统电源设置")
-        } else if !busy && hasSleepAssertion { IOPMAssertionRelease(sleepAssertion); hasSleepAssertion = false; logStartup("任务与监控空闲：已解除休眠保护") }
+            let reason = "菜播正在录制或处理视频"
+            hasSleepAssertion = IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), reason as CFString, &sleepAssertion) == kIOReturnSuccess
+            logStartup(hasSleepAssertion ? "\(reason)：已请求防止系统空闲休眠（允许关闭屏幕）" : "请求休眠保护失败，请检查系统电源设置")
+        } else if !busy && hasSleepAssertion { IOPMAssertionRelease(sleepAssertion); hasSleepAssertion = false; logStartup("没有需要保持唤醒的任务：已解除休眠保护") }
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showWindow(); return true }
     func windowShouldClose(_ sender: NSWindow) -> Bool { Task { await requestClose() }; return false }
@@ -760,7 +778,7 @@ enum RecordingPowerStatus {
                     let systemSleepAC = await Task.detached { RecordingPowerStatus.readSystemSleepAC() }.value
                     guard let self, !self.terminating, self.backend.endpoint?.origin == origin, self.trusted(self.web.url) else { return }
                     let value = RecordingPowerStatus.snapshot(assertion: self.hasSleepAssertion ? self.sleepAssertion : nil,
-                        needed: self.lastStatus["background"] as? Bool == true && self.lastStatus["stopping"] as? Bool != true,
+                        needed: self.needsSleepProtection(self.lastStatus),
                         systemSleepAC: systemSleepAC)
                     if let bytes = try? JSONSerialization.data(withJSONObject: ["id": id, "value": value.merging(["closedLid": self.closedLid.snapshot()]) { _, new in new }]), let json = String(data: bytes, encoding: .utf8) {
                         _ = try? await self.web.evaluateJavaScript("window.dispatchEvent(new CustomEvent('caibo-native',{detail:\(json)}))")
@@ -787,13 +805,11 @@ enum RecordingPowerStatus {
                 do {
                     switch command {
                     case "start":
-                        guard let seconds = input["seconds"] as? Int,
-                              let status = await self.backend.call(["action": "closedLidPreflight"]) else {
+                        guard let status = await self.backend.call(["action": "closedLidPreflight"]) else {
                             throw problem("录制后台暂未连接，请重试。")
                         }
-                        try await self.closedLid.start(seconds: seconds, status: ClosedLidRooms(status))
+                        try await self.closedLid.start(status: ClosedLidRooms(status))
                         self.bilibiliRescan = UUID()
-                    case "extend": try await self.closedLid.extend()
                     case "stop": try await self.closedLid.stop()
                     default: throw problem("无效的守播操作。")
                     }

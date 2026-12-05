@@ -47,4 +47,4 @@ function powerRequest(action,payload={},timeout=5000) {
 }
 export const getPowerStatus=()=>powerRequest('powerStatus');
 export const openPowerSettings=()=>powerRequest('openPowerSettings');
-export const changeClosedLidGuard=(command,seconds)=>powerRequest('closedLidGuard',command==='start'?{command,seconds}:{command},command==='start'?120000:20000);
+export const changeClosedLidGuard=command=>powerRequest('closedLidGuard',{command},command==='start'?120000:20000);

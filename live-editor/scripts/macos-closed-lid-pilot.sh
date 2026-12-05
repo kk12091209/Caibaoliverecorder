@@ -17,7 +17,6 @@ if [[ "$0" == caibo-power-test ]]; then
   local_dir="$2"
   expected="$3"
   owner_pid="$4"
-  shift 3
   set -- start
 else
   local_dir="$(cd "$(dirname "$0")" && pwd -P)"
@@ -54,7 +53,7 @@ stop_pilot() {
     echo '尚未核实系统休眠恢复，保留恢复程序以便重试。' >&2
     return 1
   fi
-  rm -f "$plist" "$program" "$folder/stdout.log" "$folder/stderr.log" "$folder/stop-request" "$folder/owner-pid"
+  rm -f "$plist" "$program" "$folder/stdout.log" "$folder/stderr.log" "$folder/stop-request" "$folder/owner-pid" "$folder/heartbeat"
   rmdir "$folder"
   echo '限时试验已结束，已核对系统休眠设置。'
 }
@@ -122,6 +121,7 @@ if [[ -n "$owner_pid" ]]; then
   umask 022
   printf '%s\n' "$owner_pid" > "$folder/owner-pid"
   /usr/bin/install -o "$owner_uid" -m 600 /dev/null "$folder/stop-request"
+  /usr/bin/install -o "$owner_uid" -m 600 /dev/null "$folder/heartbeat"
   chmod 755 "$folder"
 fi
 start_by="$(( $(date +%s) + 60 ))"
@@ -144,9 +144,9 @@ EOF
 set +o noclobber
 if plutil -lint "$plist" && launchctl bootstrap system "$plist"; then
   for attempt in {1..15}; do
-    if [[ -f "$folder/stdout.log" ]] && grep -q '^Pilot armed for 900 seconds$' "$folder/stdout.log"; then
+    if [[ -f "$folder/stdout.log" ]] && grep -qx 'Pilot armed' "$folder/stdout.log"; then
       "$program" --preflight
-      echo '试验保护已生效，最长 15 分钟。'
+      echo '试验保护已生效。'
       exit 0
     fi
     sleep 1

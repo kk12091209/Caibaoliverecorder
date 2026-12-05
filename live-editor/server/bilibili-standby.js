@@ -12,12 +12,14 @@ export class BilibiliStandby {
     this.recoveryUntil = 0;
     this.nextRequest = 0;
     this.signal = '';
+    this.roomID = '';
     this.inFlight = false;
   }
 
-  heartbeat(watching, signal) {
+  heartbeat(watching, signal, roomID = '') {
     const now = this.now();
-    if (watching && this.watchingUntil <= now) this.rooms.clear();
+    if (watching && (this.watchingUntil <= now || this.roomID !== roomID)) this.rooms.clear();
+    this.roomID = watching ? roomID : '';
     this.watchingUntil = watching ? now + leaseMs : 0;
     if (typeof signal === 'string' && signal.length === 36 && signal !== this.signal) {
       this.signal = signal;
@@ -30,13 +32,19 @@ export class BilibiliStandby {
 
   snapshot(rooms, online) {
     const eligible = online ? rooms.filter(this.eligible) : [];
+    const active = room => room.streaming === true || room.recording === true;
     const recording = eligible.filter(room => room.recordingHasOutput && room.recordingTaskId);
     return {
       online,
       eligible: eligible.length,
+      active: eligible.filter(active).length,
       listening: eligible.filter(room => room.danmakuConnected).length,
       connecting: eligible.filter(room => room.recording && !room.recordingHasOutput).length,
       recordings: recording.map(room => room.recordingTaskId),
+      targets: eligible.map(room => ({
+        id: String(room.roomId), name: String(room.name || room.roomId).slice(0, 100),
+        active: active(room), listening: room.danmakuConnected === true,
+      })),
     };
   }
 
@@ -51,7 +59,7 @@ export class BilibiliStandby {
     const candidates = new Set();
     let next;
     for (const room of rooms) {
-      if (!this.eligible(room) || room.recordingHasOutput) continue;
+      if (!this.eligible(room) || room.recordingHasOutput || watching && this.roomID && String(room.roomId) !== this.roomID) continue;
       const id = room.roomId;
       candidates.add(id);
       const connected = room.danmakuConnected === true;

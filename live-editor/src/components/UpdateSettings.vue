@@ -20,7 +20,7 @@ function revealBeta(){
 const update=computed(()=>props.state||{});
 const working=computed(()=>busy.value||['checking','downloading','installing'].includes(update.value.status));
 const percent=computed(()=>Math.min(100,Math.floor((update.value.received||0)/(update.value.candidate?.size||1)*100)));
-const status=computed(()=>({idle:ui.updates.启动后会自动检查也可手动检查,checking:ui.updates.正在检查更新,current:ui.updates.已是最新版本,available:ui.updates.发现可用更新,downloading:ui.updates.正在下载安装包,ready:ui.updates.安装包已下载并通过校验,installing:ui.updates.正在准备安装完成后自动重新打开,error:ui.updates.暂时无法检查更新})[update.value.status]||ui.updates.正在连接更新服务);
+const status=computed(()=>({idle:ui.updates.启动后会自动检查也可手动检查,checking:ui.updates.正在检查更新,current:ui.updates.已是最新版本,incomplete:ui.updates.测试版检查未完成,available:ui.updates.发现可用更新,downloading:ui.updates.正在下载安装包,ready:ui.updates.安装包已下载并通过校验,installing:ui.updates.正在准备安装完成后自动重新打开,error:ui.updates.暂时无法检查更新})[update.value.status]||ui.updates.正在连接更新服务);
 async function action(name,input={}){
   if(busy.value)return;busy.value=true;error.value='';message.value='';
   try{emit('changed',await api('updates/'+name,input));}catch(e){error.value=e.message;}finally{busy.value=false;}

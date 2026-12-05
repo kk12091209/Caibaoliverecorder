@@ -58,3 +58,21 @@ test('唤醒信号去重，真正查房失败后退避，录制中有媒体的�
   assert.deepEqual(standby.snapshot(rooms, true).recordings, ['fixture-task']);
   assert.equal(standby.snapshot(rooms, false).eligible, 0);
 });
+
+test('单场守播只补查所选房间，普通监听仍有各自状态', async () => {
+  let now = 0;
+  const calls = [];
+  const rooms = [{ ...first, name: '第一场' }, { ...second, name: '第二场' }];
+  const standby = new BilibiliStandby({
+    now: () => now, eligible, probe: async id => { calls.push(id); return true; },
+  });
+  standby.heartbeat(true, signal, '2');
+  await standby.tick(rooms);
+  now = 2000;
+  await standby.tick(rooms);
+  assert.deepEqual(calls, [2]);
+  assert.deepEqual(standby.snapshot(rooms, true).targets, [
+    { id: '1', name: '第一场', active: false, listening: true },
+    { id: '2', name: '第二场', active: false, listening: true },
+  ]);
+});

@@ -218,7 +218,8 @@ async function createManagedApp(options,runtime) {
             diagnostics.desktop(input.client,input.pid,input.clientKind??'desktop');
             if(mac) {
               if(typeof input.closedLidWatching==='boolean') {
-                bilibili.standby.heartbeat(input.closedLidWatching&&!runtime.stopping&&!autoUpdate.applying,input.bilibiliRescan);
+                const room=typeof input.closedLidRoom==='string'&&/^[1-9][0-9]{0,9}$/.test(input.closedLidRoom)?input.closedLidRoom:'';
+                bilibili.standby.heartbeat(input.closedLidWatching&&!runtime.stopping&&!autoUpdate.applying,input.bilibiliRescan,room);
               }
               return json(res,{...runtime.status(activity()),closeAction:closeAction(),closedLid:closedLid()});
             }
