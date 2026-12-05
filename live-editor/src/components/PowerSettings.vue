@@ -11,8 +11,9 @@ let disposed=false,timer;
 const guardState=computed(()=>status.value?.closedLid);
 const guardActive=computed(()=>guardState.value?.watching===true);
 const guardNeedsRestore=computed(()=>['restoring','unconfirmed'].includes(guardState.value?.phase));
+const showsGuard=computed(()=>guardState.value&&(status.value?.lid!=='not-applicable'||guardState.value.pilot));
 const guardLabel=computed(()=>({
-  waiting:'低功耗待播',connecting:'正在取流',recording:'正在录制',finishing:'正在处理',reconnecting:'正在重连',pilot:'本机测试中',
+  waiting:'待播',connecting:'正在取流',recording:'正在录制',finishing:'正在处理',reconnecting:'正在重连',pilot:'本机测试中',
   restoring:'正在恢复休眠',unconfirmed:'正在核实保护',idle:'未开启'
 }[guardState.value?.phase]??'未开启'));
 const systemSleep=computed(()=>({
@@ -23,16 +24,10 @@ const systemSleep=computed(()=>({
 const checkedTime=computed(()=>{const date=new Date(status.value?.checkedAt);return Number.isNaN(date.getTime())?'':date.toLocaleTimeString('zh-CN',{hour12:false});});
 const protection=computed(()=>({
   active:{label:ui.power.保护已申请,detail:ui.power.应用防休眠已申请说明,tone:'good'},
-  standby:{label:ui.power.自动待命,detail:'普通待播允许系统休眠。需要合盖后继续监听时，可以开启合盖守播。'},
+  standby:{label:ui.power.自动待命,detail:ui.power.应用防休眠待命说明},
   inactive:{label:ui.power.申请未成功,detail:ui.power.应用防休眠申请失败,tone:'warning'},
   unknown:{label:ui.power.无法确认,detail:ui.power.应用防休眠无法确认,tone:'warning'}
 }[status.value?.protection]||{label:checking.value?ui.power.检测中:ui.power.未检测,detail:ui.power.应用保护检测说明}));
-const lid=computed(()=>({
-  enabled:{label:ui.power.当前不触发睡眠,detail:ui.power.合盖策略限制说明},
-  disabled:{label:ui.power.当前会触发睡眠,detail:ui.power.合盖会休眠提示,tone:'warning'},
-  'not-applicable':{label:ui.power.不适用,detail:ui.power.无需设置合盖行为},
-  unknown:{label:ui.power.无法确认,detail:ui.power.合盖状态无法确认,tone:'warning'}
-}[status.value?.lid]||{label:checking.value?ui.power.检测中:ui.power.未检测,detail:ui.power.检测只读说明}));
 async function refresh(){
   if(disposed||checking.value||document.hidden)return;
   checking.value=true;
@@ -71,29 +66,27 @@ onBeforeUnmount(()=>{disposed=true;clearInterval(timer);window.removeEventListen
     <div class="power-heading"><strong>{{ ui.power.录制与休眠 }}</strong><button class="button small" :disabled="checking" @click="refresh"><LoaderCircle v-if="checking" class="spin" :size="14"/><RefreshCw v-else :size="14"/>{{ ui.power.重新检测 }}</button></div>
     <div class="power-row" :aria-label="ui.power.系统接电睡眠设置"><div><strong>{{ ui.power.接电时防止自动睡眠 }}</strong><p>{{ systemSleep.detail }}</p></div><span class="power-badge" :class="systemSleep.tone" role="status">{{ systemSleep.label }}</span></div>
     <div class="power-row" :aria-label="ui.power.自动休眠保护"><div><strong>{{ ui.power.本应用的录制防休眠 }}</strong><p>{{ protection.detail }}</p></div><span class="power-badge" :class="protection.tone" role="status">{{ protection.label }}</span></div>
-    <div class="power-row" :aria-label="ui.power.合盖运行状态"><div><strong>{{ ui.power.系统当前合盖策略 }}</strong><p>{{ lid.detail }}</p></div><span class="power-badge" :class="lid.tone" role="status">{{ lid.label }}</span></div>
-    <div v-if="guardState&&(status?.lid!=='not-applicable'||guardState.pilot)" class="power-row">
+    <div v-if="showsGuard" class="power-row" :aria-label="ui.power.防休眠电源策略">
       <div>
-        <strong>合盖守播（实验性）</strong>
-        <p v-if="guardState.available&&!guardActive&&!guardNeedsRestore">持续监听已开启自动录制的 B 站房间。开播自动录制，处理完成后继续等待下一场。</p>
-        <p v-else-if="!guardState.available&&!guardState.pilot">此版本需要带正式签名的系统辅助程序才能开启合盖守播。</p>
-        <p v-if="guardState.available&&!guardActive&&!guardNeedsRestore">使用电池时，电量降至 15% 将恢复休眠。合盖守播会额外耗电，请将 Mac 放在通风的桌面上。{{ guardState.betaPilot?'开启时需要 macOS 管理员授权。':'首次使用需批准后台辅助程序。' }}</p>
-        <p v-if="guardActive">
-          {{ guardState.onAC===true?'接电':guardState.onAC===false?'电池':'供电待确认' }}<template v-if="guardState.battery!=null"> {{ guardState.battery }}%</template>
-          <template v-if="guardState.recording"> · {{ guardState.recording }} 路已写入媒体</template>
-          <template v-if="guardState.connecting"> · {{ guardState.connecting }} 路正在取流</template>
-          <template v-if="guardState.waiting>0"> · {{ guardState.waiting }} 路待播</template>
+        <strong>{{ ui.power.防休眠电源策略 }}</strong>
+        <p v-if="guardState.available || guardState.pilot">
+          {{ guardState.onAC===true?'已接电':guardState.onAC===false?'未接电':'供电待确认' }}<template v-if="guardState.battery!=null"> · 电量 {{ guardState.battery }}%</template>
+          <template v-if="guardActive&&guardState.recording"> · {{ guardState.recording }} 路录制中</template>
+          <template v-if="guardActive&&guardState.connecting"> · {{ guardState.connecting }} 路正在取流</template>
+          <template v-if="guardActive&&guardState.waiting>0"> · {{ guardState.waiting }} 路待播</template>
         </p>
+        <p v-else>{{ ui.power.电源策略不可用说明 }}</p>
+        <p v-if="guardState.available&&!guardActive&&!guardNeedsRestore">{{ ui.power.电源策略耗电说明 }}</p>
         <p v-if="guardActive&&guardState.waiting>0&&guardState.listening===0" class="inline-warning" role="status">开播监听正在重连，录播机会补查直播状态。</p>
         <p v-if="guardState.notice" role="status">{{ guardState.notice }}</p>
         <p v-if="guardError" class="inline-warning" role="alert">{{ guardError }}</p>
         <div v-if="guardState.available" class="guard-actions">
           <template v-if="!guardActive&&!guardNeedsRestore">
-            <button type="button" class="button small" :disabled="guardBusy||!guardState.eligible" @click="commandGuard('start')">开启合盖守播</button>
+            <button type="button" class="button small" :disabled="guardBusy||!guardState.eligible" @click="commandGuard('start')">{{ ui.power.开启策略 }}</button>
             <span v-if="!guardState.eligible">请先启用一个 B 站房间的自动录制。</span>
           </template>
           <template v-else-if="!guardState.pilot">
-            <button type="button" class="button small" :disabled="guardBusy" @click="commandGuard('stop')">关闭合盖守播</button>
+            <button type="button" class="button small" :disabled="guardBusy" @click="commandGuard('stop')">{{ ui.power.关闭策略 }}</button>
           </template>
         </div>
       </div>
@@ -105,9 +98,12 @@ onBeforeUnmount(()=>{disposed=true;clearInterval(timer);window.removeEventListen
       <p><strong>{{ ui.power.熄屏后继续运行 }}</strong></p>
       <p v-if="status?.lid==='not-applicable'">{{ ui.power.台式机电源指引 }}</p>
       <p v-else>{{ ui.power.笔记本电源指引 }}</p>
-      <p><strong>{{ ui.power.合盖后继续运行 }}</strong></p>
-      <p>{{ ui.power.Mac合盖使用条件 }}</p>
-      <p class="inline-warning">{{ ui.power.休眠中断录制提醒 }}</p>
+      <template v-if="showsGuard">
+        <p><strong>{{ ui.power.合盖待播和录制 }}</strong></p>
+        <p v-if="guardState.available">{{ ui.power.合盖前开启策略说明 }}</p>
+        <p v-else>{{ ui.power.电源策略不可用说明 }}</p>
+        <p>{{ ui.power.电源策略恢复休眠说明 }}</p>
+      </template>
       <button class="button small" :disabled="opening" @click="openSettings"><LoaderCircle v-if="opening" class="spin" :size="14"/><ExternalLink v-else :size="14"/>{{ ui.power.打开系统电源设置 }}</button>
       <p v-if="message" role="status">{{ message }}</p>
     </div>

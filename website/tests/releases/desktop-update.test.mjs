@@ -86,3 +86,20 @@ test('Mac Beta sync selects the latest complete public Mac-only release and veri
   assert.throws(()=>verifyDesktopUpdate(envelopeFor({...manifest,platforms:{...manifest.platforms,'win32-x64':{}}}),mac,keys.publicKey),/只允许/);
   assert.throws(()=>latestRecorderMacBeta([newerDraft,unsigned,windows],configured),/尚未找到/);
 });
+
+test('官网双端测试版使用同一个标签，Mac 镜像选择旧客户端兼容的签名附件', () => {
+  const configured={...product,files:product.files.map(file=>
+    file.id==='win-setup'?{...file,name:'win-{version}-win-x64-setup.exe'}:file)};
+  const value=release('0.4.13'), tag='v0.4.13-beta.5';
+  const joint={...value,tag_name:tag,prerelease:true,assets:[
+    {...value.assets[0],name:'win-0.4.13-win-x64-setup.exe'},...value.assets.slice(1),
+    {id:4,name:'caibao-mac-beta-update.json',state:'uploaded',size:103,digest:'sha256:'+'3'.repeat(64)},
+  ]};
+  const incomplete={...joint,tag_name:'v0.4.13-beta.6',assets:joint.assets.slice(0,3)};
+  assert.equal(latestRecorderMacBeta([incomplete,joint],configured),joint);
+  const shared=planRecorderBeta(configured,joint,'https://download.caibao.media',tag);
+  const mac=planRecorderBeta(configured,joint,'https://download.caibao.media',tag,{macOnly:true});
+  assert.equal(shared.assets.find(asset=>asset.id==='desktop-update').name,'caibao-update.json');
+  assert.equal(mac.assets.find(asset=>asset.id==='desktop-update').name,'caibao-mac-beta-update.json');
+  assert.deepEqual(mac.assets.find(asset=>asset.id==='mac-dmg'),shared.assets.find(asset=>asset.id==='mac-dmg'));
+});

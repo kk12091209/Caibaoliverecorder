@@ -269,8 +269,8 @@ enum RecordingPowerStatus {
         let menu = NSMenu()
         menu.addItem(withTitle: "显示主窗口", action: #selector(showWindow), keyEquivalent: "").target = self
         menu.addItem(withTitle: "打开导出文件夹", action: #selector(openExports), keyEquivalent: "").target = self
-        guardMenuItem = menu.addItem(withTitle: "合盖守播未开启", action: nil, keyEquivalent: "")
-        guardStopItem = menu.addItem(withTitle: "结束守播并恢复休眠", action: #selector(stopClosedLidFromMenu), keyEquivalent: "")
+        guardMenuItem = menu.addItem(withTitle: "防休眠电源策略未开启", action: nil, keyEquivalent: "")
+        guardStopItem = menu.addItem(withTitle: "关闭防休眠电源策略", action: #selector(stopClosedLidFromMenu), keyEquivalent: "")
         guardStopItem?.target = self; guardStopItem?.isHidden = true
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
@@ -300,9 +300,13 @@ enum RecordingPowerStatus {
         case "restoring", "unconfirmed": label = "正在核实系统休眠"
         default: label = closedLid.notice.isEmpty ? "合盖守播未开启" : closedLid.notice
         }
-        guardMenuItem?.title = label
+        let display = label.replacingOccurrences(of: "合盖守播", with: "防休眠电源策略")
+        guardMenuItem?.title = display
         guardStopItem?.isHidden = !closedLid.canStop
-        statusItem?.button?.toolTip = label
+        statusItem?.button?.toolTip = display
+        if pageReady && closedLid.available && RecordingPowerStatus.readLidStatus() != "not-applicable" {
+            window.subtitle = closedLid.phase == "idle" ? "防休眠电源策略未开启" : display
+        }
         logStartup(label)
     }
 
@@ -764,6 +768,7 @@ enum RecordingPowerStatus {
             if !wasReady {
                 pageReadySince = Date(); startupPanel.isHidden = true; window.title = "菜播·录包机"
                 logStartup("界面已就绪")
+                if closedLid.available { updateClosedLidMenu() }
                 ComponentRepair.cleanup(data: backend.data, target: Bundle.main.bundleURL)
             }
             return
@@ -814,7 +819,10 @@ enum RecordingPowerStatus {
                     default: throw problem("无效的守播操作。")
                     }
                     reply["value"] = self.closedLid.snapshot()
-                } catch { reply["error"] = error.localizedDescription }
+                } catch {
+                    self.logStartup("合盖守播操作失败：\(error.localizedDescription)")
+                    reply["error"] = error.localizedDescription
+                }
                 if self.backend.endpoint?.origin == origin, self.trusted(self.web.url),
                    let bytes = try? JSONSerialization.data(withJSONObject: reply), let json = String(data: bytes, encoding: .utf8) {
                     _ = try? await self.web.evaluateJavaScript("window.dispatchEvent(new CustomEvent('caibo-native',{detail:\(json)}))")

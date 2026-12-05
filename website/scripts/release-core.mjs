@@ -69,6 +69,12 @@ export function compareBetaVersions(a, b) {
   return compareVersions(left, right) || Math.sign(Number(leftBeta) - Number(rightBeta))
 }
 
+function macBetaManifestName(release) {
+  return release.assets.some(asset => asset.state === 'uploaded' && /-win-x64-setup\.exe$/.test(asset.name))
+    ? 'caibao-mac-beta-update.json'
+    : 'caibao-update.json'
+}
+
 export function planRecorderBeta(product, release, baseUrl, tag, { macOnly = false } = {}) {
   const version = betaVersionOf(tag)
   if (product.slug !== 'caibo-recorder' || release.tag_name !== tag || release.draft !== false || release.prerelease !== true)
@@ -79,8 +85,9 @@ export function planRecorderBeta(product, release, baseUrl, tag, { macOnly = fal
   const baseVersion = version.split('-beta.')[0]
   const assetVersion = files.every(file => release.assets.some(asset => asset.name === file.name.replaceAll('{version}', baseVersion)))
     ? baseVersion : version
+  const updateName = macOnly ? macBetaManifestName(release) : 'caibao-update.json'
   return {
-    ...planReleaseAssets({ ...product, slug: 'caibo-recorder/beta', files, sources: [] }, release, baseUrl, version, null, true, assetVersion),
+    ...planReleaseAssets({ ...product, slug: 'caibo-recorder/beta', files, sources: [] }, release, baseUrl, version, null, true, assetVersion, updateName),
     ...(macOnly ? { macOnly } : {}),
   }
 }
@@ -98,14 +105,14 @@ export function latestRecorderMacBeta(releases, product) {
     const names = release.assets.filter(asset => asset.state === 'uploaded').map(asset => asset.name)
     if (!names.includes('caibao-update.json') ||
         !names.includes(macFile.name.replaceAll('{version}', baseVersion)) ||
-        names.some(name => /-win-x64-setup\.exe$/.test(name))) continue
+        !names.includes(macBetaManifestName(release))) continue
     if (!result || compareBetaVersions(release.tag_name, result.tag_name) > 0) result = release
   }
-  if (!result) throw new Error('尚未找到已公开的 Mac 独立测试版')
+  if (!result) throw new Error('尚未找到可同步的 Mac 测试版')
   return result
 }
 
-function planReleaseAssets(product, release, baseUrl, version, previous, prerelease = false, assetVersion = version) {
+function planReleaseAssets(product, release, baseUrl, version, previous, prerelease = false, assetVersion = version, updateName = 'caibao-update.json') {
   const base = new URL(baseUrl)
   if (
     base.protocol !== 'https:' ||
@@ -162,7 +169,7 @@ function planReleaseAssets(product, release, baseUrl, version, previous, prerele
   const sources = (product.sources || []).map(pick)
   const desktopUpdate =
     prerelease || (product.desktopUpdate && compareVersions(version, product.desktopUpdate.fromVersion) >= 0)
-      ? pick({ id: 'desktop-update', name: 'caibao-update.json' })
+      ? pick({ id: 'desktop-update', name: updateName })
       : null
   if (previous && compareVersions(version, previous.version) === 0) {
     const old = [...previous.files, ...(previous.sources || [])]

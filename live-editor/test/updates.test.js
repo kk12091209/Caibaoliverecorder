@@ -466,6 +466,22 @@ test('签名前重新生成并比较待签清单，拒绝在两步之间更换�
   assert.throws(()=>verifyManifestForSigning(good,evidence,notes),/nativeDesktopUI/);
 });
 
+test('双端测试版的 Mac 清单沿用经校验的版本、源码和 Mac 安装包', async()=>{
+  const {createUpdateManifest}=await import('../scripts/create-update-manifest.mjs');
+  const {macBetaUpdateView,verifyManifestForSigning}=await import('../scripts/create-caibao-update.mjs');
+  const sourceRevision='a'.repeat(40),{windows,mac,assets}=nativeReleaseEvidence('0.4.13',5,sourceRevision);
+  windows.buildId=mac.buildId='0.4.13-r5';
+  const release={target_commitish:sourceRevision,tag_name:'v0.4.13-beta.5',prerelease:true,assets};
+  const notes=['双端测试'],manifest=createUpdateManifest(release,windows,mac,notes);
+  verifyManifestForSigning(manifest,{release,windows,mac},notes);
+  const view=macBetaUpdateView(manifest);
+  assert.equal(view.buildId,manifest.buildId);
+  assert.equal(view.sourceRevision,sourceRevision);
+  assert.deepEqual(view.platforms,{'darwin-arm64':manifest.platforms['darwin-arm64']});
+  assert.deepEqual(view.reports,{'macos-build.json':manifest.reports['macos-build.json']});
+  assert.throws(()=>macBetaUpdateView({...manifest,channel:'stable'}),/joint beta/);
+});
+
 test('发布入口使用已上传两份原生报告的原始字节，拒绝另一份抽样报告', async t=>{
   const {readReleaseReports}=await import('../scripts/create-update-manifest.mjs');
   const dir=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-release-reports-'));
