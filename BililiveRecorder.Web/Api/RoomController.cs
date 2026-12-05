@@ -427,6 +427,16 @@ namespace BililiveRecorder.Web.Api
             return this.mapper.Map<RoomDto>(room);
         }
 
+        [HttpPost("{roomId:int}/probe-auto-recording")]
+        public async Task<IActionResult> ProbeAutomaticRecordingAsync(int roomId)
+        {
+            var room = this.FetchRoom(roomId);
+            if (room is null)
+                return this.NotFound();
+            var checkedRoom = await room.ProbeAutomaticRecordingAsync().ConfigureAwait(false);
+            return this.Ok(new { Checked = checkedRoom });
+        }
+
         /// <summary>
         /// 刷新直播间信息
         /// </summary>

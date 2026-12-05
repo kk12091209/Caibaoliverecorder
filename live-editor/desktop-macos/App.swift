@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 import Darwin
 import SQLite3
 import IOKit.pwr_mgt
+import Network
 
 @MainActor struct UninstallDataLease {
     private var handles: [OpaquePointer] = []
@@ -122,6 +123,12 @@ enum RecordingPowerStatus {
     var lockFD: Int32 = -1
     var sleepAssertion: IOPMAssertionID = 0
     var hasSleepAssertion = false
+    let closedLid = ClosedLidController()
+    let reachability = NWPathMonitor()
+    var networkRoute: String?
+    var bilibiliRescan: UUID?
+    var guardMenuItem: NSMenuItem?
+    var guardStopItem: NSMenuItem?
     var lastStatus: [String: Any] = [:]
     var connectionInFlight = false, retryRequested = false
     var connectionPaused = false
@@ -167,6 +174,22 @@ enum RecordingPowerStatus {
                 terminating = true; NSApp.terminate(nil); return
             }
             buildMenu(); buildWindow(); buildStatusItem()
+            closedLid.onChange = { [weak self] in self?.updateClosedLidMenu() }
+            reachability.pathUpdateHandler = { [weak self] path in
+                let route = path.status == .satisfied
+                    ? path.availableInterfaces.filter { path.usesInterfaceType($0.type) }.map(\.name).sorted().joined(separator: ",")
+                    : nil
+                Task { @MainActor in
+                    guard let self, !self.terminating else { return }
+                    let changed = self.networkRoute != route
+                    self.networkRoute = route
+                    if changed && route != nil {
+                        self.bilibiliRescan = UUID()
+                        await self.poll()
+                    }
+                }
+            }
+            reachability.start(queue: DispatchQueue(label: "caibo.bilibili.network"))
             logStartup("开始启动；应用路径：\(Bundle.main.bundleURL.path)")
             Task { await connect() }
             timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in Task { @MainActor in await self?.poll() } }
@@ -246,9 +269,37 @@ enum RecordingPowerStatus {
         let menu = NSMenu()
         menu.addItem(withTitle: "显示主窗口", action: #selector(showWindow), keyEquivalent: "").target = self
         menu.addItem(withTitle: "打开导出文件夹", action: #selector(openExports), keyEquivalent: "").target = self
+        guardMenuItem = menu.addItem(withTitle: "合盖守播未开启", action: nil, keyEquivalent: "")
+        guardStopItem = menu.addItem(withTitle: "结束守播并恢复休眠", action: #selector(stopClosedLidFromMenu), keyEquivalent: "")
+        guardStopItem?.target = self; guardStopItem?.isHidden = true
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         statusItem.menu = menu
+    }
+
+    func updateClosedLidMenu() {
+        let snapshot = closedLid.snapshot()
+        let until = (snapshot["until"] as? String).flatMap { ISO8601DateFormatter.caibo.date(from: $0) }
+        let end = until.map { " · 至 " + DateFormatter.localizedString(from: $0, dateStyle: .none, timeStyle: .short) } ?? ""
+        let label: String
+        switch closedLid.phase {
+        case "active": label = "合盖守播中" + end
+        case "finishing": label = "当前直播收尾中" + end
+        case "pilot": label = "本机合盖试验中"
+        case "restoring", "unconfirmed": label = "正在核实系统休眠"
+        default: label = closedLid.notice.isEmpty ? "合盖守播未开启" : closedLid.notice
+        }
+        guardMenuItem?.title = label
+        guardStopItem?.isHidden = !closedLid.canStop
+        statusItem?.button?.toolTip = label
+        logStartup(label)
+    }
+
+    @objc func stopClosedLidFromMenu() {
+        Task {
+            do { try await closedLid.stop(); await poll() }
+            catch { showError(error) }
+        }
     }
     func renewInterfaceDeadline() { if pageLoading || pageReady { pageDeadline = Date().addingTimeInterval(30) } }
     @objc func showWindow() { renewInterfaceDeadline(); window?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true) }
@@ -342,8 +393,9 @@ enum RecordingPowerStatus {
         guard !polling, (!choosing || fontPanelOpen), !connectionInFlight, !backend.connecting, !backend.exitRequested, !terminating else { return }
         polling = true; defer { polling = false }
         backend.readEndpoint()
-        if let status = await backend.heartbeat(), status["stopping"] as? Bool != true {
+        if let status = await backend.heartbeat(closedLidWatching: closedLid.watching, bilibiliRescan: bilibiliRescan), status["stopping"] as? Bool != true {
             lastStatus = status; updateSleep(status)
+            await closedLid.heartbeat(ClosedLidRooms(status))
             // A backend timeout is different from an exhausted WebKit retry.
             // Re-enter connect even when the recovered backend has the same build.
             if !ready { connectionPaused = false; await connect(); return }
@@ -561,6 +613,7 @@ enum RecordingPowerStatus {
                 // Do not move a data directory while any owned recorder still
                 // writes into it, including an orphan left by a failed start.
                 guard OwnedProcess.orphanedComponents(resources: backend.resources, data: backend.data).isEmpty else { throw problem("录制组件仍在运行，卸载已取消，文件保留。") }
+                try await closedLid.removeHelper()
                 var lease = try UninstallDataLease.acquire(data: backend.data)
                 defer { lease.close() }
                 logStartup("用户确认完整卸载：停止后台后移入废纸篓")
@@ -572,6 +625,7 @@ enum RecordingPowerStatus {
     }
     @objc func systemDidWake(_ notification: Notification) {
         renewInterfaceDeadline(); pageReadySince = nil
+        bilibiliRescan = UUID()
         if hasSleepAssertion { IOPMAssertionRelease(sleepAssertion); hasSleepAssertion = false }
         logStartup("系统已唤醒：恢复后台检查，休眠期间无法录制")
         Task { await poll() }
@@ -632,6 +686,7 @@ enum RecordingPowerStatus {
         statusItem.button?.toolTip = "正在停止任务并退出…"
         do {
             try await backend.waitForExit()
+            try await closedLid.stop()
             terminating = true; NSApp.terminate(nil)
         } catch {
             backend.exitRequested = false
@@ -642,6 +697,7 @@ enum RecordingPowerStatus {
     }
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
+        reachability.cancel()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         if hasSleepAssertion { IOPMAssertionRelease(sleepAssertion) }
         if lockFD >= 0 { Darwin.close(lockFD) }
@@ -706,8 +762,8 @@ enum RecordingPowerStatus {
                     let value = RecordingPowerStatus.snapshot(assertion: self.hasSleepAssertion ? self.sleepAssertion : nil,
                         needed: self.lastStatus["background"] as? Bool == true && self.lastStatus["stopping"] as? Bool != true,
                         systemSleepAC: systemSleepAC)
-                    if let bytes = try? JSONSerialization.data(withJSONObject: ["id": id, "value": value]), let json = String(data: bytes, encoding: .utf8) {
-                        self.web.evaluateJavaScript("window.dispatchEvent(new CustomEvent('caibo-native',{detail:\(json)}))", completionHandler: nil)
+                    if let bytes = try? JSONSerialization.data(withJSONObject: ["id": id, "value": value.merging(["closedLid": self.closedLid.snapshot()]) { _, new in new }]), let json = String(data: bytes, encoding: .utf8) {
+                        _ = try? await self.web.evaluateJavaScript("window.dispatchEvent(new CustomEvent('caibo-native',{detail:\(json)}))")
                     }
                 }
                 return
@@ -721,11 +777,48 @@ enum RecordingPowerStatus {
             }
             return
         }
+        if input["action"] as? String == "closedLidGuard", let id = input["id"] as? String, !id.isEmpty, id.count <= 100,
+           let command = input["command"] as? String, !choosing, !terminating, !backend.exitRequested {
+            choosing = true
+            let origin = backend.endpoint?.origin
+            Task { @MainActor in
+                defer { self.choosing = false }
+                var reply: [String: Any] = ["id": id]
+                do {
+                    switch command {
+                    case "start":
+                        guard let seconds = input["seconds"] as? Int,
+                              let status = await self.backend.call(["action": "closedLidPreflight"]) else {
+                            throw problem("录制后台暂未连接，请重试。")
+                        }
+                        try await self.closedLid.start(seconds: seconds, status: ClosedLidRooms(status))
+                        self.bilibiliRescan = UUID()
+                    case "extend": try await self.closedLid.extend()
+                    case "stop": try await self.closedLid.stop()
+                    default: throw problem("无效的守播操作。")
+                    }
+                    reply["value"] = self.closedLid.snapshot()
+                } catch { reply["error"] = error.localizedDescription }
+                if self.backend.endpoint?.origin == origin, self.trusted(self.web.url),
+                   let bytes = try? JSONSerialization.data(withJSONObject: reply), let json = String(data: bytes, encoding: .utf8) {
+                    _ = try? await self.web.evaluateJavaScript("window.dispatchEvent(new CustomEvent('caibo-native',{detail:\(json)}))")
+                }
+            }
+            return
+        }
         if input["action"] as? String == "applyUpdate", let id = input["id"] as? String, id.count <= 100, !choosing {
             choosing = true
             Task { @MainActor in
                 defer { self.choosing = false }
                 var reply: [String: Any] = ["id": id]
+                do { try await self.closedLid.stop() }
+                catch {
+                    reply["error"] = error.localizedDescription
+                    if let code = try? JSONSerialization.data(withJSONObject: reply), let json = String(data: code, encoding: .utf8) {
+                        _ = try? await self.web.evaluateJavaScript("window.dispatchEvent(new CustomEvent('caibo-native',{detail:\(json)}))")
+                    }
+                    return
+                }
                 let result = await self.backend.call(["action": "applyUpdate", "target": Bundle.main.bundleURL.resolvingSymlinksInPath().path, "guiPid": Int(getpid())], timeout: 120)
                 if result?["quitAccepted"] as? Bool == true {
                     self.backend.exitRequested = true

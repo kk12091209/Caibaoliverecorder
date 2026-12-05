@@ -38,12 +38,13 @@ export function applyUpdate() {
   });
 }
 
-function powerRequest(action) {
+function powerRequest(action,payload={},timeout=5000) {
   if(!isMacDesktop)return Promise.reject(new Error(ui.desktop.请在Mac桌面应用中查看休眠状态));
   return new Promise((resolve,reject)=>{
-    const id=String(++counter),timer=setTimeout(()=>{pending.delete(id);reject(new Error(ui.desktop.桌面回复读取失败));},5000);
-    pending.set(id,{resolve,reject,timer});post({id,action});
+    const id=String(++counter),timer=setTimeout(()=>{pending.delete(id);reject(new Error(ui.desktop.桌面回复读取失败));},timeout);
+    pending.set(id,{resolve,reject,timer});post({id,action,...payload});
   });
 }
 export const getPowerStatus=()=>powerRequest('powerStatus');
 export const openPowerSettings=()=>powerRequest('openPowerSettings');
+export const changeClosedLidGuard=(command,seconds)=>powerRequest('closedLidGuard',command==='start'?{command,seconds}:{command},command==='start'?120000:20000);

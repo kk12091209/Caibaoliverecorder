@@ -1,6 +1,10 @@
 import Foundation
 import Darwin
 
+func problem(_ message: String) -> NSError {
+    NSError(domain: "Caibo", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+}
+
 extension ISO8601DateFormatter {
     static var caibo: ISO8601DateFormatter {
         let value = ISO8601DateFormatter(); value.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return value

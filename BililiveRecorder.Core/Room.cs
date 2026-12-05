@@ -36,6 +36,9 @@ namespace BililiveRecorder.Core
         private readonly object recordStartLock = new object();
         private readonly SemaphoreSlim recordRetryDelaySemaphoreSlim = new SemaphoreSlim(1, 1);
         private readonly Timer timer;
+        private Task<bool>? pendingRoomInfo;
+        private long liveSignalVersion;
+        private static readonly bool measureOpening = Environment.GetEnvironmentVariable("CAIBO_MEASURE_BILIBILI_OPENING") == "1";
 
         private readonly IServiceScope scope;
         private readonly ILogger loggerWithoutContext;
@@ -158,6 +161,7 @@ namespace BililiveRecorder.Core
         public JObject? RawBilibiliApiJsonData { get; private set; }
 
         public bool Streaming { get => this.streaming; private set => this.SetField(ref this.streaming, value); }
+        public Guid? RecordingTaskId => this.recordTask?.SessionId;
 
         public bool AutoRecordForThisSession { get => this.DiskFullSessionId is null && this.autoRecordForThisSession; private set => this.SetField(ref this.autoRecordForThisSession, value); }
 
@@ -288,7 +292,6 @@ namespace BililiveRecorder.Core
 
             try
             {
-                // 如果直播状态从 false 改成 true，Room_PropertyChanged 会触发录制
                 await this.FetchRoomInfoAsync().ConfigureAwait(false);
 
                 this.StartDamakuConnection(delay: false);
@@ -299,16 +302,50 @@ namespace BililiveRecorder.Core
             }
         }
 
+        public async Task<bool> ProbeAutomaticRecordingAsync()
+        {
+            if (this.disposedValue || !this.RoomConfig.AutoRecord || this.RecordingHasOutput)
+                return true;
+            try
+            {
+                if (!await this.FetchRoomInfoAsync().ConfigureAwait(false))
+                    return false;
+                this.StartDamakuConnection(delay: false);
+                lock (this.recordStartLock)
+                {
+                    if (this.RoomConfig.AutoRecord && this.AutoRecordForThisSession)
+                        this.CreateAndStartNewRecordTask(skipFetchRoomInfo: true);
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                this.logger.Debug(ex, "自动录制补查暂未完成");
+                return false;
+            }
+        }
+
         #region Recording
 
-        /// <exception cref="Exception"/>
-        private async Task FetchRoomInfoAsync()
+        private Task<bool> FetchRoomInfoAsync()
         {
-            if (this.disposedValue)
-                return;
-            var room = (await this.apiClient.GetRoomInfoAsync(this.RoomConfig.RoomId).ConfigureAwait(false)).Data;
-            if (room != null && !this.disposedValue)
+            lock (this.recordStartLock)
             {
+                if (this.disposedValue) return Task.FromResult(false);
+                if (this.pendingRoomInfo is { IsCompleted: false }) return this.pendingRoomInfo;
+                return this.pendingRoomInfo = this.FetchRoomInfoCoreAsync(this.liveSignalVersion);
+            }
+        }
+
+        private async Task<bool> FetchRoomInfoCoreAsync(long signalAtRequest)
+        {
+            var room = (await this.apiClient.GetRoomInfoAsync(this.RoomConfig.RoomId).ConfigureAwait(false)).Data;
+            if (room == null) return false;
+            lock (this.recordStartLock)
+            {
+                // A room-info response in flight must not undo a newer LIVE or
+                // PREPARING push. The next probe can obtain a fresh snapshot.
+                if (this.disposedValue || signalAtRequest != this.liveSignalVersion && (room.Room.LiveStatus == 1) != this.Streaming) return false;
                 this.logger.Debug("拉取房间信息成功: {@room}", room);
 
                 this.BindDiskPermit(room.Room.RoomId, room.Room.ShortId);
@@ -326,15 +363,29 @@ namespace BililiveRecorder.Core
                     this.RouteRecovery.Reset();
                 if (this.lastRecordedLiveTime != this.liveTime)
                     this.lastRecordedLiveTime = null;
-                this.Streaming = room.Room.LiveStatus == 1;
-
                 this.Name = room.User.BaseInfo.Name;
-
                 this.RawBilibiliApiJsonData = room.RawBilibiliApiJsonData;
-
-                // allow danmaku client to connect
                 this.danmakuConnectHoldOff.Set();
+                this.SetStreaming(room.Room.LiveStatus == 1, fromRoomInfo: true);
+                return true;
             }
+        }
+
+        // Called under recordStartLock from the push and room-info paths.
+        private void SetStreaming(bool streaming, bool fromRoomInfo)
+        {
+            if (this.Streaming == streaming) return;
+            this.Streaming = streaming;
+            if (!streaming)
+            {
+                this.AutoRecordForThisSession = true;
+                return;
+            }
+            if (!this.RoomConfig.AutoRecord || !this.AutoRecordForThisSession) return;
+            if (measureOpening)
+                this.logger.Information("检测到开播；来源 {Source}；平台开播时间 {LiveTime}",
+                    fromRoomInfo ? "查房" : "LIVE", this.liveTime ?? "未知");
+            this.CreateAndStartNewRecordTask(skipFetchRoomInfo: fromRoomInfo);
         }
 
         // Bilibili can resolve a short room number to its permanent id. Only the
@@ -432,7 +483,10 @@ namespace BililiveRecorder.Core
                     try
                     {
                         if (!skipFetchRoomInfo || this.verifiedPermitRoomId == null || RecordingPolicy.FilePath != null && this.Uid <= 0)
-                            await this.FetchRoomInfoAsync();
+                        {
+                            if (!await this.FetchRoomInfoAsync() && !await this.FetchRoomInfoAsync())
+                                throw new IOException("尚未获得最新直播间状态。");
+                        }
 
                         if (!RecordingPolicy.Allows(this.Uid, this.RecordingPolicyContinuation))
                         {
@@ -453,6 +507,7 @@ namespace BililiveRecorder.Core
                             }
                             this.recordingLiveTime = this.liveTime;
                         }
+                        if (measureOpening) this.logger.Information("开始请求直播流；录制任务 {RecordingTaskId}", task.SessionId);
                         await task.StartAsync();
                     }
                     catch (RecordingRoutesDeferredException deferred)
@@ -837,14 +892,24 @@ namespace BililiveRecorder.Core
             {
                 case Api.Danmaku.DanmakuMsgType.LiveStart:
                     this.logger.Debug("推送直播开始");
-                    this.Streaming = true;
+                    lock (this.recordStartLock)
+                    {
+                        if (this.disposedValue) break;
+                        this.liveSignalVersion++;
+                        this.SetStreaming(true, fromRoomInfo: false);
+                    }
                     break;
                 case Api.Danmaku.DanmakuMsgType.LiveEnd:
                     this.logger.Debug("推送直播结束");
-                    this.liveTime = null;
-                    this.lastRecordedLiveTime = null;
-                    this.RouteRecovery.Reset();
-                    this.Streaming = false;
+                    lock (this.recordStartLock)
+                    {
+                        if (this.disposedValue) break;
+                        this.liveSignalVersion++;
+                        this.liveTime = null;
+                        this.lastRecordedLiveTime = null;
+                        this.RouteRecovery.Reset();
+                        this.SetStreaming(false, fromRoomInfo: false);
+                    }
                     break;
                 case Api.Danmaku.DanmakuMsgType.RoomChange:
                     this.logger.Debug("推送房间信息变更, {Title}, {AreaNameParent}, {AreaNameChild}", d.Title, d.ParentAreaName, d.AreaName);
@@ -898,7 +963,7 @@ namespace BililiveRecorder.Core
                     try
                     {
                         // 定时主动检查不需要错误重试
-                        await this.FetchRoomInfoAsync().ConfigureAwait(false);
+                        if (!await this.FetchRoomInfoAsync().ConfigureAwait(false)) return;
 
                         // 刚更新了房间信息不需要再获取一次
                         if (this.Streaming && this.AutoRecordForThisSession && this.RoomConfig.AutoRecord)
@@ -914,18 +979,6 @@ namespace BililiveRecorder.Core
         {
             switch (e.PropertyName)
             {
-                case nameof(this.Streaming):
-                    if (this.Streaming)
-                    {
-                        // 如果开播状态是通过广播消息获取的，本地的直播间信息就不是最新的，需要重新获取。
-                        if (this.AutoRecordForThisSession && this.RoomConfig.AutoRecord)
-                            this.CreateAndStartNewRecordTask(skipFetchRoomInfo: false);
-                    }
-                    else
-                    {
-                        this.AutoRecordForThisSession = true;
-                    }
-                    break;
                 case nameof(this.Title):
                     if (this.RoomConfig.CuttingByTitle)
                     {

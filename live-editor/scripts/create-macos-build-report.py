@@ -94,6 +94,23 @@ def verify_bundle(app, files, entitlements):
         require(plistlib.loads(raw) == entitlements, f"Runtime entitlements differ: {binary}")
 
 
+def verify_beta_power_test(app):
+    contents = app / "Contents"
+    info = plistlib.loads((contents / "Info.plist").read_bytes())
+    pilot = contents / "Resources/runtime/power-test"
+    components = {"CaiboPowerTestScriptSHA256": "macos-closed-lid-pilot.sh",
+                  "CaiboPowerTestToolSHA256": "CaiboPowerPilot"}
+    for key, name in components.items():
+        require(info.get(key) == sha256(pilot / name), f"Invalid power test resource: {name}")
+    subprocess.run(["/bin/bash", "-n", pilot / components["CaiboPowerTestScriptSHA256"]], check=True)
+    binary = pilot / components["CaiboPowerTestToolSHA256"]
+    subprocess.run(["/usr/bin/codesign", "--verify", "--strict", binary], check=True)
+    unprivileged = subprocess.run([binary], capture_output=True, timeout=5)
+    require(unprivileged.returncode == 77, "Guard did not refuse an unprivileged launch")
+    sample = subprocess.check_output([binary, "--preflight"], text=True, timeout=5)
+    require("thermal=" in sample and "disabled=" in sample, "Guard read-only preflight did not respond")
+
+
 def release_report(repo, output, qa):
     revision = revision_of(repo)
     info = read_json(repo / "live-editor/package.json")
@@ -117,11 +134,16 @@ def release_report(repo, output, qa):
         subprocess.run(["/usr/bin/ditto", "-x", "-k", archives[0], unpacked], check=True)
         app = unpacked / bundle_name
         verify_bundle(app, files, entitlements)
+        beta = info.get("releaseChannel") == "beta" and manifest["signing"] == "ad-hoc"
+        if beta:
+            verify_beta_power_test(app)
         mount = stage / "dmg"
         mount.mkdir()
         subprocess.run(["/usr/bin/hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mount, archives[1]], check=True)
         try:
             verify_bundle(mount / bundle_name, files, entitlements)
+            if beta:
+                verify_beta_power_test(mount / bundle_name)
         finally:
             subprocess.run(["/usr/bin/hdiutil", "detach", mount], check=True)
         resources = app / "Contents/Resources"
@@ -137,6 +159,8 @@ def release_report(repo, output, qa):
     require(revision_of(repo) == revision and receipts() == assets, "Candidate changed while being tested")
     checks = dict.fromkeys(("dmgManifest", "zipManifest", "signatureVerification", "runtimeEntitlements",
                             "packagedSourceAudit", "nativeWindowStartupShutdown"), "passed")
+    if beta:
+        checks["betaPowerTestBundle"] = "passed"
     write_report(qa / "macos-native-window.json", native)
     write_report(qa / "macos-archives.json", {"bundleFiles": len(files), "assets": assets,
                  **{key: checks[key] for key in ("dmgManifest", "zipManifest", "signatureVerification", "runtimeEntitlements")}})

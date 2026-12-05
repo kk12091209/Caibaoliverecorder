@@ -124,6 +124,7 @@ async function createManagedApp(options,runtime) {
   function validateCloseAction(value){if(!['ask','exit','background'].includes(value))throw new Error('请选择有效的关闭窗口方式。');}
   const packageInfo=JSON.parse(await fs.readFile(path.join(appRoot,'package.json'),'utf8'));
   const current={version:packageInfo.version,revision:packageInfo.buildRevision??1};
+  if(packageInfo.releaseChannel==='beta')current.channel='beta';
   if(packageInfo.buildRevision!==undefined&&!current.version.includes('-beta.'))current.buildId=buildIdentity(current);
   const updates=new Updates(store,{current,activity,...options.updateOptions});
   await runtime.startup('检查上次更新状态');
@@ -204,12 +205,29 @@ async function createManagedApp(options,runtime) {
       if(p!=='/internal/desktop'&&p!=='/internal/recorder-event'&&!requireLocalAccess(req,res,runtime))return;
       if(p==='/internal/desktop'){
         if(!runtime.authorized(req))return json(res,{error:'无效的桌面连接。'},403);
+        const mac=process.platform==='darwin'&&runtime.managed;
+        const bilibili=recorder.bilibili;
+        const closedLid=()=>bilibili.standby.snapshot(bilibili.rooms,bilibili.online&&!bilibili.quitting&&!closing&&!autoUpdate.applying);
         if(req.method==='POST'){
           const input=await body(req);
           if(input.action==='cancelUpdate'){await autoUpdate.cancel();return json(res,runtime.status(activity()));}
           else if(input.action==='applyUpdate')return json(res,{...runtime.status(activity()),...await autoUpdate.apply(input)});
           else if(input.action==='prepareUpdate'){const updatePath=await updates.installPath();return json(res,{...runtime.status(activity()),updatePath});}
-          else if(input.action==='heartbeat'){runtime.heartbeat(input.client,input.pid);diagnostics.desktop(input.client,input.pid,input.clientKind??'desktop');}
+          else if(input.action==='heartbeat'){
+            runtime.heartbeat(input.client,input.pid);
+            diagnostics.desktop(input.client,input.pid,input.clientKind??'desktop');
+            if(mac) {
+              if(typeof input.closedLidWatching==='boolean') {
+                bilibili.standby.heartbeat(input.closedLidWatching&&!runtime.stopping&&!autoUpdate.applying,input.bilibiliRescan);
+              }
+              return json(res,{...runtime.status(activity()),closeAction:closeAction(),closedLid:closedLid()});
+            }
+          }
+          else if(input.action==='closedLidPreflight'&&mac){
+            const status=closedLid();
+            const space=status.eligible>0&&await bilibili.lifecycle.hasRecordingSpace(bilibili.directory);
+            return json(res,{...runtime.status(activity()),closedLid:{...status,space}});
+          }
           else if(input.action==='diagnostic'){if(typeof input.message!=='string'||input.message.length>3000)throw new Error('运行记录无效。');diagnostics.record('桌面',input.message,{level:input.warning===true?'警告':'信息'});}
           else if(input.action==='detach'){runtime.clients.delete(input.client);diagnostics.record('桌面','关闭桌面连接',{important:true});}
           else if(input.action==='setCloseAction'){validateCloseAction(input.closeAction);store.setting('window-close-action',input.closeAction);}

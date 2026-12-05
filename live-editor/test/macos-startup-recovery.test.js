@@ -53,7 +53,9 @@ test('Mac startup retry reports progress, recovers late backends, and limits own
     await fs.writeFile(path.join(root, 'App.swift'), original.split('@main struct CaiboMain {')[0].replace(needle, 'lastStatus = try await backend.ensure(timeout: 1);'));
     const env = { ...process.env, TMPDIR: '/private/tmp', TMP: '/private/tmp', TEMP: '/private/tmp' };
     const executable = path.join(root, 'checks');
-    await run('xcrun', ['swiftc', '-swift-version', '5', '-module-cache-path', path.join(root, 'modules'), fileURLToPath(new URL('../desktop-macos/ProcessOwnership.swift', import.meta.url)), fileURLToPath(new URL('../desktop-macos/Repair.swift', import.meta.url)), fileURLToPath(new URL('../desktop-macos/Backend.swift', import.meta.url)), path.join(root, 'App.swift'), fileURLToPath(new URL('./helpers/macos-startup-recovery.swift', import.meta.url)), '-o', executable], { env, timeout: 45000 });
+    const files = ['ProcessOwnership', 'Repair', 'Backend', 'ClosedLidLease', 'ClosedLidPower', 'ClosedLidBetaPilot', 'ClosedLidController']
+      .map(name => fileURLToPath(new URL(`../desktop-macos/${name}.swift`, import.meta.url)));
+    await run('xcrun', ['swiftc', '-swift-version', '5', '-module-cache-path', path.join(root, 'modules'), ...files, path.join(root, 'App.swift'), fileURLToPath(new URL('./helpers/macos-startup-recovery.swift', import.meta.url)), '-o', executable], { env, timeout: 45000 });
     // The shared runner starts WebKit and several child processes under load.
     // Keep the scenario assertions and production recovery deadlines unchanged.
     const { stdout } = await run(executable, [root, process.execPath], { env, timeout: 30000 });

@@ -6,6 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { availableLocalPort, findOwnedCore, stopOwnedCore } from './local-endpoint.js';
 import { alive } from './service-runtime.js';
 import {BilibiliRooms,roomEnabled,defaultCoreConfig} from './bilibili-rooms.js';
+import {BilibiliStandby} from './bilibili-standby.js';
 import {RecordingRecovery} from './recording-recovery.js';
 import {hasRecordingSpace} from './recording-disk-space.js';
 import {inside} from './storage-files.js';
@@ -32,6 +33,17 @@ export class Recorder {
     this.pollBusy=false;this.process=null;this.childRunning=false;this.closed=false;this.monitoring=false;this.starting=null;
     this.failures=0;this.retryAt=0;this.shutdown=new AbortController();
     this.lifecycle={fetch,spawn,now:Date.now,isAlive:alive,availablePort:availableLocalPort,findOwned:findOwnedCore,stopProcess:stopOwnedCore,hasRecordingSpace,healthMs:2000,retryMs:1000,maxRetryMs:30000,startupMs:30000,startupPollMs:250,requestMs:10000,...lifecycle};
+    this.standby=new BilibiliStandby({
+      now:()=>performance.now(),
+      eligible:room=>room.autoRecord===true&&this.roomState.get(room.roomId)?.enabled===true
+        && !room.storageFullStopped && !room.policyPending
+        && !this.policy?.blocked('bilibili',confirmedOwner(room)),
+      probe:async id=>{
+        if(this.quitting||this.closed||!this.online||this.roomState.get(id)?.enabled!==true)return false;
+        const result=await this.api(`room/${id}/probe-auto-recording`,{});
+        return result?.checked===true;
+      },
+    });
     this.recovery=new RecordingRecovery({now:lifecycle.progressNow,report:(id,message,level='信息')=>store.diagnostics?.record('B站录制恢复',`房间 ${id}：${message}`,{level,important:true})});
     this.automaticPort=port===0;this.ownedEndpoint=null;this.quitting=false;
     if(this.automaticPort){const saved=store.setting('recorder-endpoint');if(saved?.directory===this.directory&&saved.executable===executable&&Number.isInteger(saved.pid)&&saved.pid>0&&saved.port>0&&saved.port<65536){this.ownedEndpoint=saved;this.port=saved.port;}}
@@ -168,6 +180,7 @@ export class Recorder {
         BREC_HLS_ENDPOINT:`http://127.0.0.1:${this.editorPort}/internal/recorder-hls`,
         BREC_HLS_TOKEN:this.webhookSecret,
         CAIBO_RECORDING_LATCH_DIR:this.roomState.diskLatch.directory,
+        ...(process.platform==='darwin'&&process.env.EDITOR_DESKTOP_MANAGED==='1'?{CAIBO_MEASURE_BILIBILI_OPENING:'1'}:{}),
         ...(this.policy ? {CAIBO_RECORDING_POLICY_FILE:this.policy.coreFile} : {}),
       };
       const child=this.lifecycle.spawn(this.executable,['run','--http-bind',`http://127.0.0.1:${this.port}`,'--http-basic-user','editor','--http-basic-pass',this.secret,'--enable-file-browser','false',this.directory],{windowsHide:true,detached:true,stdio:['ignore','pipe','pipe'],env});
@@ -211,6 +224,7 @@ export class Recorder {
       rooms=await this.applyRecordingPolicy(rooms);
       await this.recoverRecordings(rooms);
       this.assertOpen();this.rooms=this.roomState.capture(rooms,{prune:true}).map(room=>({...room,recordingHealth:this.recovery.health(room.roomId),recordingObservedAt:this.lifecycle.now()}));this.error='';
+      if (!this.quitting) void this.standby.tick(this.rooms);
       for(const session of this.store.all("SELECT * FROM sessions WHERE room>0 AND status IN ('recording','waiting')")){
         const room=this.rooms.find(r=>Number(r.roomId)===session.room);
         if(room&&!room.recording&&room.storageFullStopped){

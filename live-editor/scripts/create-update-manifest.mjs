@@ -1,4 +1,4 @@
-// Run only after both platform installers have been uploaded and verified.
+// Run after the installers for the requested release have been uploaded and verified.
 // Publish this file last, together with the release becoming public.
 import fs from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -29,12 +29,16 @@ function uploadedReport(release, name) {
   return {size:asset.size,sha256:asset.digest.slice(7)};
 }
 
-function requireFullAcceptance(windows, mac, version, revision) {
+function requireFullMacAcceptance(mac, sourceRevision) {
   const run = mac.fullRegression;
-  if (run?.sourceRevision !== windows.sourceRevision || run.coreProject !== 'BililiveRecorder.Core.UnitTests' ||
+  if (run?.sourceRevision !== sourceRevision || run.coreProject !== 'BililiveRecorder.Core.UnitTests' ||
       !Number.isSafeInteger(run.editorFiles) || run.editorFiles < 1 ||
       !/^[a-f0-9]{64}$/.test(run.editorLogSha256) || !/^[a-f0-9]{64}$/.test(run.coreTrxSha256))
     throw new Error('Missing full Mac release test run.');
+}
+
+function requireFullAcceptance(windows, mac, version, revision) {
+  requireFullMacAcceptance(mac,windows.sourceRevision);
   const old = windows.previousUpgrade;
   if (!old || !Number.isSafeInteger(old.buildRevision) || old.buildRevision < 1 ||
       !Number.isSafeInteger(old.changedFiles) || old.changedFiles < 1 ||
@@ -44,7 +48,37 @@ function requireFullAcceptance(windows, mac, version, revision) {
   }
 }
 
+function macBetaManifest(release,mac,notes,preview) {
+  const {version,buildRevision:revision,buildId,releaseRevision:sourceRevision}=mac;
+  const identity={version,revision,buildId,channel:'beta'};
+  if(preview||release.prerelease!==true||!buildId||release.tag_name!==publicationTag(identity))
+    throw new Error('Single-platform releases are supported only for a Mac preview.');
+  if(!/^[a-f0-9]{40}$/.test(sourceRevision)||mac.applicationSourceRevision!==sourceRevision||release.target_commitish!==sourceRevision)
+    throw new Error('Builds and release must use the same source revision.');
+  if(release.assets.some(asset=>asset.name==='windows-build.json'||asset.name.startsWith('BiliLiveEditor-')))
+    throw new Error('Mac-only preview contains a Windows build.');
+  requireFullMacAcceptance(mac,sourceRevision);
+  requireTestRun(mac.nodeTests,'editor');
+  requireTestRun(mac.coreTests,'recorder');
+  if(mac.nodeTests.sourceRevision!==sourceRevision||mac.coreTests.sourceRevision!==sourceRevision)
+    throw new Error('Mac tests must use the release source revision.');
+  requireChecks(mac.localChecks,['dmgManifest','zipManifest','nativeWindowStartupShutdown','signatureVerification','runtimeEntitlements','packagedSourceAudit','betaPowerTestBundle'],'Mac');
+  requireNotes(notes);
+  const name=packageName(version,'darwin-arm64'),{size,sha256}=uploadedReport(release,name);
+  const verified=mac.assets?.[name];
+  if(size>512*1024*1024||verified?.bytes!==size||verified?.sha256!==sha256)
+    throw new Error('Installer differs from the native build report: darwin-arm64');
+  return {schema:1,...identity,sourceRevision,notes,platforms:{'darwin-arm64':{name,size,sha256}},
+    reports:{'macos-build.json':uploadedReport(release,'macos-build.json')}};
+}
+
+function requireNotes(notes) {
+  if(!Array.isArray(notes)||!notes.length||notes.length>12||notes.some(note=>typeof note!=='string'||note.length>500))
+    throw new Error('Provide concise update notes.');
+}
+
 export function createUpdateManifest(release, windows, mac, notes, preview, previewRelease) {
+  if(windows===null)return macBetaManifest(release,mac,notes,preview);
   const version=windows.version,revision=windows.buildRevision??1;
   const build=windows.buildId===undefined?{}:{buildId:windows.buildId,channel:release.prerelease?'beta':'stable'};
   const tag=publicationTag({version,revision,...build});
@@ -64,7 +98,7 @@ export function createUpdateManifest(release, windows, mac, notes, preview, prev
      (!legacyMacTests && mac.coreTests.sourceRevision!==windows.sourceRevision))
     throw new Error('Mac tests must use the release source revision.');
   requireChecks(mac.localChecks,['dmgManifest','zipManifest','nativeWindowStartupShutdown','signatureVerification','runtimeEntitlements','packagedSourceAudit'],'Mac');
-  if(!Array.isArray(notes)||!notes.length||notes.length>12||notes.some(note=>typeof note!=='string'||note.length>500))throw new Error('Provide concise update notes.');
+  requireNotes(notes);
   const platforms={};
   for(const platform of ['win32-x64','darwin-arm64']){
     const name=packageName(version,platform),assets=release.assets.filter(asset=>asset.name===name);
@@ -113,10 +147,11 @@ export function verifyPromotion(preview, stable, previewRelease) {
 }
 export async function readReleaseReports(releaseFile,windowsFile,macFile,previewFile,previewReleaseFile) {
   const [release,windowsBytes,macBytes,preview]=await Promise.all([
-    readJson(releaseFile),fs.readFile(windowsFile),fs.readFile(macFile),
+    readJson(releaseFile),windowsFile==='-'?null:fs.readFile(windowsFile),fs.readFile(macFile),
     previewFile?readJson(previewFile).then(envelope=>readSignedManifest(envelope)):undefined
   ]);
   const [windows,mac]=[windowsBytes,macBytes].map((bytes,index)=>{
+    if(bytes===null)return null;
     const expected=uploadedReport(release,reportNames[index]);
     if(expected.size!==bytes.length || expected.sha256!==createHash('sha256').update(bytes).digest('hex'))
       throw new Error(`Local native report differs from the uploaded file: ${reportNames[index]}`);

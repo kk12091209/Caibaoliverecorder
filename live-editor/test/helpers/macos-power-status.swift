@@ -1,8 +1,6 @@
 import Foundation
 import IOKit.pwr_mgt
 
-func problem(_ message: String) -> NSError { NSError(domain: "PowerStatusChecks", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
-
 @main struct PowerStatusChecks {
     static func main() throws {
         func expect(_ actual: String, _ expected: String) {

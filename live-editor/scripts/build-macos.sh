@@ -7,6 +7,14 @@ VERSION=$(node -p "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')
 OUTPUT="${1:-$ROOT/release/macOS/$VERSION}"
 [[ ! -e "$OUTPUT" ]] || { echo "输出目录已存在，请选择新目录：$OUTPUT" >&2; exit 1; }
 for tool in node dotnet swiftc; do command -v "$tool" >/dev/null || { echo '请先运行 prepare-macos.sh'; exit 1; }; done
+IDENTITY="${MACOS_SIGN_IDENTITY:--}"
+if [[ "$IDENTITY" != '-' && "$IDENTITY" != 'Developer ID Application:'* ]]; then echo '公开签名请使用 Developer ID Application 证书。' >&2; exit 1; fi
+MAC_POWER_TEST="${CAIBO_MAC_POWER_TEST:-0}"
+if [[ "$MAC_POWER_TEST" != 0 && ( "$MAC_POWER_TEST" != 1 || "$IDENTITY" != '-' ) ]]; then echo '本机合盖试验只用于临时签名的 Mac 测试版。' >&2; exit 1; fi
+if [[ "$MAC_POWER_TEST" == 1 && "$(node -p "require(process.argv[1]).releaseChannel" "$ROOT/live-editor/package.json")" != beta ]]; then
+  echo '请从声明为测试版的源码构建合盖试验。' >&2
+  exit 1
+fi
 cd "$ROOT/live-editor"
 npm run build
 cd "$ROOT"
@@ -22,7 +30,22 @@ RESOURCES="$CONTENTS/Resources"
 mkdir -p "$CONTENTS/MacOS" "$RESOURCES/live-editor" "$RESOURCES/runtime/node" "$RESOURCES/runtime/ffmpeg" "$RESOURCES/licenses"
 # Some Xcode Swift drivers trap with a non-ASCII TMPDIR. Node tests still use
 # the canonical project directory; only the compiler uses macOS's temp root.
-TMPDIR=/private/tmp TMP=/private/tmp TEMP=/private/tmp xcrun swiftc -swift-version 5 -O -j 1 -target arm64-apple-macos14.0 -module-cache-path "$ROOT/.tools/swift-module-cache" -framework AppKit -framework WebKit -framework IOKit live-editor/desktop-macos/ProcessOwnership.swift live-editor/desktop-macos/Repair.swift live-editor/desktop-macos/Backend.swift live-editor/desktop-macos/App.swift -o "$CONTENTS/MacOS/CaiboDesktop"
+SWIFT_FLAGS=(-swift-version 5 -O -j 1 -target arm64-apple-macos14.0 -module-cache-path "$ROOT/.tools/swift-module-cache")
+POWER_SOURCES=(live-editor/desktop-macos/ClosedLidLease.swift live-editor/desktop-macos/ClosedLidPower.swift live-editor/desktop-macos/ProcessOwnership.swift)
+TMPDIR=/private/tmp TMP=/private/tmp TEMP=/private/tmp xcrun swiftc "${SWIFT_FLAGS[@]}" -framework AppKit -framework WebKit -framework IOKit -framework ServiceManagement -framework Security -framework Network "${POWER_SOURCES[@]}" live-editor/desktop-macos/ClosedLidBetaPilot.swift live-editor/desktop-macos/ClosedLidController.swift live-editor/desktop-macos/Repair.swift live-editor/desktop-macos/Backend.swift live-editor/desktop-macos/App.swift -o "$CONTENTS/MacOS/CaiboDesktop"
+if [[ "$IDENTITY" != '-' ]]; then
+  TMPDIR=/private/tmp TMP=/private/tmp TEMP=/private/tmp xcrun swiftc "${SWIFT_FLAGS[@]}" -framework IOKit -framework SystemConfiguration -framework Security "${POWER_SOURCES[@]}" live-editor/desktop-macos/ClosedLidPowerHelper.swift -o "$CONTENTS/MacOS/CaiboPowerHelper"
+  mkdir -p "$CONTENTS/Library/LaunchDaemons"
+  cp live-editor/desktop-macos/ClosedLidPowerDaemon.plist "$CONTENTS/Library/LaunchDaemons/io.github.kk12091209.caibo.power.plist"
+  /usr/bin/plutil -lint "$CONTENTS/Library/LaunchDaemons/io.github.kk12091209.caibo.power.plist"
+fi
+if [[ "$MAC_POWER_TEST" == 1 ]]; then
+  pilot="$RESOURCES/runtime/power-test"
+  mkdir -p "$pilot"
+  TMPDIR=/private/tmp TMP=/private/tmp TEMP=/private/tmp xcrun swiftc "${SWIFT_FLAGS[@]}" -framework IOKit -framework SystemConfiguration -framework Security -D CAIBO_POWER_PILOT "${POWER_SOURCES[@]}" live-editor/desktop-macos/ClosedLidPowerHelper.swift -o "$pilot/CaiboPowerPilot"
+  /bin/bash -n live-editor/scripts/macos-closed-lid-pilot.sh
+  cp live-editor/scripts/macos-closed-lid-pilot.sh "$pilot/"
+fi
 node live-editor/scripts/build-live-resource-helper.mjs "$RESOURCES/runtime/resources/live-system-resources"
 node live-editor/scripts/build-cookie-helper.mjs "$RESOURCES/runtime/credentials/cookie-protection"
 cp -R live-editor/server live-editor/shared live-editor/dist "$RESOURCES/live-editor/"
@@ -76,10 +99,11 @@ system_version=match[1]
 p={'CFBundleIdentifier':'io.github.kk12091209.caibo','CFBundleName':'菜播·录包机','CFBundleDisplayName':'菜播·录包机','CFBundleExecutable':'CaiboDesktop','CFBundlePackageType':'APPL','CFBundleShortVersionString':system_version,'CFBundleVersion':system_version,'CaiboReleaseVersion':version,'CFBundleIconFile':'AppIcon','LSMinimumSystemVersion':'14.0','NSPrincipalClass':'NSApplication','NSHighResolutionCapable':True,'NSHumanReadableCopyright':'糊涂小菜包 · GPL-3.0','NSAppTransportSecurity':{'NSAllowsLocalNetworking':True,'NSExceptionDomains':{'127.0.0.1':{'NSExceptionAllowsInsecureHTTPLoads':True}}}}
 with (app/'Contents/Info.plist').open('wb') as out:plistlib.dump(p,out)
 PY
-IDENTITY="${MACOS_SIGN_IDENTITY:--}"
-if [[ "$IDENTITY" != '-' && "$IDENTITY" != 'Developer ID Application:'* ]]; then echo '公开签名请使用 Developer ID Application 证书。' >&2; exit 1; fi
 SIGN_ARGS=(--force --sign "$IDENTITY")
 if [[ "$IDENTITY" != '-' ]]; then SIGN_ARGS+=(--options runtime --timestamp); fi
+if [[ -f "$CONTENTS/MacOS/CaiboPowerHelper" ]]; then
+  codesign "${SIGN_ARGS[@]}" --identifier io.github.kk12091209.caibo.power "$CONTENTS/MacOS/CaiboPowerHelper"
+fi
 while IFS= read -r -d '' file; do
   if file -b "$file" | grep -q 'Mach-O'; then
     case "$(basename "$file")" in
@@ -88,6 +112,19 @@ while IFS= read -r -d '' file; do
     esac
   fi
 done < <(find "$RESOURCES/runtime" -type f -print0)
+if [[ "$MAC_POWER_TEST" == 1 ]]; then
+  python3 - "$CONTENTS" <<'PY'
+import hashlib,plistlib,sys
+from pathlib import Path
+contents=Path(sys.argv[1])
+pilot=contents/'Resources/runtime/power-test'
+path=contents/'Info.plist'
+info=plistlib.loads(path.read_bytes())
+for key,name in [('CaiboPowerTestScriptSHA256','macos-closed-lid-pilot.sh'),('CaiboPowerTestToolSHA256','CaiboPowerPilot')]:
+    info[key]=hashlib.sha256((pilot/name).read_bytes()).hexdigest()
+path.write_bytes(plistlib.dumps(info))
+PY
+fi
 codesign "${SIGN_ARGS[@]}" "$APP"
 codesign --verify --deep --strict "$APP"
 python3 - "$APP" "$OUTPUT" "$IDENTITY" <<'PY'

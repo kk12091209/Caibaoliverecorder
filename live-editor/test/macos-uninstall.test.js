@@ -14,7 +14,8 @@ test('Mac 完整卸载与 Node 共用独占数据锁，拒绝活动写入、错�
   await fs.mkdir(data);await fs.mkdir(path.join(root,'QA.app'));
   const source=await fs.readFile(path.join(editor,'desktop-macos/App.swift'),'utf8');await fs.writeFile(path.join(root,'App.swift'),source.split('@main struct CaiboMain {')[0]);
   const executable=path.join(root,'checks'),env={...process.env,TMPDIR:'/private/tmp',TMP:'/private/tmp',TEMP:'/private/tmp'};
-  await run('xcrun',['swiftc','-swift-version','5','-module-cache-path',root+'/modules',...['ProcessOwnership','Repair','Backend'].map(n=>path.join(editor,'desktop-macos',n+'.swift')),root+'/App.swift',path.join(editor,'test/helpers/macos-uninstall.swift'),'-o',executable],{env,timeout:45000});
+  const files=['ProcessOwnership','Repair','Backend','ClosedLidLease','ClosedLidPower','ClosedLidBetaPilot','ClosedLidController'];
+  await run('xcrun',['swiftc','-swift-version','5','-module-cache-path',root+'/modules',...files.map(n=>path.join(editor,'desktop-macos',n+'.swift')),root+'/App.swift',path.join(editor,'test/helpers/macos-uninstall.swift'),'-o',executable],{env,timeout:45000});
   assert.match((await run(executable,['validate',root],{env})).stdout,/PASS/);
   runtime=await ServiceRuntime.acquire(data,editor);assert.match((await run(executable,['locked',root],{env})).stdout,/PASS/);await runtime.release();runtime=null;
   child=spawn(executable,['hold',root],{env,stdio:['ignore','pipe','pipe']});exited=once(child,'exit');let output='';child.stdout.on('data',chunk=>output+=chunk);

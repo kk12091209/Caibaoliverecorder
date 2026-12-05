@@ -47,6 +47,11 @@ export function newerRelease(candidate, current) {
 export function packageName(version, platform) {
   return platform==='win32-x64' ? `BiliLiveEditor-${version}-win-x64-setup.exe` : platform==='darwin-arm64' ? `Caibo-${version}-macos-arm64.dmg` : '';
 }
+function macOnlyPreview(manifest) {
+  const platforms=manifest.platforms;
+  return manifest.channel==='beta' && platforms && Object.hasOwn(platforms,'darwin-arm64') &&
+    Object.keys(platforms).length===1;
+}
 export function publicationTag(manifest) {
   releaseIdentity(manifest);
   if(manifest.buildId){
@@ -70,6 +75,7 @@ export function validateUpdate(release, manifest, current, platform, { beta = fa
   const sameBuild=!!manifest.buildId&&manifest.buildId===current.buildId;
   const newer=newerRelease(manifest,current);
   if(!newer&&!(sameBuild&&observeBuild))return null;
+  if(prerelease&&macOnlyPreview(manifest)&&platform!=='darwin-arm64')return null;
   const item=manifest.platforms?.[platform],name=packageName(manifest.version,platform);
   if(!name||!item||item.name!==name||!/^[a-f0-9]{64}$/.test(item.sha256)||!Number.isSafeInteger(item.size)||item.size<=0||item.size>MAX_PACKAGE)fail('尚无适用于当前系统的更新包。');
   const asset=releaseAsset(release,name);
@@ -84,7 +90,8 @@ export function validateUpdate(release, manifest, current, platform, { beta = fa
 export function validateMirrorUpdate(envelope, current, platform, publicKey = UPDATE_PUBLIC_KEY, {beta=false,observeBuild} = {}) {
   const manifest = readSignedManifest(envelope, publicKey);
   const tag=publicationTag(manifest);
-  const assets = ['win32-x64', 'darwin-arm64'].map(id => {
+  const targets=beta&&macOnlyPreview(manifest)?['darwin-arm64']:['win32-x64','darwin-arm64'];
+  const assets = targets.map(id => {
     const item = manifest.platforms?.[id];
     if (!item || item.name !== packageName(manifest.version, id) || !/^[a-f0-9]{64}$/.test(item.sha256) || !Number.isSafeInteger(item.size) || item.size <= 0 || item.size > MAX_PACKAGE) fail('菜包更新文件信息无效。');
     return { ...item, state: 'uploaded', digest: `sha256:${item.sha256}`, browser_download_url: `https://github.com/${UPDATE_REPOSITORY}/releases/download/${tag}/${item.name}` };
@@ -287,7 +294,8 @@ export class Updates {
         const response=await caibaoFetch(url,{fetcher:this.fetcher,signal:primarySignal});
         received=true;
         const envelope=JSON.parse((await boundedBytes(response,131072)).toString('utf8'));
-        return validateMirrorUpdate(envelope,baseline,this.platform,this.mirrorPublicKey,{beta,observeBuild});
+        const mirrored=validateMirrorUpdate(envelope,baseline,this.platform,this.mirrorPublicKey,{beta,observeBuild});
+        if(mirrored||!beta||this.platform!=='darwin-arm64')return mirrored;
       }catch(error){
         if(signal.aborted||this.closed||received||error.trustFailure)throw error;
       }

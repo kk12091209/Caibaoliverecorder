@@ -17,6 +17,17 @@ const signed = manifest => {
   const data = Buffer.from(JSON.stringify(manifest));
   return { schema: 1, keyId: UPDATE_KEY_ID, data: data.toString('base64'), signature: sign(null, data, keys.privateKey).toString('base64') };
 };
+test('签名 Mac 测试清单供 Mac 使用，Windows 保持当前版本',()=>{
+  const version='0.4.13',name=packageName(version,'darwin-arm64');
+  const manifest={schema:1,version,revision:1,buildId:'0.4.13-r1',channel:'beta',notes:['合盖守播试验'],
+    platforms:{'darwin-arm64':{name,size:42,sha256:'a'.repeat(64)}}};
+  const installed={version:'0.4.12',revision:6,buildId:'0.4.12-r6'};
+  const mac=validateMirrorUpdate(signed(manifest),installed,'darwin-arm64',keys.publicKey,{beta:true});
+  assert.equal(mac.name,name);
+  assert.equal(mac.fallbackUrl,`https://github.com/${UPDATE_REPOSITORY}/releases/download/v0.4.13-beta.1/${name}`);
+  assert.equal(validateMirrorUpdate(signed(manifest),installed,'win32-x64',keys.publicKey,{beta:true}),null);
+  assert.throws(()=>validateMirrorUpdate(signed({...manifest,channel:'stable'}),installed,'darwin-arm64',keys.publicKey));
+});
 async function fixture(t, platform = 'win32-x64', installed = current) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'caibo-channels-'));
   const store = new Store(root), calls = [], modes = {};

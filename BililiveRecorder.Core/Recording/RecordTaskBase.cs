@@ -45,6 +45,9 @@ namespace BililiveRecorder.Core.Recording
         private readonly object backupLock = new();
         private BilibiliRecordingSource? activeSource;
         private BilibiliBackupProbe? backupProbe;
+        private static readonly bool measureOpening = Environment.GetEnvironmentVariable("CAIBO_MEASURE_BILIBILI_OPENING") == "1";
+        private int reportedFirstMedia;
+        private int reportedFirstVideo;
 
         private int partIndex = 0;
 
@@ -254,6 +257,13 @@ namespace BililiveRecorder.Core.Recording
         {
             var now = this.progressClock.ElapsedMilliseconds;
             if (!this.progressWatchdog.Written(now, bytes, videoTimestamp, audioTimestamp) || this.ct.IsCancellationRequested) return;
+            if (measureOpening)
+            {
+                if (Interlocked.Exchange(ref this.reportedFirstMedia, 1) == 0)
+                    this.logger.Information("首次有效媒体写入；录制任务 {RecordingTaskId}", this.SessionId);
+                if (videoTimestamp >= 0 && Interlocked.Exchange(ref this.reportedFirstVideo, 1) == 0)
+                    this.logger.Information("首次视频写入；录制任务 {RecordingTaskId}；媒体时间戳 {VideoTimestamp}", this.SessionId, videoTimestamp);
+            }
             if (Volatile.Read(ref this.activeRouteState) == 0 && this.SupportsBilibiliPrewarm)
             {
                 if (this.lastEffectiveOutputMs < 0 || now - this.lastEffectiveOutputMs > 8000) this.stableSinceMs = now;

@@ -20,3 +20,15 @@ test('Mac 休眠检测区分合盖策略、缺失信息和本应用防休眠，�
     fileURLToPath(new URL('./helpers/macos-power-status.swift',import.meta.url)),'-o',executable],{env,timeout:120000});
   const {stdout}=await run(executable,[],{env,timeout:10000});assert.match(stdout,/PASS power state checks/);t.diagnostic(stdout.trim());
 });
+
+test('Mac 守播的电量、热状态、心跳和收尾时限',{skip:process.platform!=='darwin'||process.arch!=='arm64',timeout:150000},async t=>{
+  const root=await fs.mkdtemp('/private/tmp/caibo-closed-lid-');
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const executable=path.join(root,'checks'),env={...process.env,TMPDIR:'/private/tmp',TMP:'/private/tmp',TEMP:'/private/tmp'};
+  const sources=['../desktop-macos/ClosedLidLease.swift','../desktop-macos/ClosedLidPower.swift','./helpers/macos-closed-lid.swift'];
+  await run('xcrun',['swiftc','-swift-version','5','-j','1','-module-cache-path',path.join(root,'modules'),
+    '-framework','IOKit','-framework','Security',...sources.map(file=>fileURLToPath(new URL(file,import.meta.url))),'-o',executable],
+  {env,timeout:120000});
+  const {stdout}=await run(executable,[],{env,timeout:10000});
+  assert.match(stdout,/PASS closed lid lease and power limits/);
+});

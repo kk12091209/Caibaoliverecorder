@@ -1,0 +1,333 @@
+"""Run an isolated Bilibili candidate or a local opening fixture on a real Mac."""
+import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import socket
+import struct
+import subprocess
+import threading
+import time
+from urllib.request import build_opener, ProxyHandler, Request
+
+
+def snapshot():
+    lid = subprocess.check_output(
+        ["/usr/sbin/ioreg", "-r", "-k", "AppleClamshellState", "-d", "1"], text=True, timeout=4
+    )
+    power = subprocess.check_output(["/usr/bin/pmset", "-g", "batt"], text=True, timeout=4)
+    closed = re.search(r'"AppleClamshellState" = (Yes|No)', lid)
+    battery = re.search(r"(\d+)%", power)
+    return {
+        "at": time.time(),
+        "closed": closed.group(1) == "Yes" if closed else None,
+        "batteryOnly": "Battery Power" in power,
+        "percent": int(battery.group(1)) if battery else None,
+    }
+
+
+def wait_for(check, seconds, message):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        result = check()
+        if result:
+            return result
+        time.sleep(0.25)
+    raise RuntimeError(message)
+
+
+def request(origin, route, headers, data=None):
+    if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", origin):
+        raise RuntimeError("Unexpected local endpoint")
+    message = Request(origin + route, headers={**headers, "Content-Type": "application/json"},
+                      data=json.dumps(data).encode() if data is not None else None)
+    with build_opener(ProxyHandler({})).open(message, timeout=5) as result:
+        return json.load(result)
+
+
+def write_config(folder, room, settings=None):
+    folder.mkdir(parents=True, mode=0o700)
+
+    def optional(value):
+        return {"HasValue": True, "Value": value}
+
+    config = {"version": 3, "global": {key: optional(value) for key, value in (settings or {}).items()},
+              "rooms": [{"RoomId": optional(room), "AutoRecord": optional(True)}]}
+    (folder / "config.json").write_text(json.dumps(config))
+
+
+def stop_child(proc):
+    if proc.poll() is not None:
+        return
+    proc.send_signal(signal.SIGINT)
+    try:
+        proc.wait(timeout=12)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def watch(app, evidence, room, seconds):
+    data = evidence / "data"
+    exports = evidence / "exports"
+    preferences = evidence / "preferences"
+    exports.mkdir(mode=0o700)
+    preferences.mkdir(mode=0o700)
+    write_config(data / "originals", room)
+    native = app / "Contents/MacOS/CaiboDesktop"
+    env = {**os.environ, "CAIBO_DATA_ROOT": str(data), "CAIBO_EXPORT_ROOT": str(exports),
+           "CFFIXED_USER_HOME": str(preferences), "CAIBO_CLOSED_LID_PILOT": "1"}
+    with (evidence / "native.log").open("w") as log, (evidence / "samples.ndjson").open("w", buffering=1) as samples:
+        proc = subprocess.Popen([native, "-ApplePersistenceIgnoreState", "YES"], env=env,
+                                stdout=log, stderr=subprocess.STDOUT)
+        origin, headers = None, {}
+        try:
+            descriptor = data / "desktop-service.json"
+            wait_for(descriptor.is_file, 45, "Isolated recorder did not start")
+            record = json.loads(descriptor.read_text())
+            if Path(record["dataPath"]).resolve() != data:
+                raise RuntimeError("Desktop data path mismatch")
+            origin, headers = record["origin"], {"X-Caibo-Instance": record["token"]}
+            print(f"Isolated candidate running. Evidence: {evidence}", flush=True)
+            deadline = time.monotonic() + seconds
+            previous = None
+            while time.monotonic() < deadline and proc.poll() is None:
+                result = snapshot()
+                try:
+                    status = request(origin, "/internal/desktop", headers, {"action": "closedLidPreflight"})
+                    result.update(status.get("closedLid", {}))
+                except OSError:
+                    result["backendTimeout"] = True
+                samples.write(json.dumps(result) + "\n")
+                state = tuple(result.get(key) for key in ("closed", "batteryOnly", "online", "listening", "connecting"))
+                if state != previous:
+                    print(json.dumps(result), flush=True)
+                    previous = state
+                time.sleep(3)
+        finally:
+            if proc.poll() is None and origin:
+                try:
+                    response = request(origin, "/internal/desktop", headers, {"action": "quit", "confirmed": True})
+                    if response.get("quitAccepted"):
+                        proc.terminate()
+                        proc.wait(timeout=5)
+                        wait_for(lambda: not descriptor.exists(), 40, "Isolated backend did not complete shutdown")
+                except OSError:
+                    pass
+            stop_child(proc)
+
+
+def fixture(app, evidence, after_lid, standby_seconds, trigger):
+    runtime = app / "Contents/Resources/runtime"
+    ffmpeg = runtime / "ffmpeg/ffmpeg"
+    ffprobe = runtime / "ffmpeg/ffprobe"
+    media = evidence / "fixture.flv"
+    subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "8",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-g", "10", "-c:a", "aac", "-f", "flv", media],
+                   check=True, timeout=20)
+    room = 25034104
+    opened = threading.Event()
+    sent_media = threading.Event()
+    end_stream = threading.Event()
+    connection_ready = threading.Event()
+    fixture_done = threading.Event()
+    transfers = []
+    raw = media.read_bytes()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args):
+            pass
+
+        def open_websocket(self):
+            accepted = hashlib.sha1((self.headers["Sec-WebSocket-Key"] +
+                                     "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+            self.send_response(101)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", base64.b64encode(accepted).decode())
+            self.end_headers()
+            self.close_connection = True
+            self.connection.settimeout(4)
+            header = self.rfile.read(2)
+            if len(header) < 2 or header[0] & 15 != 2:
+                return
+            length = header[1] & 127
+            if length == 126:
+                length = int.from_bytes(self.rfile.read(2), "big")
+            if length < 16 or length > 4096:
+                return
+            mask = self.rfile.read(4) if header[1] & 128 else bytes(4)
+            body = bytes(b ^ mask[i % 4] for i, b in enumerate(self.rfile.read(length)))
+            if len(body) != length or body[8:12] != b"\0\0\0\x07":
+                return
+
+            def send(operation, content):
+                packet = struct.pack(">IHHII", 16 + len(content), 16, 1, operation, 1) + content
+                self.wfile.write(bytes([0x82, len(packet)]) + packet)
+                self.wfile.flush()
+
+            try:
+                send(8, b'{"code":0}')
+                connection_ready.set()
+                while not opened.wait(1):
+                    if fixture_done.is_set():
+                        return
+                    send(3, bytes(4))
+                send(5, json.dumps({"cmd": "LIVE", "roomid": room}).encode())
+                while not end_stream.wait(1):
+                    send(3, bytes(4))
+            except OSError:
+                pass
+
+        def do_GET(self):
+            if trigger == "push" and self.headers.get("Upgrade", "").lower() == "websocket":
+                self.open_websocket()
+                return
+            route = self.path.split("?")[0].split("/")[-1]
+            if route == "fixture.flv":
+                transfers.append(time.time())
+                self.send_response(200)
+                self.send_header("Content-Type", "video/x-flv")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                try:
+                    for offset in range(0, len(raw), 4096):
+                        block = raw[offset:offset + 4096]
+                        self.wfile.write(f"{len(block):x}\r\n".encode() + block + b"\r\n")
+                        self.wfile.flush()
+                        time.sleep(0.035)
+                    sent_media.set()
+                    end_stream.wait(15)
+                    self.wfile.write(b"0\r\n\r\n")
+                except OSError:
+                    pass
+                return
+            code, data = 0, {}
+            if route == "getInfoByRoom":
+                data = {"room_info": {"room_id": room, "uid": 123, "live_status": int(opened.is_set()),
+                                      "title": "合盖开播验证", "area_id": 1, "parent_area_id": 1},
+                        "anchor_info": {"base_info": {"uname": "试验直播间"}}}
+            elif route == "getDanmuInfo" and trigger == "push":
+                data = {"token": "fixture", "host_list": [{"host": "127.0.0.1", "port": 0, "wss_port": 0,
+                                                         "ws_port": server.server_port}]}
+            elif route == "getRoomPlayInfo":
+                codec = {"codec_name": "avc", "base_url": "/fixture.flv", "current_qn": 10000,
+                         "accept_qn": [10000], "url_info": [{"host": origin, "extra": ""}]}
+                stream = {"protocol_name": "http_stream", "format": [{"format_name": "flv", "codec": [codec]}]}
+                data = {"live_status": int(opened.is_set()), "encrypted": False,
+                        "playurl_info": {"playurl": {"stream": [stream]}}}
+            else:
+                code = -404
+            payload = json.dumps({"code": code, "data": data}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    origin = f"http://127.0.0.1:{server.server_port}"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    data_dir = evidence / "originals"
+    write_config(data_dir, room, {"LiveApiHost": origin, "TimingCheckInterval": 180, "CuttingMode": 0, "DanmakuTransport": 2})
+    with socket.socket() as available:
+        available.bind(("127.0.0.1", 0))
+        core_origin = f"http://127.0.0.1:{available.getsockname()[1]}"
+    password = secrets.token_hex(20)
+    auth = {"Authorization": "Basic " + base64.b64encode(f"fixture:{password}".encode()).decode()}
+    env = {**os.environ, "BREC_EPHEMERAL_AUTH": "0", "BILILIVERECORDER_DISABLE_FILE_LOG": "1",
+           "CAIBO_MEASURE_BILIBILI_OPENING": "1"}
+    route = f"/api/room/{room}/probe-auto-recording"
+    report = {"trigger": trigger}
+    with (evidence / "core.log").open("w") as log:
+        proc = subprocess.Popen([runtime / "recorder/BililiveRecorder.Cli", "run", "--http-bind", core_origin,
+                                 "--http-basic-user", "fixture", "--http-basic-pass", password,
+                                 "--enable-file-browser", "false", data_dir], env=env, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            def checked():
+                try:
+                    return request(core_origin, route, auth, {}).get("checked") is True
+                except OSError:
+                    return False
+
+            wait_for(checked, 40, "Core did not complete an idle room check. See core.log.")
+            if trigger == "push" and not connection_ready.wait(14):
+                raise RuntimeError("Core did not authenticate to the fixture WebSocket")
+            if transfers:
+                raise RuntimeError("Recording started while the fixture was offline")
+            print("Fixture is in standby", flush=True)
+            if after_lid:
+                wait_for(lambda: (state := snapshot())["closed"] and state["batteryOnly"], 300,
+                         "Waited five minutes for battery-only lid closure")
+                time.sleep(standby_seconds)
+                state = snapshot()
+                if not state["closed"] or not state["batteryOnly"]:
+                    raise RuntimeError("Lid opened or power changed before fixture broadcast")
+            report["opening"] = snapshot()
+            opened.set()
+            if trigger == "probe":
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    checks = list(pool.map(lambda _: checked(), range(2)))
+                if not all(checks):
+                    raise RuntimeError("Concurrent automatic recording probes did not complete")
+            recording = wait_for(lambda: next(iter(data_dir.rglob("*.flv")), None), 10, "No recording created")
+            wait_for(lambda: "首次视频写入" in (evidence / "core.log").read_text(errors="replace"), 20,
+                     "Core did not confirm a video write")
+            expected = "来源 LIVE" if trigger == "push" else "来源 查房"
+            if expected not in (evidence / "core.log").read_text(errors="replace"):
+                raise RuntimeError(f"Unexpected opening trigger. Expected {expected}")
+            report["videoWrite"] = snapshot()
+            if not sent_media.wait(12):
+                raise RuntimeError("Fixture did not finish sending video")
+            opened.clear()
+            status = request(core_origin, f"/api/room/{room}/refresh", auth, {})
+            if status.get("streaming") is not False:
+                raise RuntimeError("Core did not detect the end of the fixture broadcast")
+            end_stream.set()
+            stop_child(proc)
+            probe = subprocess.check_output([ffprobe, "-v", "error", "-show_entries", "format=duration:stream=codec_type",
+                                             "-of", "json", recording], text=True)
+            report["media"] = json.loads(probe)
+            report["streamRequests"] = len(transfers)
+            report["mediaPath"] = str(recording)
+            if len(transfers) != 1 or {item["codec_type"] for item in report["media"]["streams"]} != {"audio", "video"}:
+                raise RuntimeError("Expected one recording with audio and video")
+            subprocess.run([ffmpeg, "-v", "error", "-xerror", "-i", recording, "-f", "null", "-"], check=True, timeout=12)
+            (evidence / "fixture-result.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+            print(json.dumps(report, ensure_ascii=False), flush=True)
+        finally:
+            fixture_done.set()
+            end_stream.set()
+            stop_child(proc)
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=("watch", "fixture"))
+    parser.add_argument("app", type=Path)
+    parser.add_argument("evidence", type=Path)
+    parser.add_argument("--room", type=int, default=1852631778)
+    parser.add_argument("--seconds", type=int, default=1200)
+    parser.add_argument("--after-lid", action="store_true")
+    parser.add_argument("--standby-seconds", type=int, choices=range(20, 601), metavar="20..600", default=90)
+    parser.add_argument("--trigger", choices=("probe", "push"), default="probe")
+    arguments = parser.parse_args()
+    app = arguments.app.resolve(strict=True)
+    evidence = arguments.evidence.resolve()
+    evidence.mkdir(mode=0o700)
+    if arguments.mode == "watch":
+        watch(app, evidence, arguments.room, arguments.seconds)
+    else:
+        fixture(app, evidence, arguments.after_lid, arguments.standby_seconds, arguments.trigger)

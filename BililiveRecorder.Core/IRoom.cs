@@ -24,6 +24,7 @@ namespace BililiveRecorder.Core
 
         bool Recording { get; }
         bool RecordingHasOutput { get; }
+        Guid? RecordingTaskId { get; }
         Guid? DiskFullSessionId { get; }
         string? RecordingStopReason { get; }
         bool RecordingPolicyContinuation { get; }
@@ -44,6 +45,7 @@ namespace BililiveRecorder.Core
         void StopRecord();
         void SplitOutput();
         Task RefreshRoomInfoAsync();
+        Task<bool> ProbeAutomaticRecordingAsync();
 
         void MarkNextRecordShouldUseRawMode();
     }

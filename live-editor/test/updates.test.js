@@ -311,6 +311,23 @@ test('发布清单要求两端版本、修订、源码和真实验证结果一�
   }
 });
 
+test('Mac 单平台测试版绑定原生验证和 Mac 安装包，正式版仍需双端',async()=>{
+  const {createUpdateManifest}=await import('../scripts/create-update-manifest.mjs');
+  const version='0.4.13',sourceRevision='a'.repeat(40),name=packageName(version,'darwin-arm64');
+  const {mac,assets}=nativeReleaseEvidence(version,1,sourceRevision);
+  mac.buildId='0.4.13-r1';
+  mac.localChecks.betaPowerTestBundle='passed';
+  const release={tag_name:'v0.4.13-beta.1',target_commitish:sourceRevision,prerelease:true,
+    assets:[assets.find(asset=>asset.name===name),assets.find(asset=>asset.name==='macos-build.json')]};
+  const manifest=createUpdateManifest(release,null,mac,['Mac 合盖试验']);
+  assert.deepEqual(Object.keys(manifest.platforms),['darwin-arm64']);
+  assert.deepEqual(Object.keys(manifest.reports),['macos-build.json']);
+  assert.throws(()=>createUpdateManifest({...release,prerelease:false},null,mac,['正式版']),/only for a Mac preview/);
+  assert.throws(()=>createUpdateManifest({...release,assets},null,mac,['Mac 合盖试验']),/contains a Windows build/);
+  delete mac.localChecks.betaPowerTestBundle;
+  assert.throws(()=>createUpdateManifest(release,null,mac,['Mac 合盖试验']),/betaPowerTestBundle/);
+});
+
 async function prereleaseFixture(t,platform){
   const f=await fixture(t);
   let stable=publication(platform,1,'0.4.1'), now=200000;
