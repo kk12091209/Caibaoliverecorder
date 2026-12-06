@@ -59,7 +59,7 @@ test('Mac startup retry reports progress, recovers late backends, and limits own
     // The shared runner starts WebKit and several child processes under load.
     // Keep the scenario assertions and production recovery deadlines unchanged.
     const { stdout } = await run(executable, [root, process.execPath], { env, timeout: 30000 });
-    assert.equal(stdout.match(/^PASS /gm)?.length, 8, stdout);
+    assert.equal(stdout.match(/^PASS /gm)?.length, 9, stdout);
     assert.ok(!stdout.includes(endpoint.token));
   } finally {
     for (const socket of sockets) socket.destroy();

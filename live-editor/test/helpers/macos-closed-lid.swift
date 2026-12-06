@@ -1,7 +1,26 @@
 import Foundation
 
 @main enum ClosedLidTests {
-    static func main() {
+    static func main() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var preference = ClosedLidPreference(data: directory)
+        precondition(preference.enabled)
+        try preference.save(false)
+        precondition(!ClosedLidPreference(data: directory).enabled)
+        try preference.save(true)
+        precondition(ClosedLidPreference(data: directory).enabled)
+
+        let noRoom = ClosedLidRooms(["closedLid": ["online": true]])
+        let connectingRoom = ClosedLidRooms(["closedLid": ["online": true, "eligible": 1]])
+        let monitoredRoom = ClosedLidRooms(["closedLid": ["online": true, "eligible": 1, "listening": 1]])
+        let finishingWork = ClosedLidRooms(["closedLid": ["online": true], "sleepWork": true])
+        precondition(!noRoom.readyToProtect && noRoom.stage == .empty)
+        precondition(!connectingRoom.readyToProtect)
+        precondition(monitoredRoom.readyToProtect && monitoredRoom.stage == .waiting)
+        precondition(!finishingWork.readyToProtect && finishingWork.stage == .finishing)
+
         let start = ContinuousClock.now
         let date = Date(timeIntervalSince1970: 1_000)
         let id = UUID()

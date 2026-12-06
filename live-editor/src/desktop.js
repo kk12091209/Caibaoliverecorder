@@ -48,3 +48,20 @@ function powerRequest(action,payload={},timeout=5000) {
 export const getPowerStatus=()=>powerRequest('powerStatus');
 export const openPowerSettings=()=>powerRequest('openPowerSettings');
 export const changeClosedLidGuard=command=>powerRequest('closedLidGuard',{command},command==='start'?120000:20000);
+
+export function watchPowerStrategy(onChange) {
+  if (!isMacDesktop) return;
+  function update() {
+    const state = window.caiboPowerStrategy;
+    if (typeof state?.enabled === 'boolean') {
+      onChange({
+        enabled: state.enabled,
+        needsActivation: state.needsActivation === true,
+        hasTargets: typeof state.hasTargets === 'boolean' ? state.hasTargets : undefined,
+      });
+    }
+  }
+  window.addEventListener('caibo-power-strategy-change', update);
+  update();
+  return () => window.removeEventListener('caibo-power-strategy-change', update);
+}

@@ -133,6 +133,30 @@ svg { flex-shrink: 0; }
   background: var(--service-idle);
   flex-shrink: 0;
 }
+.power-strategy-status {
+  --strategy-ink: var(--danger-text);
+  --strategy-surface: var(--danger-surface);
+  --strategy-edge: var(--invalid-edge, var(--danger));
+  color: var(--strategy-ink);
+  background: var(--strategy-surface);
+  border-color: var(--strategy-edge);
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.power-strategy-status.is-enabled {
+  --strategy-ink: var(--power-ok-ink);
+  --strategy-surface: var(--power-ok-surface);
+  --strategy-edge: var(--power-ok-edge);
+}
+.power-strategy-status i { background: currentColor; }
+.power-strategy-status:hover {
+  background: color-mix(in srgb, var(--strategy-surface) 90%, var(--strategy-ink));
+}
+.power-strategy-status:focus-visible {
+  outline: 2px solid var(--panel-focus-ring, var(--text));
+  outline-offset: 2px;
+}
 .online { background: var(--icon) !important; }
 .recording-label .live-dot.online,
 .room-title .live-dot.online,

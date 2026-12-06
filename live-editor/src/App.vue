@@ -57,7 +57,7 @@ import appIcon from './assets/app-icon.png';
 import { formatVideoTime as format, formatFrameTime, formatFrameDuration, videoFrameRate } from './video-time.js';
 import { toRecordingInput } from './recording-time.js';
 import { overlayWindow as makeOverlayWindow, containsOverlay } from './message-window.js';
-import { isDesktop, isMacDesktop, openAuthorPage, openStudioPage, pickExportFolder } from './desktop.js';
+import { isDesktop, isMacDesktop, openAuthorPage, openStudioPage, pickExportFolder, watchPowerStrategy } from './desktop.js';
 import { api } from './api.js';
 import { publicationCleanupDetails, publicationRetryLabel, publicationStatus, publicationTransferLabel } from './bilibili-publication.js';
 import { roomAvailable } from './room-status.js';
@@ -358,10 +358,20 @@ const {
   state, selected, selectedRanges, activeSession, edit, modal, modalBusy, tell, refresh, closeContext
 });
 const {
-  expandedSettings, openSettingsSection, openSettings, openCleanup, openUpdateSettings, openAbout
+  expandedSettings, openSettingsSection, openSettings, openCleanup, openPowerStrategySettings, openUpdateSettings, openAbout
 }=useSettingsNavigation({
   state, modal, savedExportDirectory, exportDirectory, closeActionError
 });
+const powerStrategy = ref(null);
+const dismissedPowerActivation = ref(false);
+let stopWatchingPowerStrategy;
+onMounted(() => {
+  stopWatchingPowerStrategy = watchPowerStrategy(state => {
+    if (!state.enabled || state.hasTargets === false) dismissedPowerActivation.value = false;
+    powerStrategy.value = state;
+  });
+});
+onBeforeUnmount(() => stopWatchingPowerStrategy?.());
 let messageTimer,signalsTimer,noticeTimer,detailBusy=false,detailRefreshedAt=0,selectionGeneration=0;
 let overlayRequest=0,signalRequest=0,signalController=null,lastSignalKey='',lastSignalAt=0;
 let windowSignalTimer=null,lastWindowRequestAt=0,disposing=false;
@@ -1008,10 +1018,37 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
 <template>
   <div class="app-shell">
     <header class="topbar">
-      <div class="brand"><img class="brand-icon" :src="appIcon" alt="" width="30" height="30"/><strong>{{ ui.workbench.菜播录包机 }}</strong></div>
+      <div class="brand">
+        <img class="brand-icon" :src="appIcon" alt="" width="30" height="30"/>
+        <strong>{{ ui.workbench.菜播录包机 }}</strong>
+        <button
+          v-if="powerStrategy"
+          type="button"
+          class="core-status power-strategy-status"
+          :class="{ 'is-enabled': powerStrategy.enabled }"
+          :title="ui.power.打开录制与休眠设置"
+          aria-haspopup="dialog"
+          @keydown.stop
+          @click="openPowerStrategySettings"
+        >
+          <i aria-hidden="true"/>
+          {{ powerStrategy.enabled ? ui.power.防休眠电源策略开启 : ui.power.防休眠电源策略关闭 }}
+        </button>
+      </div>
       <div class="top-actions"><button v-if="selected" class="button subtle panel-toggle" :aria-label="ui.workbench.切换弹幕栏" @keydown.stop :aria-expanded="danmakuVisible" aria-controls="danmaku-panel" :title="ui.workbench.展开或收起弹幕列表" @click="danmakuPreference=!danmakuVisible"><Radio :size="16"/><span>{{ ui.workbench.弹幕 }}</span></button><WorkbenchThemePicker :theme="workbenchTheme" :saving="!!choosingTheme" @select="setWorkbenchTheme"/><RecorderStatus :recorder="state.recorder" :rooms="state.rooms" :anchors="state.anchors" :connected="connected" :label="coreStatus"/><button class="button subtle workbench-settings-trigger" @click="openSettings"><Settings :size="16"/><span>{{ ui.workbench.设置 }}</span></button></div>
     </header>
     <div class="notification-stack">
+    <DismissibleNotice
+      v-if="powerStrategy?.needsActivation && !dismissedPowerActivation && !modal"
+      class="update-reminder"
+      :aria-label="ui.power.可以启动合盖保护"
+      @keydown.space.stop
+      @dismiss="dismissedPowerActivation = true"
+    >
+      <strong>{{ ui.power.可以启动合盖保护 }}</strong>
+      <p>{{ ui.power.监控任务待确认保护 }}</p>
+      <button type="button" class="button small" @click="openPowerStrategySettings">{{ ui.power.打开录制与休眠设置 }}</button>
+    </DismissibleNotice>
     <DismissibleNotice v-if="state.updates?.candidate&&(state.updates.status==='downloading'||state.updates.autoInstall)" v-show="!modal" class="update-reminder" :aria-label="ui.workbench.更新进度" :close-label="ui.workbench.关闭更新进度" :key="state.updates.candidate.key"><div><strong>{{ state.updates.status==='downloading'?ui.workbench.正在下载更新:ui.workbench.更新已准备好 }}</strong><p>{{ state.updates.candidate.version }} · {{ state.updates.status==='downloading'?ui.workbench.下载完成并校验后再安装:state.updates.installBlocked||ui.workbench.将在空闲时更新并重新打开 }}</p></div><button class="button small" @click="openUpdateSettings">{{ ui.workbench.查看进度 }}</button></DismissibleNotice>
     <DismissibleNotice v-if="state.recovery?.safeMode||state.recovery?.recovering||state.recovery?.isolatedRecords||state.recovery?.coreConfigRecovered||state.recovery?.error" class="update-reminder" :aria-label="ui.workbench.数据恢复" :close-label="ui.workbench.关闭数据恢复提示" :key="recoveryNoticeKey" role="status"><div><strong>{{ state.recovery.safeMode?ui.workbench.已启用安全数据区:state.recovery.recovering?ui.workbench.正在恢复上次任务:ui.workbench.旧数据异常已隔离 }}</strong><p>{{ state.recovery.safeMode?ui.workbench.安全数据区说明:state.recovery.error|| (state.recovery.recovering?ui.workbench.界面已打开任务恢复完成后可继续操作:state.recovery.coreConfigRecovered?ui.workbench.配置恢复说明:ui.workbench.异常数据恢复说明) }}</p></div><button v-if="state.recovery.safeMode" class="button small" @click="openFolder({kind:'retained'})"><FolderOpen :size="16"/>{{ ui.workbench.查看旧录像 }}</button></DismissibleNotice>
     </div>
@@ -1364,7 +1401,7 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
             <fieldset v-if="isDesktop" class="export-versions" :aria-label="ui.workbench.关闭窗口时"><legend>{{ ui.workbench.关闭窗口时 }}</legend><label v-for="choice in [{value:'ask',label:ui.workbench.每次询问},{value:'exit',label:ui.workbench.退出},{value:'background',label:ui.workbench.后台运行}]" :key="choice.value" class="checkbox"><input type="radio" name="close-action" :value="choice.value" :checked="(closeActionDraft??state.closeAction??'ask')===choice.value" :disabled="closeActionBusy||modalBusy" @change="setCloseAction(choice.value)"/>{{ choice.label }}</label><p v-if="closeActionError" class="inline-warning" role="alert">{{ closeActionError }}</p></fieldset>
             <button v-if="state.recorder.policy" class="button" type="button" :disabled="syncingRecordingPolicy||modalBusy" @click="syncRecordingPolicy">{{ ui.workbench.同步录制规则 }}</button>
             <p v-if="recordingPolicyFeedback" :class="recordingPolicyFeedback.error?'inline-warning':'muted'" :role="recordingPolicyFeedback.error?'alert':'status'">{{ recordingPolicyFeedback.text }}</p>
-            <PowerSettings v-if="isMacDesktop"/>
+            <PowerSettings v-if="isMacDesktop" :active="!!expandedSettings.general"/>
           </SettingsGroup>
           <SettingsGroup name="storage" :title="ui.workbench.设置导出与存储" v-model:open="expandedSettings.storage">
             <div class="directory-settings"><label class="field-label">{{ ui.workbench.默认导出根目录 }}<div class="path-picker"><input v-model="exportDirectory" :aria-label="ui.workbench.默认导出文件夹" :placeholder="ui.workbench.填写完整的文件夹路径" :disabled="modalBusy" @change="commitExportDirectory" @keydown.enter.prevent="commitExportDirectory"/><button v-if="isDesktop" type="button" class="button" :disabled="modalBusy" @click="browseFolder"><FolderOpen :size="16"/>{{ ui.workbench.选择 }}</button></div></label><p class="muted">{{ ui.workbench.导出目录说明 }}</p><div class="export-destinations"><span>{{ ui.workbench.完整素材 }}</span><code>{{ categoryPath(exportDirectory,'完整素材') }}</code><span>{{ ui.workbench.导出片段 }}</span><code>{{ categoryPath(exportDirectory,'导出片段') }}</code></div><div class="directory-actions"><button class="button" type="button" @click="openFolder({kind:'exports'})"><FolderOpen :size="16"/>{{ ui.workbench.打开文件目录 }}</button></div></div>

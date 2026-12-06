@@ -170,6 +170,69 @@ test('Mac 测试源失败时检查未完成，短时重复检查保留提示，�
   assert.equal(f.calls.filter(url=>url.startsWith('https://api.github.com/')).length,1);
 });
 
+test('两端的测试源未恢复时每小时补查，保留正式版和 GitHub 退避，恢复后回到每日检查', async t => {
+  const hour=3600000;
+  t.mock.timers.enable({apis:['setTimeout','setInterval']});
+  for(const platform of ['darwin-arm64','win32-x64']){
+    const f=await fixture(t,platform);
+    const betaUrl=platform==='darwin-arm64'?CAIBAO_MAC_BETA_UPDATE_URL:CAIBAO_BETA_UPDATE_URL;
+    const beta={...f.manifest,revision:2,buildId:'0.2.3-r2',channel:'beta'};
+    if(platform==='darwin-arm64')beta.platforms={[platform]:f.manifest.platforms[platform]};
+    let online=false;
+    f.updates.fetcher=async url=>{
+      f.calls.push(url);
+      if(url===CAIBAO_UPDATE_URL)return Response.json(signed(f.manifest));
+      if(url===betaUrl)return online?Response.json(signed(beta)):new Response(null,{status:503});
+      assert.ok(url.startsWith('https://api.github.com/'));
+      return new Response(null,{status:429,headers:{'retry-after':'10800'}});
+    };
+    const tick=async ms=>{f.advance(ms);t.mock.timers.tick(ms);await f.updates.checkTask;};
+    f.updates.store.setting('update-beta-enabled',true);
+    f.updates.start();
+    await tick(5000);
+    const partial=f.updates.snapshot();
+    assert.equal(partial.status,'available');
+    assert.equal(partial.candidate.prerelease,false);
+    assert.match(partial.checkNotice,/仍可更新正式版/);
+    assert.ok(partial.retryAt);
+    assert.equal((await f.updates.check()).checkNotice,partial.checkNotice);
+    await tick(hour-5001);
+    assert.equal(f.calls.length,3);
+    await tick(1);
+    assert.equal(f.updates.snapshot().retryAt,partial.retryAt);
+    assert.deepEqual(f.calls.slice(3),[CAIBAO_UPDATE_URL,betaUrl]);
+    online=true;
+    await tick(hour);
+    const recovered=f.updates.snapshot();
+    assert.equal(recovered.candidate.key,beta.buildId);
+    assert.equal(recovered.checkNotice,'');
+    assert.equal(recovered.retryAt,0);
+    assert.deepEqual(f.calls.slice(5),[CAIBAO_UPDATE_URL,betaUrl]);
+    await tick(hour);
+    assert.equal(f.calls.length,7);
+    await tick(23*hour);
+    assert.deepEqual(f.calls.slice(7),[CAIBAO_UPDATE_URL,betaUrl]);
+    await f.updates.close();
+  }
+});
+
+test('关闭自动检查或退出测试通道后，不再为未完成的测试检查补查',async t=>{
+  const f=await fixture(t,'win32-x64',{version:'0.2.3',revision:1,buildId:'0.2.3-r1'});
+  const stable=f.updates.fetcher;
+  f.updates.fetcher=async(url,options)=>{
+    if(url===CAIBAO_UPDATE_URL)return stable(url,options);
+    f.calls.push(url);return new Response(null,{status:503});
+  };
+  assert.equal((await f.updates.setBetaEnabled(true)).status,'incomplete');
+  f.updates.setEnabled(false);
+  f.advance(3600000);await f.updates.autoCheck();
+  assert.equal(f.calls.length,3);
+  assert.equal((await f.updates.setBetaEnabled(false)).status,'current');
+  f.updates.setEnabled(true);
+  f.advance(3600000);await f.updates.autoCheck();
+  assert.deepEqual(f.calls.slice(3),[CAIBAO_UPDATE_URL]);
+});
+
 test('新构建走正常下载，正式版查成功时独立显示测试通道失败', async t => {
   const installed={version:'0.2.3',revision:1,buildId:'0.2.3-r1'};
   const f=await fixture(t,'win32-x64',installed);
@@ -187,7 +250,7 @@ test('新构建走正常下载，正式版查成功时独立显示测试通道�
     return fetcher(url,options);
   };
   const checked=await f.updates.setBetaEnabled(true);
-  assert.equal(checked.status,'current');
+  assert.equal(checked.status,'incomplete');
   assert.equal(checked.current.channel,'stable');
   assert.match(checked.checkNotice,/暂时无法检查测试版本/);
   betaAvailable=true;

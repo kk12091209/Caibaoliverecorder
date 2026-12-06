@@ -10,10 +10,14 @@ for tool in node dotnet swiftc; do command -v "$tool" >/dev/null || { echo '请�
 IDENTITY="${MACOS_SIGN_IDENTITY:--}"
 if [[ "$IDENTITY" != '-' && "$IDENTITY" != 'Developer ID Application:'* ]]; then echo '公开签名请使用 Developer ID Application 证书。' >&2; exit 1; fi
 MAC_POWER_TEST="${CAIBO_MAC_POWER_TEST:-0}"
-if [[ "$MAC_POWER_TEST" != 0 && ( "$MAC_POWER_TEST" != 1 || "$IDENTITY" != '-' ) ]]; then echo '本机合盖试验只用于临时签名的 Mac 测试版。' >&2; exit 1; fi
-if [[ "$MAC_POWER_TEST" == 1 && "$(node -p "require(process.argv[1]).releaseChannel" "$ROOT/live-editor/package.json")" != beta ]]; then
-  echo '请从声明为测试版的源码构建合盖试验。' >&2
-  exit 1
+# Explicit opt-in for ad-hoc builds. The bundled helper still requires
+# administrator authorization and expires when its desktop heartbeat ends.
+if [[ "$MAC_POWER_TEST" != 0 ]]; then
+  CHANNEL=$(node -p "require(process.argv[1]).releaseChannel" "$ROOT/live-editor/package.json")
+  if [[ "$MAC_POWER_TEST" != 1 || "$IDENTITY" != '-' || ( "$CHANNEL" != beta && "$CHANNEL" != stable ) ]]; then
+    echo '合盖保护辅助程序只可随明确标记渠道的临时签名包发布。' >&2
+    exit 1
+  fi
 fi
 cd "$ROOT/live-editor"
 npm run build

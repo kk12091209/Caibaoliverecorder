@@ -18,27 +18,6 @@ private struct PowerReply: Sendable {
     }
 }
 
-struct ClosedLidRooms {
-    let online: Bool
-    let eligible: Int
-    let listening: Int
-    let active: Int
-    let writing: Int
-    let space: Bool
-    let stage: ClosedLidStage
-
-    init(_ status: [String: Any]) {
-        let value = status["closedLid"] as? [String: Any] ?? [:]
-        online = value["online"] as? Bool == true
-        eligible = value["eligible"] as? Int ?? 0
-        listening = value["listening"] as? Int ?? 0
-        active = value["active"] as? Int ?? 0
-        writing = (value["recordings"] as? [String])?.count ?? 0
-        space = value["space"] as? Bool == true
-        stage = ClosedLidStage(eligible: eligible, active: active, writing: writing, work: status["sleepWork"] as? Bool == true)
-    }
-}
-
 @MainActor final class ClosedLidController {
     private let service = SMAppService.daemon(plistName: ClosedLidPower.daemon + ".plist")
     private let requirement = ClosedLidPower.requirement(for: ClosedLidPower.daemon)
@@ -53,8 +32,11 @@ struct ClosedLidRooms {
     private var ownsSession = false
     private var stopNotice: String?
     private var processActivity: NSObjectProtocol?
+    private var preference: ClosedLidPreference?
     private(set) var phase = "idle"
     private(set) var notice = ""
+    private(set) var needsActivation = false
+    private(set) var hasTargets = false
 
     var onChange: (() -> Void)?
     var available: Bool {
@@ -65,6 +47,56 @@ struct ClosedLidRooms {
     }
     var quietWaiting: Bool { phase == "waiting" }
     var canStop: Bool { ownsSession || phase == "restoring" }
+    var canSetStrategy: Bool { available && !localPilot }
+    var strategyEnabled: Bool { localPilot ? watching : preference?.enabled ?? true }
+
+    func loadStrategy(data: URL) {
+        preference = ClosedLidPreference(data: data)
+    }
+
+    func setStrategyEnabled(_ enabled: Bool) async throws {
+        guard canSetStrategy, var preference else { throw problem("当前无法保存防休眠电源策略。") }
+        guard !inFlight else { throw problem("正在检查系统休眠，请稍后重试。") }
+        if enabled {
+            guard !preference.enabled else { return }
+            try preference.save(true)
+            self.preference = preference
+            _ = refreshActivation()
+            onChange?()
+            return
+        }
+
+        // Never depend on writable storage to release an active power lease.
+        if preference.enabled {
+            preference.disableForSession()
+            self.preference = preference
+            _ = refreshActivation()
+            onChange?()
+        }
+        var restoreError: Error?
+        do { try await stop() } catch { restoreError = error }
+        if preference.pendingDisable {
+            do {
+                try preference.save(false)
+                self.preference = preference
+            } catch {
+                let result = restoreError?.localizedDescription ?? "本次已关闭防休眠电源策略。"
+                throw problem(result + "关闭选择未能保存，下次启动时可能仍会开启。")
+            }
+        }
+        if let restoreError { throw restoreError }
+    }
+
+    private func refreshActivation() -> Bool {
+        let next = strategyEnabled && !localPilot && !canStop && rooms.readyToProtect && available
+            && ClosedLidPower.sensors().stopReason(starting: true) == nil
+        // A disconnected core cannot confirm that monitoring was disabled.
+        let targets = rooms.online ? rooms.eligible > 0 : hasTargets
+        let changed = needsActivation != next || targets != hasTargets
+        hasTargets = targets
+        needsActivation = next
+        return changed
+    }
 
     private func request(_ action: String) async -> PowerReply? {
         guard let requirement else { return nil }
@@ -100,7 +132,8 @@ struct ClosedLidRooms {
             ProcessInfo.processInfo.endActivity(activity)
             processActivity = nil
         }
-        if changed { onChange?() }
+        let activationChanged = refreshActivation()
+        if changed || activationChanged { onChange?() }
     }
 
     private func finish(message: String) {
@@ -129,6 +162,7 @@ struct ClosedLidRooms {
 
     func start(status: ClosedLidRooms) async throws {
         guard available else { throw problem("此测试包缺少合盖守播辅助程序。") }
+        guard strategyEnabled, !localPilot else { throw problem("请先开启防休眠电源策略。") }
         guard !inFlight, !canStop else { throw problem("已有守播任务或正在确认系统状态。") }
         guard status.online, status.eligible > 0 else { throw problem("请先启用至少一个 B 站直播间的自动录制，等待录制核心连接。") }
         guard status.space else { throw problem("请先确认原片存储可用且至少有 2 GB 剩余空间。") }
@@ -221,7 +255,10 @@ struct ClosedLidRooms {
             return
         }
 
-        guard ownsSession else { return }
+        guard ownsSession else {
+            if refreshActivation() { onChange?() }
+            return
+        }
         let stopReason = ClosedLidPower.sensors().stopReason(starting: false)
         if let betaPilot, !betaPilot.active {
             let reason = stopReason.map(Self.message) ?? "合盖守播已结束。"
@@ -266,7 +303,8 @@ struct ClosedLidRooms {
     func snapshot() -> [String: Any] {
         let sample = ClosedLidPower.sensors()
         return [
-            "available": available, "phase": phase, "notice": notice, "pilot": localPilot, "betaPilot": betaPilot != nil,
+            "available": available, "enabled": strategyEnabled, "needsActivation": needsActivation,
+            "phase": phase, "notice": notice, "pilot": localPilot, "betaPilot": betaPilot != nil,
             "eligible": rooms.eligible,
             "battery": sample.battery.map { $0 as Any } ?? NSNull(),
             "onAC": sample.onAC.map { $0 as Any } ?? NSNull(),

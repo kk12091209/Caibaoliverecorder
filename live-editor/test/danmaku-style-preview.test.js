@@ -13,6 +13,25 @@ import {layoutComments} from '../server/render-plan.js';
 import {danmakuGeometry,DANMAKU_SIZE_STEPS} from '../shared/danmaku-style.js';
 import {videoGeometryFilter} from '../server/export-encoding.js';
 
+// Bound the test process even if a decoder stops responding. Keep the
+// original pixel and timing assertions, including on slower CI machines.
+function runTool(binary,args){
+  try{
+    return execFileSync(binary,args,{timeout:30000,killSignal:'SIGKILL',windowsHide:true,maxBuffer:16*1024*1024});
+  }catch(error){
+    if(error.code!=='ETIMEDOUT')throw error;
+    throw new Error(`Preview test timed out after 30s: ${path.basename(binary)} ${args.join(' ')}`,{cause:error});
+  }
+}
+
+async function decodePreview(ffmpeg,root,bytes,format){
+  // Avoid simultaneously feeding a PNG and draining a large raw frame through
+  // synchronous pipes. Each test owns its temporary directory and runs serially.
+  const file=path.join(root,'preview-frame.png');
+  await fs.writeFile(file,bytes);
+  return runTool(ffmpeg,['-v','error','-i',file,'-frames:v','1','-f','rawvideo','-pix_fmt',format,'pipe:1']);
+}
+
 async function previewManifest(assets,name){
  await fs.writeFile(path.join(assets,'..','asset-manifest.json'),JSON.stringify({'src/assets/danmaku-style-preview.webp':{file:'assets/'+name}}));
 }
@@ -67,7 +86,7 @@ test('motion preview encodes the selected FPS, plays through the full round, and
   const media=new Media(store,{ffmpeg,ffprobe});
   t.after(async()=>{media.close();await media.waitForSaves();store.close();await fs.rm(root,{recursive:true,force:true});});
   const assets=path.join(root,'assets');await fs.mkdir(assets);
-  execFileSync(ffmpeg,['-v','error','-f','lavfi','-i','color=c=black:size=1672x942','-vf','crop=1672:941:0:0:exact=1','-frames:v','1','-threads','1',path.join(assets,'danmaku-style-preview-test.png')]);
+  runTool(ffmpeg,['-v','error','-f','lavfi','-i','color=c=black:size=1672x942','-vf','crop=1672:941:0:0:exact=1','-frames:v','1','-threads','1',path.join(assets,'danmaku-style-preview-test.png')]);
   await previewManifest(assets,'danmaku-style-preview-test.png');
   const preview=new DanmakuStylePreview(media,{imageRoot:assets});
   // Hosted macOS images may advertise an unreadable system CJK fallback.
@@ -81,10 +100,10 @@ test('motion preview encodes the selected FPS, plays through the full round, and
     assert.ok(result,'motion fixture render completed before the test deadline');
     assert.equal(result.contentType,'video/mp4');assert.equal(result.samples,50);
     const file=path.join(root,`motion-${fps}.mp4`);await fs.writeFile(file,result.bytes);
-    const probe=JSON.parse(execFileSync(ffprobe,['-v','error','-count_frames','-show_streams','-of','json',file]));
+    const probe=JSON.parse(runTool(ffprobe,['-v','error','-count_frames','-show_streams','-of','json',file]));
     assert.equal(probe.streams.length,1);
     const stream=probe.streams[0];assert.equal(stream.r_frame_rate,`${fps}/1`);assert.equal(Number(stream.nb_read_frames),plan.frames);
-    const frame=time=>execFileSync(ffmpeg,['-v','error','-ss',String(time),'-i',file,'-frames:v','1','-f','rawvideo','-pix_fmt','gray','pipe:1'],{maxBuffer:16*1024*1024});
+    const frame=time=>runTool(ffmpeg,['-v','error','-ss',String(time),'-i',file,'-frames:v','1','-f','rawvideo','-pix_fmt','gray','pipe:1']);
     const first=frame(0),middle=frame(3/speed),last=frame((plan.frames-1)/fps);
     assert.equal(first.length,STYLE_MOTION_WIDTH*STYLE_MOTION_HEIGHT);assert.equal(last.length,first.length);
     assert.ok(!first.some(value=>value>50));assert.ok(middle.some(value=>value>50));assert.ok(!last.some(value=>value>50),'last sample has completely left the preview');
@@ -109,13 +128,14 @@ test('preview uses actual export rendering, zero opacity preserves the exact bac
   await fs.copyFile(fileURLToPath(new URL('../src/assets/danmaku-style-preview.webp',import.meta.url)),background);
   await previewManifest(assets,'danmaku-style-preview-test.webp');
   const preview=new DanmakuStylePreview(media,{imageRoot:assets});
-  const decode=bytes=>execFileSync(ffmpeg,['-v','error','-i','pipe:0','-frames:v','1','-f','rawvideo','-pix_fmt','rgb24','pipe:1'],{input:bytes,maxBuffer:16*1024*1024,windowsHide:true});
+  const decode=bytes=>decodePreview(ffmpeg,root,bytes,'rgb24');
   const signal=AbortSignal.timeout(15000),hiddenResult=await preview.render({style:{size:1.5,opacity:0},rate:17,font:null},signal),hidden=hiddenResult.bytes;
   assert.equal(hiddenResult.samples,stylePreviewEvents(17,{size:1.5,opacity:0}).length);
   assert.equal(hidden.readUInt32BE(16),STYLE_PREVIEW_WIDTH);assert.equal(hidden.readUInt32BE(20),STYLE_PREVIEW_HEIGHT);
-  const normalized=execFileSync(ffmpeg,['-v','error','-i',background,'-vf',videoGeometryFilter({width:1672,height:941,sampleAspectRatio:'1:1'},STYLE_PREVIEW_WIDTH,STYLE_PREVIEW_HEIGHT)+',format=yuv420p','-frames:v','1','-f','rawvideo','-pix_fmt','rgb24','pipe:1'],{maxBuffer:16*1024*1024,windowsHide:true});
-  assert.deepEqual(decode(hidden),normalized);
-  const shown=await preview.render({style:{size:1.5,opacity:60},rate:17,font:null},signal);assert.notDeepEqual(decode(shown.bytes),decode(hidden));
+  const normalized=runTool(ffmpeg,['-v','error','-i',background,'-vf',videoGeometryFilter({width:1672,height:941,sampleAspectRatio:'1:1'},STYLE_PREVIEW_WIDTH,STYLE_PREVIEW_HEIGHT)+',format=yuv420p','-frames:v','1','-f','rawvideo','-pix_fmt','rgb24','pipe:1']);
+  const decodedHidden=await decode(hidden);
+  assert.deepEqual(decodedHidden,normalized);
+  const shown=await preview.render({style:{size:1.5,opacity:60},rate:17,font:null},signal);assert.notDeepEqual(await decode(shown.bytes),decodedHidden);
   assert.equal(media.children.size,0);assert.deepEqual(await fs.readdir(media.temporaryRoot),[]);
   preview.busy=true;await assert.rejects(preview.render({style:{size:0.6,opacity:100},rate:50,font:null},signal),{status:409});
 });
@@ -125,7 +145,7 @@ test('preview and real H264 export retain matching glyph positions across both i
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-style-export-')),store=new Store(path.join(root,'data'));
   const media=new Media(store,{ffmpeg,ffprobe,exportAcceleration:'software'});media.work=async()=>{};
   t.after(async()=>{media.close();await media.waitForSaves();store.close();await fs.rm(root,{recursive:true,force:true});});
-  const run=args=>execFileSync(ffmpeg,['-v','error',...args],{maxBuffer:16*1024*1024,windowsHide:true});
+  const run=args=>runTool(ffmpeg,['-v','error',...args]);
   const assets=path.join(root,'assets');await fs.mkdir(assets);
   run(['-f','lavfi','-i','color=c=black:size=1672x942','-vf','crop=1672:941:0:0:exact=1','-frames:v','1','-threads','1',path.join(assets,'danmaku-style-preview-test.png')]);
   const footage=path.join(root,'source.flv');run(['-f','lavfi','-i','color=c=black:size=1672x940:rate=60','-t','6','-c:v','libx264','-preset','ultrafast','-g','60','-pix_fmt','yuv420p',footage]);
@@ -145,7 +165,7 @@ test('preview and real H264 export retain matching glyph positions across both i
     assert.deepEqual(stylePreviewEvents(rate,style,font),plan.layout.filter(event=>event.time<=time&&event.end>time).map(event=>({...event,time:event.time-time,end:event.end-time})));
     const rendered=await preview.render({style,rate,font:fontId},AbortSignal.timeout(15000)),file=path.join(root,`output-${style.size}-${fontId||'default'}.mp4`);
     await media.renderer.renderVideo(plan,plan.sources[0],time,time+1/60,file);
-    const expected=execFileSync(ffmpeg,['-v','error','-i','pipe:0','-frames:v','1','-f','rawvideo','-pix_fmt','gray','pipe:1'],{input:rendered.bytes,maxBuffer:16*1024*1024,windowsHide:true});
+    const expected=await decodePreview(ffmpeg,root,rendered.bytes,'gray');
     const actual=run(['-i',file,'-frames:v','1','-f','rawvideo','-pix_fmt','gray','pipe:1']);
     const closeToInk=(pixels,i,x)=>[i-STYLE_PREVIEW_WIDTH,i,i+STYLE_PREVIEW_WIDTH].some(center=>
       pixels[center]>50||x>0&&pixels[center-1]>50||x+1<STYLE_PREVIEW_WIDTH&&pixels[center+1]>50);

@@ -198,7 +198,9 @@ async function createManagedApp(options,runtime) {
       if(p==='/internal/recorder-hls'){
         return await serveBilibiliHls(req,res,{
           token:recorder.bilibili.webhookSecret, ffmpeg, diagnostics,
-          stopping:closing||runtime.stopping||autoUpdate.applying,
+          // An authenticated core can still go live during Mac update
+          // verification. DesktopExit performs the final busy check.
+          stopping:closing||runtime.stopping||(autoUpdate.applying&&process.platform!=='darwin'),
           shutdownSignal:recorder.bilibili.shutdown.signal,
         });
       }
@@ -207,7 +209,7 @@ async function createManagedApp(options,runtime) {
         if(!runtime.authorized(req))return json(res,{error:'无效的桌面连接。'},403);
         const mac=process.platform==='darwin'&&runtime.managed;
         const bilibili=recorder.bilibili;
-        const closedLid=()=>bilibili.standby.snapshot(bilibili.rooms,bilibili.online&&!bilibili.quitting&&!closing&&!autoUpdate.applying);
+        const closedLid=()=>bilibili.standby.snapshot(bilibili.rooms,bilibili.online&&!bilibili.quitting&&!closing&&!runtime.stopping);
         if(req.method==='POST'){
           const input=await body(req);
           if(input.action==='cancelUpdate'){await autoUpdate.cancel();return json(res,runtime.status(activity()));}
@@ -219,12 +221,12 @@ async function createManagedApp(options,runtime) {
             if(mac) {
               if(typeof input.closedLidWatching==='boolean') {
                 const room=typeof input.closedLidRoom==='string'&&/^[1-9][0-9]{0,9}$/.test(input.closedLidRoom)?input.closedLidRoom:'';
-                bilibili.standby.heartbeat(input.closedLidWatching&&!runtime.stopping&&!autoUpdate.applying,input.bilibiliRescan,room);
+                bilibili.standby.heartbeat(input.closedLidWatching&&!runtime.stopping&&!closing,input.bilibiliRescan,room);
               }
               return json(res,{...runtime.status(activity()),closeAction:closeAction(),closedLid:closedLid()});
             }
           }
-          else if(input.action==='closedLidPreflight'&&mac){
+          else if(input.action==='closedLidPreflight'&&mac&&!autoUpdate.applying){
             const status=closedLid();
             const space=status.eligible>0&&await bilibili.lifecycle.hasRecordingSpace(bilibili.directory);
             return json(res,{...runtime.status(activity()),closedLid:{...status,space}});

@@ -1,5 +1,28 @@
 import Foundation
 
+struct ClosedLidPreference {
+    private let file: URL
+    private(set) var enabled: Bool
+    private(set) var pendingDisable = false
+
+    init(data: URL) {
+        file = data.appendingPathComponent("closed-lid-strategy.json")
+        enabled = (try? JSONDecoder().decode(Bool.self, from: Data(contentsOf: file))) ?? true
+    }
+
+    mutating func save(_ enabled: Bool) throws {
+        try JSONEncoder().encode(enabled).write(to: file, options: .atomic)
+        self.enabled = enabled
+        pendingDisable = false
+    }
+
+    mutating func disableForSession() {
+        guard enabled else { return }
+        enabled = false
+        pendingDisable = true
+    }
+}
+
 struct ClosedLidSensors: Equatable {
     static let stopBatteryPercent = 15
     let battery: Int?
@@ -73,5 +96,28 @@ enum ClosedLidStage: String {
         else if active > 0 { self = .connecting }
         else if work { self = .finishing }
         else { self = eligible > 0 ? .waiting : .empty }
+    }
+}
+
+struct ClosedLidRooms {
+    let online: Bool
+    let eligible: Int
+    let listening: Int
+    let active: Int
+    let writing: Int
+    let space: Bool
+    let stage: ClosedLidStage
+
+    var readyToProtect: Bool { online && eligible > 0 && (listening > 0 || active > 0) }
+
+    init(_ status: [String: Any]) {
+        let value = status["closedLid"] as? [String: Any] ?? [:]
+        online = value["online"] as? Bool == true
+        eligible = value["eligible"] as? Int ?? 0
+        listening = value["listening"] as? Int ?? 0
+        active = value["active"] as? Int ?? 0
+        writing = (value["recordings"] as? [String])?.count ?? 0
+        space = value["space"] as? Bool == true
+        stage = ClosedLidStage(eligible: eligible, active: active, writing: writing, work: status["sleepWork"] as? Bool == true)
     }
 }

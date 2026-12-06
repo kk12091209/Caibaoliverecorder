@@ -7,6 +7,11 @@ export function useSettingsNavigation({
   const expandedSettings = ref({});
   function openCleanup() { return openSettingsSection('.cleanup-settings', { group: 'storage' }); }
 
+  function openPowerStrategySettings() {
+    const section = '#settings-recording-power';
+    return openSettingsSection(section, { group: 'general', focus: section });
+  }
+
   function openUpdateSettings() { return openSettingsSection('#settings-updates-title', { focus: '#settings-updates-title' }); }
   function openAbout() { return openSettingsSection('#settings-about-title', { focus: '#settings-about-title' }); }
   async function openSettingsSection(selector, { group, focus } = {}) {
@@ -25,6 +30,6 @@ export function useSettingsNavigation({
     modal.value = 'settings';
   }
   return {
-    expandedSettings, openSettingsSection, openSettings, openCleanup, openUpdateSettings, openAbout
+    expandedSettings, openSettingsSection, openSettings, openCleanup, openPowerStrategySettings, openUpdateSettings, openAbout
   };
 }

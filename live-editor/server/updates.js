@@ -177,7 +177,7 @@ export class Updates {
     this.observedHistoricalFiles=new Map();
     const retryAt=store.setting('update-retry-at');
     this.retryAt=Number.isSafeInteger(retryAt)&&retryAt>this.now()?retryAt:0;
-    this.checkNotice='';this.lastCheckSucceeded=false;
+    this.checkNotice='';this.lastCheckSucceeded=false;this.betaCheckIncomplete=false;
     if(this.retryAt){this.status='error';this.error=RATE_LIMIT_MESSAGE;}
   }
   get betaEnabled(){return this.store.setting('update-beta-enabled')===true;}
@@ -203,7 +203,12 @@ export class Updates {
       this.store.setting('update-installed-build',{buildId:candidate.buildId,platform:this.platform,channel:candidate.channel,sha256:candidate.sha256});
   }
   start(){if(this.started||this.closed)return;this.started=true;this.startTimer=setTimeout(()=>{this.autoCheck({startup:true});void this.cleanupRetiredDownloads();},5000);this.startTimer.unref?.();this.timer=setInterval(()=>{this.autoCheck();void this.cleanupRetiredDownloads();},3600000);this.timer.unref?.();}
-  autoCheck({startup=false}={}){if(!this.closed&&this.snapshot().enabled&&(startup||this.now()-this.checkedAt>=DAY))return this.check().catch(()=>{});}
+  autoCheck({startup=false}={}){
+    if(this.closed||!this.snapshot().enabled)return;
+    // A verified stable result still counts for the UI and manual debounce.
+    // Retry an unfinished beta check on the existing hourly tick, not a new timer.
+    if(startup||this.betaCheckIncomplete||this.now()-this.checkedAt>=DAY)return this.check().catch(()=>{});
+  }
   setEnabled(enabled){if(typeof enabled!=='boolean')fail('更新检查设置无效。');const previous=this.snapshot().enabled;this.store.setting('update-enabled',enabled);if(enabled&&!previous&&this.started)void this.autoCheck({startup:true});return this.snapshot();}
   async setBetaEnabled(enabled, coordinateChange){
     if(typeof enabled!=='boolean')fail('测试版本设置无效。');
@@ -228,6 +233,7 @@ export class Updates {
       this.status=this.ready?'ready':this.candidate?'available':'idle';
       this.error='';
       this.checkNotice='';
+      this.betaCheckIncomplete=false;
       this.lastAttempt=undefined;
     }finally{this.changingChannel=false;}
     return this.check();
@@ -279,7 +285,7 @@ export class Updates {
       }catch{}
     }
     signal.throwIfAborted();
-    this.betaCheckIncomplete=this.platform==='darwin-arm64'&&!!betaError;
+    this.betaCheckIncomplete=!!betaError;
     this.candidate=next;
     this.status=next?(this.ready?'ready':'available'):this.betaCheckIncomplete?'incomplete':'current';
     this.checkedAt=this.now();
