@@ -180,7 +180,8 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
     const start=Number(url.searchParams.get('start')||0);if(!Number.isFinite(start)||start<0)throw new Error('播放位置无效。');
     const client=url.searchParams.get('client'),sequence=Number(url.searchParams.get('sequence'));
     if(!client&&url.searchParams.has('sequence'))throw new Error('预览请求标识无效。');
-    const abort=new AbortController();res.on('close',()=>abort.abort());await media.preview(match[1],start,res,abort.signal,{client,sequence});return true;
+    const frame=url.searchParams.get('frame')==='1';
+    const abort=new AbortController();res.on('close',()=>abort.abort());await media.preview(match[1],start,res,abort.signal,{client,sequence,frame});return true;
   }
   if((match=/^\/api\/previews\/([a-zA-Z0-9_-]+)\/stop$/.exec(p))&&req.method==='POST'){
     const input=await body(req);media.previewRequests.stop(match[1],input?.sequence);return json(res,{ok:true});

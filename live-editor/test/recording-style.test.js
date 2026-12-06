@@ -1,3 +1,4 @@
+import {linkmicSei} from './helpers/linkmic-sei.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
@@ -5,11 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import {Store} from '../server/store.js';
 import {LinkmicIndex} from '../server/linkmic.js';
-import {platformSei,cameraFrames,linkmicSei} from '../server/linkmic-sei.js';
+import {platformSei, cameraFrames} from '../server/linkmic-sei.js';
 import {FLV_HEADER} from '../server/ingest.js';
 import {biliCameraLayout,douyinCameraLayout} from '../server/recording-layout.js';
 import {cameraLayout,cameraGeometry,blockCameraEvents,validateRecordingStyle,DEFAULT_RECORDING_STYLE} from '../shared/recording-style.js';
-import {selectDouyinIndependentFlv} from '../server/douyin-room.js';
+import {douyinStreamCandidates} from '../server/douyin-room.js';
 import {BILI_LAYOUT_VERSION} from '../server/bilibili-layouts.js';
 
 const layout={main:{x:0,y:.25,w:.5,h:.5},camera:{x:.75,y:.25,w:.25,h:1/3}};
@@ -26,6 +27,8 @@ const multiView=()=>({
   ],
 });
 
+const independentFlv=stream=>douyinStreamCandidates(stream).find(candidate=>candidate.protocol==='flv'&&candidate.cameraLayout)??null;
+
 test('official Douyin multi-view object and JSON layouts use source rectangles for both orientations',()=>{
   for(const displays of [multiView().displays,multiView().displays.slice(0,1),multiView().displays.slice(1),
     [{...multiView().displays[0],display_id:'same_roles_new_display'}]]){
@@ -34,7 +37,7 @@ test('official Douyin multi-view object and JSON layouts use source rectangles f
       assert.deepEqual(douyinCameraLayout(extension),layout);
       assert.deepEqual(douyinCameraLayout(JSON.stringify(extension)),layout);
       const entry={extension,stream_data:{data:{origin:{main:{flv:'https://pull-test.douyincdn.com/independent.flv',sdk_params:{VCodec:'h264'}}}}}};
-      assert.deepEqual(selectDouyinIndependentFlv({pull_datas:{source:entry}}).cameraLayout,layout);
+      assert.deepEqual(independentFlv({pull_datas:{source:entry}}).cameraLayout,layout);
       assert.deepEqual(cameraFrames(platformSei(tag({app_data:extension},100)))[0].layout,layout);
     }
   }
@@ -116,9 +119,9 @@ test('Bilibili PK and multi-link cells inherit default sizes and resolve officia
 test('Douyin selects only the exact independent H.264 stream paired with validated crop metadata',()=>{
   const entry={extension:{game_clip:layout.main,camera_clip:layout.camera,camera_hidden:0},stream_data:JSON.stringify({data:{origin:{main:{flv:'https://pull-test.douyincdn.com/camera.flv',sdk_params:{VCodec:'h264'}}}}})};
   const stream={pull_datas:{camera:entry},flv_pull_url:{FULL_HD1:'https://pull-test.douyincdn.com/legacy.flv'}};
-  assert.deepEqual(selectDouyinIndependentFlv(stream).cameraLayout,layout);
-  assert.match(selectDouyinIndependentFlv(stream).url,/camera.flv$/);
-  entry.stream_data=entry.stream_data.replace('h264','h265');assert.equal(selectDouyinIndependentFlv(stream),null);
-  entry.stream_data=entry.stream_data.replace('h265','h264');entry.extension.camera_clip={x:0,y:0,w:1,h:1};assert.equal(selectDouyinIndependentFlv(stream),null);
-  delete entry.extension;assert.equal(selectDouyinIndependentFlv(stream),null);
+  assert.deepEqual(independentFlv(stream).cameraLayout,layout);
+  assert.match(independentFlv(stream).url,/camera.flv$/);
+  entry.stream_data=entry.stream_data.replace('h264','h265');assert.equal(independentFlv(stream),null);
+  entry.stream_data=entry.stream_data.replace('h265','h264');entry.extension.camera_clip={x:0,y:0,w:1,h:1};assert.equal(independentFlv(stream),null);
+  delete entry.extension;assert.equal(independentFlv(stream),null);
 });

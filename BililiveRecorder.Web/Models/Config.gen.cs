@@ -149,6 +149,25 @@ namespace BililiveRecorder.Web.Models.Rest
         public Optional<bool> OptionalFlvProcessorSplitOnScriptTag { get; set; }
         public Optional<bool> OptionalFlvProcessorDisableSplitOnH264AnnexB { get; set; }
         public Optional<string?> OptionalTitleFilterPatterns { get; set; }
+
+        public static RoomConfigDto FromConfig(RoomConfig config) => new RoomConfigDto
+        {
+            AutoRecord = config.AutoRecord,
+            OptionalRecordMode = config.OptionalRecordMode,
+            OptionalCuttingMode = config.OptionalCuttingMode,
+            OptionalCuttingNumber = config.OptionalCuttingNumber,
+            OptionalCuttingByTitle = config.OptionalCuttingByTitle,
+            OptionalRecordDanmaku = config.OptionalRecordDanmaku,
+            OptionalRecordDanmakuRaw = config.OptionalRecordDanmakuRaw,
+            OptionalRecordDanmakuSuperChat = config.OptionalRecordDanmakuSuperChat,
+            OptionalRecordDanmakuGift = config.OptionalRecordDanmakuGift,
+            OptionalRecordDanmakuGuard = config.OptionalRecordDanmakuGuard,
+            OptionalSaveStreamCover = config.OptionalSaveStreamCover,
+            OptionalRecordingQuality = config.OptionalRecordingQuality,
+            OptionalFlvProcessorSplitOnScriptTag = config.OptionalFlvProcessorSplitOnScriptTag,
+            OptionalFlvProcessorDisableSplitOnH264AnnexB = config.OptionalFlvProcessorDisableSplitOnH264AnnexB,
+            OptionalTitleFilterPatterns = config.OptionalTitleFilterPatterns,
+        };
     }
 
     public class GlobalConfigDto
@@ -186,6 +205,43 @@ namespace BililiveRecorder.Web.Models.Rest
         public Optional<AllowedAddressFamily> OptionalNetworkTransportAllowedAddressFamily { get; set; }
         public Optional<string?> OptionalNetworkTransportBindAddress { get; set; }
         public Optional<string?> OptionalUserScript { get; set; }
+
+        public static GlobalConfigDto FromConfig(GlobalConfig config) => new GlobalConfigDto
+        {
+            OptionalRecordMode = config.OptionalRecordMode,
+            OptionalCuttingMode = config.OptionalCuttingMode,
+            OptionalCuttingNumber = config.OptionalCuttingNumber,
+            OptionalCuttingByTitle = config.OptionalCuttingByTitle,
+            OptionalRecordDanmaku = config.OptionalRecordDanmaku,
+            OptionalRecordDanmakuRaw = config.OptionalRecordDanmakuRaw,
+            OptionalRecordDanmakuSuperChat = config.OptionalRecordDanmakuSuperChat,
+            OptionalRecordDanmakuGift = config.OptionalRecordDanmakuGift,
+            OptionalRecordDanmakuGuard = config.OptionalRecordDanmakuGuard,
+            OptionalSaveStreamCover = config.OptionalSaveStreamCover,
+            OptionalRecordingQuality = config.OptionalRecordingQuality,
+            OptionalFileNameRecordTemplate = config.OptionalFileNameRecordTemplate,
+            OptionalFlvProcessorSplitOnScriptTag = config.OptionalFlvProcessorSplitOnScriptTag,
+            OptionalFlvProcessorDisableSplitOnH264AnnexB = config.OptionalFlvProcessorDisableSplitOnH264AnnexB,
+            OptionalFlvWriteMetadata = config.OptionalFlvWriteMetadata,
+            OptionalTitleFilterPatterns = config.OptionalTitleFilterPatterns,
+            OptionalWpfShowTitleAndArea = config.OptionalWpfShowTitleAndArea,
+            OptionalWpfNotifyStreamStart = config.OptionalWpfNotifyStreamStart,
+            OptionalLiveApiHost = config.OptionalLiveApiHost,
+            OptionalTimingCheckInterval = config.OptionalTimingCheckInterval,
+            OptionalTimingApiTimeout = config.OptionalTimingApiTimeout,
+            OptionalTimingStreamRetry = config.OptionalTimingStreamRetry,
+            OptionalTimingStreamRetryNoQn = config.OptionalTimingStreamRetryNoQn,
+            OptionalTimingStreamConnect = config.OptionalTimingStreamConnect,
+            OptionalTimingDanmakuRetry = config.OptionalTimingDanmakuRetry,
+            OptionalTimingWatchdogTimeout = config.OptionalTimingWatchdogTimeout,
+            OptionalRecordDanmakuFlushInterval = config.OptionalRecordDanmakuFlushInterval,
+            OptionalDanmakuTransport = config.OptionalDanmakuTransport,
+            OptionalDanmakuAuthenticateWithStreamerUid = config.OptionalDanmakuAuthenticateWithStreamerUid,
+            OptionalNetworkTransportUseSystemProxy = config.OptionalNetworkTransportUseSystemProxy,
+            OptionalNetworkTransportAllowedAddressFamily = config.OptionalNetworkTransportAllowedAddressFamily,
+            OptionalNetworkTransportBindAddress = config.OptionalNetworkTransportBindAddress,
+            OptionalUserScript = config.OptionalUserScript,
+        };
     }
 
 }

@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {Store} from '../server/store.js';
 import {LotteryRecorder,normalizeLottery,saveLotteryObservation,lotteryMessages,lotteryRecord,saveLotteryNote} from '../server/lottery-records.js';
-import {giftCards,giftEligible,DEFAULT_GIFT_STYLE} from '../shared/gifts.js';
+import {DEFAULT_GIFT_STYLE} from '../shared/gifts.js';
+import {giftFrame,giftTimeline} from '../shared/gift-layout.js';
 import {giftAss,giftMessages} from '../server/gifts.js';
 import {createApp,fetch} from './helpers/authenticated-app.js';
 const stamp=1793456000000;
@@ -61,7 +62,9 @@ test('remarks edit only the display label, reject identity changes and stale rev
 
 test('lottery records never become preview or ASS gift cards even when all gift switches are enabled',()=>{
   const lottery={type:'lottery',id:'x',time:1,user:'天选时刻',name:'绝不烧录',count:1,totalPrice:1000,platform:'bilibili'};
-  assert.equal(giftCards([lottery],2).length,0);assert.equal(giftEligible(lottery,{...DEFAULT_GIFT_STYLE,preview:true,export:true}),false);assert.equal(giftAss([lottery],1280,720), '');
+  const track=giftTimeline([lottery],1280,720,{...DEFAULT_GIFT_STYLE,preview:true,export:true});
+  assert.deepEqual(giftFrame(track,2),[]);
+  assert.equal(giftAss([lottery],1280,720),'');
 });
 
 test('collector uses credential-free official requests, throttles, handles settling and stops polling after recording grace',async t=>{

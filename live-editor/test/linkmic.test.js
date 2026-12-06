@@ -5,11 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../server/store.js';
 import { LinkmicIndex, linkmicAss } from '../server/linkmic.js';
-import { linkmicSei, parsePlatformJson } from '../server/linkmic-sei.js';
-import { labelGeometry, labelsAt, participantName } from '../shared/linkmic-labels.js';
+import { parsePlatformJson } from '../server/linkmic-sei.js';
+import { labelGeometry, participantName } from '../shared/linkmic-labels.js';
 import { FLV_HEADER } from '../server/ingest.js';
 import { DouyinResolver } from '../server/douyin-room.js';
-import { seiTag } from './helpers/linkmic-sei.js';
+import {seiTag, linkmicSei, labelsAt} from './helpers/linkmic-sei.js';
 
 // Shapes captured from the two supplied public streams on 2026-10-20;
 // identifiers and names are replaced. No stream URL, visitor token or profile.
@@ -61,8 +61,12 @@ test('Douyin video-linkmic labels use the stated geometry and ignore unknown and
   const app_data={ver:3,interactive_scene:20,ui_layout:132,channel_id:'998',grids:[...seats].reverse()};
   const frame=()=>linkmicSei(seiTag({app_data},100))[0];
   assert.equal(frame().scene,20);
-  assert.deepEqual(frame().participants.find(person=>person.linkId==='guest_6'),{x:0,y:.725,w:.25,h:.125,linkId:'guest_6'});
+  assert.deepEqual(frame().participants.find(person=>person.linkId==='guest_6'),{x:0,y:.725,w:.25,h:.125,linkId:'guest_6',position:6});
   assert.equal(frame().participants.length,9);
+  seats[1].type=2;
+  assert.equal(frame().participants.find(person=>person.position===1)?.audioOnly,true);
+  seats[1].type=1;
+  assert.equal(frame().participants.find(person=>person.position===1)?.audioOnly,undefined);
   app_data.grids=[...seats,{...seats[6],p:6,uid_str:'conflicting'},null,{p:9,uid_str:'no_position'}];
   assert.equal(frame().participants.length,8);
   assert.equal(frame().participants.some(person=>person.linkId==='guest_6'),false);

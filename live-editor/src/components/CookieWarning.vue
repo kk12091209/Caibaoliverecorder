@@ -1,6 +1,7 @@
 <script setup>
 import {computed,onMounted,onBeforeUnmount,ref} from 'vue';
 import {ui} from '../../shared/ui-copy.js';
+import {cycleDialogTab} from '../dialog-focus.js';
 import {platformLabel} from '../../shared/platforms.js';
 
 const props=defineProps({platform:String,busy:Boolean,error:String});
@@ -17,12 +18,7 @@ function onKey(event){
     if(!props.busy)emit('acknowledge',false);
     return;
   }
-  if(event.key!=='Tab')return;
-  const buttons=[...dialog.value.querySelectorAll('button:not(:disabled)')];
-  if(!buttons.length){event.preventDefault();return;}
-  const first=buttons[0],last=buttons.at(-1);
-  if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}
-  else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}
+  cycleDialogTab(event,dialog.value);
 }
 </script>
 

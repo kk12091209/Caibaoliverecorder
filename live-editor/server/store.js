@@ -102,6 +102,8 @@ export class Store {
         time REAL NOT NULL,end REAL NOT NULL,data TEXT NOT NULL,PRIMARY KEY(source,time));
       CREATE TABLE IF NOT EXISTS linkmic_people(source TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
         channel TEXT NOT NULL,link_id TEXT NOT NULL,id TEXT NOT NULL,name TEXT NOT NULL,PRIMARY KEY(source,channel,link_id));
+      CREATE TABLE IF NOT EXISTS linkmic_identity_conflicts(source TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+        channel TEXT NOT NULL,link_id TEXT NOT NULL,time REAL NOT NULL,PRIMARY KEY(source,channel,link_id));
       CREATE TABLE IF NOT EXISTS linkmic_avatars(source TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
         hash TEXT NOT NULL,png BLOB NOT NULL,PRIMARY KEY(source,hash));
       CREATE TABLE IF NOT EXISTS edits(session TEXT PRIMARY KEY REFERENCES sessions(id), revision INTEGER,

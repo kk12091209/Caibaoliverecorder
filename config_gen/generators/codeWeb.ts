@@ -18,13 +18,17 @@ using HierarchicalPropertyDefault;
         }
     }
 
-    function write_rest_dto_property(r: ConfigEntry) {
-        if (secrets.has(r.id)) return;
-        if (r.configType == "roomOnly") {
-            result += `public ${r.type} ${r.id} { get; set; }\n`;
-        } else {
-            result += `public Optional<${r.type}> Optional${r.id} { get; set; }\n`;
-        }
+    function write_rest_dto(scope: "Room" | "Global") {
+        const excluded = scope === "Room" ? "globalOnly" : "roomOnly";
+        const fields = data.filter(r => r.configType !== excluded && !r.webReadonly && !secrets.has(r.id))
+            .map(r => r.configType === "roomOnly"
+                ? { name: r.id, type: r.type }
+                : { name: `Optional${r.id}`, type: `Optional<${r.type}>` });
+        result += `public class ${scope}ConfigDto\n{\n`;
+        fields.forEach(f => { result += `public ${f.type} ${f.name} { get; set; }\n`; });
+        result += `\npublic static ${scope}ConfigDto FromConfig(${scope}Config config) => new ${scope}ConfigDto\n{\n`;
+        fields.forEach(f => { result += `${f.name} = config.${f.name},\n`; });
+        result += "};\n}\n\n";
     }
 
     function write_mutation_graphType_property(r: ConfigEntry) {
@@ -86,23 +90,8 @@ using HierarchicalPropertyDefault;
     // +++++++++++++++++ REST +++++++++++++++++
     result += '}\n\nnamespace BililiveRecorder.Web.Models.Rest\n{\n'
 
-    { // ====== RoomConfigDto ======
-        result += "public class RoomConfigDto\n{\n"
-
-        data.filter(x => x.configType != "globalOnly" && !x.webReadonly)
-            .forEach(r => write_rest_dto_property(r));
-
-        result += "}\n\n";
-    }
-
-    { // ====== GlobalConfigDto ======
-        result += "public class GlobalConfigDto\n{\n"
-
-        data.filter(r => r.configType != "roomOnly" && !r.webReadonly)
-            .forEach(r => write_rest_dto_property(r));
-
-        result += "}\n\n";
-    }
+    write_rest_dto("Room");
+    write_rest_dto("Global");
 
     // +++++++++++++++++ Graphql +++++++++++++++++
     result += '}\n\nnamespace BililiveRecorder.Web.Models.Graphql\n{\n'

@@ -303,17 +303,23 @@ test('late XHS share resolution cannot undo a newer stop, and replacement broadc
   assert.equal(adapter.anchors.length,0);
 });
 
-test('XHS status and sender identity remain platform-scoped throughout list filtering',async()=>{
+test('XHS status and sender identity remain platform-scoped throughout list filtering',async t=>{
   const {senderFromXml}=await import('../server/senders.js');
-  const {senderFilterFor,validateSenderFilter,matchesSender}=await import('../shared/sender-filter.js');
+  const {senderFilterFor,validateSenderFilter}=await import('../shared/sender-filter.js');
   const {recorderStatusDetails}=await import('../src/recorder-status.js');
   const {roomAvailable}=await import('../src/room-status.js');
   const identity=senderFromXml({platform:'xiaohongshu',sender_id:uid},{session:'sample'},{setting:()=>undefined});
   assert.deepEqual(identity,{platform:'xiaohongshu',uid});
   const message={senderPlatform:identity.platform,senderId:identity.uid,user:'观众'};
   const filter=validateSenderFilter(senderFilterFor(message));
-  assert.equal(matchesSender(message,filter),true);
-  assert.equal(matchesSender({...message,senderPlatform:'douyin'},filter),false);
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-xhs-sender-')),store=new Store(root);
+  t.after(async()=>{store.close();await fs.rm(root,{recursive:true,force:true});});
+  const session=store.createSession();
+  for(const platform of ['xiaohongshu','douyin']){
+    store.run('INSERT INTO danmaku VALUES(?,?,?,?,?,?,?,?)',platform,session.id,'source',1,'观众','弹幕','d','16777215');
+    store.run('INSERT INTO danmaku_senders VALUES(?,?,?)',platform,platform,uid);
+  }
+  assert.deepEqual(store.messages(session.id,0,2,'',10,true,undefined,filter).map(m=>m.id),['xiaohongshu']);
   const recorder={biliOnline:true,douyinOnline:true,xiaohongshuOnline:true};
   assert.equal(roomAvailable({platform:'xiaohongshu'},recorder),true);
   const room={platform:'xiaohongshu',roomId:'xiaohongshu:'+roomId,webRid:roomId,name:'主播',recording:true,

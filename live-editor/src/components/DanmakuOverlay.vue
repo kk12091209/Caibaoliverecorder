@@ -139,7 +139,12 @@ function paint(now) {
   if(moving && now < nextFrameAt - 1){raf = requestAnimationFrame(paint);return;}
   nextFrameAt = moving ? now + interval - (nextFrameAt ? Math.max(0, now - nextFrameAt) % interval : 0) : 0;
   const started = metricsEnabled ? performance.now() : 0;
-  context.clearRect(0, 0, width, height);
+  // The fitted video can start between canvas pixels. Clear in device
+  // coordinates so antialiased text at an edge cannot accumulate there.
+  context.save();
+  context.resetTransform();
+  context.clearRect(0, 0, canvas.value.width, canvas.value.height);
+  context.restore();
   const player = boundVideo;
   if (!props.enabled || props.loading || !player || player.readyState < 2 || document.hidden) {
     syncVisibleDanmaku();

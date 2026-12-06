@@ -1,6 +1,7 @@
 <script setup>
 import {ref,onMounted,onBeforeUnmount} from 'vue';
 import {ui} from '../../shared/ui-copy.js';
+import {cycleDialogTab} from '../dialog-focus.js';
 const props=defineProps({usage:String,threshold:Number,busy:Boolean,error:String});
 const emit=defineEmits(['acknowledge']);
 const dialog=ref(null),acknowledge=ref(null);
@@ -9,12 +10,7 @@ onMounted(()=>acknowledge.value?.focus());
 onBeforeUnmount(()=>{if(previousFocus?.isConnected)previousFocus.focus();});
 function onKey(event){
   if(event.key==='Escape'){event.preventDefault();if(!props.busy)emit('acknowledge',false);return;}
-  if(event.key!=='Tab')return;
-  const nodes=[...dialog.value.querySelectorAll('button:not(:disabled)')];
-  if(!nodes.length){event.preventDefault();return;}
-  const first=nodes[0],last=nodes.at(-1);
-  if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}
-  else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}
+  cycleDialogTab(event,dialog.value);
 }
 </script>
 

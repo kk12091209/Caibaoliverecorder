@@ -14,4 +14,17 @@ CAIBO_MAC_NODE_ARCHIVE="$(/usr/bin/plutil -extract macos.node.name raw -o - "$CA
 CAIBO_MAC_NODE_ROOT="$CAIBO_SOURCE_ROOT/.tools/runtime/${CAIBO_MAC_NODE_ARCHIVE%.tar.gz}"
 export PATH="$CAIBO_MAC_NODE_ROOT/bin:$CAIBO_SOURCE_ROOT/.tools/dotnet:$PATH"
 export FFMPEG_PATH="$CAIBO_SOURCE_ROOT/.tools/runtime/ffmpeg/ffmpeg" FFPROBE_PATH="$CAIBO_SOURCE_ROOT/.tools/runtime/ffmpeg/ffprobe"
-export RECORDER_PATH="$CAIBO_SOURCE_ROOT/.tools/runtime/recorder/BililiveRecorder.Cli"
+if [[ -n "${CAIBO_MAC_PREVIEW_APP:-}" ]]; then
+  CAIBO_PREVIEW_CORE="$CAIBO_MAC_PREVIEW_APP/Contents/Resources/runtime/recorder/BililiveRecorder.Cli"
+  if [[ ! -x "$CAIBO_PREVIEW_CORE" ]]; then
+    printf '本地预览缺少录制核心，请构建应用或核对 CAIBO_MAC_PREVIEW_APP。\n' >&2
+    return 1
+  fi
+  if [[ -n "${RECORDER_PATH:-}" && ! "$RECORDER_PATH" -ef "$CAIBO_PREVIEW_CORE" ]]; then
+    printf '录制核心路径与选定预览包不一致，将使用预览包自带核心。\n' >&2
+  fi
+  export RECORDER_PATH="$CAIBO_PREVIEW_CORE"
+  printf '录制核心 %s\n' "$RECORDER_PATH" >&2
+else
+  export RECORDER_PATH="${RECORDER_PATH:-$CAIBO_SOURCE_ROOT/.tools/runtime/recorder/BililiveRecorder.Cli}"
+fi

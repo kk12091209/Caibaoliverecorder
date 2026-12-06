@@ -8,7 +8,7 @@ import {createApp,fetch} from './helpers/authenticated-app.js';
 import {RenderPipeline,layoutComments,layoutCommentsAsync,commentSignature} from '../server/render-plan.js';
 import {assText} from '../server/media.js';
 import {applyMessageEdit,validateMessageEdits,messageEditsKey} from '../shared/message-edits.js';
-import {senderFilterFor,matchesSender} from '../shared/sender-filter.js';
+import {senderFilterFor} from '../shared/sender-filter.js';
 import {layoutDanmaku} from '../src/danmaku-layout.js';
 import {danmakuGeometry,DEFAULT_DANMAKU_STYLE} from '../shared/danmaku-style.js';
 
@@ -27,7 +27,7 @@ test('corrections persist separately, preserve identity and other comments, and 
   assert.deepEqual(store.messages(session.id).map(m=>[m.user,m.text]),[['安全昵称','修正：错别字'],['原昵称','原弹幕']]);
   const row=store.messages(session.id)[0];assert.equal(row.originalUser,'原昵称');assert.equal(row.originalText,'原弹幕');
   assert.deepEqual(senderFilterFor(row),{mode:'uid',platform:'bilibili',uid:'123',name:'原昵称'});
-  assert.ok(matchesSender(row,{mode:'name',name:'原昵称'}));assert.equal(senderFilterFor({...row,senderId:null}).name,'原昵称');
+  assert.ok(store.messages(session.id,0,5,'',10,true,undefined,{mode:'name',name:'原昵称'}).some(m=>m.id===row.id));assert.equal(senderFilterFor({...row,senderId:null}).name,'原昵称');
   assert.throws(()=>store.saveEdit(session.id,{...saved,revision:0}),e=>e.status===409);
   const {messageEdits,...legacy}=saved;store.saveEdit(session.id,legacy);assert.deepEqual(store.edit(session.id).messageEdits,{one:patch});
   store.close();store=new Store(root);assert.deepEqual(store.edit(session.id).messageEdits,{one:patch});

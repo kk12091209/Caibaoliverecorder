@@ -2,7 +2,6 @@ using System;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
-using AutoMapper;
 using BililiveRecorder.Core;
 using BililiveRecorder.Web.Models;
 using BililiveRecorder.Web.Models.Rest;
@@ -14,12 +13,10 @@ namespace BililiveRecorder.Web.Api
     [ApiController, Route("api/[controller]", Name = "[controller] [action]")]
     public sealed class RoomController : ControllerBase
     {
-        private readonly IMapper mapper;
         private readonly IRecorder recorder;
 
-        public RoomController(IMapper mapper, IRecorder recorder)
+        public RoomController(IRecorder recorder)
         {
-            this.mapper = mapper ?? throw new ArgumentNullException(nameof(mapper));
             this.recorder = recorder ?? throw new ArgumentNullException(nameof(recorder));
         }
 
@@ -34,7 +31,7 @@ namespace BililiveRecorder.Web.Api
         /// </summary>
         /// <returns></returns>
         [HttpGet]
-        public RoomDto[] GetRooms() => this.mapper.Map<RoomDto[]>(this.recorder.Rooms);
+        public RoomDto[] GetRooms() => this.recorder.Rooms.Select(RestMapping.Room).ToArray();
 
         #region Create & Delete
 
@@ -63,7 +60,7 @@ namespace BililiveRecorder.Web.Api
                 room = this.recorder.AddRoom(createRoom.RoomId, createRoom.AutoRecord);
             }
 
-            return this.mapper.Map<RoomDto>(room);
+            return RestMapping.Room(room);
         }
 
         /// <summary>
@@ -83,7 +80,7 @@ namespace BililiveRecorder.Web.Api
 
             this.recorder.RemoveRoom(room);
 
-            return this.mapper.Map<RoomDto>(room);
+            return RestMapping.Room(room);
         }
 
         /// <summary>
@@ -103,7 +100,7 @@ namespace BililiveRecorder.Web.Api
 
             this.recorder.RemoveRoom(room);
 
-            return this.mapper.Map<RoomDto>(room);
+            return RestMapping.Room(room);
         }
 
         #endregion
@@ -122,7 +119,7 @@ namespace BililiveRecorder.Web.Api
             var room = this.FetchRoom(roomId);
             if (room is null)
                 return this.NotFound(new RestApiError { Code = RestApiErrorCode.RoomNotFound, Message = "Room not found" });
-            return this.mapper.Map<RoomDto>(room);
+            return RestMapping.Room(room);
         }
 
         /// <summary>
@@ -138,7 +135,7 @@ namespace BililiveRecorder.Web.Api
             var room = this.FetchRoom(objectId);
             if (room is null)
                 return this.NotFound(new RestApiError { Code = RestApiErrorCode.RoomNotFound, Message = "Room not found" });
-            return this.mapper.Map<RoomDto>(room);
+            return RestMapping.Room(room);
         }
 
         #endregion
@@ -157,7 +154,7 @@ namespace BililiveRecorder.Web.Api
             var room = this.FetchRoom(roomId);
             if (room is null)
                 return this.NotFound(new RestApiError { Code = RestApiErrorCode.RoomNotFound, Message = "Room not found" });
-            return this.mapper.Map<RoomRecordingStatsDto>(room.Stats);
+            return RestMapping.RecordingStats(room.Stats);
         }
 
         /// <summary>
@@ -173,7 +170,7 @@ namespace BililiveRecorder.Web.Api
             var room = this.FetchRoom(objectId);
             if (room is null)
                 return this.NotFound(new RestApiError { Code = RestApiErrorCode.RoomNotFound, Message = "Room not found" });
-            return this.mapper.Map<RoomRecordingStatsDto>(room.Stats);
+            return RestMapping.RecordingStats(room.Stats);
         }
 
         /// <summary>
@@ -189,7 +186,7 @@ namespace BililiveRecorder.Web.Api
             var room = this.FetchRoom(roomId);
             if (room is null)
                 return this.NotFound(new RestApiError { Code = RestApiErrorCode.RoomNotFound, Message = "Room not found" });
-            return this.mapper.Map<RoomIOStatsDto>(room.Stats);
+            return RestMapping.IoStats(room.Stats);
         }
 
         /// <summary>
@@ -205,7 +202,7 @@ namespace BililiveRecorder.Web.Api
             var room = this.FetchRoom(objectId);
             if (room is null)
                 return this.NotFound(new RestApiError { Code = RestApiErrorCode.RoomNotFound, Message = "Room not found" });
-            return this.mapper.Map<RoomIOStatsDto>(room.Stats);
+            return RestMapping.IoStats(room.Stats);
         }
 
         #endregion
@@ -224,7 +221,7 @@ namespace BililiveRecorder.Web.Api
             var room = this.FetchRoom(roomId);
             if (room is null)
                 return this.NotFound(new RestApiError { Code = RestApiErrorCode.RoomNotFound, Message = "Room not found" });
-            return this.mapper.Map<RoomConfigDto>(room.RoomConfig);
+            return RoomConfigDto.FromConfig(room.RoomConfig);
         }
 
         /// <summary>
@@ -240,7 +237,7 @@ namespace BililiveRecorder.Web.Api
             var room = this.FetchRoom(objectId);
             if (room is null)
                 return this.NotFound(new RestApiError { Code = RestApiErrorCode.RoomNotFound, Message = "Room not found" });
-            return this.mapper.Map<RoomConfigDto>(room.RoomConfig);
+            return RoomConfigDto.FromConfig(room.RoomConfig);
         }
 
         /// <summary>
@@ -262,7 +259,7 @@ namespace BililiveRecorder.Web.Api
 
             this.recorder.SaveConfig();
 
-            return this.mapper.Map<RoomConfigDto>(room.RoomConfig);
+            return RoomConfigDto.FromConfig(room.RoomConfig);
         }
 
         /// <summary>
@@ -284,7 +281,7 @@ namespace BililiveRecorder.Web.Api
 
             this.recorder.SaveConfig();
 
-            return this.mapper.Map<RoomConfigDto>(room.RoomConfig);
+            return RoomConfigDto.FromConfig(room.RoomConfig);
         }
 
         #endregion
@@ -308,7 +305,7 @@ namespace BililiveRecorder.Web.Api
             if (resumeDiskFull is { } sessionId) room.ResumeAfterDiskFull(sessionId);
             else room.StartRecord();
 
-            return this.mapper.Map<RoomDto>(room);
+            return RestMapping.Room(room);
         }
 
         /// <summary>
@@ -329,7 +326,7 @@ namespace BililiveRecorder.Web.Api
             if (resumeDiskFull is { } sessionId) room.ResumeAfterDiskFull(sessionId);
             else room.StartRecord();
 
-            return this.mapper.Map<RoomDto>(room);
+            return RestMapping.Room(room);
         }
 
         /// <summary>
@@ -348,7 +345,7 @@ namespace BililiveRecorder.Web.Api
 
             room.StopRecord();
 
-            return this.mapper.Map<RoomDto>(room);
+            return RestMapping.Room(room);
         }
 
         /// <summary>
@@ -367,7 +364,7 @@ namespace BililiveRecorder.Web.Api
 
             room.StopRecord();
 
-            return this.mapper.Map<RoomDto>(room);
+            return RestMapping.Room(room);
         }
 
         /// <summary>
@@ -386,7 +383,7 @@ namespace BililiveRecorder.Web.Api
 
             room.SplitOutput();
 
-            return this.mapper.Map<RoomDto>(room);
+            return RestMapping.Room(room);
         }
 
         /// <summary>
@@ -405,7 +402,7 @@ namespace BililiveRecorder.Web.Api
 
             room.SplitOutput();
 
-            return this.mapper.Map<RoomDto>(room);
+            return RestMapping.Room(room);
         }
 
         /// <summary>
@@ -424,7 +421,7 @@ namespace BililiveRecorder.Web.Api
 
             await room.RefreshRoomInfoAsync().ConfigureAwait(false);
 
-            return this.mapper.Map<RoomDto>(room);
+            return RestMapping.Room(room);
         }
 
         [HttpPost("{roomId:int}/probe-auto-recording")]
@@ -453,7 +450,7 @@ namespace BililiveRecorder.Web.Api
 
             await room.RefreshRoomInfoAsync().ConfigureAwait(false);
 
-            return this.mapper.Map<RoomDto>(room);
+            return RestMapping.Room(room);
         }
 
         #endregion

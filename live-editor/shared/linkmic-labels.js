@@ -28,7 +28,7 @@ export function labelGeometry(person,width,height,sourceWidth=width,sourceHeight
   // The same conservative truncation is used by CSS and ASS, with a final clip
   // to the tile. Very long IDs/names cannot spill into a neighbouring anchor.
   const text=fitText(participantName(person),size,maxWidth);
-  const audioOnly=person.audioOnly===true&&!person.owner;
+  const audioOnly=person.audioOnly===true&&(!person.owner||person.videoSeat===true);
   const align=person.labelAlign==='left'?'left':'right';
   const avatarSize=Math.min(tileWidth*.56,tileHeight*.62);
   return {text,size,x:align==='left'?left+inset:left+tileWidth-inset,y:top+tileHeight-inset,left,top,audioOnly,align,
@@ -42,8 +42,6 @@ export function linkmicEventAt(events,time) {
   const event=events[low-1];
   return event&&time<event.end?event:null;
 }
-export const labelsAt=(events,time)=>linkmicEventAt(events,time)?.participants??[];
-
 export function isRadioStage(event) {
   if(event?.mode!=='radio')return false;
   if(event.layout==='douyin-radio'&&event.scene===CHORUS_SCENE)return event.seatCount>0;

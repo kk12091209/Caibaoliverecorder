@@ -2,10 +2,8 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Threading.Tasks;
-using AutoMapper;
 using BililiveRecorder.Core;
 using BililiveRecorder.Web.Graphql;
-using BililiveRecorder.Web.Models.Rest;
 using GraphQL;
 using GraphQL.Execution;
 using GraphQL.Server;
@@ -55,14 +53,7 @@ namespace BililiveRecorder.Web
             services.TryAddSingleton<IRecorder>(new FakeRecorderForWeb());
             services.TryAddSingleton<BililiveRecorder.Core.Api.RuntimeCookie>();
 
-#if DEBUG
-            // TODO 移动到一个单独的测试项目里
-            var configuration = new MapperConfiguration(cfg => cfg.AddProfile<DataMappingProfile>());
-            configuration.AssertConfigurationIsValid();
-#endif
-
             services
-                .AddAutoMapper(c => c.AddProfile<DataMappingProfile>())
                 .AddCors(o => o.AddDefaultPolicy(policy =>
                 {
                     // No cross-origin browser access. Remote clients use the same

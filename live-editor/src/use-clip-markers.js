@@ -1,12 +1,13 @@
 import { ref, computed } from 'vue';
 import { ui } from '../shared/ui-copy.js';
-import { frameTimePosition, markPreviewPosition } from './video-time.js';
+import { formatFrameTime, formatVideoTime, frameTimePosition } from './video-time.js';
 import { recordingTimeAt, positionAtRecordingInput, toRecordingInput, recordingTimeBounds } from './recording-time.js';
+import { previewFrameAt, videoFrameRate } from '../shared/preview-position.js';
 
 /** Keeps editable time strings separate from precise marker positions. */
 export function useClipMarkers({
   selected, detail, activeSession, selectionReady, duration, canPreview,
-  position, frameRateAt, formatPosition, playFrom, tell
+  position, frameRateAt, playFrom, tell
 }) {
   const positionMode=ref('video'),startDateText=ref(''),endDateText=ref('');
   const startText=ref(''),endText=ref(''),startExact=ref(null),endExact=ref(null);
@@ -36,38 +37,52 @@ export function useClipMarkers({
     if(!selectionReady.value)throw new Error(ui.workbench.请等待素材加载完成);
     if(!(which==='start'?startMarked.value:endMarked.value))throw new Error(ui.workbench.请填写视频时间);
     if(positionMode.value==='recording')return positionAtRecordingInput(which==='start'?startDateText.value:endDateText.value,activeSession.value,detail.value?.sources||[],duration.value,which==='start'?startExact.value:endExact.value);
-    const t=videoMark(which);if(t>duration.value+.000001)throw new Error(ui.workbench.超出已录制范围);return Math.min(t,duration.value);
-  }
-  function videoMark(which){
     const text=(which==='start'?startText.value:endText.value).trim();
     if(!text)throw new Error(ui.workbench.请填写视频时间);
     const exact=which==='start'?startExact.value:endExact.value;
-    return Number.isFinite(exact)?exact:parse(text);
+    const t=Number.isFinite(exact)&&text===formatVideoTime(exact)?exact:parse(text);
+    if(t<=duration.value+.000001)return Math.min(t,duration.value);
+    if(which==='end'&&/^(?:\d+:){0,2}\d+$/.test(text)&&t===Math.round(duration.value))return duration.value;
+    throw new Error(ui.workbench.超出已录制范围);
   }
   function markerTime(which,marked){if(!marked||!selected.value)return null;try{return readMark(which);}catch{return null;}}
   function inputMark(which,text){
     const marked=!!text.trim(),recording=positionMode.value==='recording';
-    if(which==='start'){startMarked.value=marked;startExact.value=null;(recording?startDateText:startText).value=text;}
-    else{endMarked.value=marked;endExact.value=null;(recording?endDateText:endText).value=text;}
+    if(which==='start'){startMarked.value=marked;(recording?startDateText:startText).value=text;}
+    else{endMarked.value=marked;(recording?endDateText:endText).value=text;}
   }
   function markText(which,t){
     const stamp=recordingTimeAt(t,activeSession.value,detail.value?.sources||[]),dateText=Number.isFinite(stamp)?toRecordingInput(stamp,false):'';
-    if(which==='start'){startMarked.value=true;startExact.value=t;startText.value=formatPosition(t);startDateText.value=dateText;}
-    else{endMarked.value=true;endExact.value=t;endText.value=formatPosition(t);endDateText.value=dateText;}
+    if(which==='start'){startMarked.value=true;startExact.value=t;startText.value=formatVideoTime(t);startDateText.value=dateText;}
+    else{endMarked.value=true;endExact.value=t;endText.value=formatVideoTime(t);endDateText.value=dateText;}
   }
   function setPositionMode(mode){
     if(mode===positionMode.value||!selected.value||mode==='recording'&&!canUseRecordingTime.value)return;
-    for(const which of ['start','end']){
-      if(!(which==='start'?startMarked.value:endMarked.value))continue;
-      try{markText(which,readMark(which));}catch{}
+    let start,end;
+    try {
+      start=startMarked.value?readMark('start'):null;
+      end=endMarked.value?readMark('end'):null;
+    } catch(error) {
+      tell(error.message);
+      return;
     }
+    if(start===null)clearMark('start');else markText('start',start);
+    if(end===null)clearMark('end');else markText('end',end);
     positionMode.value=mode;
   }
   function commitMark(which){
-    if(!(which==='start'?startMarked.value:endMarked.value))return;
-    try{const t=readMark(which);markText(which,t);void playFrom(markPreviewPosition(t,detail.value?.sources||[]),false);}catch(e){tell(e.message);}
+    if(!(which==='start'?startMarked.value:endMarked.value)){clearMark(which);return;}
+    try{const t=readMark(which);markText(which,t);previewMark(t);}catch(e){tell(e.message);}
   }
   function setMark(which){if(canPreview.value)markText(which,position.value);}
+  function sameFrame(first,second) {
+    const sources=detail.value?.sources||[];
+    const a=previewFrameAt(sources,first),b=previewFrameAt(sources,second);
+    if(a.source!==b.source)return false;
+    const start=a.source?.start??0;
+    const fps=videoFrameRate(a.source?.metadata?.fps??frameRateAt(first));
+    return formatFrameTime(a.time-start,fps)===formatFrameTime(b.time-start,fps);
+  }
   function placeMarker(){
     if(!canPreview.value)return;
     const time=position.value;
@@ -75,7 +90,7 @@ export function useClipMarkers({
     if(!startMarked.value&&!endMarked.value){markText('start',time);return;}
     try{
       const other=readMark(startMarked.value?'start':'end');
-      if(formatPosition(other)===formatPosition(time)){tell(ui.clipMarkers.相同位置);return;}
+      if(sameFrame(other,time)){tell(ui.clipMarkers.相同位置);return;}
       markText('start',Math.min(other,time));
       markText('end',Math.max(other,time));
     }catch(error){tell(error.message);}
@@ -93,7 +108,7 @@ export function useClipMarkers({
     return clockBounds.value?toRecordingInput(Math.max(clockBounds.value.min,Math.min(clockBounds.value.max,stamp??clockBounds.value.min)),false):'';
   }
   function dragMark(which,time){markText(which,time);}
-  function previewMark(time){void playFrom(markPreviewPosition(time,detail.value?.sources||[]),false);}
+  function previewMark(time){void playFrom(time,false);}
   function clearDraftMarks(){
     startMarked.value=false;endMarked.value=false;startExact.value=null;endExact.value=null;
     startText.value='';endText.value='';startDateText.value='';endDateText.value='';

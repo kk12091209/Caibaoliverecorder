@@ -16,10 +16,3 @@ export function validateSenderFilter(value){
   if(value.mode==='approx'&&Object.keys(value).every(k=>['mode','name','prefix','suffix'].includes(k))&&[value.prefix,value.suffix].every(x=>typeof x==='string'&&x.length>0&&x.length<=200))return {mode:'approx',name:value.name,prefix:value.prefix,suffix:value.suffix};
   throw new Error(ui.messageEditor.发送者筛选无效);
 }
-export function matchesSender(message,filter){
-  if(!filter)return true;
-  if(filter.mode==='uid')return message.senderId===filter.uid&&message.senderPlatform===filter.platform;
-  const name=message.originalUser??message.user;
-  if(filter.mode==='name')return name===filter.name;
-  return name?.startsWith(filter.prefix)&&name?.endsWith(filter.suffix);
-}

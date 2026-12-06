@@ -2,6 +2,7 @@ import { ref, computed } from 'vue';
 import { ui } from '../shared/ui-copy.js';
 import { api } from './api.js';
 import { pickExportFolder } from './desktop.js';
+import { sumRangeDuration } from './video-time.js';
 
 /** Prepares an export request and manages the directory shared with Settings. */
 export function useExportDialog({
@@ -13,7 +14,7 @@ export function useExportDialog({
   const versionDescription=computed(()=>({clean:ui.workbench.选项一个纯净版MP4,danmaku:ui.workbench.选项一个弹幕版MP4,dual:ui.workbench.纯净版和弹幕版两个MP4})[exportMode.value]);
   const exportSession=computed(()=>state.value.sessions.find(s=>s.id===exportTarget.value?.id));
   const exportCategory=computed(()=>exportScope.value==='full'?'完整素材':'导出片段');
-  const exportDuration=computed(()=>exportScope.value==='full'?(exportSession.value?.duration||0):exportRanges.value.reduce((total,r)=>total+r.end-r.start,0));
+  const exportDuration=computed(()=>exportScope.value==='full'?(exportSession.value?.duration||0):sumRangeDuration(exportRanges.value));
   const exportBlock=computed(()=>{
     if(!exportSession.value)return ui.workbench.素材已被删除无法导出;
     if(exportScope.value==='full')return fullExportBlock(exportSession.value);

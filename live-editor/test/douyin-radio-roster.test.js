@@ -1,10 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DouyinResolver} from '../server/douyin-room.js';
-import {linkmicSei} from '../server/linkmic-sei.js';
 import {mergeRadioTimeline} from '../server/radio-roster.js';
 import {linkmicCards} from '../shared/linkmic-labels.js';
-import {seiTag} from './helpers/linkmic-sei.js';
+import {seiTag, linkmicSei} from './helpers/linkmic-sei.js';
 
 const roomId='12345678901234567890',anchorId='101',guestId='11456789012345678901';
 const avatar='https://p3.douyinpic.com/fixture.jpeg';
