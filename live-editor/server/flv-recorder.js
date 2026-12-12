@@ -125,12 +125,15 @@ export class FlvRecorder {
     }
   }
 
-  save() {
-    const rooms = [...this.entries.values()].filter(room => !room.followOnly)
+  roomSettings(entries = this.entries) {
+    return [...entries.values()].filter(room => !room.followOnly)
       .map(room => {
         const {webRid,name,title,autoRecord,enabled,storageFullStopped}=room;
         return {webRid,name,title,autoRecord,enabled,...(storageFullStopped && {storageFullStopped:true}),...this.roomLookupDetails?.(room)};
       });
+  }
+  save() {
+    const rooms = this.roomSettings();
     const serialized = JSON.stringify(rooms);
     if (serialized === this.savedRoomsJson) return;
     this.store.setting(this.platform+'-rooms', rooms);
@@ -161,6 +164,11 @@ export class FlvRecorder {
   schedule(){if(this.closed||this.paused||!this.started||this.timer)return;this.timer=setTimeout(async()=>{this.timer=null;try{await this.poll();}catch(error){this.reportPollError(error);}finally{this.schedule();}},this.pollMs);}
   assertOpen(){if(this.closed)throw new Error('录制服务已关闭。');}
   room(key){const room=this.entries.get(String(key).replace(this.platform+':',''));if(!room)throw new Error('直播间不存在。');return room;}
+  resolvedEntry(metadata,autoRecord) {
+    const room=this.entry({...metadata,autoRecord,enabled:autoRecord});
+    room.metadata=metadata;room.streaming=metadata.streaming;room.nextPoll=this.now()+15000;
+    return room;
+  }
   async add(descriptor,autoRecord=true){
     this.assertOpen();const existing=this.entries.get(descriptor.webRid);if(existing){this.policy?.assertAllowed(this.platform,descriptor.metadata?.ownerId??existing.metadata?.ownerId);if(existing.followOnly){existing.followOnly=false;existing.autoRecord=autoRecord;existing.enabled=autoRecord;this.save();this.maybeRecord(existing);}return this.rooms.find(room=>room.webRid===descriptor.webRid);}
     if(this.entries.size>=64)throw new Error(this.label+'监控房间已达上限。');
@@ -168,7 +176,7 @@ export class FlvRecorder {
     this.validateMetadata?.({webRid:descriptor.webRid},metadata);
     this.policy?.assertAllowed(this.platform,metadata.ownerId);
     // Another concurrent request may have added this same room.
-    if(!this.entries.has(descriptor.webRid)){if(this.entries.size>=64)throw new Error(this.label+'监控房间已达上限。');const room=this.entry({...metadata,autoRecord,enabled:autoRecord});room.metadata=metadata;room.streaming=metadata.streaming;room.nextPoll=this.now()+15000;this.entries.set(room.webRid,room);this.save();this.maybeRecord(room);}
+    if(!this.entries.has(descriptor.webRid)){if(this.entries.size>=64)throw new Error(this.label+'监控房间已达上限。');const room=this.resolvedEntry(metadata,autoRecord);this.entries.set(room.webRid,room);this.save();this.maybeRecord(room);}
     return this.rooms.find(room=>room.webRid===descriptor.webRid);
   }
   poll(force=false){
@@ -184,27 +192,41 @@ export class FlvRecorder {
           if(!isRecordingSpaceError(error))this.reportPollError(error);
         }
       }
-      const rooms=[...this.entries.values()].filter(room=>force||this.now()>=room.nextPoll);let cursor=0;
+      // Follow-only rooms have no direct subscription. Keep checking them while
+      // any follower is attached, even when the last lookup was inconclusive.
+      // An explicit refresh may also resolve a legacy room into its host
+      // identity. Scheduled polls never refresh a stopped legacy binding.
+      const monitored=room=>this.entries.get(room.webRid)===room &&
+        (room.enabled||room.followers.size>0||force&&!room.followOnly&&!!this.onRoomMetadata);
+      const rooms=[...this.entries.values()].filter(room=>monitored(room)&&(force||this.now()>=room.nextPoll));let cursor=0;
       const scan=async()=>{while(cursor<rooms.length&&!this.closed&&!this.paused){const room=rooms[cursor++];
+        if(!monitored(room))continue;
+        const version=this.credentialVersion;
         try{
-          const version=this.credentialVersion;
           const details=this.roomLookupDetails?.(room);
           const metadata=await this.resolver.room(room.webRid,{signal:AbortSignal.any([this.shutdown.signal,AbortSignal.timeout(15000)]),...details});
-          if(this.closed||this.entries.get(room.webRid)!==room||version!==this.credentialVersion)continue;
+          if(this.closed||!monitored(room)||version!==this.credentialVersion)continue;
           if(this.validateMetadata?.(room,metadata,details)===false)continue;
           room.metadata=metadata;room.name=metadata.name;room.title=metadata.title;room.streaming=metadata.streaming;if(!room.blocked&&!room.storageFullStopped)room.error='';
           if(room.sourceId)this.chat.update?.(room.sourceId,{cookie:metadata.cookie,userUniqueId:metadata.userUniqueId},{reauthenticate:room.credentialsPending===true});
           room.credentialsPending=false;
           room.nextPoll=this.now()+(metadata.streaming?15000:30000);
+          if(!room.active&&room.retryAt>this.now())room.nextPoll=Math.min(room.nextPoll,room.retryAt);
           const capturingRoom = room.actualRoom || room.openingRoomId;
           if(!metadata.streaming||capturingRoom&&capturingRoom!==metadata.roomId){await this.finish(room);}
           if(this.policy?.blocked(this.platform,metadata.ownerId)){
             if(!this.policyPending(room)&&!room.followOnly&&await this.policy.removeIfBlocked(this.platform,metadata.ownerId,room.name,
               ()=>this.removeRoom(room.webRid,true)))continue;
           }else await this.onRoomMetadata?.(room,metadata);
-          if(this.closed||version!==this.credentialVersion)continue;
+          if(this.closed||!monitored(room)||version!==this.credentialVersion)continue;
           this.maybeRecord(room);
-        }catch(error){if(!this.closed){this.store.diagnostics?.record(this.label+`开播检查 ${room.webRid}`,error,{level:'警告'});if(!room.storageFullStopped)room.error=this.label+'连接失败，正在重试。';room.nextPoll=this.now()+15000;}}
+        }catch(error){
+          if(this.closed||!monitored(room)||version!==this.credentialVersion)continue;
+          if(this.onRoomLookupError?.(room,error))continue;
+          this.store.diagnostics?.record(this.label+`开播检查 ${room.webRid}`,error,{level:'警告'});
+          if(!room.storageFullStopped)room.error=this.label+'连接失败，正在重试。';
+          room.nextPoll=this.now()+15000;
+        }
       }};
       await Promise.all([scan(),scan()]);
       if(!this.closed) {
@@ -232,13 +254,14 @@ export class FlvRecorder {
       room.storageFullStopped=true;room.error='无法准备磁盘停录保护，请检查磁盘后手动开始录制。';
       this.store.diagnostics?.record(this.label+'录制',error,{level:'警告'});return;
     }
+    clearTimeout(room.recoveryTimer);room.recoveryTimer=null;
     room.active=this.capture(room).catch(error=>{
       this.store.diagnostics?.record(this.label+'录制',error,{level:'错误'});
       if(room.storageFullStopped)return;
       if(isRecordingSpaceError(error)&&room.pendingSourceClose){
         room.error='素材库空间不足，正在等待保存录像信息。';room.retryAt=this.now()+30000;
       }else {if(!this.closed)room.error='录像写入失败，请检查磁盘后重试。';room.blocked=true;}
-    }).finally(()=>{room.active=null;room.recording=false;room.abort=null;room.openingRoomId=null;room.sourceId=null;room.progress=null;room.nextPoll=0;});
+    }).finally(()=>{room.active=null;room.recording=false;room.abort=null;room.openingRoomId=null;room.sourceId=null;room.progress=null;room.nextPoll=room.recoveryTimer?room.retryAt:0;});
   }
   targetDiskStopped(target) {
     if (target.storageFullStopped===undefined) {
@@ -510,14 +533,26 @@ export class FlvRecorder {
         deferRecordingRoute(room.deferredRoutes,input.key);
       }
       room.retryAt=this.now()+3000;
-      if(recoverable&&!recordError&&!spaceError&&!this.closed&&this.wanted(room)){
-        const delay=Math.min(30000,1000*2**Math.min(room.recoveryFailures++,5));
-        room.retryAt=this.now()+delay;room.nextPoll=room.retryAt;room.recoveryReason=`直播流切换或停滞，正在恢复录制（${delay/1000} 秒后重试）`;
-        this.store.diagnostics?.record(this.label+'录制恢复',`房间 ${room.webRid}：${recoverable.message} ${delay/1000} 秒后重新查询直播地址。`,{level:'警告'});
-        clearTimeout(room.recoveryTimer);room.recoveryTimer=setTimeout(()=>{
+      if((recoverable||endedByInput)&&!recordError&&!spaceError&&!this.closed&&room.streaming&&this.wanted(room)){
+        // A clean EOF can also be a CDN disconnect. Recheck the room before
+        // opening a new source, without waiting for the normal 15 s live poll.
+        const delay=recoverable?Math.min(30000,1000*2**Math.min(room.recoveryFailures++,5)):3000;
+        room.retryAt=this.now()+delay;
+        if(recoverable){
+          room.recoveryReason=`直播流切换或停滞，正在恢复录制（${delay/1000} 秒后重试）`;
+          this.store.diagnostics?.record(this.label+'录制恢复',`房间 ${room.webRid}：${recoverable.message} ${delay/1000} 秒后重新查询直播地址。`,{level:'警告'});
+        }
+        clearTimeout(room.recoveryTimer);
+        const timer=setTimeout(async()=>{
+          // A concurrent scan may already have taken its snapshot of due rooms.
+          if(this.polling)await this.polling.catch(()=>{});
+          if(room.recoveryTimer!==timer)return;
           room.recoveryTimer=null;
-          if(!this.closed&&!this.paused&&this.entries.get(room.webRid)===room&&this.wanted(room)){room.nextPoll=0;void this.poll().catch(error=>this.reportPollError(error));}
-        },delay);room.recoveryTimer.unref?.();
+          if(!this.closed&&!this.paused&&!room.active&&this.entries.get(room.webRid)===room&&this.wanted(room)){
+            room.nextPoll=0;void this.poll().catch(error=>this.reportPollError(error));
+          }
+        },delay);
+        room.recoveryTimer=timer;timer.unref?.();
       }
     }
   }

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { QuickPublish } from '../server/quick-publish.js';
+import { JobDeletion } from '../server/job-deletion.js';
 import { Store } from '../server/store.js';
 
 const exportJobId = 'manual-export';
@@ -122,6 +123,38 @@ test('并发发布和手动删除竞争时不会误发，提交结果不明时�
   await assert.rejects(service.submit(exportJobId, form), { status: 409 });
   assert.equal(calls.length, 1);
   assert.equal(service.isBusy(exportJobId), false);
+});
+
+test('快速发布期间不能仅移除导出记录，明确失败后保留重试入口，完成后可移除', async t => {
+  const { service, store, uploader, calls, clean } = await setup(t);
+  const deletion = new JobDeletion(store);
+  deletion.isPublishing = id => service.isBusy(id);
+  const remove = () => deletion.delete(exportJobId, { confirmed: true, recordOnly: true });
+  const submission = service.submit(exportJobId, form);
+  await assert.rejects(remove, /正在上传/);
+  await submission;
+  await service.tick();
+  await assert.rejects(remove, /正在上传/);
+  uploader.taskStatus = { status: 'failed', canRetry: true, error: '模拟上传中断' };
+  await service.tick();
+  assert.equal((await service.details(exportJobId)).publication.canRetry, true);
+  await service.submit(exportJobId, form);
+  assert.equal(calls.length, 2);
+  uploader.taskStatus = { status: 'submitted', aid: '123' };
+  await service.tick();
+  assert.equal((await remove()).recordOnly, true);
+  assert.equal(service.snapshot()[0].status, 'submitted');
+  assert.equal(await fs.readFile(clean, 'utf8'), 'clean');
+});
+
+test('旧版上传期间已经移除导出记录，保留失败历史且不再提供无效重试', async t => {
+  const { service, store, uploader } = await setup(t);
+  await service.submit(exportJobId, form);
+  store.run('DELETE FROM jobs WHERE id=?', exportJobId);
+  uploader.taskStatus = { status: 'failed', canRetry: true, error: '模拟上传中断' };
+  await service.tick();
+  assert.equal(service.snapshot()[0].status, 'failed');
+  assert.equal(service.snapshot()[0].canRetry, false);
 });
 
 test('快速发布校验 B站标签和转载来源长度，提交时允许上限值', async t => {

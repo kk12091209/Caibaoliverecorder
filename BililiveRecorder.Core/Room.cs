@@ -267,21 +267,24 @@ namespace BililiveRecorder.Core
             }
         }
 
-        public void StopRecord()
+        public void StopRecord() => this.StopRecord(null);
+
+        public void StopRecord(Guid? expectedTaskId)
         {
             if (this.disposedValue)
                 return;
 
             lock (this.recordStartLock)
             {
+                // A delayed recovery request must not stop a replacement task or disarm an idle room.
+                var task = this.recordTask;
+                if (expectedTaskId.HasValue && task?.SessionId != expectedTaskId)
+                    return;
+
                 this.AutoRecordForThisSession = false;
                 this.lastRecordedLiveTime = null;
                 this.RouteRecovery.Reset();
-
-                if (this.recordTask == null)
-                    return;
-
-                this.recordTask.RequestStop();
+                task?.RequestStop();
             }
         }
 

@@ -265,6 +265,92 @@ test('XHS shares and matching profiles coalesce while recording, stop remains st
   await coordinator.close();
 });
 
+test('an empty ended page needs a disconnected source and matching offline UID before finalizing XHS',async t=>{
+  const root=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'xhs-end-')),store=new Store(root);
+  let page=state(),checks=0,output,profile={uid,streaming:false};
+  const session={cookie:()=>'',close:async()=>{},profile:async()=>profile};
+  const resolver=new XiaohongshuResolver({session,request:async()=>{
+    checks++;
+    if(!page)throw Error('network');
+    return new Response(html(page));
+  }});
+  const adapter=new XiaohongshuPlatform(store,{xiaohongshu:{session,resolver,pollMs:60000,
+    chat:{start(){},stop(){},close(){}},request:async()=>new Response(new ReadableStream({start(controller){
+      output=controller;
+      controller.enqueue(Buffer.concat([FLV_HEADER,flvTag(9,0,24,{header:true}),flvTag(9,0,24,{key:true}),flvTag(9,1000,24,{key:true})]));
+    }}))}});
+  t.after(async()=>{await adapter.close();store.close();await fs.rm(root,{recursive:true,force:true});});
+  const core=adapter.core;
+  core.start();
+  const target=await adapter.addAnchor({url:'https://www.xiaohongshu.com/livestream/'+roomId});
+  const room=core.room(roomId);
+  await wait(()=>room.progress?.mediaMs===1000);
+  const id=room.session;
+  const ended={liveStream:{liveStatus:'end',roomData:{roomInfo:{status:3}},nextRoomInfo:state().liveStream.roomData}};
+  page=ended;
+  await core.poll(true);
+  assert.equal(room.recording,true,'an active input is not cancelled by missing identity');
+  output.close();await room.active;
+  page=null;
+  await core.poll(true);
+  await adapter.checkProfiles();
+  assert.equal(store.session(id).status,'waiting','a failed room lookup is not an end signal');
+  page=ended;
+  await core.poll(true);
+  profile={uid:'0'.repeat(24),streaming:false};
+  await adapter.checkProfiles();
+  assert.equal(store.session(id).status,'waiting','another UID cannot close the recording');
+  adapter.nextCheck.clear();
+  profile={uid,streaming:false};
+  await adapter.checkProfiles();
+  assert.equal(store.session(id).status,'finishing');
+  assert.equal(room.session,null);
+  assert.equal(room.streaming,false);
+  assert.equal(room.enabled,true);
+  assert.equal(room.recoveryTimer,null);
+  await adapter.anchorAction(target.key,'stop');
+  const previous=checks;
+  room.nextPoll=0;
+  await core.poll();
+  assert.equal(checks,previous);
+});
+
+test('XHS swaps a full monitor slot atomically and preserves the previous binding on save failure',async t=>{
+  const root=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'xhs-full-')),store=new Store(root);
+  const targets=Array.from({length:64},(_,index)=>({
+    uid:index?index.toString(16).padStart(24,'0'):uid,roomId:index?String(5000+index):roomId,enabled:true,
+  }));
+  store.setting('xiaohongshu-anchors',targets);
+  store.setting('xiaohongshu-rooms',targets.map(t=>({webRid:t.roomId,enabled:true})));
+  const next='570530566834076943';
+  const metadata={...xiaohongshuMetadata(state(),roomId),roomId:next,webRid:next};
+  const adapter=new XiaohongshuPlatform(store,{xiaohongshu:{
+    session:{close(){}},chat:{close(){}},resolver:{
+      profileStatus:async()=>({uid,streaming:true,roomId:next}),room:async()=>metadata,
+    },
+  }});
+  t.after(async()=>{await adapter.close();store.close();await fs.rm(root,{recursive:true,force:true});});
+  const target=adapter.targets.get(uid),setting=store.setting.bind(store);
+  const write=t.mock.method(store,'setting',(...args)=>{
+    if(args[0]==='xiaohongshu-rooms'&&args.length>1)throw Error('db write failed');
+    return setting(...args);
+  });
+  await assert.rejects(adapter.attach(target,metadata),/db write failed/);
+  write.mock.restore();
+  assert.equal(store.setting('xiaohongshu-anchors')[0].roomId,roomId);
+  assert.equal(target.roomId,roomId);
+  assert.equal(adapter.core.room(roomId).enabled,true);
+  assert.equal(adapter.core.entries.has(next),false);
+  await adapter.checkProfiles();
+  assert.equal(target.roomId,next);
+  assert.equal(adapter.core.entries.size,64);
+  assert.equal(adapter.core.entries.has(roomId),false);
+  assert.equal(store.setting('xiaohongshu-anchors')[0].roomId,next);
+  assert.ok(store.setting('xiaohongshu-rooms').some(row=>row.webRid===next));
+  await adapter.anchorAction('xiaohongshu-user:'+uid,'stop');
+  assert.equal(adapter.core.room(next).enabled,false);
+});
+
 test('late XHS share resolution cannot undo a newer stop, and replacement broadcasts close the previous room',async t=>{
   const root=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'xhs-intent-')),store=new Store(root);
   let release;

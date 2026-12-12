@@ -2,7 +2,7 @@
 import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import { Palette } from 'lucide-vue-next';
 import { ui } from '../../shared/ui-copy.js';
-import { WORKBENCH_THEMES } from '../../shared/workbench-theme.js';
+import WorkbenchThemeOptions from './WorkbenchThemeOptions.vue';
 
 const { theme: themeCopy } = ui.workbench;
 const props = defineProps({ theme: { type: String, required: true }, saving: Boolean });
@@ -58,11 +58,8 @@ onBeforeUnmount(() => {
       <Palette :size="16" aria-hidden="true"/>
     </button>
     <div v-show="opened" id="workbench-theme-options" class="theme-options" role="group" :aria-label="themeCopy.title">
-      <button v-for="id in WORKBENCH_THEMES" :key="id" type="button"
-        class="theme-option" :aria-label="themeCopy[id]" :aria-pressed="theme===id"
-        :disabled="saving" @click="pick(id)">
-        <span class="theme-swatch" :data-workbench-theme="id" aria-hidden="true"/>
-      </button>
+      <h2>{{ themeCopy.title }}</h2>
+      <WorkbenchThemeOptions :theme="theme" :saving="saving" @select="pick"/>
     </div>
   </div>
 </template>

@@ -49,6 +49,10 @@ export function monitoredAnchorStatus(anchor) {
   if (anchor.storageFullStopped) {
     return {recording:false,label:copy.空间不足已停录,detail:copy.空间不足已停录,warning:copy.磁盘停录说明};
   }
+  if (enabled && anchor.recordingHealth?.state === 'confirming') {
+    const detail=anchor.recordingHealth.message;
+    return {recording,label:recording?copy.直播录制中:copy.监控待确认,detail,warning:detail};
+  }
   let detail = (enabled && anchor.recordingHealth?.message) ||
     (anchor.legacy ? roomStatus(anchor) : anchor.state || '');
   const idleFollow = anchor.platform === 'douyin' && !anchor.legacy &&

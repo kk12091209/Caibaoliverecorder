@@ -333,36 +333,39 @@ namespace BililiveRecorder.Web.Api
         /// 停止录制
         /// </summary>
         /// <param name="roomId"></param>
+        /// <param name="expectedTaskId">仅停止指定的录制任务。任务已切换时返回当前状态。</param>
         /// <returns></returns>
         [HttpPost("{roomId:int}/stop")]
         [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status400BadRequest)]
         [ProducesResponseType(typeof(RestApiError), StatusCodes.Status404NotFound)]
-        public ActionResult<RoomDto> StopRecording(int roomId)
-        {
-            var room = this.FetchRoom(roomId);
-            if (room is null)
-                return this.NotFound(new RestApiError { Code = RestApiErrorCode.RoomNotFound, Message = "Room not found" });
-
-            room.StopRecord();
-
-            return RestMapping.Room(room);
-        }
+        public ActionResult<RoomDto> StopRecording(int roomId, [FromQuery] Guid? expectedTaskId = null)
+            => this.StopRecording(this.FetchRoom(roomId), expectedTaskId);
 
         /// <summary>
         /// 停止录制
         /// </summary>
         /// <param name="objectId"></param>
+        /// <param name="expectedTaskId">仅停止指定的录制任务。任务已切换时返回当前状态。</param>
         /// <returns></returns>
         [HttpPost("{objectId:guid}/stop")]
         [ProducesResponseType(StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status400BadRequest)]
         [ProducesResponseType(typeof(RestApiError), StatusCodes.Status404NotFound)]
-        public ActionResult<RoomDto> StopRecording(Guid objectId)
+        public ActionResult<RoomDto> StopRecording(Guid objectId, [FromQuery] Guid? expectedTaskId = null)
+            => this.StopRecording(this.FetchRoom(objectId), expectedTaskId);
+
+        private ActionResult<RoomDto> StopRecording(IRoom? room, Guid? expectedTaskId)
         {
-            var room = this.FetchRoom(objectId);
             if (room is null)
                 return this.NotFound(new RestApiError { Code = RestApiErrorCode.RoomNotFound, Message = "Room not found" });
 
-            room.StopRecord();
+            // Empty query values bind to null. Only an omitted parameter can request an unconditional stop.
+            if (this.HttpContext is { } context && context.Request.Query.TryGetValue(nameof(expectedTaskId), out var ids)
+                && (ids.Count != 1 || !expectedTaskId.HasValue))
+                return this.BadRequest();
+
+            room.StopRecord(expectedTaskId);
 
             return RestMapping.Room(room);
         }

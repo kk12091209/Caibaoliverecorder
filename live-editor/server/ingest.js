@@ -1,15 +1,14 @@
 import {recordIndexedXml,observeClosedRecording,truncatedRecordingTail} from './interrupted-recording-receipts.js';
-import { decodeXML, chatEventPattern, xmlAttributes } from './chat-xml.js';
+import { decodeXML, chatEventsWithOffsets, chatMessageId, xmlAttributes } from './chat-xml.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 import {collectRecordingContent} from './recording-content.js';
 import { acquireReader, checkedFile, fingerprint, originalTags, isMedia, isCodecHeader, tags } from './storage-files.js';
 import { chatRate, isLongChat } from './chat-rules.js';
 import {mediaDigest,keyframesDigest,codecHeaderSignature,readSealedChunk,verifyDirectKeyframes,metadataOnlyChange,verifiedDirectChunks} from './source-range-identity.js';
 import {timestamp, RecordingClock} from './flv-clock.js';
 import {giftFromXml,retractSuperChat,saveGift} from './gifts.js';
-import {senderFromXml,saveSender} from './senders.js';
+import {advanceSenderIndexes,senderFromXml,saveSender} from './senders.js';
 import {hasRecordingSpace,isRecordingSpaceError} from './recording-disk-space.js';
 export {tags} from './storage-files.js';
 export {timestamp} from './flv-clock.js';
@@ -279,13 +278,11 @@ export class Ingestor {
       const buffer = Buffer.alloc(Math.min(4 * 1024 * 1024, stat.size - current.xmlpos));
       const { bytesRead } = await file.read(buffer, 0, buffer.length, current.xmlpos);
       const text = buffer.subarray(0, bytesRead).toString('utf8');
-      const regex = chatEventPattern();
-      let match, consumed = 0, previousStart = 0, byteOffset = current.xmlpos;
+      let nextPos = current.xmlpos;
       const messages = [], lotteryMessages = [], density = [],gifts=[],senders=[],retractions=[];
-      while ((match = regex.exec(text))) {
-        byteOffset += Buffer.byteLength(text.slice(previousStart, match.index)); previousStart = match.index;
+      for (const {match,offset:byteOffset,end} of chatEventsWithOffsets(text,current.xmlpos)) {
         // Keep paid messages out of the ordinary chat quota and index.
-        consumed = regex.lastIndex;
+        nextPos = end;
         const attributes = xmlAttributes(match[2]);
         if(match[1]==='gift'||match[1]==='guard'||match[1]==='sc'){
           const gift=giftFromXml(match[1],attributes,source,byteOffset,match[1]==='sc'?decodeXML(match[3]||''):'');
@@ -300,17 +297,18 @@ export class Ingestor {
           continue;
         }
         const time = Number((attributes.p || '').split(',')[0] || attributes.ts || 0) + source.start;
-        const id = createHash('sha256').update(`${source.id}:${byteOffset}`).digest('hex').slice(0, 32);
+        const id = chatMessageId(source,byteOffset);
         const content = decodeXML(match[3] || '');
         if (Number.isFinite(time) && !isLongChat(content)) {
           messages.push([id, source.session, source.id, time, attributes.user || '观众', content.slice(0, 10000), match[1], (attributes.p || '').split(',')[3] || '16777215']);
-          senders.push([id,senderFromXml(attributes,source,this.store)]);
+          const sender=senderFromXml(attributes,source,this.store,state);
+          if(sender)senders.push([id,sender]);
           // Written only after the recorder observed an explicit lottery event,
           // matching its exact passphrase inside the server's activity window.
           if (/^(?:anchor|red-pocket):[1-9]\d{0,19}$/.test(attributes.lottery || '')) lotteryMessages.push(id);
         }
       }
-      if (consumed && this.store.session(source.session)) this.store.transaction(() => {
+      if (nextPos > current.xmlpos && this.store.session(source.session)) this.store.transaction(() => {
         const inserted=new Set();
         const counts = new Map(), rate = chatRate(this.store);
         for (const values of messages) {
@@ -328,15 +326,15 @@ export class Ingestor {
         // New rows and their flags become visible atomically to the rowid
         // cursor. Rebuild only when a previously indexed row is reclassified.
         if(changed)this.store.density?.invalidate(source.session);
-        const nextPos=byteOffset + Buffer.byteLength(text.slice(previousStart, consumed));
         recordIndexedXml(this.store,source,precise,current.xmlpos,buffer.subarray(0,nextPos-current.xmlpos));
         this.store.run('UPDATE sources SET xmlpos=? WHERE id=?', nextPos, source.id);
+        advanceSenderIndexes(this.store,source.id,current.xmlpos,nextPos);
       });
       // The recorder closes the <i> document when its XML writer is disposed.
       // Only seal after reading the actual EOF, never after a bounded backlog read.
       const atEnd = current.xmlpos + bytesRead >= stat.size;
       if (current.closed === 2 && atEnd && /<\/i>\s*$/.test(text) && this.store.session(source.session)) state.complete = true;
-      else if (!atEnd && consumed) state.nextCheck = 0;
+      else if (!atEnd && nextPos > current.xmlpos) state.nextCheck = 0;
     } finally { await file.close(); }
   }
 }

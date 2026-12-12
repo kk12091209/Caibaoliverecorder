@@ -5,6 +5,7 @@ import { archiveFile, exportedJobFile } from './output-names.js';
 import { deletionWork } from './deletion-work.js';
 import { matchesRecordingContent } from './recording-content.js';
 import { recordingLogMatches } from './recording-file-receipts.js';
+import { assertCleanupReceipts } from './retained-files.js';
 
 function absolute(file) {
   if (typeof file !== 'string' || !path.isAbsolute(file) || /[\x00-\x1f]/.test(file)) throw new Error('素材文件路径无效，未执行删除。');
@@ -33,6 +34,7 @@ async function checked(root, file, directory = false) {
 export function assertDeletable(store, id, {waitingForPublication=false}={}) {
   const session = store.get('SELECT * FROM sessions WHERE id=?', id);
   if (!session || session.purged_at) throw new Error('素材不存在或已永久删除。');
+  assertCleanupReceipts(store,id);
   if (session.status !== 'finished' || store.get('SELECT id FROM sources WHERE session=? AND (closed IS NULL OR closed<>2)', id)) throw new Error('这份素材仍在录制或整理中，请结束后再删除。');
   if (waitingForPublication) return session;
   if (session.archive_status === 'running' || store.get("SELECT id FROM jobs WHERE session=? AND status IN ('queued','running','finalizing','saving','cancelling')", id)) throw new Error('这份素材正在归档或导出，请完成后再删除。');

@@ -74,6 +74,7 @@ test('全场搜索按类型筛选后翻页，旧礼物 UID 与弹幕按时间合
   await new Ingestor(store).readDanmaku(source);
   store.run("INSERT INTO lottery_records(id,session,activity,room,time,first_seen,time_kind,phrase,state,last_live) VALUES('lottery-search','history','1',1,160,0,'draw','醒目留言抽奖','complete',0)");
   // Simulate an existing recording indexed before gift sender IDs were stored.
+  store.run('DELETE FROM gift_sender_index_sources');
   store.run("UPDATE gift_events SET sender_uid=''");
   await store.senders.prepare('history',true);
   assert.deepEqual(messageFeed(store,'history').rows.map(row=>row.type),['d']);

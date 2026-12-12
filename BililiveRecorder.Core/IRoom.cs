@@ -43,6 +43,7 @@ namespace BililiveRecorder.Core
         void StartRecord();
         void ResumeAfterDiskFull(Guid sessionId);
         void StopRecord();
+        void StopRecord(Guid? expectedTaskId);
         void SplitOutput();
         Task RefreshRoomInfoAsync();
         Task<bool> ProbeAutomaticRecordingAsync();

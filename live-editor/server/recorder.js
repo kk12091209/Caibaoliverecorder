@@ -7,6 +7,7 @@ import { availableLocalPort, findOwnedCore, stopOwnedCore } from './local-endpoi
 import { alive } from './service-runtime.js';
 import {BilibiliRooms,roomEnabled,defaultCoreConfig} from './bilibili-rooms.js';
 import {BilibiliStandby} from './bilibili-standby.js';
+import {scanRecordings} from './recording-scan.js';
 import {RecordingRecovery} from './recording-recovery.js';
 import {hasRecordingSpace} from './recording-disk-space.js';
 import {inside} from './storage-files.js';
@@ -30,6 +31,7 @@ export class Recorder {
     this.secret=store.setting('recorder-secret')||randomBytes(24).toString('hex');store.setting('recorder-secret',this.secret);
     this.webhookSecret=store.setting('webhook-secret')||randomBytes(24).toString('hex');store.setting('webhook-secret',this.webhookSecret);
     store.diagnostics?.protectSecret(this.secret);store.diagnostics?.protectSecret(this.webhookSecret);
+    this.openings=new Map();this.lastFullScan=0;this.lastScan=0;
     this.pollBusy=false;this.process=null;this.childRunning=false;this.closed=false;this.monitoring=false;this.starting=null;
     this.failures=0;this.retryAt=0;this.shutdown=new AbortController();
     this.lifecycle={fetch,spawn,now:Date.now,isAlive:alive,availablePort:availableLocalPort,findOwned:findOwnedCore,stopProcess:stopOwnedCore,hasRecordingSpace,healthMs:2000,retryMs:1000,maxRetryMs:30000,startupMs:30000,startupPollMs:250,requestMs:10000,...lifecycle};
@@ -39,7 +41,8 @@ export class Recorder {
         && !room.storageFullStopped && !room.policyPending
         && !this.policy?.blocked('bilibili',confirmedOwner(room)),
       probe:async id=>{
-        if(this.quitting||this.closed||!this.online||this.roomState.get(id)?.enabled!==true)return false;
+        const room=this.roomState.get(id);
+        if(this.quitting||this.closed||!this.online||!room?.enabled||this.roomState.pendingStarts.has(room))return false;
         const result=await this.api(`room/${id}/probe-auto-recording`,{});
         return result?.checked===true;
       },
@@ -85,7 +88,7 @@ export class Recorder {
     if(this.lifecycle.now()<this.retryAt)return Promise.resolve(false);
     this.starting=this.connect().then(()=>{
       if(this.closed)return false;
-      this.store.diagnostics?.record('B站录制核心','已连接；监控恢复，沿用保存的录制开关');this.online=true;this.error='';this.failures=0;this.retryAt=0;return true;
+      this.store.diagnostics?.record('B站录制核心','已连接；监控恢复，沿用保存的录制开关');this.online=true;this.lastFullScan=0;this.lastScan=0;this.error='';this.failures=0;this.retryAt=0;return true;
     }).catch(error=>{this.failed(error);return false;}).finally(()=>{this.starting=null;});
     return this.starting;
   }
@@ -142,11 +145,17 @@ export class Recorder {
     this.assertOpen();const rooms=await this.api('room');this.assertOpen();
     const resume=this.store.setting('recorder-resume-rooms');
     this.roomState.capture(rooms,{resume:Array.isArray(resume)?resume:[]});
-    for(const room of rooms)await this.roomState.serial(room.roomId,()=>this.restoreRoom(room,Array.isArray(resume)&&resume.includes(room.roomId)));
+    for(const room of rooms)await this.roomState.serial(room.roomId,()=>{
+      const resumeRoom=Array.isArray(resume)&&resume.includes(room.roomId);
+      if(this.roomState.confirmStart(room,{restore:true}))return this.retryMonitorStart(room,resumeRoom);
+      return this.restoreRoom(room,resumeRoom);
+    });
     if(Array.isArray(resume))this.store.setting('recorder-resume-rooms',null);
     // Reapply room overrides after each reconnection; the core may have restarted separately.
     for(const room of rooms){this.assertOpen();await this.api(`room/${room.roomId}/config`,CHAT_ONLY_CONFIG);}
-    this.assertOpen();this.rooms=this.roomState.capture(this.roomState.sampleDiskStops(await this.api('room')),{prune:true});this.recovery.rooms.clear();
+    this.assertOpen();const latest=this.roomState.sampleDiskStops(await this.api('room'));
+    for(const raw of latest)this.roomState.confirmStart(raw);
+    this.rooms=this.roomState.capture(latest,{prune:true});this.recovery.rooms.clear();
   }
   applyCredentials(){
     if(!this.credentials)return Promise.resolve();
@@ -168,9 +177,33 @@ export class Recorder {
     this.assertOpen();const room=this.roomState.get(raw.roomId);if(!room)return;
     if(this.roomState.storageFullStopped(raw))return;
     const automatic=room.enabled&&room.autoRecord;
+    if(automatic&&this.roomState.pendingStarts.has(room))this.policy?.assertAllowed('bilibili',confirmedOwner(raw));
     if(!!raw.autoRecord!==automatic)await this.api(`room/${raw.roomId}/config`,{autoRecord:automatic});
     if(!room.enabled){if(raw.recording||raw.autoRecordForThisSession!==false)await this.api(`room/${raw.roomId}/stop`,{});}
-    else if(resume||raw.autoRecordForThisSession===false||!room.autoRecord&&!raw.recording)await this.api(`room/${raw.roomId}/start`,{});
+    else if(resume||raw.autoRecordForThisSession===false||!room.autoRecord&&!raw.recording){
+      if(automatic&&this.roomState.pendingStarts.has(room)){
+        this.policy?.assertAllowed('bilibili',confirmedOwner(raw));
+        if(this.quitting||this.roomState.storageFullStopped(raw))return;
+      }
+      await this.api(`room/${raw.roomId}/start`,{});
+    }
+  }
+  async retryMonitorStart(raw,resume=false){
+    const room=this.roomState.get(raw.roomId),pending=this.roomState.confirmStart(raw);
+    if(!pending||this.quitting||this.closed||!room?.enabled||!room.autoRecord)return false;
+    if(raw.policyPending||this.policy?.blocked('bilibili',confirmedOwner(raw)))return false;
+    if(this.policy?.switching||this.lifecycle.now()<pending.retryAt)return false;
+    try{
+      await this.restoreRoom(raw,resume);
+      return true;
+    }catch(error){
+      if(!this.closed&&!this.quitting)this.store.diagnostics?.record('B站监控',`房间 ${raw.roomId}：开启监控待确认，稍后自动重试。${error.message}`,{level:'警告'});
+      return false;
+    }finally{
+      // HTTP success alone does not confirm the setting. Limit retries until
+      // a subsequent room snapshot has both automatic and session permission.
+      pending.retryAt=this.lifecycle.now()+Math.min(30000,2000*2**Math.min(4,pending.failures++));
+    }
   }
   async launchCore(){
       try{await fs.access(this.executable);}catch{
@@ -216,36 +249,48 @@ export class Recorder {
     try{
       if(!this.online){await this.ensureReady();return;}
       if(this.credentialRetry&&this.lifecycle.now()>=this.credentialRetryAt)await this.applyCredentials();
+      const openings=new Map(this.openings);
       let rooms=this.roomState.sampleDiskStops(await this.api('room'));this.assertOpen();
       // Snapshots are consumed frequently by SSE. Sample the filesystem here,
       // before SQLite writes that can also fail on the full volume.
       this.rooms=rooms.map(room=>this.roomState.project(room));this.roomState.capture(rooms);
       let repaired=false;
-      for(const raw of rooms)if(this.roomState.get(raw.roomId)?.enabled===false&&(raw.autoRecord||raw.recording||raw.autoRecordForThisSession!==false)){
-        await this.roomState.serial(raw.roomId,async()=>{if(this.roomState.get(raw.roomId)?.enabled===false){await this.restoreRoom(raw);repaired=true;}});
+      for(const raw of rooms){
+        const intent=this.roomState.get(raw.roomId);
+        if(intent?.enabled===false&&(raw.autoRecord||raw.recording||raw.autoRecordForThisSession!==false)){
+          await this.roomState.serial(raw.roomId,async()=>{if(this.roomState.get(raw.roomId)?.enabled===false){await this.restoreRoom(raw);repaired=true;}});
+        }else if(this.roomState.pendingStarts.has(intent)){
+          if(await this.roomState.serial(raw.roomId,()=>this.retryMonitorStart(raw)))repaired=true;
+        }
       }
-      if(repaired)rooms=this.roomState.sampleDiskStops(await this.api('room'));
+      if(repaired){
+        rooms=this.roomState.sampleDiskStops(await this.api('room'));
+        for(const raw of rooms)this.roomState.confirmStart(raw);
+      }
       rooms=await this.applyRecordingPolicy(rooms);
       await this.recoverRecordings(rooms);
-      this.assertOpen();this.rooms=this.roomState.capture(rooms,{prune:true}).map(room=>({...room,recordingHealth:this.recovery.health(room.roomId),recordingObservedAt:this.lifecycle.now()}));this.error='';
+      this.assertOpen();this.rooms=this.roomState.capture(rooms,{prune:true}).map(room=>({...room,recordingHealth:room.recordingHealth??this.recovery.health(room.roomId),recordingObservedAt:this.lifecycle.now()}));this.error='';
       if (!this.quitting) void this.standby.tick(this.rooms);
       for(const session of this.store.all("SELECT * FROM sessions WHERE room>0 AND status IN ('recording','waiting')")){
         const room=this.rooms.find(r=>Number(r.roomId)===session.room);
+        if(openings.get(session.room)!==this.openings.get(session.room))continue;
         if(room&&!room.recording&&room.storageFullStopped){
           // On a filesystem that refused the permit unlink, the running core
           // still holds the stop. Re-read its state to avoid using a pre-resume poll.
           await this.roomState.serial(room.roomId,async()=>{
+            if(openings.get(session.room)!==this.openings.get(session.room))return;
             if(this.roomState.storageFullStopped({roomId:room.roomId}))this.finishDiskStoppedRoom(room.roomId);
             else{
               const latest=await this.api(`room/${room.roomId}`);
-              if(latest?.recordingStopReason==='disk_full'&&!latest.recording)this.finishDiskStoppedRoom(room.roomId);
+              if(latest?.recordingStopReason==='disk_full'&&!latest.recording&&openings.get(session.room)===this.openings.get(session.room))this.finishDiskStoppedRoom(room.roomId);
             }
           });
         }else if(room&&!room.recording&&!room.streaming){this.store.run("UPDATE sessions SET status='finished' WHERE id=?",session.id);this.store.run('UPDATE sources SET closed=1 WHERE session=? AND closed=0',session.id);}
       }
       const scanInterval=this.lowPowerWaiting?60000:10000;
       if(!this.lastScan||Date.now()-this.lastScan>scanInterval){
-        try{await this.reconcile();if(!this.closed)this.lastScan=Date.now();}
+        const full=!this.lastFullScan||Date.now()-this.lastFullScan>=60000;
+        try{await this.reconcile({full,openings});if(!this.closed)this.lastScan=Date.now();}
         catch(e){if(!this.closed)this.error=`素材同步失败：${e.message}`;}
       }
     }catch(e){this.failed(e);}finally{this.pollBusy=false;}
@@ -273,54 +318,22 @@ export class Recorder {
         if(raw.storageFullStopped||raw.recordingStopReason==='disk_full'){this.recovery.forget(raw.roomId);return;}
         // The native core verifies the same broadcast before reconnecting.
         // A forced stop here would clear its continuation permission.
-        if(raw.policyPending)return;
-        const enabled=this.roomState.get(raw.roomId)?.enabled===true;
+        const intent=this.roomState.get(raw.roomId);
+        if(raw.policyPending||this.policy?.switching||this.roomState.pendingStarts.has(intent))return;
+        const enabled=intent?.enabled===true;
         this.recovery.observe(raw,enabled);
         if(!enabled)return;
         const action=this.recovery.action(raw.roomId,raw);if(!action)return;
         // Mark before requesting: a timeout is ambiguous, so never assume the
         // old writer has stopped. A subsequent GET must confirm Recording=false.
         this.recovery.requested(raw.roomId,action);
-        try{await this.api(`room/${raw.roomId}/${action}`,{});}
+        const expected=action==='stop'&&raw.recordingTaskId?'?expectedTaskId='+encodeURIComponent(raw.recordingTaskId):'';
+        try{await this.api(`room/${raw.roomId}/${action}${expected}`,{});}
         catch(error){if(!this.closed&&!this.quitting)this.store.diagnostics?.record('B站录制恢复',`房间 ${raw.roomId}：恢复请求未确认；继续检查旧任务状态。${error.message}`,{level:'警告'});}
       });
     }
   }
-  async reconcile(){
-    if(this.closed)return;
-    // Webhooks are advisory: recover files created while the editor was not running.
-    const files=[],recorder=this;
-    async function walk(dir){for(const entry of await fs.readdir(dir,{withFileTypes:true})){if(recorder.closed)return;if(dir===recorder.directory&&entry.name.toLowerCase()==='douyin')continue;const full=path.join(dir,entry.name);if(entry.isDirectory())await walk(full);else if(entry.isFile()&&/\.flv$/i.test(full))files.push({path:full,stat:await fs.stat(full)});}}
-    await walk(this.directory);if(this.closed)return;files.sort((a,b)=>a.stat.birthtimeMs-b.stat.birthtimeMs);
-    const newest=new Map();
-    for(const file of files){
-      if(this.closed)return;
-      if(this.store.wasSourceDeleted(file.path))continue;
-      let source=this.store.get('SELECT * FROM sources WHERE path=?',file.path);
-      if(!source){
-        let xml='';try{const handle=await fs.open(file.path.replace(/\.flv$/i,'.xml'),'r');try{const b=Buffer.alloc(16384);const r=await handle.read(b,0,b.length,0);xml=b.subarray(0,r.bytesRead).toString('utf8');}finally{await handle.close();}}catch{}
-        if(this.closed)return;
-        if(this.store.wasSourceDeleted(file.path))continue;
-        // A FileOpening webhook may have registered the file while XML was read.
-        source=this.store.get('SELECT * FROM sources WHERE path=?',file.path);
-        if(source){
-          const session=this.store.session(source.session);if(session)newest.set(session.room,source.id);
-          continue;
-        }
-        const metadata=xml.match(/<BililiveRecorderRecordInfo\s+([^>]+)/)?.[1]||'',attrs={};for(const a of metadata.matchAll(/([\w_]+)="([^"]*)"/g))attrs[a[1]]=a[2];
-        const room=Number(attrs.roomid);if(!room)continue;
-        const wall=Number.isFinite(Date.parse(attrs.start_time))?attrs.start_time:file.stat.birthtime.toISOString();
-        let session=this.store.get("SELECT * FROM sessions WHERE room=? AND status IN ('recording','waiting') ORDER BY created DESC LIMIT 1",room);
-        if(!session)session=this.store.createSession({room,title:(attrs.title||`直播间 ${room}`).replace(/&quot;/g,'"').replace(/&amp;/g,'&'),created:wall});
-        source=this.store.addSource(session.id,file.path,Math.max(0,(Date.parse(wall)-Date.parse(session.created))/1000),wall,false);
-      }
-      const session=this.store.session(source.session);if(session)newest.set(session.room,source.id);
-    }
-    for(const source of this.store.all("SELECT sources.*,sessions.room FROM sources JOIN sessions ON sessions.id=sources.session WHERE sources.closed=0 AND sessions.room>0")){
-      const room=this.rooms.find(r=>Number(r.roomId)===source.room);
-      if(room&&(!room.recording||newest.get(source.room)!==source.id))this.store.run('UPDATE sources SET closed=1 WHERE id=?',source.id);
-    }
-  }
+  reconcile(options){return scanRecordings(this,options);}
   async event(event){
     this.assertOpen();
     if(!event?.EventId||!event.EventData||typeof event.EventId!=='string')throw new Error('录制事件无效。');
@@ -336,6 +349,7 @@ export class Recorder {
       const full=path.resolve(this.directory,String(d.RelativePath||''));const relative=path.relative(this.directory,full);
       if(relative.startsWith('..')||path.isAbsolute(relative)||!full.toLowerCase().endsWith('.flv'))throw new Error('录制文件路径无效。');
       if(this.store.wasSourceDeleted(full)){this.store.run('INSERT OR IGNORE INTO events VALUES(?)',event.EventId);return;}
+      if(type==='FileOpening')this.openings.set(room,event.EventId);
       let source=this.store.get('SELECT * FROM sources WHERE path=?',full);
       if(!source){
         let session=this.store.get("SELECT * FROM sessions WHERE room=? AND status IN ('recording','waiting') ORDER BY created DESC LIMIT 1",room);

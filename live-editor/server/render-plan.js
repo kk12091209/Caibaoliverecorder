@@ -12,7 +12,7 @@ import {sequenceEligible,renderRendezvous} from './render-sequence.js';
 import {mediaFailure} from './media-retry.js';
 import {foregroundRenderConcurrency} from './foreground-render-policy.js';
 export {exportSegments} from './export-plan.js';
-import { preparedEncoderArguments, checkpointEncoderArguments, videoGeometryFilter, detectExportEncoder, softwareEncoder, canCopyFullSource } from './export-encoding.js';
+import { preparedEncoderArguments, checkpointEncoderArguments, videoGeometryFilter, canCopyFullSource } from './export-encoding.js';
 import { clipFile } from './output-names.js';
 import {danmakuAssSize} from './danmaku-font.js';
 import { savedDanmakuStyle, normalizedDanmakuStyle, danmakuGeometry, danmakuDuration } from '../shared/danmaku-style.js';
@@ -29,6 +29,7 @@ import {savedHighlightStyle,normalizedHighlightStyle} from '../shared/highlight-
 import {applyMessageEdit,messageEditsKey} from '../shared/message-edits.js';
 
 export const RENDER_VERSION = 11;
+export const DANMAKU_MOTION_VERSION = 2;
 export const CPU_EXPORT_ROUTE = 'cpu-chunks-v1';
 export const CPU_CHECKPOINT_SECONDS = 60;
 export const hashRender = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -286,11 +287,8 @@ export class RenderPipeline {
     return messages;
   }
   async encoder(options={}) {
-    const m=this.media;
-    if(!m.exportEncoder)m.exportEncoder=m.exportAcceleration==='software'?Promise.resolve(softwareEncoder()):detectExportEncoder((args,extra)=>m.process(args,{...extra,background:options.background,signal:options.signal?AbortSignal.any([options.signal,extra.signal]):extra.signal}));
-    const encoder=await m.exportEncoder;
-    if(options.signal?.aborted){m.exportEncoder=null;canceled(options.signal);}
-    return encoder;
+    try{return await this.media.selectExportEncoder(options);}
+    finally{canceled(options.signal);}
   }
   async describe(id,snapshot,encoder,options={}) {
     await this.store.indexRecordingSeams?.(id);
@@ -338,6 +336,7 @@ export class RenderPipeline {
     const recordingStyle=Object.hasOwn(snapshot,'mode')?normalizedRecordingStyle(snapshot.recordingStyle??originalRecordingStyle()):savedRecordingStyle(this.store);
     const cameraEvents=recordingStyle.cameraPosition==='original'?[]:structuredClone(snapshot.cameraEvents??(Object.hasOwn(snapshot,'mode')?[]:this.store.linkmic?.cameraEvents?.(id)??[]));
     const profile={font:font?.id||null,assFontScale:danmakuAssSize(1,font),danmakuStyle,highlightStyle,danmakuPerSecond,version:RENDER_VERSION,width,height,fps:danmakuStyle.fps,encoder:selected,arguments:options.cpuCheckpoints?checkpointEncoderArguments(selected):preparedEncoderArguments(selected,this.media.idlePolicy?.threads||2),...(options.cpuCheckpoints?{checkpointSeconds:CPU_CHECKPOINT_SECONDS,cleanClock:'output-v1'}:{})};
+    if(snapshot.mode!=='clean')profile.danmakuMotion=DANMAKU_MOTION_VERSION;
     if(cameraEvents.length)profile.recordingStyle=recordingStyle;
     return {id,session,sources,info,font,profile,profileHash:hashRender(profile),linkmicEvents,recordingStyle,cameraEvents,automatic:!!snapshot.autoPost,cpuCheckpoints:!!options.cpuCheckpoints,layout:snapshot.mode==='clean'?[]:await this.layout(id,options.signal,danmakuPerSecond,{width,height,style:danmakuStyle,font,highlightStyle,highlighted,messageEdits}),snapshot:{excluded:new Set(snapshot.excluded||[]),filterLottery:snapshot.filterLottery!==false},blocks:live?liveSelection.blocks:allBlocks,...(live?{live,allBlocks,waiting:liveSelection.waiting,nextEligibleAt:liveSelection.nextEligibleAt,retryAfterMs:liveSelection.retryAfterMs}:{})};
   }

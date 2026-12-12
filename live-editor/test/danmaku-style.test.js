@@ -158,6 +158,16 @@ test('refreshing a sliding workbench window retains positions already on screen'
   const before=layoutDanmaku(raw,options),window=raw.slice(80),after=layoutDanmaku(window,{...options,previous:before});
   for(const m of window){assert.equal(after.get(m.id).y,before.get(m.id).y);assert.equal(after.get(m.id).speed,before.get(m.id).speed);}
 });
+test('ASS retains millisecond motion through minute carries, entry delays and clipped tails',()=>{
+  const line=(time,end,entryDelay=0)=>assText([{time,end,entryDelay,lane:0,y:24,textWidth:120,text:'TEST'}],1080,720).split('Dialogue: 0,')[1];
+  assert.ok(line(.006,6.006,.016).includes('0:00:00.00,0:00:06.01,Default,,0,0,0,,{\\move(1080,24,-120,24,22,6006)'));
+  assert.ok(line(59.997,65.997).startsWith('0:00:59.99,0:01:06.00,'));
+  assert.ok(line(59.997,65.997).includes('move(1080,24,-120,24,7,6007)'));
+  assert.ok(line(3593.999,3599.999).startsWith('0:59:53.99,1:00:00.00,'));
+  assert.ok(line(-.003,5.997,.01).includes('move(1080,24,-120,24,7,5997)'));
+  assert.ok(line(-1.125,4.875).includes('move(855,24,-120,24,0,4875)'));
+  assert.equal(line(-6,0),undefined);
+});
 test('ASS preserves intermediate positions and staggered motion, including clipped six-second tails',()=>{
   const raw=Array.from({length:50},(_,i)=>({id:String(i).padStart(2,'0'),type:'d',time:0,text:'SAMPLE'}));
   const style={size:2,opacity:100},layout=layoutComments(raw,{width:1280,height:720,style}),g=danmakuGeometry(720,style);

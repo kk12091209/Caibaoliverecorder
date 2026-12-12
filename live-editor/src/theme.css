@@ -1,200 +1,112 @@
 /* Workbench palette. Video overlays and export colors are independent. */
 :root, [data-workbench-theme="classic"] {
-  --bg: #f8d4e0;
-  --panel: #f4a8bc;
-  --stage: #f8d4e0;
-  --card: #fff7f9;
-  --input: #fff;
-  --line: rgba(122, 62, 82, 0.16);
-  --line-strong: rgba(122, 62, 82, 0.28);
-  --text: #4a2432;
-  --muted: #7d4b5c;
-  --faint: #a06b7c;
-  --accent: #ff5c7c;
-  --accent-rgb: 255, 92, 124;
-  --accent-hover: #ff4770;
-  --accent-dark: #e23b62;
-  --selected: #ffd0dc;
-  --hover: rgba(255, 255, 255, 0.45);
+  --panel: #f8d9de;
+  --frame: #6a394b;
+  --waveform-peak: #ed9ba8;
+  --waveform-rms: #b63b60;
+  --density-bar: #0e837e;
+  --stage: #fff7f6;
+  --card: #fff;
+  --text: #39242b;
+  --muted: #70505b;
+  --line-rgb: 119, 57, 76;
+  --accent: #bc3059;
+  --accent-rgb: 188, 48, 89;
+  --accent-hover: #ab254d;
+  --accent-dark: #962445;
+  --selected: #ffe3e7;
+  --material-start: #87304e;
+  --material-end: #993451;
+  --material-edge: #ffb6c6;
+  --material-muted: #ffe5eb;
+  --playhead: #55182c;
+}
+
+/* Shared status colors stay independent of the selected palette. */
+:root {
   --danger: #da4f3e;
   --danger-text: #a33428;
   --danger-hover: #87291f;
   --danger-surface: #fcebe7;
   --warning-text: #80521c;
   --warning-surface: #fff5e6;
-  --icon: #7d4b5c;
-  --player-button: #fff7f9;
-  --player-ink: #3d1520;
   --media: #171315;
   --signal-filter: none;
-  --ink: #36262d;
   --rose: var(--accent);
   --rose-dark: var(--accent-dark);
+  --rose-light: var(--selected);
   --mint: var(--accent);
   --mint-2: var(--selected);
-  --service-idle: #6e5a60;
-  --surface-white: #fff;
-  --button-shine: rgba(255, 255, 255, 0.04);
-  --stage-glow: rgba(255, 255, 255, 0.55);
   --preview-outline: rgba(255, 255, 255, 0.08);
   --preview-inner-edge: rgba(0, 0, 0, 0.4);
-  --preview-idle-edge: rgba(0, 0, 0, 0.08);
-  --preview-control-edge: rgba(0, 0, 0, 0.16);
-  --preview-control-hover-edge: rgba(0, 0, 0, 0.28);
   --preview-loading-surface: rgba(5, 8, 12, 0.55);
   --gap-notice-edge: #bd864b66;
   --gap-stripe: #9a6b4230;
   --gap-edge: #9a6b4266;
-  --timeline-selection-edge: rgba(255, 255, 255, 0.85);
+  --timeline-selection-edge: #fff;
+  --material-live: #ffe9e4;
+  --material-live-dot: #ff958a;
   --empty-panel-glass: rgba(255, 255, 255, 0.35);
-  --progress-track: rgba(122, 62, 82, 0.12);
   --feed-glass: rgba(255, 255, 255, .28);
-  --message-glass: rgba(255, 255, 255, .38);
-  --message-shadow-ink: rgba(74, 36, 50, .10);
   --message-warm-glass: rgba(255, 227, 205, .38);
   --message-warm-edge: rgba(205, 151, 116, .52);
   --warning-edge: rgba(180, 110, 40, 0.35);
-  --toast-shadow-ink: rgba(140, 60, 80, 0.18);
   --modal-backdrop: rgba(74, 36, 50, 0.28);
-  --draft-edge: #8ebcf0;
-  --draft-surface: #8ebcf01c;
   --marker-shadow-ink: #0005;
   --preparation-surface: #ffffff03;
-  --preparation-track: #ffffff12;
   --invalid-edge: #f5b4a9;
-  --signal-hint-surface: rgba(255, 255, 255, 0.9);
   --lottery-ink: #7955a2;
-  --update-shadow-ink: #4a243233;
-  --cache-surface: #fff5;
-  --service-backdrop: rgba(23, 19, 21, .32);
-  --service-glass-edge: rgba(255, 255, 255, .72);
-  --service-glass: rgba(255, 255, 255, .55);
-  --service-recording-glass: rgba(255, 255, 255, .88);
   --on-solid-action: #fff;
-  --shadow: 0 8px 24px rgba(62, 36, 46, 0.08);
-  --anchor-remove-hover: rgba(122,62,82,.08);
-  --anchor-toggle-hover: rgba(122,62,82,.06);
-  --anchor-start-edge: rgba(189, 70, 90, .22);
   --power-ok-ink: #285d38;
   --power-ok-surface: #edf7ee;
   --power-ok-edge: #b9d6bf;
   --power-warning-ink: #89500c;
   --power-warning-surface: #fff6e4;
   --power-warning-edge: #e5c795;
-  --platform-badge-edge: rgba(255, 255, 255, .4);
   --update-close-surface: rgba(255,255,255,.5);
-  --message-rail-track: #a64d681c;
-  --message-rail-thumb: #bf6882;
-  --message-rail-thumb-hover: #9e425f;
-  --message-rail-grip: #fff9;
-  --message-rail-tip: #673746;
-  --waveform-peak: rgba(255,183,196,.95);
-  --waveform-rms: rgba(255,125,146,.95);
-  --waveform-pending: rgba(255,125,146,.28);
-  --waveform-unavailable: rgba(145,105,80,.16);
-  --density-bar: rgba(255,125,146,.9);
 }
 
 /* Each optional theme overrides colors by role. No component selectors here. */
 [data-workbench-theme="rose"] {
-  /* Frame, editor and conversation surfaces */
-  --panel: #f2518b;
-  --panel-ink: #28131d;
-  --panel-muted: #3e182b;
-  --panel-edge: #6d1a3c;
-  --bg: #fbf6f0;
-  --stage: #fbf6f0;
-  --feed-surface: #fcf8f3;
-  --feed-controls-surface: #f3e9e3;
-  --feed-hover-surface: #f3e9e3;
-  --faint: #775562;
-  --accent-dark: #9c244e;
-
-  /* Selected elements and checkboxes */
-  --selected: #f8eee8;
-  --selection-edge: #853249;
-  --selection-ink: #573039;
-  --toggle-selected-surface: #f5e3d6;
-  --message-rail-track: #e9dcd6;
-  --message-rail-thumb: #a14955;
-  --message-rail-thumb-hover: #853249;
-
-  /* Monitored room cards */
-  --monitor-surface: #f5e8de;
-  --monitor-edge: #b98183;
-  --monitor-live-edge: var(--monitor-edge);
-  --monitor-control-surface: var(--monitor-surface);
-  --monitor-control-edge: var(--selection-edge);
-  --monitor-control-ink: var(--selection-edge);
-
-  /* Platform marks need a light backing on the saturated frame. */
-  --platform-badge-surface: #fff9f5;
-  --platform-badge-edge: #a25e74;
-  --platform-badge-icon-filter: brightness(.82);
-
-  /* Header and room-add controls. Recording and error colors retain their own roles. */
-  --room-add-surface: #b7312c;
-  --room-add-hover: #9f261f;
-  --room-add-ink: #fff;
-  --room-add-edge: #801b25;
-  --room-add-disabled-surface: #f6c0d2;
-  --room-add-disabled-ink: #68283e;
-  --room-add-disabled-opacity: 1;
-  --service-ready-surface: var(--room-add-surface);
-  --service-ready-hover: var(--room-add-hover);
-  --service-ready-ink: var(--room-add-ink);
-  --service-ready-edge: var(--panel-edge);
-  --service-ready-dot: var(--service-ready-ink);
+  --panel: #f9cfe5;
+  --frame: #76204c;
+  --waveform-peak: #ef8ac0;
+  --waveform-rms: #bc1665;
+  --density-bar: #7860cb;
+  --stage: #fff5fa;
+  --card: #fff;
+  --text: #3e1d35;
+  --muted: #704562;
+  --line-rgb: 135, 42, 96;
+  --accent: #c50b64;
+  --accent-rgb: 197, 11, 100;
+  --accent-hover: #af0758;
+  --accent-dark: #99074e;
+  --selected: #ffdbef;
+  --material-start: #90074e;
+  --material-end: #b01060;
+  --material-edge: #ffadd9;
+  --material-muted: #ffe4f5;
+  --playhead: #540735;
 }
 
-/* Shared roles for palettes with their own coordinated frame and accent. */
-:is(
-  [data-workbench-theme="blue"],
-  [data-workbench-theme="obsidian"],
-  [data-workbench-theme="silver"],
-  [data-workbench-theme="green"],
-  [data-workbench-theme="yellow"]
-) {
+/* Resolve these roles on each swatch as well as on the window. */
+:root, [data-workbench-theme] {
   --bg: var(--stage);
   --input: var(--card);
   --surface-white: var(--card);
-  --line: rgba(var(--line-rgb), .23);
-  --line-strong: rgba(var(--line-rgb), .48);
+  --line: rgba(var(--line-rgb), .14);
+  --line-strong: rgba(var(--line-rgb), .27);
   --faint: var(--muted);
   --icon: var(--muted);
   --ink: var(--text);
   --panel-ink: var(--text);
   --panel-muted: var(--muted);
   --panel-edge: var(--line-strong);
-  --feed-surface: var(--card);
-  --feed-hover-surface: var(--stage);
-  --selection-edge: var(--accent-dark);
-  --selection-ink: var(--text);
-  --toggle-selected-surface: var(--selected);
   --hover: rgba(var(--accent-rgb), .10);
   --monitor-edge: var(--line-strong);
-  --monitor-control-edge: var(--line-strong);
   --anchor-remove-hover: var(--hover);
-  --anchor-toggle-hover: var(--hover);
-  --platform-badge-surface: #fff;
-  --platform-badge-edge: var(--line-strong);
   --platform-badge-icon-filter: brightness(.82);
-  --room-add-ink: var(--primary-ink, var(--on-solid-action));
-  --room-add-disabled-surface: var(--selected);
-  --room-add-disabled-ink: var(--muted);
-  --room-add-disabled-edge: var(--line-strong);
-  --room-add-disabled-opacity: 1;
-  --service-ready-surface: var(--selected);
-  --service-ready-hover: var(--feed-controls-surface);
-  --service-ready-ink: var(--text);
-  --service-ready-edge: var(--selection-edge);
-  --service-ready-dot: var(--selection-edge);
-  --service-idle: var(--muted);
-  --player-button: var(--card);
-  --player-ink: var(--text);
-  --preview-idle-edge: var(--line);
-  --preview-control-edge: var(--line-strong);
-  --preview-control-hover-edge: var(--accent);
   --progress-track: var(--line);
   --preparation-track: var(--line);
   --cache-surface: var(--card);
@@ -205,11 +117,8 @@
   --message-rail-thumb-hover: var(--accent-hover);
   --message-rail-grip: var(--primary-ink, var(--on-solid-action));
   --message-rail-tip: var(--accent-dark);
-  --waveform-peak: rgba(var(--accent-rgb), .45);
-  --waveform-rms: rgba(var(--accent-rgb), .83);
   --waveform-pending: rgba(var(--accent-rgb), .27);
   --waveform-unavailable: var(--line);
-  --density-bar: rgba(var(--accent-rgb), .77);
   --draft-edge: var(--line-strong);
   --draft-surface: rgba(var(--accent-rgb), .09);
   --signal-hint-surface: var(--card);
@@ -219,42 +128,78 @@
 }
 
 [data-workbench-theme="blue"] {
-  --panel: #58aeff;
-  --stage: #f4f9ff;
+  --panel: #cee3fa;
+  --frame: #123f72;
+  --waveform-peak: #71b0e1;
+  --waveform-rms: #1671bf;
+  --density-bar: #df723c;
+  --stage: #f4f8fd;
   --card: #fff;
-  --feed-controls-surface: #e2f0ff;
   --text: #10253d;
-  --muted: #173957;
+  --muted: #3a5671;
   --line-rgb: 29, 81, 132;
-  --accent: #0068c7;
-  --accent-rgb: 0, 104, 199;
+  --accent: #0061be;
+  --accent-rgb: 0, 97, 190;
   --accent-hover: #0057ae;
   --accent-dark: #004b92;
-  --selected: #d9edff;
+  --selected: #d9ebff;
+  --material-start: #103f79;
+  --material-end: #185696;
+  --material-edge: #92caff;
+  --material-muted: #dcefff;
+  --playhead: #0a2b53;
 }
 
 [data-workbench-theme="obsidian"] {
-  --workbench-color-scheme: dark;
-  --panel: #0b0b0d;
-  --stage: #151412;
-  --card: #211f1b;
-  --feed-controls-surface: #1b1814;
-  --text: #fae4b0;
-  --muted: #d8c398;
+  --panel: #302a21;
+  --frame: #473821;
+  --waveform-peak: #ae773e;
+  --waveform-rms: #ffd178;
+  --density-bar: #68cfba;
+  --stage: #111113;
+  --card: #201f1e;
+  --text: #fcf1d9;
+  --muted: #cdbb9a;
   --line-rgb: 176, 144, 84;
   --accent: #f4c65d;
   --accent-rgb: 244, 198, 93;
   --accent-hover: #ffd984;
   --accent-dark: #ffd784;
   --selected: #3a2e1b;
-  --selection-ink: var(--accent-dark);
   --primary-ink: #261906;
-  --room-add-disabled-surface: #2b261d;
-  --room-add-disabled-edge: #806a43;
-  --theme-swatch-edge: #b89451;
-  --stage-glow: rgba(244, 198, 93, .065);
-  --player-button: #30271b;
-  --player-ink: var(--accent-dark);
+  --material-start: #5f4018;
+  --material-end: #724e1b;
+  --material-edge: #ffd679;
+  --material-muted: #ffedcd;
+  --playhead: #fff4ce;
+}
+
+[data-workbench-theme="midnight"] {
+  --panel: #13344b;
+  --frame: #0d4564;
+  --waveform-peak: #3a849d;
+  --waveform-rms: #72ded0;
+  --density-bar: #b6a2ff;
+  --stage: #091623;
+  --card: #102638;
+  --text: #eaf6ff;
+  --muted: #abc9df;
+  --line-rgb: 145, 194, 229;
+  --accent: #67d5f4;
+  --accent-rgb: 103, 213, 244;
+  --accent-dark: #98e6ff;
+  --accent-hover: #8cdef7;
+  --selected: #18435c;
+  --primary-ink: #072536;
+  --material-start: #134973;
+  --material-end: #096177;
+  --material-edge: #68def7;
+  --material-muted: #daf4ff;
+  --playhead: #e5fbff;
+}
+
+:is([data-workbench-theme="obsidian"], [data-workbench-theme="midnight"]) {
+  --workbench-color-scheme: dark;
   --preview-loading-surface: rgba(4, 6, 9, .78);
   --danger: #fc8278;
   --danger-text: #ffb3a9;
@@ -272,11 +217,7 @@
   --power-warning-surface: var(--warning-surface);
   --power-warning-edge: #8e7455;
   --modal-backdrop: rgba(0, 0, 0, .65);
-  --service-backdrop: rgba(0, 0, 0, .56);
-  --service-glass-edge: rgba(244, 198, 93, .46);
-  --service-glass: rgba(40, 34, 24, .88);
-  --service-recording-glass: rgba(61, 45, 25, .96);
-  --update-close-surface: rgba(244, 198, 93, .16);
+  --update-close-surface: var(--line);
   --message-rail-tip: #23190c;
   --message-warm-glass: #43301d;
   --message-warm-edge: #bf894a;
@@ -284,70 +225,61 @@
 }
 
 [data-workbench-theme="silver"] {
-  --panel: #5c318b;
-  --panel-ink: #fbf6ff;
-  --panel-muted: #eaddf7;
-  --panel-edge: #bca0da;
-  --panel-hover-ink: var(--panel-ink);
-  --panel-selected-ink: var(--selection-ink);
-  --panel-selected-hover-surface: #f4e8ff;
-  --panel-focus-ring: #efe0ff;
-  --stage: #f6f3fa;
+  --panel: #dad9f3;
+  --frame: #473762;
+  --waveform-peak: #be9fe3;
+  --waveform-rms: #7844af;
+  --density-bar: #197c9b;
+  --stage: #f4f5f9;
   --card: #fff;
-  --feed-controls-surface: #eae0f5;
-  --text: #2b1e3c;
-  --muted: #514361;
-  --line-rgb: 86, 63, 116;
-  --line: rgba(var(--line-rgb), .31);
-  --accent: #5b2a99;
-  --accent-rgb: 91, 42, 153;
-  --accent-hover: #482078;
-  --accent-dark: #4c257a;
-  --selected: #eaddfa;
-  --selection-ink: var(--accent-dark);
-  --material-card-ink: var(--text);
-  --monitor-ink: var(--text);
-  --room-input-ink: var(--text);
-  --room-add-surface: #efe2ff;
-  --room-add-hover: #faf0ff;
-  --room-add-ink: #482174;
-  --room-add-edge: #efe2ff;
-  --room-add-disabled-surface: #7756a3;
-  --room-add-disabled-ink: #f7efff;
-  --room-add-disabled-edge: #bca0da;
-  --service-idle: #eaddf7;
-  --service-idle-edge: var(--panel-edge);
-  --service-ready-surface: #48216e;
-  --service-ready-hover: #7147a1;
-  --service-ready-ink: #f6eaff;
-  --service-ready-edge: var(--panel-edge);
-  --service-ready-dot: #f1defe;
-  --player-button: #f5eefc;
-  --player-ink: var(--accent-dark);
+  --text: #29243b;
+  --muted: #59536f;
+  --line-rgb: 80, 69, 115;
+  --accent: #6b40bb;
+  --accent-rgb: 107, 64, 187;
+  --accent-hover: #5933a4;
+  --accent-dark: #512e88;
+  --selected: #e6defb;
+  --material-start: #503478;
+  --material-end: #60448d;
+  --material-edge: #c9b5ff;
+  --material-muted: #e7defa;
+  --playhead: #29194c;
 }
 
 [data-workbench-theme="green"] {
-  --panel: #55ce91;
-  --stage: #f3fcf7;
-  --card: #fcfffd;
-  --feed-controls-surface: #dff6ea;
+  --panel: #c8e7db;
+  --frame: #164a41;
+  --waveform-peak: #86cab0;
+  --waveform-rms: #137c66;
+  --density-bar: #9660b6;
+  --stage: #f3f9f6;
+  --card: #fefffe;
   --text: #102e21;
-  --muted: #164733;
+  --muted: #355d50;
   --line-rgb: 27, 104, 72;
-  --accent: #087843;
-  --accent-rgb: 8, 120, 67;
-  --accent-hover: #066638;
-  --accent-dark: #075d36;
-  --selected: #d1f4e1;
+  --accent: #067052;
+  --accent-rgb: 6, 112, 82;
+  --accent-hover: #065e46;
+  --accent-dark: #06563e;
+  --selected: #d3f2e5;
+  --material-start: #104938;
+  --material-end: #115f4e;
+  --material-edge: #87e5be;
+  --material-muted: #d6f6e9;
+  --playhead: #063b2f;
 }
 
 [data-workbench-theme="yellow"] {
-  --panel: #ffd45a;
-  --stage: #fff9ee;
+  --panel: #f9e3af;
+  --frame: #694722;
+  --waveform-peak: #ecb574;
+  --waveform-rms: #ab6317;
+  --density-bar: #317e9e;
+  --stage: #fffaf0;
   --card: #fffefa;
-  --feed-controls-surface: #fff0cc;
   --text: #37280d;
-  --muted: #553900;
+  --muted: #705830;
   --line-rgb: 121, 84, 23;
   --accent: #edaa1c;
   --accent-rgb: 237, 170, 28;
@@ -355,6 +287,77 @@
   --accent-dark: #754b00;
   --selected: #ffebad;
   --primary-ink: #2c1c05;
-  --room-add-edge: #9c6d13;
   --mint: var(--accent-dark);
+  --material-start: #714313;
+  --material-end: #7d4d14;
+  --material-edge: #ffda84;
+  --material-muted: #ffedce;
+  --playhead: #4c2c09;
+}
+
+/* The window frame, media surround and controls have separate elevation and contrast. */
+:root {
+  --stage-glow: color-mix(in srgb, var(--card) 70%, transparent);
+  --frame-base: #211f2b;
+  --frame-ink: #fff;
+  --frame-muted: #dedce7;
+  --frame-edge: rgba(255,255,255,.16);
+  --frame-hover: rgba(255,255,255,.17);
+  --frame-active: rgba(0,0,0,.25);
+  --frame-control: linear-gradient(#ffffff16, #ffffff08);
+  --frame-glint: inset 0 1px #ffffff14, 0 1px 2px #0002;
+  --chrome: linear-gradient(110deg, color-mix(in srgb, var(--panel) 56%, var(--card)), var(--stage) 48%, var(--card));
+  --status-surface: linear-gradient(110deg, color-mix(in srgb, var(--panel) 48%, var(--card)), var(--stage) 48%, color-mix(in srgb, var(--stage) 40%, var(--card)));
+  --feed-surface: var(--card);
+  --feed-controls-surface: color-mix(in srgb, var(--panel) 30%, var(--card));
+  --feed-hover-surface: color-mix(in srgb, var(--accent) 7%, var(--card));
+  --selection-edge: var(--accent);
+  --monitor-surface: var(--card);
+  --monitor-live-edge: color-mix(in srgb, var(--danger) 43%, var(--card));
+  --platform-badge-surface: #fff;
+  --platform-badge-edge: var(--line);
+  --service-ready-dot: #15906b;
+  --status-warning: #d64351;
+  --status-positive-ink: #14654e;
+  --status-negative-ink: #ad2c42;
+  --control-glint: inset 0 1px 0 rgba(255,255,255,.84);
+  --control-shadow: var(--control-glint), 0 1px 2px #24162912, 0 3px 8px #24162908;
+  --control-raised: var(--control-glint), 0 1px 2px #24162918, 0 4px 10px #24162914;
+  --control-pressed: inset 0 2px 4px #1e0f2424, inset 0 1px #1e0f2418;
+  --control-face: linear-gradient(var(--card), color-mix(in srgb, var(--card) 97%, var(--frame)));
+  --control-tint: linear-gradient(color-mix(in srgb, var(--card) 66%, var(--selected)), var(--selected));
+  --control-edge: color-mix(in srgb, var(--muted) 21%, transparent);
+  --primary-fill: linear-gradient(180deg, color-mix(in srgb, var(--accent) 89%, white), var(--accent) 56%, color-mix(in srgb, var(--accent) 93%, black));
+  --primary-shadow: inset 0 1px #ffffff4d, inset 0 -1px #0001, 0 1px 2px #22182a24, 0 3px 8px rgba(var(--accent-rgb), .18);
+  --input-shadow: inset 0 1px 2px #150b2407, 0 1px 0 #ffffff55;
+  --inset-surface: color-mix(in srgb, var(--card) 91%, var(--frame));
+  --audio-track: color-mix(in srgb, var(--waveform-rms) 9%, var(--card));
+  --density-track: color-mix(in srgb, var(--density-bar) 9%, var(--card));
+  --preview-ink: #fff;
+  --preview-wash: color-mix(in srgb, var(--frame) 36%, var(--frame-base));
+  --preview-surface: #12121a;
+  --preview-halo: rgba(255,255,255,.12);
+  --preview-reflection: rgba(255,255,255,.24);
+  --control-motion: background-color .14s, color .14s, border-color .14s, box-shadow .14s, filter .14s, transform .14s ease-out;
+}
+:root[data-workbench-theme="silver"] {
+  --chrome: linear-gradient(110deg, #eae7fb, var(--stage) 48%, var(--card));
+  --status-surface: linear-gradient(110deg, #eeecfb, var(--stage) 48%, #fafaff);
+  --control-tint: linear-gradient(#f6f3ff, var(--selected));
+}
+:root:is([data-workbench-theme="obsidian"], [data-workbench-theme="midnight"]) {
+  --frame-base: color-mix(in srgb, var(--stage) 80%, black);
+  --timeline-selection-edge: var(--stage);
+  --service-ready-dot: #54c99a;
+  --status-warning: #ff8894;
+  --status-positive-ink: #88e2bf;
+  --status-negative-ink: #ffafb5;
+  --control-glint: inset 0 1px 0 #ffffff12;
+  --control-shadow: var(--control-glint), 0 2px 5px #0003;
+  --control-raised: var(--control-glint), 0 3px 8px #0006;
+  --control-pressed: inset 0 2px 5px #0005;
+  --control-face: linear-gradient(color-mix(in srgb, var(--card) 88%, white), color-mix(in srgb, var(--card) 96%, white));
+  --input-shadow: inset 0 1px 3px #0004, 0 1px 0 #ffffff0a;
+  --inset-surface: var(--stage);
+  --primary-shadow: inset 0 1px #ffffff63, inset 0 -1px #0001, 0 2px 6px #0004;
 }

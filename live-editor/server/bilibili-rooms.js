@@ -33,6 +33,9 @@ export class BilibiliRooms {
   constructor(store) {
     this.diskLatch=recordingDiskLatch(store.root);
     this.store=store;this.entries=new Map();this.operations=new Map();
+    // Pending commands follow the room object when a short id is resolved.
+    // Only intent is persisted. A reconnect restores it from the core snapshot.
+    this.pendingStarts=new WeakMap();
     const saved=store.setting('bilibili-rooms');
     for(const room of Array.isArray(saved)?saved:[])if(room&&validId(room.roomId)&&typeof room.enabled==='boolean'){
       this.entries.set(room.roomId,{roomId:room.roomId,enabled:room.enabled,autoRecord:room.autoRecord!==false,
@@ -41,7 +44,21 @@ export class BilibiliRooms {
   }
   save(){this.store.setting('bilibili-rooms',[...this.entries.values()]);}
   get(id){return this.entries.get(id)||(validId(id)?[...this.entries.values()].find(room=>room.shortId===id):undefined);}
-  set(id,patch){const room=this.get(id);if(!room)throw new Error('直播间不存在或已移除。');Object.assign(room,patch);this.save();return room;}
+  set(id,patch){
+    const room=this.get(id);if(!room)throw new Error('直播间不存在或已移除。');
+    Object.assign(room,patch);this.save();
+    if(room.enabled&&room.autoRecord)this.pendingStarts.set(room,{retryAt:0,failures:0});
+    else this.pendingStarts.delete(room);
+    return room;
+  }
+  confirmStart(raw,{restore=false}={}){
+    const room=this.get(raw.roomId);
+    if(raw.storageFullStopped||raw.recordingStopReason==='disk_full'||raw.autoRecord===true&&raw.autoRecordForThisSession!==false)
+      this.pendingStarts.delete(room);
+    else if(restore&&room?.enabled&&room.autoRecord&&!this.pendingStarts.has(room))
+      this.pendingStarts.set(room,{retryAt:0,failures:0});
+    return this.pendingStarts.get(room);
+  }
   remove(id){const room=this.get(id);if(room)this.entries.delete(room.roomId);this.save();}
   capture(rooms,{resume=[],prune=false}={}) {
     let changed=false;
@@ -79,12 +96,15 @@ export class BilibiliRooms {
     const room=this.get(raw.roomId),stopped=!!raw.storageFullStopped||raw.recordingStopReason==='disk_full';
     if(!room&&!stopped)return raw;
     const enabled=!!room?.enabled&&!stopped;
-    return {...raw,storageFullStopped:stopped,autoRecord:room?.autoRecord??raw.autoRecord,recordingEnabled:enabled,autoRecordForThisSession:enabled};
+    const pending=enabled&&this.pendingStarts.has(room);
+    return {...raw,storageFullStopped:stopped,autoRecord:room?.autoRecord??raw.autoRecord,recordingEnabled:enabled,autoRecordForThisSession:enabled&&!pending,
+      ...(pending?{recordingHealth:{state:'confirming',message:'录制核心尚未确认开启监控，稍后自动重试。'}}:{})};
   }
   sampleDiskStops(rooms){return rooms.map(raw=>({...raw,storageFullStopped:this.storageFullStopped(raw)}));}
   snapshot(){return this.sampleDiskStops([...this.entries.values()]).map(room=>this.project({...room,name:room.name||`直播间 ${room.roomId}`,streaming:false,recording:false}));}
   async serial(id,action) {
     if(!validId(id))throw new Error('直播间编号无效。');
+    id=this.get(id)?.roomId??id;
     const previous=this.operations.get(id);
     const pending=(previous||Promise.resolve()).catch(()=>{}).then(action);
     this.operations.set(id,pending);

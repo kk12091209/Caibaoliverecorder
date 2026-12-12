@@ -15,6 +15,22 @@ import { temporaryCleanupOptions, reviewStorageCleanup, reconcileTemporaryReceip
 const markerName = '.bili-temp-owner.json';
 const missing = file => assert.rejects(fs.access(file), { code: 'ENOENT' });
 
+test('旧素材保留记录损坏时，启动扫描和设置页都不移除该素材的暂存文件',async t=>{
+  const f=await fixture(t), previous=f.manager(), id='invalid-receipt';
+  const directory=await previous.create('bili-export-',id), file=path.join(directory,'final.mp4');
+  await fs.writeFile(file,'unfinished');
+  f.store.run('INSERT INTO cleanup_retained VALUES(?,?,?)',id,'旧素材','[');
+  const current=f.restart();
+  await current.cleanupStale();
+  await reconcileTemporaryReceipts(f.store,current);
+  const snapshot=await reviewStorageCleanup(f.store,current);
+  const reviewed=snapshot.workspaces.find(row=>row.path===directory);
+  assert.ok(reviewed);
+  assert.equal(reviewed.files[0].confirmation,undefined);
+  assert.equal(await fs.readFile(file,'utf8'),'unfinished');
+  assert.equal(f.store.get('SELECT paths FROM cleanup_retained WHERE session=?',id).paths,'[');
+});
+
 test('启动扫描不抢先清理持有卷或数据库凭据的未决素材，交给核对后的删除流程',async t=>{
   const f=await fixture(t), previous=f.manager(), expected=[];
   for(const proof of [{storageDatabase:['9','7']},{storageVolume:'darwin:'+'e'.repeat(64)}]){

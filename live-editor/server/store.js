@@ -1,4 +1,4 @@
-import {cursorFilter} from './feed-cursor.js';
+import {cursorFilter,literalSearchPattern} from './feed-cursor.js';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -10,6 +10,7 @@ import {recoverInterruptedFiles} from './interrupted-recording-receipts.js';
 import {initRecordingFileReceipts} from './recording-file-receipts.js';
 import {cancelPublicationCleanup,cleanupOrigin,requestPublicationCleanup,unfinishedPublications} from './publication-cleanup.js';
 import {recordRetainedLocations} from './storage-cleanup.js';
+import {assertCleanupReceipts, invalidReceiptMessage, parseRetainedPaths} from './retained-files.js';
 import {inspectRelocatedFiles,saveDeferredCleanup,ensureDeferredCleanupSchema} from './deferred-cleanup.js';
 import {readCleanupVolume} from './cleanup-volume.js';
 import { isStickerPlaceholder } from './chat-filter.js';
@@ -179,8 +180,16 @@ export class Store {
     return rows;
   }
   pendingCleanup() {
-    const regular=this.all("SELECT id,title,created,status,duration,purge_started_at,purge_error,purge_retained FROM sessions WHERE deleted_at!='' AND purge_started_at!='' AND purged_at='' ORDER BY purge_started_at DESC")
-      .map(({purge_retained,...item})=>({...item,canKeep:!!purge_retained,canFinishWithoutFiles:canFinishWithoutFiles(item.purge_error),retained:purge_retained?JSON.parse(purge_retained):[]}));
+    const regular=this.all(`SELECT s.id,s.title,s.created,s.status,s.duration,s.purge_started_at,s.purge_error,s.purge_retained,k.paths
+      FROM sessions s LEFT JOIN cleanup_retained k ON k.session=s.id
+      WHERE s.deleted_at!='' AND s.purge_started_at!='' AND s.purged_at='' ORDER BY s.purge_started_at DESC`)
+      .map(({purge_retained,paths,...item})=>{
+        const retained=purge_retained==='' ? [] : parseRetainedPaths(purge_retained);
+        if (!retained || (paths!==null && !parseRetainedPaths(paths))) {
+          return {...item,canKeep:false,canFinishWithoutFiles:false,retained:[],invalidReceipt:true,purge_error:invalidReceiptMessage};
+        }
+        return {...item,canKeep:!!purge_retained,canFinishWithoutFiles:canFinishWithoutFiles(item.purge_error),retained};
+      });
     const waiting=this.all(`SELECT s.id,s.title,s.created,s.status,s.duration,s.purge_error,w.requested AS purge_started_at
       FROM publication_cleanup_waits w JOIN sessions s ON s.id=w.session ORDER BY w.requested DESC`);
     if (!waiting.length) return regular;
@@ -195,7 +204,11 @@ export class Store {
   invalidateMaterialList() { this.materialListVersion=randomUUID(); }
   retainedCleanup() {
     return this.all('SELECT session,title,paths FROM cleanup_retained ORDER BY rowid DESC')
-      .map(({paths,...item})=>({...item,retained:JSON.parse(paths).map(({path,reason})=>({path,reason}))}));
+      .map(({paths,...item})=>{
+        const entries=parseRetainedPaths(paths);
+        return entries ? {...item,retained:entries.map(({path,reason})=>({path,reason}))} :
+          {...item,retained:[],invalidReceipt:true,purge_error:invalidReceiptMessage};
+      });
   }
   confirmDeletion(id) {
     const session = assertDeletable(this, id);
@@ -381,7 +394,7 @@ export class Store {
         error.deletedFiles=(error.deletedFiles??0)+reclaimed.deletedFiles;
         error.freedBytes=(error.freedBytes??0)+reclaimed.freedBytes;
       }
-      if(started||this.get('SELECT purge_started_at FROM sessions WHERE id=?',id)?.purge_started_at)this.run("UPDATE sessions SET purge_error=?,purge_retained='' WHERE id=?",error.message,id);
+      if(error.code!=='INVALID_CLEANUP_RECEIPT' && (started||this.get('SELECT purge_started_at FROM sessions WHERE id=?',id)?.purge_started_at))this.run("UPDATE sessions SET purge_error=?,purge_retained='' WHERE id=?",error.message,id);
       throw error;
     } finally {
       if(cacheBlocked)this.renderCache.allowSession(id);
@@ -450,10 +463,11 @@ export class Store {
       // disk was reconnected while the dialog was open, no cleanup runs on it.
       await this.checkCleanupDatabase();
       control?.check();
+      assertCleanupReceipts(this,id);
       const receipt=this.get('SELECT paths FROM cleanup_retained JOIN cleanup_relocated USING(session) WHERE session=?',id);
       let retained;
       if (receipt) {
-        retained=JSON.parse(receipt.paths);
+        retained=parseRetainedPaths(receipt.paths);
       } else {
         const session=assertDeletable(this,id);
         if (!session.deleted_at || !session.purge_started_at || !canFinishWithoutFiles(session.purge_error) ||
@@ -475,6 +489,7 @@ export class Store {
     control?.stage('records', '正在清理编辑记录');
     this.transaction(()=>{
       control?.check();
+      assertCleanupReceipts(this,id);
       if (storageChanged) {
         if (!deferred && this.get('SELECT 1 FROM cleanup_batch_requests WHERE session=?',id)) {
           throw Object.assign(new Error('该任务已进入批量清理。'),{code:'CLEANUP_BATCH'});
@@ -591,7 +606,8 @@ export class Store {
     const prefix=hasPatches?"WITH message_patches AS MATERIALIZED (SELECT key AS id,json_extract(value,'$.user') AS user,json_extract(value,'$.text') AS text FROM json_each(?)) ":'';
     const user=hasPatches?'COALESCE(p.user,danmaku.user)':'danmaku.user',text=hasPatches?'COALESCE(p.text,danmaku.text)':'danmaku.text';
     sender=validateSenderFilter(sender);
-    const args=[...(hasPatches?[JSON.stringify(patches)]:[]),id,from,to,`%${search}%`,`%${search}%`];
+    const pattern=literalSearchPattern(search);
+    const args=[...(hasPatches?[JSON.stringify(patches)]:[]),id,from,to,pattern,pattern];
     const uidMatch=/^[1-9]\d{0,30}$/.test(search)?' OR EXISTS(SELECT 1 FROM danmaku_senders s WHERE s.message=danmaku.id AND s.uid=?)':'';
     if(uidMatch)args.push(search);
     let filter='';
@@ -599,7 +615,7 @@ export class Store {
     if(sender?.mode==='name'){filter=' AND danmaku.user=?';args.push(sender.name);}
     if(sender?.mode==='approx'){filter=' AND substr(danmaku.user,1,length(?))=? AND substr(danmaku.user,-length(?))=?';args.push(sender.prefix,sender.prefix,sender.suffix,sender.suffix);}
     const fields=hasPatches?`danmaku.id,danmaku.session,danmaku.source,danmaku.time,${user} AS user,${text} AS text,danmaku.type,danmaku.color,danmaku.user AS originalUser,danmaku.text AS originalText,(p.id IS NOT NULL) AS edited`:'danmaku.*';
-    const query=`SELECT ${fields},(SELECT uid FROM danmaku_senders s WHERE s.message=danmaku.id) AS senderId,(SELECT platform FROM danmaku_senders s WHERE s.message=danmaku.id) AS senderPlatform FROM danmaku ${hasPatches?'LEFT JOIN message_patches p ON p.id=danmaku.id ':''}WHERE danmaku.session=? AND danmaku.type='d' AND danmaku.time>=? AND danmaku.time<=? AND (${text} LIKE ? OR ${user} LIKE ?${uidMatch}) AND NOT is_sticker_placeholder(danmaku.text) AND NOT EXISTS (SELECT 1 FROM danmaku_filters f WHERE f.message=danmaku.id AND f.reason IN ('length','repeat','rate'))` + lottery+filter+cursorFilter('d',page,args,'danmaku');
+    const query=`SELECT ${fields},(SELECT uid FROM danmaku_senders s WHERE s.message=danmaku.id) AS senderId,(SELECT platform FROM danmaku_senders s WHERE s.message=danmaku.id) AS senderPlatform FROM danmaku ${hasPatches?'LEFT JOIN message_patches p ON p.id=danmaku.id ':''}WHERE danmaku.session=? AND danmaku.type='d' AND danmaku.time>=? AND danmaku.time<=? AND (${text} LIKE ? ESCAPE '!' OR ${user} LIKE ? ESCAPE '!'${uidMatch}) AND NOT is_sticker_placeholder(danmaku.text) AND NOT EXISTS (SELECT 1 FROM danmaku_filters f WHERE f.message=danmaku.id AND f.reason IN ('length','repeat','rate'))` + lottery+filter+cursorFilter('d',page,args,'danmaku');
     // Keep the current playback position inside a dense list, then restore
     // chronological order. Search and non-following callers keep their order.
     if(page)return this.all(prefix+query+` ORDER BY danmaku.time ${page.direction==='before'?'DESC':'ASC'},danmaku.id ${page.direction==='before'?'DESC':'ASC'} LIMIT ?`,...args,limit);

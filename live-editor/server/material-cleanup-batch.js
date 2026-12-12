@@ -1,3 +1,5 @@
+import {invalidCleanupReceipt,invalidReceiptMessage} from './retained-files.js';
+
 // Register the whole selection before starting the first file operation. If
 // the app exits halfway through, maintenance can resume the remaining rows.
 export async function cleanPendingMaterials(store, deletion, input) {
@@ -7,6 +9,7 @@ export async function cleanPendingMaterials(store, deletion, input) {
   }
   const ids = [...new Set(input.ids)];
   const pendingIds = new Set();
+  const blocked = new Set();
   store.transaction(() => {
     for (const id of ids) {
       const row = store.get('SELECT deleted_at,purge_started_at,purged_at FROM sessions WHERE id=?', id);
@@ -14,6 +17,7 @@ export async function cleanPendingMaterials(store, deletion, input) {
       if (!row.deleted_at || !row.purge_started_at) {
         throw Object.assign(new Error('所选记录包含尚未确认删除的素材，请刷新后重试。'), {status:409});
       }
+      if (invalidCleanupReceipt(store,id)) {blocked.add(id);continue;}
       store.run('INSERT OR IGNORE INTO cleanup_batch_requests(session) VALUES(?)', id);
       pendingIds.add(id);
     }
@@ -21,7 +25,9 @@ export async function cleanPendingMaterials(store, deletion, input) {
   const summary = {completed:0, pending:0, failed:0, freedBytes:0, deletedFiles:0, deferredFiles:0, retainedFiles:0, results:[]};
   for (const id of ids) {
     let result;
-    if (!pendingIds.has(id)) {
+    if (blocked.has(id)) {
+      result = {pending:true,failed:true,error:invalidReceiptMessage};
+    } else if (!pendingIds.has(id)) {
       result = {alreadyFinished:true, pending:false};
     } else {
       try {

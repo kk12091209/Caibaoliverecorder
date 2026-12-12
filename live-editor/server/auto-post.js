@@ -1,6 +1,7 @@
 import { renderAutoPostDescription, renderAutoPostTitle } from '../shared/auto-post-template.js';
 import { normalizePublicationTags } from '../shared/publication-tags.js';
 import { publicationFiles } from './publication-files.js';
+import { missingAutoExport } from './publication-cleanup.js';
 import { isDouyinMonitorLink } from './douyin-user-discovery.js';
 import { isXiaohongshuLink } from './xiaohongshu-room.js';
 
@@ -92,7 +93,7 @@ export class AutoPost {
         }
         this.store.setting(settingsKey(key), stored);
         if (!stored.enabled) this.cancelUnsubmitted(key);
-        if (session) this.queue(session, key, stored);
+        if (session) this.queue(session, key, stored, !retainTime);
       });
     }
     const { uid: savedUid, enabledAt, live, pendingOpening, ...visible } = stored;
@@ -106,17 +107,19 @@ export class AutoPost {
     const start = Date.parse(session.created);
     if (!config?.live || !config.enabled || !config.uid || !this.configured || !Number.isFinite(start) ||
       (start < config.enabledAt && session.id !== config.pendingOpening)) return;
-    if (this.hasAnchor(key)) this.queue(session, key, config);
+    if (this.hasAnchor(key)) this.queue(session, key, config, session.id === config.pendingOpening);
   }
 
-  queue(session, key, config) {
+  queue(session, key, config, reauthorized = false) {
     const date = new Date(session.created);
     if (!Number.isFinite(date.getTime())) return;
     const title = renderAutoPostTitle(config.titleTemplate, date);
+    // A duplicate opening is not consent to recreate a cancelled export.
+    // Only an explicit new opt-in covering this open capture may restore it.
     const result = this.store.run(`INSERT INTO auto_post_jobs(session,room,config,status) VALUES(?,?,?,'queued')
       ON CONFLICT(session) DO UPDATE SET room=excluded.room,config=excluded.config,status='queued',export_job=NULL,error='',result=NULL
-      WHERE auto_post_jobs.status='cancelled'`,
-      session.id, storedAnchor(key), JSON.stringify({ ...config, title }));
+      WHERE auto_post_jobs.status='cancelled' AND ? AND json_extract(auto_post_jobs.config,'$.enabledAt') IS NOT ?`,
+      session.id, storedAnchor(key), JSON.stringify({ ...config, title }), Number(reauthorized), config.enabledAt);
     if (result.changes) this.store.diagnostics?.record('自动投稿', `${key}：已登记，等待录像收尾。`);
   }
 
@@ -254,8 +257,18 @@ export class AutoPost {
             continue;
           }
           if (!row.duration || !config.title || config.title.length > 80) throw new Error('请检查录像时长和投稿标题。');
-          const existing = this.store.get("SELECT * FROM jobs WHERE session=? AND json_valid(data) AND json_extract(data,'$.autoPost')=? ORDER BY rowid DESC LIMIT 1", row.session, row.session);
+          const existing = this.store.get(`SELECT * FROM jobs WHERE session=? AND (? IS NULL OR id=?)
+            AND json_valid(data) AND json_extract(data,'$.autoPost')=? ORDER BY rowid DESC LIMIT 1`,
+            row.session, row.export_job, row.export_job, row.session);
           if (!existing) {
+            if (row.export_job) {
+              this.status(row.session, 'blocked', missingAutoExport);
+              continue;
+            }
+            // A previous row can yield to cancellation or deletion while
+            // finalizing. Recheck the claim before scheduling any new work.
+            if (!this.store.get(`SELECT 1 FROM auto_post_jobs WHERE session=? AND export_job IS NULL
+              AND status IN ('queued','exporting','blocked') AND config=?`, row.session, row.config)) continue;
             if (this.media.canStartAutomaticMedia?.() === false || this.media.hasForegroundWork?.({includeInteractive:false})) continue;
             if (config.mode !== 'clean' && preparation?.prioritizeAutomaticExport(row.session)) {
               this.status(row.session, 'queued');
@@ -267,7 +280,10 @@ export class AutoPost {
             this.store.diagnostics?.record('自动投稿', `${key}；录像 ${row.session}；导出 ${job?.id || '未分配'}：已加入导出队列。`);
             return;
           }
-          if (existing.status === 'done') {
+          if (!row.export_job) this.store.run('UPDATE auto_post_jobs SET export_job=? WHERE session=?', existing.id, row.session);
+          if (['cancelled', 'canceled', 'cancelling'].includes(existing.status)) {
+            this.status(row.session, 'cancelled');
+          } else if (existing.status === 'done') {
             // Export records their final timings after marking the files saved.
             // Validate the settled row so that bookkeeping cannot invalidate it mid-check.
             await this.media.exportOperations?.get(existing.id)?.done;
@@ -280,10 +296,9 @@ export class AutoPost {
             }
             await this.submit(row, config, saved, [...files.values()]);
             return;
-          } else if (['queued', 'running', 'saving', 'finalizing', 'cancelling'].includes(existing.status)) {
+          } else if (['queued', 'running', 'saving', 'finalizing'].includes(existing.status)) {
             if (row.status !== 'exporting') this.status(row.session, 'exporting');
           } else {
-            this.store.run(`UPDATE auto_post_jobs SET export_job=? WHERE session=?`, existing.id, row.session);
             this.status(row.session, 'blocked', '请在导出任务中继续处理。');
           }
         } catch (error) {

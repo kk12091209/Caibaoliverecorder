@@ -2,6 +2,39 @@ import path from 'node:path';
 import { checkedFile, inside } from './storage-files.js';
 import { readCleanupVolume } from './cleanup-volume.js';
 
+export const invalidReceiptMessage = '这条素材的清理记录异常，已暂停清理并保留原记录和文件。';
+
+// null means the entire row must stay untouched. In particular, don't filter
+// bad entries out: a later reconciliation would then overwrite the evidence.
+export function parseRetainedPaths(raw) {
+  if (typeof raw !== 'string') return null;
+  let items;
+  try { items = JSON.parse(raw); } catch { return null; }
+  if (!Array.isArray(items)) return null;
+  for (const item of items) {
+    if (typeof item?.path !== 'string' || !item.path.trim() || item.path.includes('\0') ||
+        (item.reason !== undefined && typeof item.reason !== 'string')) return null;
+    const proof = item.reviewLocation;
+    if (proof !== undefined && (!proof || typeof proof.root !== 'string' || !proof.root ||
+        ![proof.dev, proof.ino, proof.birthtimeNs].every(value => typeof value === 'string' && /^-?\d+$/.test(value)) ||
+        (proof.volume !== undefined && typeof proof.volume !== 'string'))) return null;
+  }
+  return items;
+}
+
+export function invalidCleanupReceipt(store, id) {
+  // Only sessions.purge_retained uses '' to mean "no receipt".
+  return store.all(`SELECT purge_retained AS raw FROM sessions WHERE id=? AND purge_retained<>''
+    UNION ALL SELECT paths FROM cleanup_retained WHERE session=?`, id, id)
+    .some(({raw}) => !parseRetainedPaths(raw));
+}
+
+export function assertCleanupReceipts(store, id) {
+  if (invalidCleanupReceipt(store, id)) {
+    throw Object.assign(new Error(invalidReceiptMessage), {status:409, code:'INVALID_CLEANUP_RECEIPT'});
+  }
+}
+
 // These identities only authorize retiring a historical display row. They
 // must never be used as evidence that the file itself may be deleted.
 function managedPath(root, file) {

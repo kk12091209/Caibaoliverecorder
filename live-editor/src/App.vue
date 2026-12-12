@@ -6,11 +6,11 @@ import { useSessionEdits } from './use-session-edits.js';
 import { ref, shallowRef, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
 import DanmakuOverlay from './components/DanmakuOverlay.vue';
 import GiftOverlay from './components/GiftOverlay.vue';
-import GiftIcon from './components/GiftIcon.vue';
-import MessageMatch from './components/MessageMatch.vue';
+import MessageBody from './components/MessageBody.vue';
+import ExcludedMessages from './components/ExcludedMessages.vue';
 import VirtualMessageList from './components/VirtualMessageList.vue';
 import MessageTimeNavigator from './components/MessageTimeNavigator.vue';
-import {giftPrice,normalizedGiftStyle} from '../shared/gifts.js';
+import {normalizedGiftStyle} from '../shared/gifts.js';
 import {normalizedDanmakuStyle} from '../shared/danmaku-style.js';
 import {cacheWarningInGB,MAX_CACHE_WARNING_GB} from '../shared/cache-warning-units.js';
 import {senderFilterFor} from '../shared/sender-filter.js';
@@ -21,12 +21,13 @@ import {lotteryCountLabel} from '../shared/lottery-records.js';
 import LinkmicOverlay from './components/LinkmicOverlay.vue';
 import RecordingTimestamp from './components/RecordingTimestamp.vue';
 import RecordingSettings from './components/RecordingSettings.vue';
-import SettingsGroup from './components/SettingsGroup.vue';
+import SettingsLayout from './components/SettingsLayout.vue';
 import StorageCleanupPanel from './components/StorageCleanupPanel.vue';
 import DeferredCleanupPanel from './components/DeferredCleanupPanel.vue';
 import PublicationCleanupRow from './components/PublicationCleanupRow.vue';
 import RecorderStatus from './components/RecorderStatus.vue';
 import WorkbenchThemePicker from './components/WorkbenchThemePicker.vue';
+import WorkbenchThemeOptions from './components/WorkbenchThemeOptions.vue';
 import { DEFAULT_WORKBENCH_THEME, isWorkbenchTheme } from '../shared/workbench-theme.js';
 import RecordingLayout from './components/RecordingLayout.vue';
 import { CAMERA_POSITIONS, normalizedRecordingStyle } from '../shared/recording-style.js';
@@ -69,7 +70,7 @@ import { useClipMarkers } from './use-clip-markers.js';
 import { useMessageBrowser } from './use-message-browser.js';
 import { useExportDialog } from './use-export-dialog.js';
 import { useSettingsNavigation } from './use-settings-navigation.js';
-import { Video, Radio, Film, Play, Pause, StepBack, StepForward, RotateCcw, Settings, Plus, Minus, MoreHorizontal, Search, Trash2, Download, X, ChevronUp, ChevronDown, Check, AlertCircle, LoaderCircle, Target, Scissors, Pencil, Trophy, FolderOpen, Volume2, Volume1, VolumeX, Flag } from 'lucide-vue-next';
+import { MessageSquareText, Gift, MessagesSquare, CalendarDays, Link2, AudioLines, CircleCheck, Video, Radio, Film, Play, Pause, StepBack, StepForward, RotateCcw, Undo2, Settings, Plus, Minus, MoreHorizontal, Search, Trash2, Download, X, ChevronUp, ChevronDown, Check, AlertCircle, LoaderCircle, Target, Scissors, Pencil, Trophy, FolderOpen, Volume2, Volume1, VolumeX, Flag } from 'lucide-vue-next';
 
 const state=ref({sessions:[],rooms:[],jobs:[],recorder:{online:false,error:''},dataPath:'',paths:{},preparation:{enabled:true,items:[]}} );
 const recordingCameraEvents=ref([]);
@@ -90,8 +91,10 @@ const pages=useMaterialPages({state,api,onError:tell,onReloaded(){
 }});
 const {materialSessions,loadingOlder,noMoreSessions,loadOlderSessions}=pages;
 onBeforeUnmount(pages.close);
+const roomExpanded=ref(false);
 const roomUrl=ref(''),addingRoom=ref(false),notice=ref(''),noticeKind=ref('error'),connected=ref(false);
 const noticeSequence=ref(0);
+const { theme: themeCopy } = ui.workbench;
 const choosingTheme=ref('');
 const workbenchTheme=computed(()=>{
   const theme=choosingTheme.value||state.value.workbenchTheme;
@@ -167,7 +170,7 @@ watch(selected,()=>{danmakuPreference.value=true;},{flush:'sync'});
 const pendingCleanup=computed(()=>(state.value.pendingCleanup||[]).map(item=>({...item,task:state.value.deletions?.find(task=>task.id===item.id)})));
 const cleanupAfterPublication=computed(()=>new Set(pendingCleanup.value.filter(item=>item.waitingForPublication).map(item=>item.id)));
 const cleanupPublicationDetails=computed(()=>publicationCleanupDetails(cleanupAfterPublication.value,state.value.autoPost?.jobs,state.value.quickPublish));
-const batchCandidates=computed(()=>pendingCleanup.value.filter(item=>!item.waitingForPublication));
+const batchCandidates=computed(()=>pendingCleanup.value.filter(item=>!item.waitingForPublication&&!item.invalidReceipt));
 const storageCleanupRevision = computed(() => JSON.stringify([
   state.value.pendingCleanup?.map(({ id }) => id) ?? [], state.value.retainedCleanup ?? [],
 ]));
@@ -175,7 +178,7 @@ const requestedDeletions=new Map();
 function cleanupLabel(item){const task=item.task;if(!task)return item.canKeep?ui.workbench.有文件已保留:item.purge_error?ui.workbench.等待重试:ui.workbench.等待清理;const count=task.total?`（${task.completed}/${task.total}）`:'';return ({resources:ui.workbench.正在释放占用,checking:ui.workbench.正在核对文件,files:ui.workbench.正在清理文件,cache:ui.workbench.正在清理缓存,temporary:ui.workbench.正在清理临时文件,records:ui.workbench.正在清理记录,waiting:ui.workbench.等待占用释放随后自动重试})[task.phase]+count;}
 const selectionReady=computed(()=>!!selected.value&&detail.value?.id===selected.value);
 const editor=useSessionEdits({selected,selectionReady,edit,api,tell,selectionVersion:()=>selectionGeneration});
-const {unsavedEdit,editConflict,saving,save}=editor;
+const {unsavedEdit,editConflict,saving,save,excluded,lastExcludedId}=editor;
 
 const confirmation=computed(()=>['remove-room','delete-session','delete-job'].includes(modal.value));
 const jobMenuTarget=computed(()=>visibleJobs.value.find(job=>job.id===jobMenu.value?.id));
@@ -228,7 +231,6 @@ const visibleGaps=computed(()=>coverage.value.gaps.map(gap=>({gap,view:visibleRa
 const draftView=computed(()=>draftStart.value!==null&&draftEnd.value!==null?visibleRange({start:draftStart.value,end:draftEnd.value},viewport.value.from,viewport.value.to):null);
 function frameRateAt(time){return videoFrameRate(previewFrameAt(detail.value?.sources||[],time).source?.metadata?.fps);}
 const fps=computed(()=>frameRateAt(position.value));
-const excluded=computed(()=>new Set(edit.value.excluded));
 const highlighted=computed(()=>new Set(edit.value.highlighted||[]));
 const visibleDanmaku=shallowRef(new Set());
 const previewGiftEvents = computed(() => giftFeed.value.filter(gift => !excluded.value.has(gift.id)));
@@ -357,7 +359,7 @@ const {
   state, selected, selectedRanges, activeSession, edit, modal, modalBusy, tell, refresh, closeContext
 });
 const {
-  expandedSettings, openSettingsSection, openSettings, openCleanup, openPowerStrategySettings, openUpdateSettings, openAbout
+  settingsTab, openSettingsSection, openSettings, openCleanup, openPowerStrategySettings, openUpdateSettings, openAbout
 }=useSettingsNavigation({
   state, modal, savedExportDirectory, exportDirectory, closeActionError
 });
@@ -453,8 +455,7 @@ async function acknowledgeCookieWarning(manage=false){
     dismissedCookieWarnings.set(platform,generation);
     state.value.credentialWarnings=state.value.credentialWarnings?.filter(warning=>warning.platform!==platform||warning.generation!==generation);
     if(manage){
-      openSettings();
-      expandedSettings.value.advanced=true;
+      openSettings('advanced');
       cookieSettingsPlatform.value=platform;
       modal.value='cookie-management';
     }
@@ -656,7 +657,7 @@ async function retryExportJob(job){
   closeContext();retryExportIds.value.push(job.id);
   try{
     const result=await api(`jobs/${encodeURIComponent(job.id)}/retry`,{});
-    tell(result.status==='save_failed'?ui.workbench.成片已暂存重试保存无需重新编码:result.status==='done'?ui.workbench.导出完成:ui.workbench.导出重试已安排,'success');
+    tell(result.status==='save_failed'?ui.workbench.成片已暂存重试保存无需重新编码:result.status==='done'?ui.workbench.导出完成:result.checkpointMissing?ui.workbench.导出断点缺失:ui.workbench.导出重试已安排,'success');
     await refresh();
   }
   catch(error){tell(error.message);}finally{retryExportIds.value=retryExportIds.value.filter(id=>id!==job.id);}
@@ -924,13 +925,29 @@ async function choose(id){
   disposePreview();overlayWindow=null;closeContext();clearDraftMarks();invalidatePreview();video.value?.pause();previewUrl.value='';isPlaying.value=false;loading.value=false;selected.value=id;detail.value=null;edit.value={revision:0,ranges:[],excluded:[],undo:[]};messages.value=[];giftRows.value=[];lotteryRows.value=[];giftFeed.value=[];overlayFeed.value=[];position.value=0;previewEnded.value=false;
   await refreshDetail(true);
 }
+function leaveRoomForm(event){
+  if(!event.currentTarget.contains(event.relatedTarget)&&!roomUrl.value.trim()&&!addingRoom.value)roomExpanded.value=false;
+}
+function collapseRoomForm(event){
+  if(event.isComposing||addingRoom.value)return;
+  event.target.blur();
+  roomExpanded.value=false;
+}
+async function roomAdded(result,entered){
+  if(roomUrl.value.trim()===entered){
+    roomUrl.value='';
+    roomExpanded.value=false;
+  }
+  tell(ui.workbench.主播已添加已开启自动监控,'success');
+  await refresh();
+  if(!disposing&&result.platform==='xiaohongshu'&&result.needsCookie)modal.value='xiaohongshu-cookie-notice';
+}
 async function addRoom(){
-  if(addingRoom.value||modal.value||!roomUrl.value.trim())return;const entered=roomUrl.value.trim();addingRoom.value=true;
+  if(addingRoom.value||modal.value||!state.value.recorder.online||!roomUrl.value.trim())return;const entered=roomUrl.value.trim();addingRoom.value=true;
   try{
     const result=await api('anchors',{url:entered});if(disposing)return;
     if(result.needsSelection){roomChoice.value={...result,entered};roomChoicePlatform.value='';roomChoiceError.value='';modal.value='choose-room';await nextTick();document.querySelector('.room-choice-options input')?.focus();return;}
-    if(roomUrl.value.trim()===entered)roomUrl.value='';tell(ui.workbench.主播已添加已开启自动监控,'success');await refresh();
-    if(!disposing&&result.platform==='xiaohongshu'&&result.needsCookie)modal.value='xiaohongshu-cookie-notice';
+    await roomAdded(result,entered);
   }catch(e){if(!disposing)tell(e.message);}finally{addingRoom.value=false;}
 }
 async function confirmRoomChoice(){
@@ -938,8 +955,8 @@ async function confirmRoomChoice(){
   const entered=roomChoice.value.entered;modalBusy.value=true;roomChoiceError.value='';
   try{
     const result=await api('anchors',{url:candidate.url});if(disposing)return;
-    if(roomUrl.value.trim()===entered)roomUrl.value='';modal.value='';roomChoice.value=null;roomChoicePlatform.value='';tell(ui.workbench.主播已添加已开启自动监控,'success');await refresh();
-    if(!disposing&&result.platform==='xiaohongshu'&&result.needsCookie)modal.value='xiaohongshu-cookie-notice';
+    modal.value='';roomChoice.value=null;roomChoicePlatform.value='';
+    await roomAdded(result,entered);
   }catch(e){if(!disposing)roomChoiceError.value=e.message;}finally{modalBusy.value=false;}
 }
 async function roomAction(anchor,action,data={}){if(roomBusyIds.value.includes(anchor.key))return;roomBusyIds.value.push(anchor.key);try{await api(`anchors/${anchor.key}/${action}`,data);await refresh();}catch(e){tell(e.message);}finally{roomBusyIds.value=roomBusyIds.value.filter(id=>id!==anchor.key);}}
@@ -948,8 +965,26 @@ async function selectRange(index,value){edit.value.ranges[index].selected=value;
 async function selectAllRanges(value){for(const range of edit.value.ranges)range.selected=value;await save();}
 async function removeRange(index){edit.value.ranges.splice(index,1);await save();}
 async function moveRange(index,direction){const list=edit.value.ranges,[item]=list.splice(index,1);list.splice(index+direction,0,item);await save();}
-async function toggleMessage(message){if(message.type==='lottery')return;const id=selected.value,version=selectionGeneration;if(excluded.value.has(message.id))edit.value.excluded=edit.value.excluded.filter(x=>x!==message.id);else {edit.value.excluded.push(message.id);edit.value.undo.push(message.id);}await save();if(id===selected.value&&version===selectionGeneration)void loadSignals(true);}
-async function undoMessage(){const sessionId=selected.value,version=selectionGeneration,id=edit.value.undo.pop();if(!id)return;edit.value.excluded=edit.value.excluded.filter(x=>x!==id);await save();if(sessionId===selected.value&&version===selectionGeneration)void loadSignals(true);}
+const showingExcluded=ref(false),excludedToggle=ref(null);
+watch([selected,danmakuVisible],()=>{showingExcluded.value=false;});
+watch(()=>edit.value.excluded.length,count=>{
+  if(!count && showingExcluded.value){
+    showingExcluded.value=false;
+    void nextTick(()=>document.getElementById('message-list-scroll')?.focus({preventScroll:true}));
+  }
+});
+function closeExcluded(){
+  showingExcluded.value=false;
+  void nextTick(()=>excludedToggle.value?.focus({preventScroll:true}));
+}
+function restoreExcluded(id){
+  if(excluded.value.has(id))void changeExclusion(id);
+}
+async function changeExclusion(messageId){
+  const sessionId=selected.value,version=selectionGeneration;
+  await editor.toggleExclusion(messageId);
+  if(sessionId===selected.value&&version===selectionGeneration)void loadSignals(true);
+}
 function startPlaybackScrub(pan){
   if(!pan)startScrub();
   timelineDragging.value=true;
@@ -1004,7 +1039,23 @@ watch(()=>[state.value.updates?.status,state.value.updates?.autoInstall,state.va
 });
 async function applyDanmakuSettings(result){const rateChanged=state.value.danmakuPerSecond!==result.danmakuPerSecond;state.value={...state.value,highlightStyle:result.highlightStyle,danmakuStyle:result.danmakuStyle,danmakuPerSecond:result.danmakuPerSecond,danmakuFont:result.danmakuFont};if(rateChanged){invalidateMessages();invalidateSignals(true);await Promise.all([loadMessages(true),loadOverlay()]);}}
 async function setCloseAction(value){if(closeActionBusy.value)return;closeActionBusy.value=true;closeActionDraft.value=value;closeActionError.value='';try{const result=await api('settings',{closeAction:value});state.value={...state.value,closeAction:result.closeAction};await refresh();}catch(e){closeActionError.value=e.message;}finally{closeActionDraft.value=null;closeActionBusy.value=false;}}
-function onKey(e){if(e.key==='Escape'){if(anchorMenu.value){closeAnchorContextWithFocus();return;}const jobId=jobMenu.value?.id;closeContext();closeModal();if(jobId)focusJob(jobId);return;}if(sessionMenu.value||jobMenu.value||messageMenu.value||anchorMenu.value)return;if(['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)||modal.value)return;if(e.code==='Space'){e.preventDefault();void togglePlay();}else if(e.code==='ArrowLeft'){e.preventDefault();step(-1);}else if(e.code==='ArrowRight'){e.preventDefault();step(1);}else if(e.key.toLowerCase()==='i')setMark('start');else if(e.key.toLowerCase()==='o')setMark('end');}
+function onKey(e){
+  const menuOpen=sessionMenu.value||jobMenu.value||messageMenu.value||anchorMenu.value;
+  if(e.key==='Escape'){
+    if(showingExcluded.value&&!modal.value&&!menuOpen){closeExcluded();return;}
+    if(anchorMenu.value){closeAnchorContextWithFocus();return;}
+    const jobId=jobMenu.value?.id;
+    closeContext();closeModal();
+    if(jobId)focusJob(jobId);
+    return;
+  }
+  if(menuOpen||modal.value||['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName))return;
+  if(e.code==='Space'){e.preventDefault();void togglePlay();}
+  else if(e.code==='ArrowLeft'){e.preventDefault();step(-1);}
+  else if(e.code==='ArrowRight'){e.preventDefault();step(1);}
+  else if(e.key.toLowerCase()==='i')setMark('start');
+  else if(e.key.toLowerCase()==='o')setMark('end');
+}
 watch([selectionReady,selected],()=>{invalidateSignals(true);void loadSignals(true);});
 watch(()=>[selected.value,previewUrl.value],()=>{recordingCameraEvents.value=[];});
 watch(timelineWindow,()=>{signalsError.value='';queueWindowSignals(false);},{flush:'sync'});
@@ -1035,7 +1086,7 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
           {{ powerStrategy.enabled ? ui.power.防休眠电源策略开启 : ui.power.防休眠电源策略关闭 }}
         </button>
       </div>
-      <div class="top-actions"><button v-if="selected" class="button subtle panel-toggle" :aria-label="ui.workbench.切换弹幕栏" @keydown.stop :aria-expanded="danmakuVisible" aria-controls="danmaku-panel" :title="ui.workbench.展开或收起弹幕列表" @click="danmakuPreference=!danmakuVisible"><Radio :size="16"/><span>{{ ui.workbench.弹幕 }}</span></button><WorkbenchThemePicker :theme="workbenchTheme" :saving="!!choosingTheme" @select="setWorkbenchTheme"/><RecorderStatus :recorder="state.recorder" :rooms="state.rooms" :anchors="state.anchors" :connected="connected" :label="coreStatus"/><button class="button subtle workbench-settings-trigger" @click="openSettings"><Settings :size="16"/><span>{{ ui.workbench.设置 }}</span></button></div>
+      <div class="top-actions"><button v-if="selected" class="button subtle panel-toggle" :aria-label="ui.workbench.切换弹幕栏" @keydown.stop :aria-expanded="danmakuVisible" aria-controls="danmaku-panel" :title="ui.workbench.展开或收起弹幕列表" @click="danmakuPreference=!danmakuVisible"><MessageSquareText :size="16"/><span>{{ ui.workbench.弹幕 }}</span></button><WorkbenchThemePicker :theme="workbenchTheme" :saving="!!choosingTheme" @select="setWorkbenchTheme"/><RecorderStatus :recorder="state.recorder" :rooms="state.rooms" :anchors="state.anchors" :connected="connected" :label="coreStatus"/><button class="button subtle workbench-settings-trigger" :aria-label="ui.workbench.设置" @click="openSettings()"><Settings :size="16"/><span>{{ ui.workbench.设置 }}</span></button></div>
     </header>
     <div class="notification-stack">
     <DismissibleNotice
@@ -1055,8 +1106,21 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
     <div class="workspace" :class="{'danmaku-collapsed':!danmakuVisible}">
       <aside id="library-panel" class="library">
         <button v-if="pendingCleanup.length" class="button subtle" @click="openCleanup">{{ ui.workbench.素材清理进度查看 }}</button>
-        <section class="room-section" :aria-label="ui.workbench.监控主播"><h2><Radio :size="17"/>{{ ui.workbench.监控主播 }}</h2>
-          <form class="room-form" @submit.prevent="addRoom"><input v-model="roomUrl" :aria-label="ui.workbench.主播直播间或抖音名片分享内容" :placeholder="ui.workbench.链接或分享内容" :disabled="addingRoom"/><button class="button primary small" type="submit" :disabled="addingRoom||!state.recorder.online||!roomUrl.trim()"><LoaderCircle v-if="addingRoom" class="spin" :size="15"/><span v-else>{{ ui.workbench.添加 }}</span></button></form>
+        <section class="room-section" :aria-label="ui.workbench.监控主播"><h2><Radio :size="17"/>{{ ui.workbench.监控主播 }}<span v-if="state.anchors?.length" class="library-count">{{ state.anchors.length }}</span></h2>
+          <form class="room-form" :class="{'is-open':roomExpanded}" :aria-busy="addingRoom"
+            @focusin="roomExpanded=true" @focusout="leaveRoomForm" @keydown.esc.stop="collapseRoomForm" @submit.prevent="addRoom">
+            <div class="room-link">
+              <component :is="roomExpanded||roomUrl.trim()?Link2:Plus" :size="15" aria-hidden="true"/>
+              <input v-model="roomUrl" :aria-label="ui.workbench.主播直播间或抖音名片分享内容"
+                :placeholder="roomExpanded?ui.workbench.链接或房间号:ui.workbench.添加主播"
+                autocomplete="off" :spellcheck="false" :disabled="addingRoom"/>
+            </div>
+            <button v-show="roomExpanded" class="button primary small" type="submit" :aria-label="ui.workbench.添加主播"
+              :disabled="addingRoom||!state.recorder.online||!roomUrl.trim()">
+              <LoaderCircle v-if="addingRoom" class="spin" :size="15"/>
+              <span v-else>{{ ui.workbench.添加 }}</span>
+            </button>
+          </form>
           <p v-if="!state.recorder.online||!state.recorder.biliOnline&&state.recorder.error" class="room-offline" role="status">{{ state.recorder.error || ui.workbench.正在连接录制服务 }}</p>
           <p v-if="state.recorder.policy?.notice" class="room-offline" role="status">{{ state.recorder.policy.notice }}</p>
           <MonitoredAnchors
@@ -1068,16 +1132,28 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
             @menu="showAnchorContext"
           />
         </section>
-        <section class="recording-section"><div class="section-heading"><h2><Film :size="17"/>{{ ui.workbench.录像素材 }}</h2></div>
+        <section class="recording-section"><div class="section-heading"><h2><Film :size="17"/>{{ ui.workbench.录像素材 }}<span v-if="materialSessions.length" class="library-count">{{ materialSessions.length }}{{ state.sessions.length===200&&!noMoreSessions?'+':'' }}</span></h2></div>
           <div v-if="!state.sessions.length" class="rail-empty">{{ ui.workbench.暂无录像素材 }}</div>
-          <div v-for="session in materialSessions" :key="session.id" class="session-item" :class="{selected:selected===session.id}" @contextmenu.prevent="showContext($event,session)" @keydown.shift.f10.prevent="showContext($event,session)" @keydown.context-menu.prevent="showContext($event,session)" ><button type="button" class="session-select" :aria-pressed="selected===session.id" @click="choose(session.id)" :title="selected===session.id?ui.workbench.再次点击取消选中右键管理素材:ui.workbench.点击选择素材右键管理素材"><PlatformBadge v-if="session.platform&&session.platform!=='unknown'" :platform="session.platform" compact/><Film v-else :size="20"/><span><strong :title="session.title||session.hostName">{{ session.title||session.hostName }}</strong><small v-if="session.captureKinds?.length||session.hostName" class="session-origin"><span v-for="kind in session.captureKinds?.length?session.captureKinds:['self']" :key="kind" class="session-origin-group" :title="materialPeople(session,kind)"><span class="session-origin-kind">{{ kind==='guest'?ui.workbench.连麦:ui.workbench.直播 }}</span><span v-if="materialPeople(session,kind)" class="session-origin-name">{{ materialPeople(session,kind) }}</span></span></small><small>{{ date(session.created) }}</small><span class="session-meta"><i v-if="session.status==='recording'" class="live-dot online"/>{{ statusText(session.status) }} · {{ format(session.duration) }}</span></span></button><button type="button" class="icon-button session-more" :aria-label="ui.workbench.素材操作" :title="ui.workbench.素材操作" aria-haspopup="menu" :aria-expanded="sessionMenu?.session.id===session.id" @keydown.stop @click.stop="showContext($event,session)"><MoreHorizontal :size="16"/></button></div>
+          <div v-for="session in materialSessions" :key="session.id" class="session-item" :class="{selected:selected===session.id}" @contextmenu.prevent="showContext($event,session)" @keydown.shift.f10.prevent="showContext($event,session)" @keydown.context-menu.prevent="showContext($event,session)" ><button type="button" class="session-select" :aria-pressed="selected===session.id" @click="choose(session.id)" :title="selected===session.id?ui.workbench.再次点击取消选中右键管理素材:ui.workbench.点击选择素材右键管理素材"><PlatformBadge v-if="session.platform&&session.platform!=='unknown'" :platform="session.platform" compact/><Film v-else :size="20"/><span><strong :title="session.title||session.hostName">{{ session.title||session.hostName }}</strong><small v-if="session.captureKinds?.length||session.hostName" class="session-origin"><span v-for="kind in session.captureKinds?.length?session.captureKinds:['self']" :key="kind" class="session-origin-group" :title="materialPeople(session,kind)"><span class="session-origin-kind">{{ kind==='guest'?ui.workbench.连麦:ui.workbench.直播 }}</span><span v-if="materialPeople(session,kind)" class="session-origin-name">{{ materialPeople(session,kind) }}</span></span></small><small class="session-date">{{ date(session.created) }}</small>
+              <span class="session-meta" :class="{'is-live':session.status==='recording'}">
+                <i v-if="session.status==='recording'" class="live-dot online"/>
+                {{ statusText(session.status) }}
+                <time>{{ format(session.duration) }}</time>
+              </span></span></button><button type="button" class="icon-button session-more" :aria-label="ui.workbench.素材操作" :title="ui.workbench.素材操作" aria-haspopup="menu" :aria-expanded="sessionMenu?.session.id===session.id" @keydown.stop @click.stop="showContext($event,session)"><MoreHorizontal :size="16"/></button></div>
           <button v-if="state.sessions.length===200&&!noMoreSessions" type="button" class="button small subtle" :disabled="loadingOlder" @click="loadOlderSessions">{{ ui.workbench.加载更早素材 }}</button>
         </section>
       </aside>
       <main class="editor" :class="{'editor-empty':!selected}">
         <div v-if="detailError" role="status" class="editor-heading"><span>{{ detailError }}</span><button type="button" class="button small" @click="refreshDetail(true)">{{ ui.workbench.重新加载素材 }}</button></div>
         <div class="editor-preview">
-        <div class="editor-heading"><div><h1 v-if="selected">{{ activeSession?.hostName||activeSession?.title }}</h1><span v-if="activeSession?.status==='recording'" class="recording-label"><i class="live-dot online"/>{{ ui.common.录制中 }}</span></div></div>
+        <div v-if="selected" class="editor-heading">
+          <div>
+            <h1>{{ activeSession?.hostName||activeSession?.title }}</h1>
+            <span v-if="activeSession?.status==='recording'" class="recording-label"><i class="live-dot online"/>{{ ui.common.录制中 }}</span>
+            <span v-if="activeSession?.hostName && activeSession.title && activeSession.title!==activeSession.hostName" class="editor-title" :title="activeSession.title">{{ activeSession.title }}</span>
+          </div>
+          <time v-if="activeSession?.created"><CalendarDays :size="14" aria-hidden="true"/>{{ date(activeSession.created) }}</time>
+        </div>
         <div v-if="activeSession?.error" class="inline-warning"><AlertCircle :size="16"/><span>{{ activeSession.error }}</span></div>
         <div v-if="selected" class="video-stage" :class="{'preview-selected':!!selected}">
           <video v-if="previewUrl" :key="previewUrl" ref="video" :src="previewUrl" playsinline preload="auto" @loadeddata="loaded" @canplay="loaded" @seeked="loaded" @timeupdate="updateTime" @play="played" @pause="paused" @waiting="waiting" @playing="loaded" @ended="ended" @error="failed" @click="togglePlay"/>
@@ -1101,11 +1177,16 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
           </div>
         </div></div>
         </div>
-        <strong v-if="!selected" class="editor-empty-hint">{{ ui.workbench.选择一段录像 }}</strong>
+        <section v-if="!selected && materialSessions.length" class="editor-empty-hint">
+          <h1>{{ ui.workbench.选择一段录像 }}</h1>
+          <button type="button" class="button" @click="choose(materialSessions[0].id)">
+            <Play :size="15" aria-hidden="true"/>{{ ui.workbench.打开最近录像 }}
+          </button>
+        </section>
         <div v-if="selected" class="editor-scroll">
         <section class="timeline-section" :aria-label="ui.workbench.连续录像时间轴" :data-view-from="viewport.from" :data-view-to="viewport.to">
           <div v-if="coverage.gaps.length" class="recording-gap-notice" role="status" :title="ui.workbench.时间跨度+' '+format(duration)+' '+ui.workbench.可用片段+' '+format(coverage.available)+ui.workbench.空档定位说明"><AlertCircle :size="15"/><div><strong>{{ ui.workbench.有 }} {{ coverage.gaps.length }} {{ ui.workbench.处录制空档共 }} {{ format(coverage.missing) }}</strong></div></div>
-          <div class="timeline-view-controls"><span class="timeline-window-label">{{ timelineWindow?(timelineAutoFollow?ui.workbench.跟随播放:ui.workbench.手动查看):ui.workbench.全场 }} · {{ format(viewSpan) }}</span><div class="timeline-zoom" role="group" :aria-label="ui.workbench.时间轴查看范围" @keydown.stop>
+          <div class="timeline-view-controls"><span class="timeline-window-label"><AudioLines :size="15" aria-hidden="true"/>{{ timelineWindow?(timelineAutoFollow?ui.workbench.跟随播放:ui.workbench.手动查看):ui.workbench.全场 }} · {{ format(viewSpan) }}</span><div class="timeline-zoom" role="group" :aria-label="ui.workbench.时间轴查看范围" @keydown.stop>
             <button class="timeline-zoom-icon" type="button" :aria-label="ui.workbench.缩小时间轴" :title="ui.workbench.缩小时间轴显示更长范围" :disabled="!canPreview||viewSpan>=duration-.001" @click="zoomTimeline(2)"><Minus :size="14"/></button>
             <button class="timeline-zoom-icon" type="button" :aria-label="ui.workbench.放大时间轴" :title="ui.workbench.放大时间轴最小查看10秒" :disabled="!canPreview||viewSpan<=Math.min(10,duration)+.001" @click="zoomTimeline(.5)"><Plus :size="14"/></button>
             <button type="button" :disabled="!canPreview" :aria-pressed="!!timelineWindow&&Math.abs(viewSpan-Math.min(120,duration))<.001" :title="ui.workbench.以当前播放位置为中心查看两分钟" @click="focusTimeline">{{ ui.workbench.选项2分钟 }}</button>
@@ -1198,97 +1279,86 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
         </div>
       </main>
       <aside id="danmaku-panel" v-show="danmakuVisible" class="danmaku-panel">
-        <div class="message-controls">
-          <div class="message-searchbar">
+        <div class="message-stream" :inert="showingExcluded">
+          <div class="message-controls">
             <div class="search-input">
               <Search :size="17" aria-hidden="true"/>
               <input id="message-search" v-model="query" :aria-label="ui.workbench.搜索弹幕" :placeholder="ui.workbench.搜索弹幕或发送者" @input="searchChanged" @keydown.esc.stop.prevent="clearMessageSearch"/>
               <button v-if="query" type="button" class="icon-button" :aria-label="ui.workbench.清除搜索" @click="clearMessageSearch"><X :size="15"/></button>
             </div>
-            <button type="button" class="icon-button message-undo" :title="ui.workbench.撤销最近一次排除" :aria-label="ui.workbench.撤销弹幕删除" :disabled="!edit.undo.length||saving" @click="undoMessage"><RotateCcw :size="17"/></button>
-          </div>
-          <div v-if="searching" class="message-search-scope">
-            <h2>{{ ui.workbench.全场搜索结果 }}</h2>
-            <div class="message-search-filters" role="group" :aria-label="ui.workbench.记录类型" @keydown.stop>
-              <label class="checkbox"><input v-model="searchChat" type="checkbox" @change="searchChanged"/>{{ ui.workbench.弹幕 }}</label>
-              <label class="checkbox"><input v-model="searchGifts" type="checkbox" @change="searchChanged"/>{{ ui.gifts.礼物 }}</label>
-            </div>
-          </div>
-          <template v-else>
-            <div class="message-modes" role="group" :aria-label="ui.workbench.记录类型" @keydown.stop>
-              <button type="button" :aria-pressed="!showGiftList" @click="changeGiftList(false)">{{ ui.workbench.弹幕 }}</button>
-              <button type="button" :aria-pressed="showGiftList" @click="changeGiftList(true)">{{ ui.gifts.礼物 }}</button>
-            </div>
-            <div class="message-follow-control">
-              <label><input v-model="followMessages" type="checkbox" @change="searchChanged"/>{{ ui.workbench.跟随播放位置 }}</label>
-              <div v-if="followMessages&&messageFollowPaused" class="message-follow-paused">
-                <span role="status">{{ ui.workbench.正在浏览历史 }}</span>
-                <button type="button" class="text-button" @click="resumeMessageFollow">{{ ui.workbench.回到播放位置 }}</button>
+            <div v-if="searching" class="message-search-scope">
+              <h2>{{ ui.workbench.全场搜索结果 }}</h2>
+              <div class="message-search-filters" role="group" :aria-label="ui.workbench.记录类型" @keydown.stop>
+                <label class="checkbox"><input v-model="searchChat" type="checkbox" @change="searchChanged"/>{{ ui.workbench.弹幕 }}</label>
+                <label class="checkbox"><input v-model="searchGifts" type="checkbox" @change="searchChanged"/>{{ ui.gifts.礼物 }}</label>
               </div>
             </div>
-          </template>
-        </div>
-        <div v-if="activeSenderFilter" class="sender-filter">
-          <span>{{ ui.workbench.只看 }}{{ activeSenderFilter.name }}</span><button type="button" class="text-button" :aria-label="ui.workbench.清除发送者筛选" @click="clearSenderFilter">{{ ui.workbench.清除筛选 }}</button>
-          <small v-if="senderWarning" role="status">{{ senderWarning }}</small>
-        </div>
-        <div class="message-browser" :class="{'message-searching':searching}">
-          <VirtualMessageList ref="messageList" :rows="visibleMessages" :automatic="followMessageList&&!messageFollowPaused" :busy="messageLoading" :has-before="messagePage.hasBefore" :has-after="messagePage.hasAfter||!emptySearch&&!followMessageList&&['recording','waiting'].includes(activeSession?.status)" @time="syncMessageBrowseTime" @manual="manualMessageScroll" @page="loadMessagePage">
-            <template #empty>
-              <div v-if="!messageLoading&&!emptySearch" class="danmaku-empty"><Radio :size="28"/><strong>{{ searching?ui.workbench.没有匹配记录:showGiftList?ui.workbench.暂无礼物:ui.workbench.暂无弹幕 }}</strong></div>
-            </template>
-            <template #default="{message}">
-              <div :id="'danmaku-'+message.id" class="danmaku-row" :class="{
-                'message-chat':message.type==='d', 'message-gift':message.type==='gift'||message.type==='guard',
-                'super-chat':message.type==='sc', lottery:message.type==='lottery',
-                excluded:excluded.has(message.id), highlighted:highlighted.has(message.id),
-                current:isCurrentMessage(message)
-              }" @contextmenu.prevent.stop="showMessageContext($event,message)" @keydown.shift.f10.prevent.stop="showMessageContext($event,message)" @keydown.context-menu.prevent.stop="showMessageContext($event,message)">
-                <div class="message-main">
-                  <button type="button" class="message-content" @click="playFrom(message.time,false)" @keydown.space.stop>
-                    <span class="message-meta">
-                      <time>{{ format(message.time) }}</time>
-                      <span><MessageMatch :text="message.user" :pattern="searchPattern"/></span>
-                    </span>
-                    <span v-if="message.type==='d'" class="message-text">
-                      <span v-if="highlighted.has(message.id)" class="highlight-mark" :title="ui.workbench.已突出显示">✦ </span><MessageMatch :text="message.text" :pattern="searchPattern"/>
-                    </span>
-                    <template v-else-if="message.type==='lottery'">
-                      <span class="message-event-line">
-                        <Trophy class="lottery-icon" :size="17" aria-hidden="true"/>
-                        <span class="message-event-name"><MessageMatch :text="message.text" :pattern="searchPattern"/></span>
-                      </span>
-                    </template>
-                    <template v-else-if="message.type==='sc'">
-                      <span class="message-event-line">
-                        <span class="message-type-badge"><MessageMatch :text="message.name" :pattern="searchPattern"/></span>
-                        <span class="message-event-price">{{ giftPrice(message) }}</span>
-                      </span>
-                      <span class="message-text super-chat-body"><MessageMatch :text="message.text" :pattern="searchPattern"/></span>
-                    </template>
-                    <span v-else class="message-event-line">
-                      <GiftIcon :gift="message"/>
-                      <span class="message-event-name">{{ ui.workbench.送出 }} <MessageMatch :text="message.name" :pattern="searchPattern"/> × {{ message.count }}</span>
-                      <span class="message-event-price">{{ giftPrice(message) }}</span>
-                    </span>
-                  </button>
-                  <div v-if="message.type==='lottery'" class="lottery-row-footer">
-                    <span :title="ui.workbench.仅记录不导出">{{ lotteryCountLabel(message) }}</span>
-                    <button type="button" class="text-button lottery-open" @click="openLottery(message)" @keydown.space.stop>{{ ui.workbench.查看中奖名单 }}</button>
-                  </div>
+            <template v-else>
+              <div class="message-modes" role="group" :aria-label="ui.workbench.记录类型" @keydown.stop>
+                <button type="button" :aria-pressed="!showGiftList" @click="changeGiftList(false)"><MessageSquareText :size="15" aria-hidden="true"/>{{ ui.workbench.弹幕 }}</button>
+                <button type="button" :aria-pressed="showGiftList" @click="changeGiftList(true)"><Gift :size="15" aria-hidden="true"/>{{ ui.gifts.礼物 }}</button>
+              </div>
+              <div class="message-follow-control">
+                <label><input v-model="followMessages" type="checkbox" @change="searchChanged"/>{{ ui.workbench.跟随播放位置 }}</label>
+                <div v-if="followMessages&&messageFollowPaused" class="message-follow-paused">
+                  <span role="status">{{ ui.workbench.正在浏览历史 }}</span>
+                  <button type="button" class="text-button" @click="resumeMessageFollow">{{ ui.workbench.回到播放位置 }}</button>
                 </div>
-                <button v-if="excluded.has(message.id)&&message.type!=='lottery'" type="button" class="text-button message-restore" :aria-label="ui.workbench.弹幕操作标签(ui.workbench.恢复, message.text)" :title="ui.workbench.恢复到剪辑" :disabled="saving" @click="toggleMessage(message)" @keydown.space.stop>{{ ui.workbench.恢复 }}</button>
-                <button v-else type="button" class="icon-button message-more" :aria-label="ui.workbench.记录操作+message.text" :title="ui.workbench.记录操作" aria-haspopup="menu" @click="showMessageContext($event,message)" @keydown.space.stop><MoreHorizontal :size="16"/></button>
               </div>
             </template>
-          </VirtualMessageList>
-          <MessageTimeNavigator :key="selected" :from="messageRange.from" :to="messageRange.to" :time="messageBrowseTime" :disabled="!selectionReady||duration<=0" @start="startMessageNavigation" @preview="previewMessageNavigation" @seek="jumpMessages" @cancel="stopMessageDrag"/>
+          </div>
+          <div v-if="activeSenderFilter" class="sender-filter">
+            <span>{{ ui.workbench.只看 }}{{ activeSenderFilter.name }}</span><button type="button" class="text-button" :aria-label="ui.workbench.清除发送者筛选" @click="clearSenderFilter">{{ ui.workbench.清除筛选 }}</button>
+            <small v-if="senderWarning" role="status">{{ senderWarning }}</small>
+          </div>
+          <div class="message-browser" :class="{'message-searching':searching}">
+            <VirtualMessageList ref="messageList" :rows="visibleMessages" :automatic="followMessageList&&!messageFollowPaused" :busy="messageLoading" :has-before="messagePage.hasBefore" :has-after="messagePage.hasAfter||!emptySearch&&!followMessageList&&['recording','waiting'].includes(activeSession?.status)" @time="syncMessageBrowseTime" @manual="manualMessageScroll" @page="loadMessagePage">
+              <template #empty>
+                <div v-if="!messageLoading&&!emptySearch" class="danmaku-empty"><Radio :size="28"/><strong>{{ searching?ui.workbench.没有匹配记录:showGiftList?ui.workbench.暂无礼物:ui.workbench.暂无弹幕 }}</strong></div>
+              </template>
+              <template #default="{message}">
+                <div :id="'danmaku-'+message.id" class="danmaku-row" :class="{
+                  'message-chat':message.type==='d', 'message-gift':message.type==='gift'||message.type==='guard',
+                  'super-chat':message.type==='sc', lottery:message.type==='lottery',
+                  excluded:excluded.has(message.id), highlighted:highlighted.has(message.id),
+                  current:isCurrentMessage(message)
+                }" @contextmenu.prevent.stop="showMessageContext($event,message)" @keydown.shift.f10.prevent.stop="showMessageContext($event,message)" @keydown.context-menu.prevent.stop="showMessageContext($event,message)">
+                  <div class="message-main">
+                    <button type="button" class="message-content" @click="playFrom(message.time,false)" @keydown.space.stop>
+                      <MessageBody :message="message" :pattern="searchPattern" :highlighted="highlighted.has(message.id)"/>
+                    </button>
+                    <div v-if="message.type==='lottery'" class="lottery-row-footer">
+                      <span :title="ui.workbench.仅记录不导出">{{ lotteryCountLabel(message) }}</span>
+                      <button type="button" class="text-button lottery-open" @click="openLottery(message)" @keydown.space.stop>{{ ui.workbench.查看中奖名单 }}</button>
+                    </div>
+                  </div>
+                  <button v-if="excluded.has(message.id)&&message.type!=='lottery'" type="button" class="text-button message-restore" :aria-label="ui.workbench.弹幕操作标签(ui.workbench.恢复, message.text)" :title="ui.workbench.恢复到剪辑" :disabled="saving" @click="changeExclusion(message.id)" @keydown.space.stop>{{ ui.workbench.恢复 }}</button>
+                  <button v-else type="button" class="icon-button message-more" :aria-label="ui.workbench.记录操作+message.text" :title="ui.workbench.记录操作" aria-haspopup="menu" @click="showMessageContext($event,message)" @keydown.space.stop><MoreHorizontal :size="16"/></button>
+                </div>
+              </template>
+            </VirtualMessageList>
+            <MessageTimeNavigator :key="selected" :from="messageRange.from" :to="messageRange.to" :time="messageBrowseTime" :disabled="!selectionReady||duration<=0" @start="startMessageNavigation" @preview="previewMessageNavigation" @seek="jumpMessages" @cancel="stopMessageDrag"/>
+          </div>
         </div>
-        <div v-if="edit.excluded.length" class="danmaku-footer">{{ ui.workbench.已排除 }} {{ edit.excluded.length }} {{ ui.common.条 }}</div>
+        <ExcludedMessages v-if="showingExcluded" :key="selected" :session="selected" :ids="edit.excluded"
+          :edits="edit.messageEdits" :busy="saving||!selectionReady" @restore="restoreExcluded" @close="closeExcluded"/>
+        <div v-if="edit.excluded.length" class="danmaku-footer">
+          <button ref="excludedToggle" type="button" class="text-button excluded-toggle" :aria-expanded="showingExcluded"
+            :title="showingExcluded?ui.messages.返回列表:ui.messages.已排除的弹幕与礼物"
+            @click="showingExcluded=!showingExcluded" @keydown.space.stop>
+            <span aria-live="polite">{{ ui.workbench.已排除 }} {{ edit.excluded.length }} {{ ui.common.条 }}</span>
+            <ChevronDown v-if="showingExcluded" :size="14" aria-hidden="true"/><ChevronUp v-else :size="14" aria-hidden="true"/>
+          </button>
+          <button v-if="lastExcludedId" type="button" class="text-button message-undo"
+            :title="ui.workbench.撤销最近一次排除" :aria-label="ui.workbench.撤销最近一次排除"
+            :disabled="saving||!selectionReady" @click="restoreExcluded(lastExcludedId)" @keydown.space.stop>
+            <Undo2 :size="14" aria-hidden="true"/>{{ ui.workbench.撤销 }}
+          </button>
+        </div>
       </aside>
     </div>
     <footer class="statusbar">
-      <button type="button" class="statusbar-contact" aria-haspopup="dialog" @click="openAbout">{{ ui.workbench.联系我们 }}</button>
+      <button type="button" class="statusbar-contact" aria-haspopup="dialog" @click="openAbout"><MessagesSquare :size="14" aria-hidden="true"/>{{ ui.workbench.联系我们 }}</button>
       <div v-if="saving||selected" class="edit-save-status">
         <template v-if="editConflict&&!saving">
           <span role="status">{{ editConflict==='overlap'?ui.workbench.剪辑同项冲突:ui.workbench.其他窗口已修改剪辑 }}</span>
@@ -1296,7 +1366,7 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
           <button type="button" class="text-button" @click="resolveConflict(true)">{{ editConflict==='overlap'?ui.workbench.冲突项采用草稿:ui.workbench.合并本地草稿 }}</button>
         </template>
         <template v-else>
-          <span>{{ saving?ui.workbench.正在保存剪辑:unsavedEdit?ui.workbench.有未保存剪辑:ui.workbench.剪辑自动保存 }}</span>
+          <CircleCheck v-if="!saving&&!unsavedEdit" :size="14" aria-hidden="true"/><span>{{ saving?ui.workbench.正在保存剪辑:unsavedEdit?ui.workbench.有未保存剪辑:ui.workbench.剪辑自动保存 }}</span>
           <button v-if="unsavedEdit&&!saving" type="button" class="text-button" @click="save">{{ ui.workbench.重试保存剪辑 }}</button>
         </template>
       </div>
@@ -1327,7 +1397,7 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
         @click="requestRemove(activeAnchorMenuItem)"
       ><Trash2 :size="16" aria-hidden="true"/>{{ ui.anchors.移除监控操作 }}</button>
     </div>
-    <div v-if="messageMenu" class="session-context message-context" role="menu" :aria-label="ui.workbench.记录操作" :style="{left:messageMenu.x+'px',top:messageMenu.y+'px'}" @pointerdown.stop @keydown.up.prevent="messageMenuKey" @keydown.down.prevent="messageMenuKey"><template v-if="messageMenu.message.type==='lottery'"><button role="menuitem" @click="openLottery(messageMenu.message)"><Trophy :size="16"/>{{ ui.workbench.查看中奖名单 }}</button><button role="menuitem" @click="openLottery(messageMenu.message,true)"><Pencil :size="16"/>{{ ui.workbench.编辑奖品备注 }}</button></template><template v-else><template v-if="messageMenu.message.type==='d'"><button role="menuitem" :disabled="!senderFilterFor(messageMenu.message)" :title="senderFilterFor(messageMenu.message)?'':ui.workbench.这条弹幕没有可区分的发送者信息" @click="filterSender(messageMenu.message)"><Search :size="16"/>{{ ui.workbench.只看此人弹幕 }}</button><button role="menuitem" :disabled="saving" @click="openMessageEditor(messageMenu.message)"><Pencil :size="16"/>{{ ui.workbench.编辑文本 }}</button><button role="menuitem" :disabled="saving" @click="toggleHighlight(messageMenu.message)"><span aria-hidden="true">✦</span>{{ highlighted.has(messageMenu.message.id)?ui.workbench.取消突出显示:ui.workbench.突出显示此条弹幕 }}</button></template><button role="menuitem" :disabled="saving" @click="toggleMessage(messageMenu.message);closeContext()"><Trash2 :size="16"/>{{ excluded.has(messageMenu.message.id)?ui.workbench.恢复此条弹幕:ui.workbench.从剪辑中排除此条 }}</button></template></div>
+    <div v-if="messageMenu" class="session-context message-context" role="menu" :aria-label="ui.workbench.记录操作" :style="{left:messageMenu.x+'px',top:messageMenu.y+'px'}" @pointerdown.stop @keydown.up.prevent="messageMenuKey" @keydown.down.prevent="messageMenuKey"><template v-if="messageMenu.message.type==='lottery'"><button role="menuitem" @click="openLottery(messageMenu.message)"><Trophy :size="16"/>{{ ui.workbench.查看中奖名单 }}</button><button role="menuitem" @click="openLottery(messageMenu.message,true)"><Pencil :size="16"/>{{ ui.workbench.编辑奖品备注 }}</button></template><template v-else><template v-if="messageMenu.message.type==='d'"><button role="menuitem" :disabled="!senderFilterFor(messageMenu.message)" :title="senderFilterFor(messageMenu.message)?'':ui.workbench.这条弹幕没有可区分的发送者信息" @click="filterSender(messageMenu.message)"><Search :size="16"/>{{ ui.workbench.只看此人弹幕 }}</button><button role="menuitem" :disabled="saving" @click="openMessageEditor(messageMenu.message)"><Pencil :size="16"/>{{ ui.workbench.编辑文本 }}</button><button role="menuitem" :disabled="saving" @click="toggleHighlight(messageMenu.message)"><span aria-hidden="true">✦</span>{{ highlighted.has(messageMenu.message.id)?ui.workbench.取消突出显示:ui.workbench.突出显示此条弹幕 }}</button></template><button role="menuitem" :disabled="saving" @click="changeExclusion(messageMenu.message.id);closeContext()"><Trash2 :size="16"/>{{ excluded.has(messageMenu.message.id)?ui.workbench.恢复此条弹幕:ui.workbench.从剪辑中排除此条 }}</button></template></div>
     <div v-if="sessionMenu" class="session-context" role="menu" :aria-label="ui.workbench.素材操作" :style="{left:sessionMenu.x+'px',top:sessionMenu.y+'px'}" @pointerdown.stop>
       <button role="menuitem" :disabled="!!fullExportBlock(sessionMenu.session)" :title="fullExportBlock(sessionMenu.session)" @click="openFullExport(sessionMenu.session)"><Download :size="16"/>{{ ui.workbench.导出完整素材 }}</button>
       <p v-if="fullExportBlock(sessionMenu.session)" class="context-hint">{{ fullExportBlock(sessionMenu.session) }}</p>
@@ -1390,22 +1460,31 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
       <template v-else-if="modal==='xiaohongshu-cookie-notice'">
         <h2><PlatformBadge platform="xiaohongshu" compact decorative/>{{ ui.credentials.小红书采集提示标题 }}</h2>
         <p>{{ ui.credentials.小红书采集提示内容 }}</p>
-        <div class="confirm-actions"><button type="button" class="button" @click="cookieSettingsPlatform='xiaohongshu';modal='cookie-management'">{{ ui.credentials.去填写小红书Cookie }}</button><button type="button" class="button primary" @click="closeModal">{{ ui.credentials.我已知晓 }}</button></div>
+        <div class="confirm-actions"><button type="button" class="button" @click="settingsTab='advanced';cookieSettingsPlatform='xiaohongshu';modal='cookie-management'">{{ ui.credentials.去填写小红书Cookie }}</button><button type="button" class="button primary" @click="closeModal">{{ ui.credentials.我已知晓 }}</button></div>
       </template>
       <template v-else-if="modal==='cookie-management'"><h2><Settings :size="23"/>{{ ui.common.Cookie管理 }}</h2><PlatformCredentials :initial-platform="cookieSettingsPlatform" @busy="modalBusy=$event" @close="closeModal"/></template>
-      <template v-else-if="modal==='settings'"><h2><Settings :size="23"/>{{ ui.workbench.设置 }}</h2>
-        <div class="settings-content">
-          <SettingsGroup name="styles" :title="ui.workbench.设置弹幕与录制样式" v-model:open="expandedSettings.styles">
+      <SettingsLayout v-else-if="modal==='settings'" v-model="settingsTab" :has-general="isDesktop||!!state.recorder.policy"
+        :has-update="!!state.updates?.candidate&&!state.updates.ignored">
+          <template #styles>
             <section class="danmaku-style-entry"><div><strong>{{ ui.workbench.弹幕样式 }}</strong><p class="settings-style-summary"><span>{{ state.danmakuFont?.family||ui.common.默认字体 }} · {{ ui.workbench.字号 }} {{ normalizedDanmakuStyle(state.danmakuStyle).size.toFixed(1) }} {{ ui.workbench.倍 }}</span><span>{{ ui.workbench.不透明度 }} {{ state.danmakuStyle?.opacity??100 }}% · {{ ui.workbench.速度 }} {{ (state.danmakuStyle?.speed??1).toFixed(1) }} {{ ui.workbench.倍 }} · {{ state.danmakuStyle?.fps??60 }} {{ ui.workbench.帧 }}</span></p></div><button class="button open-danmaku-style" :disabled="modalBusy" @click="modal='danmaku-style'"><Settings :size="16"/>{{ ui.workbench.调整弹幕样式 }}</button></section>
             <section class="danmaku-style-entry"><div><strong>{{ ui.common.录制样式 }}</strong><p class="settings-style-summary"><span>{{ ui.workbench.独立摄像头 }}{{ recordingStyleSummary }}</span><span>{{ ui.workbench.时间戳 }}{{ state.previewTimestamp?timestampStyleSummary+' · '+timestampPositionSummary:ui.common.关闭 }}</span></p></div><button class="button open-recording-style" :disabled="modalBusy" @click="modal='recording-style'"><Settings :size="16"/>{{ ui.workbench.调整录制样式 }}</button></section>
-          </SettingsGroup>
-          <SettingsGroup name="general" :title="ui.workbench.设置常规" v-model:open="expandedSettings.general">
-            <fieldset v-if="isDesktop" class="export-versions" :aria-label="ui.workbench.关闭窗口时"><legend>{{ ui.workbench.关闭窗口时 }}</legend><label v-for="choice in [{value:'ask',label:ui.workbench.每次询问},{value:'exit',label:ui.workbench.退出},{value:'background',label:ui.workbench.后台运行}]" :key="choice.value" class="checkbox"><input type="radio" name="close-action" :value="choice.value" :checked="(closeActionDraft??state.closeAction??'ask')===choice.value" :disabled="closeActionBusy||modalBusy" @change="setCloseAction(choice.value)"/>{{ choice.label }}</label><p v-if="closeActionError" class="inline-warning" role="alert">{{ closeActionError }}</p></fieldset>
-            <button v-if="state.recorder.policy" class="button" type="button" :disabled="syncingRecordingPolicy||modalBusy" @click="syncRecordingPolicy">{{ ui.workbench.同步录制规则 }}</button>
+            <section class="inline-themes" :aria-label="themeCopy.title">
+              <strong>{{ themeCopy.title }}</strong>
+              <WorkbenchThemeOptions :theme="workbenchTheme" :saving="!!choosingTheme" @select="setWorkbenchTheme"/>
+            </section>
+          </template>
+          <template #general>
+            <fieldset v-if="isDesktop" class="close-options" :aria-label="ui.workbench.关闭窗口时"><legend>{{ ui.workbench.关闭窗口时 }}</legend><label v-for="choice in [{value:'ask',label:ui.workbench.每次询问},{value:'exit',label:ui.workbench.退出},{value:'background',label:ui.workbench.后台运行}]" :key="choice.value" class="checkbox"><input type="radio" name="close-action" :value="choice.value" :checked="(closeActionDraft??state.closeAction??'ask')===choice.value" :disabled="closeActionBusy||modalBusy" @change="setCloseAction(choice.value)"/>{{ choice.label }}</label><p v-if="closeActionError" class="inline-warning" role="alert">{{ closeActionError }}</p></fieldset>
+            <div v-if="state.recorder.policy" class="policy-sync">
+              <strong>{{ ui.workbench.录制规则 }}</strong>
+              <button class="button" type="button" :disabled="syncingRecordingPolicy||modalBusy" @click="syncRecordingPolicy">
+                <LoaderCircle v-if="syncingRecordingPolicy" :size="15" class="spin"/>{{ ui.workbench.同步录制规则 }}
+              </button>
+            </div>
             <p v-if="recordingPolicyFeedback" :class="recordingPolicyFeedback.error?'inline-warning':'muted'" :role="recordingPolicyFeedback.error?'alert':'status'">{{ recordingPolicyFeedback.text }}</p>
-            <PowerSettings v-if="isMacDesktop" :active="!!expandedSettings.general"/>
-          </SettingsGroup>
-          <SettingsGroup name="storage" :title="ui.workbench.设置导出与存储" v-model:open="expandedSettings.storage">
+            <PowerSettings v-if="isMacDesktop" :active="settingsTab==='general'"/>
+          </template>
+          <template #storage>
             <div class="directory-settings"><label class="field-label">{{ ui.workbench.默认导出根目录 }}<div class="path-picker"><input v-model="exportDirectory" :aria-label="ui.workbench.默认导出文件夹" :placeholder="ui.workbench.填写完整的文件夹路径" :disabled="modalBusy" @change="commitExportDirectory" @keydown.enter.prevent="commitExportDirectory"/><button v-if="isDesktop" type="button" class="button" :disabled="modalBusy" @click="browseFolder"><FolderOpen :size="16"/>{{ ui.workbench.选择 }}</button></div></label><p class="muted">{{ ui.workbench.导出目录说明 }}</p><div class="export-destinations"><span>{{ ui.workbench.完整素材 }}</span><code>{{ categoryPath(exportDirectory,'完整素材') }}</code><span>{{ ui.workbench.导出片段 }}</span><code>{{ categoryPath(exportDirectory,'导出片段') }}</code></div><div class="directory-actions"><button class="button" type="button" @click="openFolder({kind:'exports'})"><FolderOpen :size="16"/>{{ ui.workbench.打开文件目录 }}</button></div></div>
             <div v-if="state.recovery?.safeMode" class="setting-info"><span>{{ ui.workbench.安全启动前的旧录像已保留 }}</span><code>{{ state.paths?.retained }}</code><button class="button" @click="openFolder({kind:'retained'})"><FolderOpen :size="16"/>{{ ui.workbench.查看旧录像 }}</button><p class="muted">{{ ui.workbench.旧素材索引异常 }}</p></div>
             <div class="setting-info"><span>{{ ui.workbench.完整原始录像与弹幕 }}</span><code>{{ state.paths?.originals }}</code><button class="text-button" @click="openFolder({kind:'originals'})">{{ ui.workbench.打开原始素材文件夹 }}</button></div>
@@ -1427,12 +1506,12 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
                 <div v-else class="cleanup-row">
                   <div>
                     <strong>{{ item.title }}</strong><small>{{ date(item.created) }} · {{ format(item.duration) }}</small>
-                    <p role="status">{{ cleanupLabel(item) }}</p><small v-if="item.task?.detail">{{ item.task.detail }}</small>
+                    <p v-if="!item.invalidReceipt" role="status">{{ cleanupLabel(item) }}</p><small v-if="item.task?.detail">{{ item.task.detail }}</small>
                     <p v-if="item.purge_error&&!item.task" class="cleanup-error">{{ item.purge_error }}</p>
                     <button v-if="item.canFinishWithoutFiles===true && !item.task" :id="'finish-cleanup-'+item.id" type="button" class="text-button"
                       :disabled="!!cleanupBatchSize||cleanupRequests.has(item.id)" :aria-expanded="finishCleanupId===item.id" @click="requestFinishCleanup(item.id)">{{ ui.workbench.仅结束任务保留文件 }}</button>
                   </div>
-                  <button class="button small" :disabled="!!cleanupBatchSize||!!item.task||cleanupRequests.has(item.id)" @click="retryCleanup(item)">{{ item.task?ui.workbench.清理中:ui.workbench.重试清理 }}</button>
+                  <button v-if="!item.invalidReceipt" class="button small" :disabled="!!cleanupBatchSize||!!item.task||cleanupRequests.has(item.id)" @click="retryCleanup(item)">{{ item.task?ui.workbench.清理中:ui.workbench.重试清理 }}</button>
                   <div v-if="item.canKeep&&!item.task">
                     <details><summary>{{ ui.workbench.查看保留位置 }}</summary><p v-for="entry in item.retained" :key="entry.path"><code>{{ entry.path }}</code></p></details>
                     <button type="button" class="button small" :disabled="!!cleanupBatchSize||cleanupRequests.has(item.id)" @click="retryCleanup(item,true)">{{ ui.workbench.保留文件并结束清理 }}</button>
@@ -1450,8 +1529,8 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
                 </div>
               </template>
             </section>
-            <StorageCleanupPanel v-if="expandedSettings.storage" :format-bytes="formatBytes" :cleanup-revision="storageCleanupRevision" @changed="refresh"/>
-            <DeferredCleanupPanel v-if="expandedSettings.storage && state.deferredCleanup?.count>0"
+            <StorageCleanupPanel v-if="settingsTab==='storage'" :format-bytes="formatBytes" :cleanup-revision="storageCleanupRevision" @changed="refresh"/>
+            <DeferredCleanupPanel v-if="settingsTab==='storage' && state.deferredCleanup?.count>0"
               :queue="state.deferredCleanup" :stopping="stoppingDeferred" :format-date="date" @stop="stopDeferredCleanup"/>
             <details v-if="state.retainedCleanup?.length" class="cleanup-settings">
               <summary>{{ ui.workbench.清理时的保留记录 }}</summary>
@@ -1460,13 +1539,14 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
               </button>
               <div v-for="item in state.retainedCleanup" :key="item.session">
                 <strong>{{ item.title }}</strong>
+                <p v-if="item.invalidReceipt" class="cleanup-error" role="status">{{ item.purge_error }}</p>
                 <p v-for="entry in item.retained" :key="entry.path"><code>{{ entry.path }}</code><br v-if="entry.reason">
                   <small v-if="entry.reason">{{ entry.reason }}</small>
                 </p>
               </div>
             </details>
-          </SettingsGroup>
-          <SettingsGroup name="advanced" :title="ui.workbench.设置高级" v-model:open="expandedSettings.advanced">
+          </template>
+          <template #advanced>
             <section class="preparation-settings" :aria-label="ui.workbench.自动预处理设置">
               <div class="preparation-option">
               <label class="checkbox"><input type="checkbox" :checked="preparationEnabledDraft??preparationEnabled" :disabled="preparationSettingsBusy||modalBusy" @change="setPreparationEnabled($event.target.checked)"/>{{ ui.workbench.录制完成后自动预处理 }}<LoaderCircle v-if="preparationSettingsBusy" class="spin" :size="14"/></label>
@@ -1490,14 +1570,15 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
             </section>
             <div class="setting-info"><span>{{ ui.workbench.运行日志北京时间每天一份TXT }}</span><code>{{ state.paths?.logs }}</code><button class="button" @click="openFolder({kind:'logs'})"><FolderOpen :size="16"/>{{ ui.workbench.点击查看日志文件 }}</button><p class="muted">{{ ui.workbench.日志保留说明 }}</p><p v-if="state.diagnostics?.error" class="inline-warning">{{ ui.workbench.日志暂时无法保存 }}{{ state.diagnostics.error }}</p></div>
             <section class="danmaku-style-entry cookie-management-entry"><strong>{{ ui.common.Cookie管理 }}</strong><button class="button open-cookie-management" :disabled="modalBusy" @click="cookieSettingsPlatform='';modal='cookie-management'">{{ ui.workbench.管理Cookie }}</button></section>
-          </SettingsGroup>
-          <UpdateSettings :state="state.updates" @changed="state.updates=$event"/>
-          <section class="settings-group settings-group-static" aria-labelledby="settings-about-title">
-            <h3 id="settings-about-title" tabindex="-1">{{ ui.workbench.设置关于 }}</h3>
-            <div class="about-credit"><p>{{ ui.workbench.软件作者瞌睡小菜包 }}</p><p>{{ ui.workbench.技术支持藤椒麦旋风 }}</p><p>{{ ui.workbench.菜包宇宙 }}<a href="https://www.caibao.media/" @click.prevent="openStudioPage">www.caibao.media</a></p><p><a href="https://space.bilibili.com/5162836" @click.prevent="openAuthorPage">{{ ui.workbench.联系我们 }}</a></p></div>
-          </section>
-        </div>
-      </template>
+          </template>
+          <template #version>
+            <UpdateSettings :state="state.updates" @changed="state.updates=$event"/>
+            <section class="settings-group-static about-settings" aria-labelledby="settings-about-title">
+              <h3 id="settings-about-title" tabindex="-1">{{ ui.workbench.设置关于 }}</h3>
+              <div class="about-credit"><p>{{ ui.workbench.软件作者瞌睡小菜包 }}</p><p>{{ ui.workbench.技术支持藤椒麦旋风 }}</p><p>{{ ui.workbench.菜包宇宙 }}<a href="https://www.caibao.media/" @click.prevent="openStudioPage">www.caibao.media</a></p><p><a href="https://space.bilibili.com/5162836" @click.prevent="openAuthorPage">{{ ui.workbench.联系我们 }}</a></p></div>
+            </section>
+          </template>
+      </SettingsLayout>
       <template v-else-if="modal==='retry-save'"><h2><FolderOpen :size="23"/>{{ ui.workbench.更换保存位置 }}</h2><p class="export-target">{{ retrySaveTarget?.description }}</p><p>{{ ui.workbench.重试保存说明 }}</p><form @submit.prevent="retryJobSave(retrySaveJob,true)"><label class="field-label">{{ ui.workbench.本次保存根目录 }}<div class="path-picker"><input v-model="retrySaveDirectory" class="retry-save-directory" :aria-label="ui.workbench.重试保存文件夹" :placeholder="ui.workbench.填写完整的文件夹路径" :disabled="modalBusy" required/><button v-if="isDesktop" type="button" class="button" :disabled="modalBusy" @click="browseRetryFolder"><FolderOpen :size="16"/>{{ ui.workbench.选择 }}</button></div></label><div class="export-destinations"><span>{{ ui.workbench.保存到 }}{{ retrySaveCategory }}」</span><code>{{ categoryPath(retrySaveDirectory,retrySaveCategory) }}</code></div><p class="muted">{{ ui.workbench.单次保存位置说明 }}</p><p v-if="retrySaveError" class="inline-warning" role="alert">{{ retrySaveError }}</p><p v-else-if="retrySaveBlock" class="inline-warning">{{ retrySaveBlock }}</p><div class="confirm-actions"><button type="button" class="button" :disabled="modalBusy" @click="closeModal">{{ ui.common.取消 }}</button><button class="button primary" :disabled="modalBusy||!!retrySaveBlock||!retrySaveDirectory.trim()"><LoaderCircle v-if="modalBusy" class="spin" :size="16"/>{{ ui.workbench.保存到此位置 }}</button></div></form></template>
       <template v-else><h2><Download :size="23"/>{{ modalTitle }}</h2><p class="export-target">{{ exportTarget?.title }}</p><p v-if="exportScope==='full'">{{ ui.workbench.整场导出摘要(format(exportDuration), versionDescription) }}</p><p v-else>{{ ui.workbench.选段导出摘要(exportRanges.length, formatClipDuration(exportDuration), versionDescription) }}</p><label class="field-label">{{ ui.workbench.本次导出根目录 }}<div class="path-picker"><input v-model="exportDirectory" :aria-label="ui.workbench.本次导出文件夹" :placeholder="ui.workbench.填写完整的文件夹路径"/><button v-if="isDesktop" class="button" :disabled="modalBusy" @click="browseFolder"><FolderOpen :size="16"/>{{ ui.workbench.选择 }}</button></div></label><div class="export-destinations"><span>{{ ui.workbench.本次保存到 }}{{ exportCategory }}」</span><code>{{ categoryPath(exportDirectory,exportCategory) }}</code></div><fieldset class="export-versions"><legend>{{ ui.workbench.导出版本 }}</legend>
           <label class="export-mode" :class="{chosen:exportMode==='clean'}"><input v-model="exportMode" type="radio" name="export-mode" value="clean"/><span><strong>{{ ui.workbench.纯净版本 }}</strong><small>{{ ui.workbench.无弹幕的MP4 }}</small></span></label>

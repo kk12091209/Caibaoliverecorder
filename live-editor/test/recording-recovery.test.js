@@ -106,3 +106,58 @@ test('兜底等待停止时主播已下播，不重新启动录制',async t=>{
   rooms[0].recording=false;rooms[0].streaming=false;await tick(32000);
   assert.deepEqual(controls().map(c=>c.route),['room/42/stop']);
 });
+
+const taskA='a1111111-1111-4111-8111-111111111111',taskB='b2222222-2222-4222-8222-222222222222';
+test('首个停止请求和重试均绑定录制任务，手动停止不附带任务条件',async t=>{
+  const {recorder,rooms,tick,controls}=fixture(t);
+  rooms[0].recordingTaskId=taskA;
+  await tick(0);await tick(30000);await tick(59000);await tick(60000);
+  assert.deepEqual(controls().map(c=>c.route),Array(2).fill('room/42/stop?expectedTaskId='+taskA));
+  await recorder.stopRoom(42);
+  assert.equal(controls().at(-1).route,'room/42/stop');
+});
+
+for(const switchedAt of [30000,32000])test('旧任务冻结，新任务在 '+switchedAt+' 毫秒时被发现，不会继承旧任务的停止请求',async t=>{
+  const {rooms,tick,controls}=fixture(t);
+  rooms[0].recordingTaskId=taskA;
+  await tick(0);await tick(28000);
+  if(switchedAt>30000)await tick(30000);
+  rooms[0].recordingTaskId=taskB;
+  for(let ms=switchedAt;ms<=100000;ms+=2000){
+    rooms[0].recordingStats={totalOutputBytes:ms-switchedAt,sessionMaxTimestamp:ms-switchedAt};
+    await tick(ms);
+  }
+  assert.deepEqual(controls().map(c=>c.route),switchedAt===30000?[]:['room/42/stop?expectedTaskId='+taskA]);
+});
+
+test('替换任务仍没有产出时，按新任务的独立观察窗口恢复',async t=>{
+  const {rooms,tick,controls}=fixture(t);
+  rooms[0].recordingTaskId=taskA;
+  await tick(0);await tick(30000);
+  rooms[0].recordingTaskId=taskB;
+  await tick(32000);await tick(60000);assert.equal(controls().length,1);
+  await tick(62000);assert.equal(controls()[1].route,'room/42/stop?expectedTaskId='+taskB);
+});
+
+test('停止请求超时后同一任务自行恢复，不会在下一轮重试中误停',async t=>{
+  const {recorder,rooms,tick,controls}=fixture(t),api=recorder.api;
+  rooms[0].recordingTaskId=taskA;
+  recorder.api=async(...args)=>{const result=await api(...args);if(args[0].includes('/stop'))throw Error('timeout');return result;};
+  await tick(0);await tick(30000);
+  for(let ms=32000;ms<=90000;ms+=2000){
+    rooms[0].recordingStats={totalOutputBytes:ms,sessionMaxTimestamp:ms};
+    await tick(ms);
+  }
+  assert.equal(controls().length,1);assert.equal(recorder.rooms[0].recordingHealth,null);
+});
+
+test('已接受停止的最后一批写入不能取消安全等待',async t=>{
+  const {rooms,tick,controls}=fixture(t);
+  rooms[0].recordingTaskId=taskA;
+  await tick(0);await tick(30000);
+  rooms[0].autoRecordForThisSession=false;
+  rooms[0].recordingStats={totalOutputBytes:2000,sessionMaxTimestamp:2000};
+  await tick(32000);assert.equal(controls().length,1);
+  rooms[0].recording=false;rooms[0].recordingTaskId=null;
+  await tick(34000);assert.equal(controls()[1].route,'room/42/start');
+});

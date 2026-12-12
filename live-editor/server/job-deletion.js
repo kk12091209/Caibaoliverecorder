@@ -4,6 +4,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { archiveFile, exportedJobFile } from './output-names.js';
 import { directories } from './directories.js';
+import { stopAutoPostExport } from './publication-cleanup.js';
 
 const same = (a, b) => key(a) === key(b);
 function absolute(value) {
@@ -163,19 +164,22 @@ export class JobDeletion {
   async delete(id, input = {}) {
     if (input.confirmed !== true) throw new Error('请先确认是否删除导出文件和任务记录。');
     if (this.deleting.has(id)) throw new Error('此导出任务正在删除，请稍候。');
-    if (input.recordOnly !== true && this.isPublishing?.(id)) throw new Error('成片正在上传，请等上传结束后再删除视频。');
+    if (this.isPublishing?.(id)) throw new Error('成片正在上传，请等上传结束后再删除视频或移除记录。');
     this.deleting.add(id); let deletedFiles = 0, freedBytes = 0;
     try {
       const canAbandon=()=>input.recordOnly===true&&input.abandonSave===true&&this.job(id)?.status==='save_failed'
         &&!this.media?.retrying?.has(id)&&!this.media?.saves?.has(id);
       if(!canAbandon())assertInactive(this.job(id));
+      const removeRecord = () => this.store.transaction(() => {
+        const job = this.job(id);
+        if (!canAbandon()) assertInactive(job);
+        stopAutoPostExport(this.store, job, { cancelled: ['cancelled', 'canceled', 'save_failed'].includes(job.status) });
+        this.store.run('DELETE FROM jobs WHERE id=?', id);
+      });
       // Explicit history-only removal has no dependency on path validation or
       // file access. Never fall back to it implicitly after an unlink failure.
       if (input.recordOnly === true) {
-        this.store.transaction(() => {
-          if(!canAbandon())assertInactive(this.job(id));
-          this.store.run('DELETE FROM jobs WHERE id=?', id);
-        });
+        removeRecord();
         this.previews.delete(id);
         return { ok: true, recordOnly: true, deletedFiles: 0, freedBytes: 0 };
       }
@@ -204,7 +208,7 @@ export class JobDeletion {
       this.assertCurrent(plan);
       await this.store.exportCheckpoints?.discard(dataOf(this.job(id)));
       this.assertCurrent(plan);
-      this.store.run('DELETE FROM jobs WHERE id=?', id);
+      removeRecord();
       this.previews.delete(id);
       return { ok: true, deletedFiles, freedBytes };
     } catch (error) {

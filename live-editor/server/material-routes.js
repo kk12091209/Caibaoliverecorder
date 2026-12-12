@@ -3,7 +3,7 @@ import {cleanPendingMaterials} from './material-cleanup-batch.js';
 import {cancelDeferredCleanup} from './deferred-cleanup.js';
 import {exportJobListColumns,exportJobListIndex,jobSummaries} from './export-job-summary.js';
 import { json, body } from './http-response.js';
-import {messageFeed} from './message-feed.js';
+import {excludedMessages,messageFeed} from './message-feed.js';
 import {giftHistoryStart,giftMessages} from './gifts.js';
 import {prepareSuperChats} from './super-chat-history.js';
 import {savedGiftStyle} from '../shared/gifts.js';
@@ -141,14 +141,19 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
     void store.giftIcons.enrich(events).catch(()=>{});
     return json(res,events);
   }
+  if((match=/^\/api\/sessions\/([\w-]+)\/excluded-messages$/.exec(p))&&req.method==='POST'){
+    const id=match[1],input=await body(req,64*1024);
+    if(!store.session(id))return json(res,{error:'素材不存在或已删除。'},404);
+    return json(res,{rows:excludedMessages(store,id,input?.ids)});
+  }
   if((match=/^\/api\/sessions\/([\w-]+)\/feed$/.exec(p))&&req.method==='GET'){
     const id=match[1];if(!store.session(id))return json(res,{error:'素材不存在或已删除。'},404);
     const params=url.searchParams,at=params.has('at')?Number(params.get('at')):undefined;
     if(at!==undefined&&(!Number.isFinite(at)||at<0))throw new Error('列表定位时间无效。');
     const sender=validateSenderFilter(params.has('sender')?JSON.parse(params.get('sender')):null);
     const search=(params.get('q')||'').trim().slice(0,200);
-    await store.chatRules.prepare(id);await store.senders.prepare(id);
-    if(/^[1-9]\d{0,30}$/.test(search))await store.senders.prepare(id,true);
+    await store.chatRules.prepare(id);
+    await store.senders.prepare(id,/^[1-9]\d{0,30}$/.test(search));
     const page=messageFeed(store,id,{at,sender,from:params.has('from')?Number(params.get('from')):0,to:params.has('to')?Number(params.get('to')):undefined,search,searchKind:params.get('searchKind')??undefined,gifts:params.get('gifts')==='1',onlyGifts:params.get('onlyGifts')==='1',
       cursor:params.has('cursor')?JSON.parse(params.get('cursor')):undefined,direction:params.get('direction')||'after'});
     void store.giftIcons.enrich(page.rows.filter(row=>row.type!=='d'&&row.type!=='lottery')).catch(()=>{});

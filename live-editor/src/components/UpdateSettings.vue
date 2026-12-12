@@ -33,7 +33,7 @@ function changeBeta(event){
 </script>
 
 <template>
-  <section class="settings-group settings-group-static update-settings" aria-labelledby="settings-updates-title">
+  <section class="settings-group-static update-settings" aria-labelledby="settings-updates-title">
     <div class="update-heading"><h3 id="settings-updates-title" tabindex="-1">{{ ui.updates.版本更新 }}</h3><button v-if="update.current?.version" type="button" class="text-button update-version" @click="revealBeta">{{ ui.updates.当前 }} {{ update.current.version }}<template v-if="update.current.channel==='beta'||update.current.version.includes('-beta.')"> · {{ ui.updates.测试版 }}</template><template v-else-if="update.current.channel==='stable'"> · {{ ui.updates.正式版 }}</template></button></div>
     <p v-if="update.current?.buildId" class="muted">{{ ui.updates.构建编号 }} {{ update.current.buildId }}</p>
     <label class="checkbox"><input type="checkbox" :checked="update.enabled!==false" :disabled="busy" @change="action('settings',{enabled:$event.target.checked})"/>{{ ui.updates.自动检查更新并提醒 }}</label>
@@ -66,7 +66,12 @@ function changeBeta(event){
 <style scoped>
 .update-settings{color:var(--text);font-size:13px;}
 .update-heading{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;}
-.update-heading .update-version,.update-actions small{color:var(--muted);font-size:12px;}
+.update-heading .update-version{color:var(--accent-dark);font-weight:600;font-size:13px}
+.update-settings .checkbox{margin-top:8px;display:flex}
+.update-settings .checkbox + .muted{margin:4px 0 4px 23px}
+.update-actions small{color:var(--muted);font-size:12px;}
+.update-settings .update-actions{margin-top:18px}
+.update-settings .update-actions + p{margin:9px 0 0}
 .update-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px;}
 .beta-update-toggle{margin-top:10px;}
 .update-available{border-top:1px solid var(--line);padding-top:14px;margin-top:12px;}

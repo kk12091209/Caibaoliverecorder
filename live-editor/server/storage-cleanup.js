@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { checkedFile, isDesktopMetadataName, pathKey } from './storage-files.js';
-import { retainedFileIsGone } from './retained-files.js';
+import { invalidCleanupReceipt, parseRetainedPaths, retainedFileIsGone } from './retained-files.js';
 export { recordRetainedLocations } from './retained-files.js';
 
 function within(directory, file) {
@@ -13,8 +13,8 @@ function within(directory, file) {
 // A general sweep cannot authenticate the old volume and database. Let the
 // task that owns their receipts decide what can be released.
 export function deferOrphanCleanup(store, id) {
-  return !!store.db && !!store.get(`SELECT 1 FROM sessions WHERE id=? AND deleted_at<>'' AND purge_started_at<>''
-    UNION ALL SELECT 1 FROM cleanup_relocated WHERE session=? LIMIT 1`,id,id);
+  return !!store.db && (!!store.get(`SELECT 1 FROM sessions WHERE id=? AND deleted_at<>'' AND purge_started_at<>''
+    UNION ALL SELECT 1 FROM cleanup_relocated WHERE session=? LIMIT 1`,id,id) || invalidCleanupReceipt(store,id));
 }
 
 export function temporaryCleanupOptions(store) {
@@ -137,9 +137,8 @@ export async function reconcileTemporaryReceipts(store, temporary) {
   temporary.checkRoot();
   const volumes = new Map();
   for (const {session, paths} of store.all('SELECT session,paths FROM cleanup_retained')) {
-    let entries;
-    try { entries = JSON.parse(paths); } catch { continue; }
-    if (!Array.isArray(entries)) continue;
+    const entries = parseRetainedPaths(paths);
+    if (!entries) continue;
     const remaining = [];
     for (const entry of entries) {
       const file = entry?.path;

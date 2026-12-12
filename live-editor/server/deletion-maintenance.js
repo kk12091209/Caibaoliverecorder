@@ -1,4 +1,5 @@
 import { retryDeferredCleanup } from './deferred-cleanup.js';
+import { invalidCleanupReceipt } from './retained-files.js';
 
 // Only resume deletions the user already confirmed. Never sweep unreferenced
 // originals/chunks: missing database rows are not proof that footage is trash.
@@ -21,6 +22,7 @@ export class DeletionMaintenance {
       UNION ALL SELECT session,NULL,1,requested FROM publication_cleanup_waits ORDER BY requested`);
     for (const { id, batch, publication } of pending) {
       if (this.closed || this.busy()) return;
+      if (invalidCleanupReceipt(this.store,id)) continue;
       try { await this.remove(id,{batch:!!batch,...(publication && {afterPublication:true})}); }
       catch (error) {
         this.lastError = error.message;

@@ -1,5 +1,6 @@
 import { DeletionControl } from './deletion-control.js';
 import {requestPublicationCleanup} from './publication-cleanup.js';
+import {assertCleanupReceipts} from './retained-files.js';
 
 // The confirmed request is durable before any await. Readers see deleted_at
 // immediately; an OS operation keeps its task/locks until it actually settles.
@@ -18,6 +19,7 @@ export class SessionDeletion {
   }
   start(id, { retry = false, keepRetained = false, finishWithoutFiles = false, batch = false,afterPublication=false,abandonPublication=false } = {}) {
     if (this.closed) throw new Error('后台正在退出，请稍后重试。');
+    assertCleanupReceipts(this.store,id);
     if (!batch && !finishWithoutFiles && (afterPublication || abandonPublication || !retry ||
         this.store.get('SELECT 1 FROM publication_cleanup_waits WHERE session=?',id))) {
       const waiting=requestPublicationCleanup(this.store,id,{onlyWaiting:afterPublication,abandonPublication});

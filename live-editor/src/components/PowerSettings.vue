@@ -69,7 +69,7 @@ async function openSettings(){
 function updateVisibility(){visible.value=!document.hidden;}
 onMounted(()=>document.addEventListener('visibilitychange',updateVisibility));
 onBeforeUnmount(()=>{disposed=true;document.removeEventListener('visibilitychange',updateVisibility);});
-// Keep the component and any pending command alive while the settings group is folded.
+// Keep the component and any pending command alive while another settings tab is open.
 watch(()=>props.active && visible.value,(active,previous,onCleanup)=>{
   if(!active)return;
   void refresh();
@@ -111,7 +111,10 @@ watch(()=>props.active && visible.value,(active,previous,onCleanup)=>{
       <span v-else class="power-badge" :class="{good:guardEnabled && !guardNeedsRestore,warning:guardNeedsRestore}" role="status">{{ guardEnabled ? ui.power.已开启 : ui.power.已关闭 }}</span>
     </div>
     <p v-if="error" class="inline-warning" role="alert">{{ error }}</p>
-    <button class="text-button power-guide-button" :aria-expanded="guide" aria-controls="power-guide" @click="guide=!guide">{{ guide?ui.power.收起设置指引:ui.power.如何设置避免录制中断 }}</button>
+    <div class="power-links">
+      <button class="text-button power-guide-button" :aria-expanded="guide" aria-controls="power-guide" @click="guide=!guide">{{ guide?ui.power.收起设置指引:ui.power.如何设置避免录制中断 }}</button>
+      <small v-if="checkedTime" class="power-footnote">{{ ui.power.最近检测 }} {{ checkedTime }}</small>
+    </div>
     <div v-if="guide" id="power-guide" class="power-guide">
       <p><strong>{{ ui.power.熄屏后继续运行 }}</strong></p>
       <p v-if="status?.lid==='not-applicable'">{{ ui.power.台式机电源指引 }}</p>
@@ -126,19 +129,18 @@ watch(()=>props.active && visible.value,(active,previous,onCleanup)=>{
       <button class="button small" :disabled="opening" @click="openSettings"><LoaderCircle v-if="opening" class="spin" :size="14"/><ExternalLink v-else :size="14"/>{{ ui.power.打开系统电源设置 }}</button>
       <p v-if="message" role="status">{{ message }}</p>
     </div>
-    <small v-if="checkedTime" class="power-footnote">{{ ui.power.最近检测 }} {{ checkedTime }}</small>
   </section>
 </template>
 
 <style scoped>
 .power-settings{border:1px solid var(--line);border-radius:var(--radius-card);padding:14px;margin:16px 0;font-size:13px;color:var(--text);}
 .power-heading,.power-row{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;}
-.power-heading{align-items:center;flex-wrap:wrap;margin-bottom:6px;}
+.power-heading{align-items:center;flex-wrap:wrap;margin-bottom:4px;font-size:15px;}
 .power-row{padding:12px 0;border-bottom:1px solid var(--line);}
-.power-row>div{min-width:0;flex:1;}.power-row p,.power-guide p{margin:7px 0;line-height:1.65;overflow-wrap:anywhere;}.power-row p,.power-footnote{color:var(--muted);}
-.power-badge{flex-shrink:0;font-size:12px;border:1px solid var(--line);border-radius:var(--radius-card);padding:4px 8px;white-space:nowrap;}
+.power-row>div{min-width:0;flex:1;}.power-row p,.power-guide p{margin:4px 0 0;line-height:1.65;overflow-wrap:anywhere;}.power-row p,.power-footnote{color:var(--muted);}
+.power-badge{flex-shrink:0;font-size:12px;border:1px solid var(--line);border-radius:999px;padding:3px 10px;white-space:nowrap;}
 .power-badge.good{color:var(--power-ok-ink);background:var(--power-ok-surface);border-color:var(--power-ok-edge);}.power-badge.warning{color:var(--power-warning-ink);background:var(--power-warning-surface);border-color:var(--power-warning-edge);}
-.power-guide-button{margin:12px 0;}.power-guide{padding:0 0 12px;}.power-footnote{display:block;line-height:1.6;}
+.power-links{margin:14px 0 0;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}.power-guide{margin-top:12px}.power-guide{padding:0 0 12px;}.power-footnote{display:block;font-size:12px;line-height:1.6;}
 .guard-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 0 0}
 @media(max-width:480px){.power-row{flex-wrap:wrap;}.power-row>div{flex-basis:100%;}.power-heading .button{font-size:12px;}}
 </style>

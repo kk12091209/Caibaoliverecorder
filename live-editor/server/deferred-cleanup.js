@@ -5,6 +5,7 @@ import { checkedFile, inside, pathKey } from './storage-files.js';
 import { assertDeletable, deletionProtections, savedDataRoot } from './deletion.js';
 import { readCleanupVolume } from './cleanup-volume.js';
 import { recordRetainedLocations } from './storage-cleanup.js';
+import { invalidCleanupReceipt, parseRetainedPaths } from './retained-files.js';
 import { sealedInventory, unownedRecorderNote, verifySavedMaterialInventory } from './material-file-ownership.js';
 import { recordingLogMatches } from './recording-file-receipts.js';
 import { matchesRecordingContent } from './recording-content.js';
@@ -362,10 +363,17 @@ export async function retryDeferredCleanup(store,{shouldStop=()=>false,readVolum
   const out=result();
   const {active,stopping}=cleanupOperations(store);
   const offline=new Set(), volumes=new Map();
-  let state;
+  let state, checkedSession, blocked;
   try {
     for (const row of pendingReceipts(store)) {
       if (shouldStop()) break;
+      // Tickets are ordered by session. Don't repeatedly parse a long retained
+      // file list for every single chunk of the same recording.
+      if (checkedSession!==row.session) {
+        checkedSession=row.session;
+        blocked=invalidCleanupReceipt(store,row.session);
+      }
+      if (blocked) continue;
       let ticket;
       try { ticket=JSON.parse(row.receipt); } catch { /* Keep a malformed receipt available for dismissal. */ }
       if (!ticket || ticket.session!==row.session || ticket.entry?.file!==row.path || !managedEntry(ticket.root,ticket.entry) ||
@@ -393,11 +401,13 @@ export async function retryDeferredCleanup(store,{shouldStop=()=>false,readVolum
           continue;
         }
         const removed=store.transaction(()=>{
+          const prev=item.retained.length && store.get('SELECT title,paths FROM cleanup_retained WHERE session=?',ticket.session);
+          const entries=prev ? parseRetainedPaths(prev.paths) : [];
+          if (!entries) return false;
           const deleted=store.run('DELETE FROM deferred_cleanup WHERE session=? AND path=? AND receipt=?',row.session,row.path,row.receipt);
           if (!deleted.changes) return false;
           if (item.retained.length) {
-            const prev=store.get('SELECT title,paths FROM cleanup_retained WHERE session=?',ticket.session);
-            const paths=new Map((prev?JSON.parse(prev.paths):[]).map(p=>[p.path,p]));
+            const paths=new Map(entries.map(p=>[p.path,p]));
             for(const retained of item.retained) paths.set(retained.path,retained);
             store.run('INSERT OR REPLACE INTO cleanup_retained VALUES(?,?,?)',ticket.session,prev?.title||ticket.title||'已删除素材',JSON.stringify([...paths.values()]));
           }
