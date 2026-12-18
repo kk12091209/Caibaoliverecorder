@@ -14,7 +14,8 @@ function restoreBridge(store, session, old, next) {
   const prev=store.get('SELECT window FROM bili_chat_clock WHERE source=?',old.id);
   const current=store.get('SELECT window FROM bili_chat_clock WHERE source=?',next.id);
   if (!prev || !current) return;
-  const {sealed,anchors,xmlChanged,outOfOrder}=JSON.parse(prev.window), last=anchors.at(-1);
+  const prior=JSON.parse(prev.window);
+  const {sealed,anchors,xmlChanged,outOfOrder,deferredTail}=prior, last=anchors.at(-1);
   const {opening:fit,beforeOpen,inputClock,sealed:done,xmlChanged:changed}=JSON.parse(current.window);
   if (!sealed || !last || delta<=last.at || delta-last.at>90) return;
   let shared;
@@ -33,13 +34,20 @@ function restoreBridge(store, session, old, next) {
   const key=store.get('SELECT time FROM keyframes WHERE source=? ORDER BY time LIMIT 1',next.id);
   if (!key || key.time<next.start) return;
   const first=Math.max(fit?.first??inputClock?.first??0,key.time-next.start);
-  // Only newly certified tail candidates have a corrected receipt. Never
-  // scan or reclassify historical gaps, ordinary visible rows or edits.
+  // Never scan or reclassify historical gaps, ordinary visible rows or edits.
   const candidates=shared ? store.all(`SELECT q.message,d.time-? AS elapsed,q.corrected
     FROM bili_chat_cleanup q JOIN danmaku d ON d.id=q.message AND d.session=q.session
     WHERE q.session=? AND d.source=? AND d.type='cb-gap' AND q.corrected>?`,
     old.start,session,old.id,last.at) : store.all(
     'SELECT message,elapsed,corrected FROM bili_chat_bridge WHERE source=? AND target IS NULL',old.id);
+  // A source-local duration cutoff is not a deletion certificate. Only a
+  // continuous input clock can place these receipts on recovered pictures.
+  const recovered=shared && deferredTail ? new Set() : null;
+  if (recovered) {
+    for (const [message,elapsed] of deferredTail) {
+      if (elapsed>=old.duration) candidates.push({message,elapsed,corrected:elapsed});
+    }
+  }
   let restored=0;
   for (const {message,elapsed,corrected} of candidates) {
     const relative=corrected-delta;
@@ -77,9 +85,17 @@ function restoreBridge(store, session, old, next) {
     if (shared) store.run('INSERT OR IGNORE INTO bili_chat_bridge(message,source,elapsed,corrected) VALUES(?,?,?,?)',
       message,old.id,elapsed,corrected);
     store.run('UPDATE bili_chat_bridge SET target=? WHERE message=?',next.id,message);
+    recovered?.add(message);
     restored++;
   }
   if (restored) {
+    if (recovered) {
+      // Keep only unplaced receipts for the next pass. The cursor, moved
+      // rows and IDs are saved in the same ingestion transaction.
+      prior.deferredTail=deferredTail.filter(([id])=>!recovered.has(id));
+      if (!prior.deferredTail.length) delete prior.deferredTail;
+      store.run('UPDATE bili_chat_clock SET window=? WHERE source=?',JSON.stringify(prior),old.id);
+    }
     store.run('UPDATE bili_chat_clock SET gaps=gaps-?,adjusted=adjusted+? WHERE source=?',restored,restored,old.id);
     // These rows are behind the incremental indexes' high-water marks.
     store.chatRules?.drop(session);

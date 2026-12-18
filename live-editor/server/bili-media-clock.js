@@ -186,7 +186,16 @@ export function openingInputClock(points) {
     const p=points[i],q=points[i+1];
     if (!p) return;
     if (p.at>MAX_SPAN || !sameStreamClock(first,p)) return null;
-    if (i && (p.output-points[i-1].output>1.75 || p.output-points[i-1].output<-.25)) return null;
+    if (i && p.output-points[i-1].output>1.75) return null;
+    if (i && p.output-points[i-1].output<-.25) {
+      // The prefetch queue can end with a reordered frame inside its
+      // previous pair. Only check original PTS here. These negative
+      // receipts never contribute to the four measured arrival times.
+      const a=points[i-2],b=points[i-1];
+      if (!a || p.at>=0 || a.reliable || b.reliable || p.reliable ||
+          !pairedStep(b.at-a.at,b.output-a.output) || p.at<b.at || p.at-b.at>=.25 ||
+          p.output<=a.output || !sameStreamClock(a,p) || !sameStreamClock(b,p)) return null;
+    }
     if (p.at<0 || !usable(p)) { beats.length=0; continue; }
     if (!q) return;
     if (quickPair(p,q)) {
@@ -210,7 +219,19 @@ export function sharedInputClock(points,opening,delta) {
   if (!opening || !usable(last) || opening.origin+opening.first<=last.input) return;
   const beats=[];
   let end=points.length-1;
+  const a=points[end-2],b=points[end-1];
+  let extra=false;
   if (insidePair(points)) end--;
+  else if (quickPair(a,b) && continuous(b,last) && last.at-b.at>=.25 && last.at-b.at<=1.25) {
+    // EndFile writes the last frame even when a new pair has not begun.
+    // It must advance the previous center at video speed and corroborate
+    // all four complete pairs. It never counts as one of those pairs.
+    const center=middle(a,b);
+    if (last.output<=center.output ||
+        Math.abs((last.output-center.output)-(last.at-center.at))>JITTER) return;
+    extra=true;
+    end--;
+  }
   for (let i=end;i>=end-6;i-=2) {
     const a=points[i-1],b=points[i];
     if (!quickPair(a,b) || !sameStreamClock(last,a) || !sameStreamClock(last,b)) return;
@@ -218,6 +239,11 @@ export function sharedInputClock(points,opening,delta) {
   }
   const tail=cadenceRange(beats);
   if (!tail || last.output-last.at<tail.low-JITTER || last.output-last.at>tail.high+JITTER) return;
+  if (extra) {
+    tail.low=Math.min(tail.low,last.output-last.at);
+    tail.high=Math.max(tail.high,last.output-last.at);
+    if (tail.high-tail.low>JITTER) return;
+  }
   const shift=last.input-last.output-opening.origin;
   const low=Math.min(tail.low+shift,opening.low-delta);
   const high=Math.max(tail.high+shift,opening.high-delta);

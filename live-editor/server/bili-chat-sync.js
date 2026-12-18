@@ -264,6 +264,17 @@ export function indexBiliChat(store, source, events, {closed,duration,interrupte
         store.run('INSERT INTO bili_chat_cleanup VALUES(?,?,?)',id,source.session,inside?null:corrected);
         if (!inside && !bridge) window.clockTail=true;
       }
+    } else if (gap && projection.state==='uncertain' && !interrupted && !window.xmlChanged &&
+        !window.outOfOrder && corrected===elapsed) {
+      // After a long outage the final video beat cannot by itself locate a
+      // receipt. Keep a bounded list of newly hidden IDs for a later proof
+      // from BOTH files. No cleanup entry, and no search of old hidden rows.
+      const last=points.at(-1);
+      if (last?.reliable && last.input>last.output && elapsed>last.at &&
+          elapsed-last.at<=MAX_AGE && (window.deferredTail?.length??0)<MAX_WAIT) {
+        (window.deferredTail??=[]).push([id,elapsed]);
+        window.clockTail=true;
+      }
     }
     // This queue belongs to this call. Only reuse slots already consumed
     // by the iterator, in insertion order, without touching the input array.

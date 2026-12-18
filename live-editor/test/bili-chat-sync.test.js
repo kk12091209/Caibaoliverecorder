@@ -465,6 +465,77 @@ test('a pre-handoff tail can follow a continuous original clock after both files
   assert.equal(await fs.readFile(next.xml,'utf8'),bufferedPairs()+'</i>');
 });
 
+test('an extra final frame corroborates but cannot replace four complete pairs across a handoff',async t=>{
+  for (const reason of ['single','prefetch','both','three','late','drift','rewritten','end-untrusted',
+    'outside-pair','outside-time','trusted-reversal','prefetch-rewrite','reset','missing-key','missing-chunk']) {
+    await t.test(reason,async t=>{
+      const f=await setup(t);
+      const at=reason==='late'?3.5:2.55,out=at+3+(reason==='drift' ? .42 : 0);
+      const tail=reason==='prefetch'?terminalPairs:
+        header+clockPairs(100,reason==='three'?3:4)+anchor(at,out,(reason==='rewritten'?102:100)+out,reason==='end-untrusted'?0:1);
+      f.seal(out+.05);
+      const prior=tail+message(5.75,'上个片段收到')+'</i>';
+      await f.add(prior);
+      assert.equal(f.rows()[0].type,'cb-gap');
+      const feed=newSegment(f,{start:16,wall:6,key:reason!=='missing-key',chunks:reason!=='missing-chunk'});
+      const origin=reason==='reset'?0:106;
+      const before=(at,output)=>anchor(at,output,origin+output,0);
+      const back=reason==='outside-pair' ? .93 : 1.30;
+      const prefetch=header+before(-1.5,.04)+before(-1.20,1.04)+before(-1.17,1.61)+
+        anchor(reason==='outside-time'?-.82:-1.06,back,origin+back+(reason==='prefetch-rewrite'?1:0),
+          reason==='trusted-reversal'?1:0)+before(-.4,2.04)+clockPairs(origin);
+      const opening=reason==='single'?bufferedPairs():prefetch;
+      const next=await feed(opening);
+      assert.equal(f.rows()[0].type,'cb-gap');
+      f.close();f.open();
+      await feed('</i>',true);
+      const ok=['single','prefetch','both'].includes(reason);
+      const [row]=f.rows();
+      assert.equal(row.type,ok?'d':'cb-gap');
+      assert.equal(row.id,chatMessageId(f.source,Buffer.byteLength(tail)));
+      assert.equal(row.source,f.source.id);
+      assert.equal(row.time,ok?18.75:15.75);
+      assert.equal(f.store.get('SELECT count(*) n FROM bili_chat_bridge WHERE target=?',next.id).n,Number(ok));
+      assert.equal(await fs.readFile(f.source.xml,'utf8'),prior);
+      assert.equal(await fs.readFile(next.xml,'utf8'),opening+'</i>');
+    });
+  }
+});
+
+test('long late receipts require both sealed clocks, survive restart and never acquire cleanup rights',async t=>{
+  const tail=header+anchor(-2,0,100)+anchor(-1,1,101)+clockPairs(100)+anchor(2.55,5.55,105.55);
+  const first=message(9.5,'等待两侧');
+  const xml=tail+first+message(10.9,'第二条')+message(11.1,'已越过开档')+'</i>';
+  for (const reason of ['both','reset','edited','no-chunks','order','three-pairs']) {
+    const f=await setup(t);
+    f.seal(5.6);
+    const input=reason==='three-pairs'?xml.replace(clockPairs(100,1),''):xml;
+    await f.add(input);
+    const rows=()=>f.rows().map(r=>[r.type,+r.time.toFixed(3)]);
+    const before=rows();
+    assert.deepEqual(before,[['cb-gap',19.5],['cb-gap',20.9],['cb-gap',21.1]]);
+    const candidates=()=>f.store.get('SELECT count(*) n FROM bili_chat_cleanup').n;
+    assert.equal(candidates(),0,reason);
+    if (reason==='edited') f.store.run("UPDATE bili_chat_clock SET window=json_set(window,'$.xmlChanged',1)");
+    if (reason==='order') f.store.run("UPDATE bili_chat_clock SET window=json_set(window,'$.outOfOrder',1)");
+    const feed=newSegment(f,{start:21,wall:11,chunks:reason!=='no-chunks'});
+    const next=await feed(bufferedPairs(reason==='reset'?0:111));
+    assert.deepEqual(rows(),before);
+    f.close();f.open();
+    await feed('</i>',true);
+    await f.add('');
+    const ok=reason==='both';
+    assert.deepEqual(rows(),ok?[['d',22.5],['d',23.9],['cb-gap',21.1]]:before,reason);
+    const clock=JSON.parse(f.store.get('SELECT window FROM bili_chat_clock WHERE source=?',f.source.id).window);
+    assert.deepEqual(clock.deferredTail.map(([id])=>id),f.rows().slice(ok?2:0).map(r=>r.id),reason);
+    assert.equal(candidates(),0,reason);
+    assert.equal(f.store.get('SELECT count(*) n FROM bili_chat_bridge WHERE target=?',next.id).n,ok?2:0);
+    assert.deepEqual(f.rows().slice(0,2).map(r=>r.id),[input.split(first)[0],input.split(first)[0]+first]
+      .map(p=>chatMessageId(f.source,Buffer.byteLength(p))));
+    assert.equal(await fs.readFile(f.source.xml,'utf8'),input);
+  }
+});
+
 test('the old footer may arrive after the new opening rolled away, without recovering the tail twice',async t=>{
   const f=await setup(t);
   await f.add(terminalPairs+message(4,'迟到封口'));
