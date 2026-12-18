@@ -441,6 +441,71 @@ test('later ordinary comments do not overtake a paused receipt in the repeat fil
 const bufferedPairs=(origin=106)=>header+anchor(-1.5,.04,origin+.04,0)+
   anchor(-1.2,1.04,origin+1.04,0)+anchor(-.4,2.04,origin+2.04,0)+clockPairs(origin);
 
+// The first file starts with a five-second buffer. It stops writing at
+// 5.48 s, even though playback lasts 10.2 s. The next file opens at 14 s
+// with eight seconds of pictures already cached. The two clocks differ
+// by eleven seconds of original PTS, in agreement with 14 + 5 - 8.
+function mixedTail(fault) {
+  const point=(at,out,ok=1)=>anchor(at,out,100+out,ok);
+  return header+(fault==='short'?'':point(1,6))+
+    [2,3,4].map(t=>t===3 && fault==='few-pairs'?point(t,t+5):
+      point(t-.01,t+5-.267)+point(t+.01,t+5+.267)).join('')+
+    point(5.1,10.2)+point(fault==='late'?5.8:5.48,10.17,fault==='untrusted'?0:1);
+}
+
+function longOpening(origin) {
+  return header+Array.from({length:8},(_,i)=>anchor(-4+i*.45,i+.04,origin+i+.04,0)).join('')+
+    [.5,1,1.5,2].map(t=>anchor(t-.01,8+t-.267,origin+8+t-.267)+
+      anchor(t+.01,8+t+.267,origin+8+t+.267)).join('');
+}
+
+test('a cached tail cannot stamp late receipts on stale footage before the next file proves their positions',async t=>{
+  const f=await setup(t);
+  const tail=mixedTail(),first=message(7,'一'),second=message(9,'二'),third=message(13.5,'三');
+  const xml=tail+first+second+third,opening=longOpening(111);
+  await f.add(xml);
+  assert.equal(f.wait(),3);
+  f.seal(10.2);
+  await f.add('</i>');
+  const rows=()=>f.rows().map(r=>[r.type,+r.time.toFixed(3)]);
+  assert.deepEqual(rows(),[['cb-gap',17],['cb-gap',19],['cb-gap',23.5]]);
+  assert.equal(f.wait(),0);
+  assert.equal(f.store.get('SELECT count(*) n FROM bili_chat_cleanup').n,0);
+  const feed=newSegment(f,{start:24,wall:14,duration:16});
+  const next=await feed(opening);
+  assert.equal(f.store.messages(f.session.id).length,0);
+  f.close();f.open();
+  await feed('</i>',true);
+  await f.add('');
+  assert.deepEqual(rows(),[['d',25.05],['d',27.05],['d',31.55]]);
+  const ids=[tail,tail+first,tail+first+second].map(x=>chatMessageId(f.source,Buffer.byteLength(x)));
+  assert.deepEqual(f.rows().map(r=>r.id),ids);
+  assert.ok(f.rows().every(r=>r.source===f.source.id));
+  assert.equal(f.store.get('SELECT count(*) n FROM bili_chat_bridge WHERE target=?',next.id).n,3);
+  assert.equal(f.store.get('SELECT count(*) n FROM bili_chat_cleanup').n,0);
+  assert.equal(await fs.readFile(f.source.xml,'utf8'),xml+'</i>');
+  assert.equal(await fs.readFile(next.xml,'utf8'),opening+'</i>');
+});
+
+test('mixed terminal samples require five independent beats, a matching opening and intact media',async t=>{
+  for (const fault of ['short','few-pairs','untrusted','late','reset','offset','key','chunk','order','edited']) {
+    const f=await setup(t);
+    f.seal(10.2);
+    const xml=mixedTail(fault)+message(9,'保留')+message(13.5,'保留二')+'</i>';
+    await f.add(xml);
+    const before=f.rows();
+    assert.equal(before.length,2);
+    if (fault==='order') f.store.run("UPDATE bili_chat_clock SET window=json_set(window,'$.outOfOrder',1)");
+    if (fault==='edited') f.store.run("UPDATE bili_chat_clock SET window=json_set(window,'$.xmlChanged',1)");
+    const feed=newSegment(f,{start:24,wall:14,duration:16,key:fault!=='key',chunks:fault!=='chunk'});
+    await feed(longOpening(fault==='reset'?0:fault==='offset'?112:111)+'</i>',true);
+    assert.deepEqual(f.rows(),before,fault);
+    assert.equal(f.store.get('SELECT count(*) n FROM bili_chat_bridge').n,0,fault);
+    assert.equal(f.store.get('SELECT count(*) n FROM bili_chat_cleanup').n,0,fault);
+    assert.equal(await fs.readFile(f.source.xml,'utf8'),xml);
+  }
+});
+
 test('a pre-handoff tail can follow a continuous original clock after both files seal, including across adjacent chunks',async t=>{
   const f=await setup(t);
   f.seal(5.35);

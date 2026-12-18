@@ -163,8 +163,8 @@ function insidePair(points,index=points.length-1,maxDelay=.25) {
     last.at>=b.at && last.at-b.at<maxDelay && last.output>=a.output && last.output<=b.output;
 }
 
-function cadenceRange(beats) {
-  if (beats.length!==4 || beats[3].at-beats[0].at<1.5 || beats[3].at-beats[0].at>MAX_SPAN) return;
+function cadenceRange(beats,count=4) {
+  if (beats.length!==count || beats.at(-1).at-beats[0].at<1.5 || beats.at(-1).at-beats[0].at>MAX_SPAN) return;
   for (let i=1;i<beats.length;i++) {
     const a=beats[i-1],b=beats[i];
     if (b.at-a.at<.25 || b.at-a.at>2 || b.output<=a.output) return;
@@ -211,12 +211,8 @@ export function openingInputClock(points) {
   return null;
 }
 
-// A stall may begin before the recorder declares a handoff. A late receipt
-// is transferable only if the two files independently establish the same
-// original PTS clock. A new CDN timestamp origin must fail this check.
-export function sharedInputClock(points,opening,delta) {
+function pairedTailRange(points) {
   const last=points.at(-1);
-  if (!opening || !usable(last) || opening.origin+opening.first<=last.input) return;
   const beats=[];
   let end=points.length-1;
   const a=points[end-2],b=points[end-1];
@@ -244,6 +240,113 @@ export function sharedInputClock(points,opening,delta) {
     tail.high=Math.max(tail.high,last.output-last.at);
     if (tail.high-tail.low>JITTER) return;
   }
+  return tail;
+}
+
+// A long GOP can alternate between pairs and individual timestamps.
+// A forced EndFile frame is not an independent beat. Use five complete
+// observations from the same clock, including at least three pairs, and
+// require the final frame to agree even when its composition time regresses.
+function mixedTailRange(points) {
+  const last=points.at(-1),previous=points.at(-2);
+  if (!continuous(previous,last) || last.at-previous.at>1.25 ||
+      (last.output<previous.output && last.at-previous.at>.5)) return;
+  let i=points.length-(quickPair(previous,last)?1:2),pairs=0;
+  const beats=[];
+  while (i>=0 && beats.length<5) {
+    const a=points[i-1],b=points[i];
+    if (!usable(b) || !sameStreamClock(last,b) || last.at-b.at>MAX_SPAN ||
+        (i<points.length-1 && !continuous(b,points[i+1]))) return;
+    if (quickPair(a,b)) {
+      if (!sameStreamClock(last,a)) return;
+      beats.unshift(middle(a,b,i));
+      pairs++;i-=2;
+    } else {
+      beats.unshift(b);i--;
+    }
+  }
+  if (pairs<3 || beats.length!==5 || beats[4].at-beats[0].at<2) return;
+  const tail=cadenceRange(beats,5);
+  const offset=last.output-last.at;
+  if (tail && offset>=tail.low-JITTER && offset<=tail.high+JITTER) return tail;
+}
+
+function closingRange(points) {
+  if (usable(points.at(-1))) return pairedTailRange(points)??mixedTailRange(points);
+}
+
+// The file duration includes cached pictures. A late wall-clock time may
+// still be smaller than this duration even though the footage has ended.
+// This only prevents placing the message on an older picture. It cannot
+// authorize removing the original message or its workbench row.
+function establishedBuffer(points,end) {
+  const last=points[end],offsets=[];
+  if (!last || !trustedOrBurst(points,end,last)) return;
+  let oldest=Infinity;
+  for (let i=end;i>=0 && end-i<PAIR_SEARCH;i--) {
+    const p=points[i],q=points[i+1],a=points[i-1];
+    if (last.at-p.at>MAX_SPAN || !sameStreamClock(last,p) || !trustedOrBurst(points,i,p)) break;
+    if (i<end && (q.at<p.at || q.at-p.at>2.5 || q.output-p.output>2 ||
+        (q.output-p.output<-.125 && !insidePair(points,i+1,.5)))) break;
+    if (!usable(p)) continue;
+    const pair=quickPair(a,p) && sameStreamClock(last,a);
+    const beat=pair?middle(a,p,i--):p;
+    if (oldest-beat.at<.25) continue;
+    offsets.push(beat.output-beat.at);
+    oldest=beat.at;
+    if (offsets.length===5) break;
+  }
+  if (offsets.length<4 || last.at-oldest<1.5) return;
+  offsets.sort((a,b)=>a-b);
+  if (offsets[0]<.5 || offsets.at(-1)-offsets[0]>4*JITTER) return;
+  const median=offsets[offsets.length>>1];
+  if (median<1 || Math.abs(last.output-last.at-median)>3*JITTER) return;
+  return median;
+}
+
+function bufferedReceipt(points,t,closed,duration,memo) {
+  let lo=0,hi=points.length;
+  while (lo<hi) {
+    const mid=(lo+hi)>>>1;
+    if (points[mid].at<t) lo=mid+1;else hi=mid;
+  }
+  const a=points[lo-1],b=points[lo];
+  if (!a || (!b && (!closed || !usable(a))) || (b && (!sameStreamClock(a,b) ||
+      b.at-a.at>2.5 || !trustedOrBurst(points,lo-1,a)))) return;
+  const end=b?lo:lo-1;
+  let offset;
+  if (memo?.bufferEnd===end) offset=memo.bufferOffset;
+  else {
+    offset=establishedBuffer(points,end);
+    if (memo) {memo.bufferEnd=end;memo.bufferOffset=offset;}
+  }
+  if (offset===undefined) return;
+  let time=t+offset;
+  if (b && usable(a) && usable(b)) {
+    if (quickPair(a,b)) time=middle(a,b).output;
+    else if (b.at-a.at<.2 && b.output-a.output>.25) {
+      // The last forced frame can land just beyond the probed duration.
+      // Interpolate only a bounded terminal step, never a rapid catch-up.
+      if (!closed || lo!==points.length-1 || Math.abs(b.output-duration)>.125 ||
+          b.output-a.output>.5 || b.at<=a.at) return;
+      time=interpolate(a,b,t);
+    } else if (b.at>a.at && b.output>=a.output) time=interpolate(a,b,t);
+    else time=Math.max(a.output,b.output);
+  }
+  if (closed && (time>=duration || (!b && a.output>=duration)))
+    return {state:'uncertain',time:t,unplaced:true};
+  if (!b) return;
+  return {state:'aligned',time};
+}
+
+// A stall may begin before the recorder declares a handoff. A late receipt
+// is transferable only if the two files independently establish the same
+// original PTS clock. A new CDN timestamp origin must fail this check.
+export function sharedInputClock(points,opening,delta) {
+  const last=points.at(-1);
+  if (!opening || !usable(last) || opening.origin+opening.first<=Math.max(last.input,points.at(-2)?.input??last.input)) return;
+  const tail=closingRange(points);
+  if (!tail) return;
   const shift=last.input-last.output-opening.origin;
   const low=Math.min(tail.low+shift,opening.low-delta);
   const high=Math.max(tail.high+shift,opening.high-delta);
@@ -648,7 +751,7 @@ function alignedTime(elapsed,sealed,duration,time) {
 // Binary search also permits replaying saved anchors without scanning a
 // whole recording for every message. Unresolved events keep their original
 // time so a later sample or a final seal can be evaluated without rounding.
-export function projectBiliTime(anchors, elapsed, {closed = false, duration = 0, completeTail = true, paired = true, memo} = {}) {
+export function projectBiliTime(anchors, elapsed, {closed = false, duration = 0, completeTail = true, paired = true, outOfOrder = false, memo} = {}) {
   if (!Number.isFinite(elapsed)) return {state:'uncertain', time:0};
   if (completeTail && elapsed>=0 && elapsed<OPENING_LIMIT && anchors[0]?.output<=.25 &&
       (closed ? duration>0 && Number.isFinite(duration) : anchors.at(-1).at>=elapsed)) {
@@ -657,7 +760,10 @@ export function projectBiliTime(anchors, elapsed, {closed = false, duration = 0,
     if (head===waitForClock) return {state:'pending',time:elapsed};
     if (head) return {state:'aligned',time:head(elapsed)};
   }
-  return projectFrameTime(anchors,elapsed,closed,duration,completeTail,paired,memo);
+  const frame=projectFrameTime(anchors,elapsed,closed,duration,completeTail,paired,memo);
+  if (completeTail && !outOfOrder && frame.state==='uncertain' && (!closed || (Number.isFinite(duration) && duration>0)))
+    return bufferedReceipt(anchors,elapsed,closed,duration,memo)??frame;
+  return frame;
 }
 
 function projectFrameTime(anchors,elapsed,closed,duration,completeTail,paired,memo) {

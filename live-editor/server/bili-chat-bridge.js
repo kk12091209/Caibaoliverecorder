@@ -45,7 +45,7 @@ function restoreBridge(store, session, old, next) {
   const recovered=shared && deferredTail ? new Set() : null;
   if (recovered) {
     for (const [message,elapsed] of deferredTail) {
-      if (elapsed>=old.duration) candidates.push({message,elapsed,corrected:elapsed});
+      if (elapsed>last.at) candidates.push({message,elapsed,corrected:elapsed});
     }
   }
   let restored=0;

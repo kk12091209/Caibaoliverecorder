@@ -5,6 +5,39 @@ import {hasPairedSteps,projectBiliTime} from '../server/bili-media-clock.js';
 const sample = (at, output = at, input = 5000 + output, reliable = true) =>
   Object.freeze({at, input, output, reliable});
 const seal = duration => ({closed:true, duration});
+
+test('an irregular last beat in cached footage needs a stable prior offset and cannot prove a gap',()=>{
+  const points=[...Array.from({length:8},(_,i)=>sample(i+1,i+10)),sample(8.15,17.034)];
+  const opts=seal(17.3),t=8.075;
+  aligned(points,t,17.017,opts);
+  const memo={};
+  for (const t of [8.01,8.06,8.12,8.14])
+    aligned(points,t,17+(t-8)*.034/.15,{...opts,memo});
+  for (const invalid of [points.slice(-3),points.with(-2,sample(8,17,200)),
+    points.with(-1,sample(8.15,17.034,5017.034,false))])
+    assert.deepEqual(projectBiliTime(invalid,t,opts),{state:'uncertain',time:t});
+  assert.deepEqual(projectBiliTime(points,t,{...opts,completeTail:false}),{state:'uncertain',time:t});
+  assert.deepEqual(projectBiliTime(points,t,{...opts,outOfOrder:true}),{state:'uncertain',time:t});
+  assert.deepEqual(projectBiliTime(points,t,seal(Infinity)),{state:'uncertain',time:t});
+  assert.deepEqual(projectBiliTime(points,t,seal(17.01)),{state:'uncertain',time:t,unplaced:true});
+});
+
+test('a terminal frame slightly beyond playback cannot send the next receipt back to its wall time',()=>{
+  const end=[sample(1,10.55),sample(2,11.55),sample(2.5,12.25),
+    sample(3.8,13.55),sample(5.3,14.55),sample(5.33,14.85)];
+  aligned(end,5.31,14.65,seal(14.83));
+  const hidden=(points,t,duration)=>assert.deepEqual(projectBiliTime(points,t,seal(duration)),
+    {state:'uncertain',time:t,unplaced:true});
+  hidden(end,5.329,14.83);
+  hidden(end,5.34,14.83);
+  // The median arrival offset alone would still put this one inside
+  // playback, but the last written frame has reached the end already.
+  const tail=[sample(1,10.3),sample(2,11.4),sample(2.3,11.75),
+    sample(3.15,12.85),sample(3.6,13.95),sample(4.15,14.25)];
+  hidden(tail,4.155,14.21);
+  assert.deepEqual(projectBiliTime(tail,4.155),{state:'pending',time:4.155});
+  assert.deepEqual(projectBiliTime(tail,4.155,seal(15)),{state:'uncertain',time:4.155});
+});
 function aligned(points, elapsed, expected, options, tolerance = 1e-6) {
   const result = projectBiliTime(points, elapsed, options);
   assert.equal(result.state, 'aligned', `elapsed=${elapsed}`);

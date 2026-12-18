@@ -137,7 +137,8 @@ export function biliProjectionWindow(store,source,text,closed,raw,quantum,nextQu
   }
   if (ranges && last>start) remember(last);
   if (window.opening===undefined) window.opening=openingBuffer(window.anchors);
-  return {anchors:window.anchors,opening:window.opening,latest,closed,ranges,bytes:closed?Buffer.byteLength(text):last};
+  return {anchors:window.anchors,opening:window.opening,outOfOrder:window.outOfOrder,latest,closed,ranges,
+    bytes:closed?Buffer.byteLength(text):last};
 }
 
 // Only use the platform stamp to recover a delayed burst after observing a
@@ -207,7 +208,7 @@ export function indexBiliChat(store, source, events, {closed,duration,interrupte
   const finalTime=closed || lookahead?.closed===true;
   const paired=queued.length>0 && (lookahead ? (lookahead.paired??=hasPairedSteps(points)) : hasPairedSteps(points));
   const projectionOptions={closed:finalTime,duration,completeTail:!interrupted && !window.xmlChanged,paired,
-    memo:queued.length>1 ? {} : undefined};
+    outOfOrder:lookahead?.outOfOrder || window.outOfOrder,memo:queued.length>1 ? {} : undefined};
   const fitting=!finalTime && (!points.length || (opening===undefined && points.some(p=>!p.reliable)));
   const latest=lookahead?.latest??window.latest;
   let waiting=lookahead?.waiting??(reuse?prior.waiting:0);
@@ -241,7 +242,7 @@ export function indexBiliChat(store, source, events, {closed,duration,interrupte
     }
     const aligned=projection.state==='aligned';
     const time=aligned ? projection.time : elapsed;
-    const gap=projection.state==='gap' || (finalTime && duration>0 && time>=duration);
+    const gap=projection.state==='gap' || (finalTime && duration>0 && (time>=duration || projection.unplaced===true));
     if (persisted) {
       unqueue??=store.db.prepare('DELETE FROM bili_chat_wait WHERE source=? AND message=?');
       unqueue.run(source.id,id);
