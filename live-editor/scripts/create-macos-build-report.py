@@ -147,8 +147,9 @@ def release_report(repo, output, qa):
         finally:
             subprocess.run(["/usr/bin/hdiutil", "detach", mount], check=True)
         resources = app / "Contents/Resources"
-        names = subprocess.check_output(["git", "ls-files", "-z", "--", "live-editor/server", "live-editor/shared",
-                                         "live-editor/package.json"], cwd=repo).decode().split("\0")
+        names = subprocess.check_output(["git", "ls-files", "--error-unmatch", "-z", "--", "live-editor/server",
+                                         "live-editor/shared", "live-editor/package.json",
+                                         "shared/recording-policy.mjs"], cwd=repo).decode().split("\0")
         for name in filter(None, names):
             require((resources / name).read_bytes() == (repo / name).read_bytes(), f"Packaged source differs: {name}")
         cli = resources / "runtime/recorder/BililiveRecorder.Cli"

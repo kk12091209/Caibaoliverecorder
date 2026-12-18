@@ -112,7 +112,7 @@ test('首个停止请求和重试均绑定录制任务，手动停止不附带�
   const {recorder,rooms,tick,controls}=fixture(t);
   rooms[0].recordingTaskId=taskA;
   await tick(0);await tick(30000);await tick(59000);await tick(60000);
-  assert.deepEqual(controls().map(c=>c.route),Array(2).fill('room/42/stop?expectedTaskId='+taskA));
+  assert.deepEqual(controls().map(c=>c.route),Array(2).fill('room/42/stop?expectedTaskId='+taskA+'&recover=1'));
   await recorder.stopRoom(42);
   assert.equal(controls().at(-1).route,'room/42/stop');
 });
@@ -127,7 +127,7 @@ for(const switchedAt of [30000,32000])test('旧任务冻结，新任务在 '+swi
     rooms[0].recordingStats={totalOutputBytes:ms-switchedAt,sessionMaxTimestamp:ms-switchedAt};
     await tick(ms);
   }
-  assert.deepEqual(controls().map(c=>c.route),switchedAt===30000?[]:['room/42/stop?expectedTaskId='+taskA]);
+  assert.deepEqual(controls().map(c=>c.route),switchedAt===30000?[]:['room/42/stop?expectedTaskId='+taskA+'&recover=1']);
 });
 
 test('替换任务仍没有产出时，按新任务的独立观察窗口恢复',async t=>{
@@ -136,7 +136,7 @@ test('替换任务仍没有产出时，按新任务的独立观察窗口恢复',
   await tick(0);await tick(30000);
   rooms[0].recordingTaskId=taskB;
   await tick(32000);await tick(60000);assert.equal(controls().length,1);
-  await tick(62000);assert.equal(controls()[1].route,'room/42/stop?expectedTaskId='+taskB);
+  await tick(62000);assert.equal(controls()[1].route,'room/42/stop?expectedTaskId='+taskB+'&recover=1');
 });
 
 test('停止请求超时后同一任务自行恢复，不会在下一轮重试中误停',async t=>{

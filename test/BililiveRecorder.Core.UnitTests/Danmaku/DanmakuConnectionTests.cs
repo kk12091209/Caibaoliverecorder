@@ -143,6 +143,37 @@ namespace BililiveRecorder.Core.UnitTests.Danmaku
         }
 
         [Fact]
+        public void OnlyIdentifiedTransportFailuresCanUseVideoRecovery()
+        {
+            Assert.True(DanmakuClient.IsTransportFailure(new WebSocketException("test", new SocketException((int)SocketError.ConnectionReset))));
+            Assert.True(DanmakuClient.IsTransportFailure(new WebSocketException("test", new SocketException((int)SocketError.TimedOut))));
+            Assert.True(DanmakuClient.IsTransportFailure(new TimeoutException()));
+            Assert.False(DanmakuClient.IsTransportFailure(new TaskCanceledException()));
+            Assert.False(DanmakuClient.IsTransportFailure(new WebSocketException(WebSocketError.NotAWebSocket)));
+            Assert.False(DanmakuClient.IsTransportFailure(new WebSocketException("test", new AuthenticationException())));
+            Assert.False(DanmakuClient.IsTransportFailure(new IOException("authentication-rejected")));
+            Assert.False(DanmakuClient.IsTransportFailure(new InvalidDataException()));
+            Assert.False(DanmakuClient.IsTransportFailure(new BilibiliApiResponseCodeNotZeroException(-352, "test")));
+            Assert.False(DanmakuClient.IsTransportFailure(new Http412Exception("test")));
+            Assert.False(DanmakuClient.IsTransportFailure(new Polly.CircuitBreaker.BrokenCircuitException("test")));
+#if NET8_0_OR_GREATER
+            Assert.False(DanmakuClient.IsTransportFailure(new HttpRequestException("test", null, HttpStatusCode.TooManyRequests)));
+            Assert.True(DanmakuClient.IsTransportFailure(new DanmakuGatewayUnavailableException(HttpStatusCode.ServiceUnavailable, new WebSocketException())));
+#endif
+        }
+
+        [Theory]
+        [InlineData(502, false, true)]
+        [InlineData(503, false, true)]
+        [InlineData(504, false, true)]
+        [InlineData(503, true, false)]
+        [InlineData(403, false, false)]
+        [InlineData(412, false, false)]
+        [InlineData(429, false, false)]
+        public void UpgradeMustNotBypassDenialsOrRetryAfter(int status, bool retryAfter, bool allowed)
+            => Assert.Equal(allowed, DanmakuTransportWebSocket.IsTemporaryGatewayFailure((HttpStatusCode)status, retryAfter));
+
+        [Fact]
         public void ConnectionFailureCategoriesNeverNeedExceptionMessages()
         {
             Assert.Equal(("http", (int?)412), DanmakuClient.DescribeConnectionFailure(new Http412Exception("private-url")));
@@ -264,6 +295,45 @@ namespace BililiveRecorder.Core.UnitTests.Danmaku
             var next = new Transport(); f.Transports.Enqueue(next); await f.Connect(); await next.Input.Writer.CompleteAsync();
             await Until(() => !f.Client.Connected && f.States.Count == 4); Assert.Equal(new[] { true, false, true, false }, f.States.ToArray());
             Assert.Contains("event=send-failed", f.Sink.Text); Assert.Contains("event=remote-closed", f.Sink.Text); Assert.DoesNotContain("synthetic-send-secret", f.Sink.Text);
+        }
+
+        [Theory]
+        [InlineData("read", true)]
+        [InlineData("eof", true)]
+        [InlineData("interrupted-frame", true)]
+        [InlineData("send", true)]
+        [InlineData("heartbeat", true)]
+        [InlineData("invalid-packet", false)]
+        [InlineData("cookie", false)]
+        [InlineData("shutdown", false)]
+        public async Task OnlyAuthenticatedTransportLossSignalsAnExpeditedReconnectAsync(string fault, bool expected)
+        {
+            var cookie = new RuntimeCookie(true);
+            using var f = new Fixture(cookie);
+            var transport = new Transport { AutoPong = false };
+            f.Transports.Enqueue(transport);
+            var closed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            f.Client.StatusChanged += (_, e) => { if (!e.Connected) closed.TrySetResult(e.TransportInterrupted); };
+            await f.Connect();
+            switch (fault)
+            {
+                case "read": await transport.Input.Writer.CompleteAsync(new IOException("synthetic-read-secret")); break;
+                case "eof": await transport.Input.Writer.CompleteAsync(); break;
+                case "interrupted-frame":
+                    await transport.Bytes(new byte[] { 0, 0, 0, 32, 0, 16 });
+                    await transport.Input.Writer.CompleteAsync();
+                    break;
+                case "send": transport.FailPing = true; f.Now = 30; await f.Client.HeartbeatTickAsync(); break;
+                case "heartbeat": f.Now = 90; await f.Client.HeartbeatTickAsync(); break;
+                case "invalid-packet": await transport.Bytes(new byte[16]); break;
+                case "cookie": cookie.Set("SESSDATA=synthetic-cookie-secret; DedeUserID=123"); break;
+                case "shutdown": await f.Client.DisconnectAsync(); break;
+                default: throw new ArgumentOutOfRangeException(nameof(fault));
+            }
+            await Until(() => closed.Task.IsCompleted);
+            Assert.Equal(expected, await closed.Task);
+            Assert.Equal(new[] { true, false }, f.States.ToArray());
+            Assert.DoesNotContain("synthetic-", f.Sink.Text);
         }
 
         [Fact]

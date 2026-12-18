@@ -33,3 +33,22 @@ test('导入拷贝并持久保存，重设默认不破坏正在导出的字体�
 test('草稿字体可读取和预览，但只有手动保存才更改当前字体',async t=>{const {fonts,store}=await setup(t);const current=await fonts.import(font('Current'));const draft=await fonts.import(font('Draft'),{select:false});assert.equal(fonts.snapshot().id,current.id);assert.equal((await fonts.selection(draft.id)).family,'Draft');assert.equal(fonts.snapshot().id,current.id);store.setting('danmaku-font',await fonts.selection(draft.id));assert.equal(fonts.snapshot().id,draft.id);});
 test('导入拒绝符号链接目录，读取拒绝被篡改字体',async t=>{const {fonts,root}=await setup(t);const selected=await fonts.import(font());const file=await fonts.file(selected);await fs.writeFile(file,font('Changed'));await assert.rejects(fonts.file(selected),/校验失败/);await fs.rm(fonts.root,{recursive:true});const outside=path.join(root,'outside');await fs.mkdir(outside);try{await fs.symlink(outside,fonts.root,process.platform==='win32'?'junction':'dir');}catch(e){if(['EPERM','EACCES'].includes(e.code)){t.skip('No link privilege');return;}throw e;}await assert.rejects(fonts.import(font()),/目录异常/);assert.deepEqual(await fs.readdir(outside),[]);});
 test('真实 API 导入、字体响应 MIME、恢复默认与跨站阻断',async t=>{const root=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-font-api-'));const app=await createApp({data:root,noRecorder:true,ffmpeg:'unused',ffprobe:'unused',compact:false,preparation:false});t.after(async()=>{await app.close();await fs.rm(root,{recursive:true,force:true});});const url=`http://127.0.0.1:${app.port}`;let response=await fetch(url+'/api/danmaku-font',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:font()});assert.equal(response.status,200);const {font:selected}=await response.json();response=await fetch(url+selected.url);assert.equal(response.headers.get('content-type'),'font/ttf');assert.deepEqual(Buffer.from(await response.arrayBuffer()),font());response=await fetch(url+'/api/danmaku-font',{method:'POST',headers:{Origin:'https://outside.invalid','Content-Type':'application/octet-stream'},body:font('Other')});assert.equal(response.status,403);assert.equal(app.snapshot().danmakuFont.id,selected.id);response=await fetch(url+'/api/danmaku-font',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reset:true})});assert.equal((await response.json()).font,null);});
+test('选择只读取一次已校验的字体，导出前仍重新校验磁盘文件',async t=>{
+  const {fonts,root}=await setup(t);
+  const selected=await fonts.import(font('Checked'));
+  const file=await fonts.file(selected);
+  const read=fs.readFile.bind(fs);
+  let reads=0;
+  t.mock.method(fs,'readFile',async (name,...options)=>{
+    if(name===file)reads++;
+    return read(name,...options);
+  });
+  const result=await fonts.selection(selected.id);
+  assert.equal(reads,1);
+  assert.equal(result.family,'Checked');
+  assert.equal(result.id,selected.id);
+  await fs.writeFile(file,font('Altered'));
+  await assert.rejects(fonts.stage(result,root),/校验失败/);
+  await assert.rejects(fonts.selection(selected.id),/校验失败/);
+  assert.equal(reads,3);
+});

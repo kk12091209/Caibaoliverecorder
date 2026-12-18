@@ -41,6 +41,9 @@ test('macOS resource samples coalesce and expire without spawning a command for 
   const values=await Promise.all([sampler(),sampler(),sampler()]);assert.equal(calls,1);
   assert.ok(Math.abs(values[0].available-values[0].total*.35)<1);assert.equal(values[0].source,'memory-pressure');
   now=20000;await sampler();assert.equal(calls,1);now=30000;await sampler();assert.equal(calls,2);
+  now=34000;await sampler({maxAgeMs:5000});assert.equal(calls,2);
+  now=35000;await Promise.all([sampler({maxAgeMs:5000}),sampler({maxAgeMs:5000})]);assert.equal(calls,3);
+  now=35500;await sampler();assert.equal(calls,3);
   const unavailable=await idleResourceSampler({platform:'darwin',query:async()=>{throw Error('no command');}})();
   assert.equal(unavailable.source,'free-memory');assert.ok(unavailable.available>=0);
 });

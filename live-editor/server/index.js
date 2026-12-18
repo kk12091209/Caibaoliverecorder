@@ -177,7 +177,7 @@ async function createManagedApp(options,runtime) {
     bilibiliPublisher:publisher.snapshot(),
     quickPublish:quickPublish.snapshot(),
   });
-  const workbenchEvents=new WorkbenchEvents(snapshot);
+  const workbenchEvents=new WorkbenchEvents(snapshot,{immutableSessions:true});
   const server=http.createServer(async(req,res)=>{
     try {
       let match;
@@ -257,7 +257,7 @@ async function createManagedApp(options,runtime) {
         }finally{media.fonts.changing=false;}
       }
       if(p==='/api/state'&&req.method==='GET')return json(res,snapshot(url.searchParams.get('view')==='summary'));
-      if(p==='/api/events'&&req.method==='GET')return workbenchEvents.subscribe(res,url.searchParams.get('view')==='summary');
+      if(p==='/api/events'&&req.method==='GET')return workbenchEvents.subscribe(res,url.searchParams.get('view')==='summary',url.searchParams.get('sessions')==='rows');
       const followHistory=p.match(/^\/api\/follow-users\/(\d{1,20})\/history$/);
       if(followHistory&&req.method==='GET') {
         const uid=followHistory[1];

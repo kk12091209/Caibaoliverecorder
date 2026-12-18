@@ -414,6 +414,10 @@ namespace BililiveRecorder.Core.Recording
             RecordingProgressWatchdog.MediaPosition origin = default;
             string? stalled;
             long observedAt;
+            // StopRecord holds the room gate before cancelling a backup.
+            // Never acquire the room gate in the opposite order here. An
+            // intervening stop is checked by the cancellation guard below.
+            var mayReconnect = this.room is Room && this.room.Streaming && this.room.AutoRecordForThisSession;
             lock (this.backupLock)
             {
                 if (this.ct.IsCancellationRequested || Volatile.Read(ref this.timersStopped) != 0 ||
@@ -436,7 +440,7 @@ namespace BililiveRecorder.Core.Recording
                 {
                     var startAfter = defaultWarmup ? warmupMs : Math.Max(warmupMs, (double)timeout - 3000);
                     if (canWarm && (silence >= startAfter || mediaStalled) &&
-                        this.HasRecordedOutput && this.room.Streaming && this.room.AutoRecordForThisSession)
+                        this.HasRecordedOutput && mayReconnect)
                         this.backupProbe ??= new BilibiliBackupProbe((ct, cutoff) => this.PrepareBackupAsync(active!, ct, cutoff));
                     return;
                 }
@@ -449,7 +453,7 @@ namespace BililiveRecorder.Core.Recording
                     promote = this.backupProbe;
                     this.backupProbe = null;
                     checkHandoff = promote != null || (defaultWarmup && this.HasRecordedOutput &&
-                        this.room.Streaming && this.room.AutoRecordForThisSession &&
+                        mayReconnect &&
                         (silence >= timeout || this.progressWatchdog.BothInputTracksStalled(now, timeout)));
                     if (checkHandoff) origin = this.CaptureInputProgress();
                 }

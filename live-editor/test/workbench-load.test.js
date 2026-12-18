@@ -163,3 +163,36 @@ test('real workbench SSE sends idle heartbeat, changed fields and current full s
     assert.ok(Array.isArray(initial.sessions));
   } finally {second.abort();}
 });
+
+test('opt-in session deltas survive backpressure and retain legacy summary compatibility',()=>{
+  let sessions=Array.from({length:200},(_,i)=>({id:String(i),title:'列表中的 } 和 , 与 emoji 😀',duration:0}));
+  const events=new WorkbenchEvents(()=>({sessions}));
+  const connect=partial=>{
+    const r=new EventEmitter();r.writeHead=()=>{};r.end=()=>r.emit('close');
+    r.write=raw=>{r.frame=JSON.parse(raw.slice(6));r.bytes=Buffer.byteLength(raw);};
+    events.subscribe(r,true,partial);
+    assert.deepEqual(r.frame.sessions,sessions);
+    return r;
+  };
+  const slow=connect(true),active=connect(true),legacy=connect(false);
+  const baseline=active.bytes;
+  slow.writableNeedDrain=true;
+  sessions[0].duration++;
+  events.broadcast();
+  assert.ok(active.bytes<baseline/4);
+  assert.ok(!active.frame.fields.sessions);
+  assert.equal(active.frame.sessionRows.runs[0][1][0].duration,1);
+  assert.deepEqual(legacy.frame.fields.sessions,sessions);
+  sessions[199].duration++;
+  slow.writableNeedDrain=false;
+  events.broadcast();
+  const visible=Array.from({length:200},(_,i)=>({id:String(i),title:sessions[i].title,duration:0}));
+  for (const [from,rows] of slow.frame.sessionRows.runs)visible.splice(from,rows.length,...rows);
+  assert.deepEqual(visible,sessions);
+  events.broadcast();assert.deepEqual(active.frame,{workbench:'heartbeat'});
+  sessions=sessions.slice().reverse();events.broadcast();
+  assert.deepEqual(slow.frame.fields.sessions,sessions);
+  sessions.pop();events.broadcast();
+  assert.deepEqual(active.frame.fields.sessions,sessions);
+  connect(true);events.close();
+});

@@ -7,6 +7,12 @@ using Newtonsoft.Json.Linq;
 
 namespace BililiveRecorder.Core
 {
+    // Optional local watchdog capability. A normal conditional stop still ends chat.
+    public interface IRecordingRecoveryRoom
+    {
+        void StopForRecordingRecovery(Guid expectedTaskId);
+    }
+
     public interface IRoom : INotifyPropertyChanged, IDisposable
     {
         Guid ObjectId { get; }

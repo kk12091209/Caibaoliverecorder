@@ -67,3 +67,38 @@ test('dense layout reduces sustained occlusion against captured version 8 refere
     assert.ok(overlapExposure(rows,1920,g.size*1.4+4).total<baseline[index++]*.98);
   }
 });
+
+test('bitmap disposal follows cache ownership, including eviction, replacement and uncached draws',()=>{
+  const closed=[],cache=new DanmakuCache(8,item=>closed.push(item.id));
+  const a={id:'a'},b={id:'b'},c={id:'c'},d={id:'d'};
+  cache.set('a',a,4);
+  cache.set('b',b,4);
+  cache.set('a',a,4); // Reuse does not close a live bitmap.
+  const visible=new Set(['a','b','c']);
+  assert.equal(cache.set('c',c,4,visible),c);
+  assert.equal(cache.get('c'),undefined);
+  assert.deepEqual(closed,[]);
+  cache.set('c',c,4,new Set(['a','c']));
+  assert.deepEqual(closed,['b']);
+  cache.set('a',d,4);
+  assert.deepEqual(closed,['b','a']);
+  cache.clear();cache.clear();
+  assert.deepEqual(closed,['b','a','c','d']);
+  assert.equal(cache.cost,0);
+});
+
+test('eviction and clear revoke every borrowed sprite before its canvas is recycled',()=>{
+  const spare=[],cache=new DanmakuCache(2,sprite=>{spare.push(sprite.bitmap);sprite.bitmap=null;});
+  const first=cache.set('first',{bitmap:1});
+  const second=cache.set('second',{bitmap:2});
+  const third=cache.set('third',{bitmap:3},1,new Set(['second','third']));
+  assert.equal(first.bitmap,null);
+  assert.equal(second.bitmap,2);
+  const fourth=cache.set('fourth',{bitmap:spare.pop()});
+  assert.equal(second.bitmap,null);
+  assert.equal(fourth.bitmap,1);
+  cache.clear();
+  assert.equal(third.bitmap,null);
+  assert.equal(fourth.bitmap,null);
+  assert.deepEqual(spare,[2,3,1]);
+});

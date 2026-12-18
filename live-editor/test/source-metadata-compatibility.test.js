@@ -113,6 +113,21 @@ test('Windows: native directory protection and store reopen keep already recorde
  }
 });
 
+test('POSIX permission tightening and database reopen preserve indexed and direct playback',{skip:process.platform==='win32'},async t=>{
+ for(const mode of ['chunks','direct']){
+  const f=await fixture(t,mode);
+  const expected=(await collect(sourceStream(f.store,f.source.id,0,3))).bytes;
+  f.ingest.stop();f.store.close();
+  await fs.chmod(f.store.root,0o750);
+  await protectDataDirectory(f.store.root);
+  assert.equal((await fs.stat(f.store.root)).mode&0o777,0o700);
+  f.store=new Store(f.store.root);
+  assert.deepEqual((await collect(sourceStream(f.store,f.source.id,0,3))).bytes,expected);
+  assert.ok(await stableSourceFingerprint(f.store,f.source,0,3));
+  assert.equal(sourceReaderCount(f.store,f.source.id),0);
+ }
+});
+
 test('direct: return and abort during verified compatibility playback release readers and handles',async t=>{
  for(const kind of ['return','abort']){
   const f=await fixture(t,'direct');await metadataChange(f,'direct');

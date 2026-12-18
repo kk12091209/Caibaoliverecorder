@@ -327,7 +327,8 @@ export class Recorder {
         // Mark before requesting: a timeout is ambiguous, so never assume the
         // old writer has stopped. A subsequent GET must confirm Recording=false.
         this.recovery.requested(raw.roomId,action);
-        const expected=action==='stop'&&raw.recordingTaskId?'?expectedTaskId='+encodeURIComponent(raw.recordingTaskId):'';
+        // A manual stop must close chat even if the video task has already exited.
+        const expected=action==='stop'&&raw.recordingTaskId?'?expectedTaskId='+encodeURIComponent(raw.recordingTaskId)+'&recover=1':'';
         try{await this.api(`room/${raw.roomId}/${action}${expected}`,{});}
         catch(error){if(!this.closed&&!this.quitting)this.store.diagnostics?.record('B站录制恢复',`房间 ${raw.roomId}：恢复请求未确认；继续检查旧任务状态。${error.message}`,{level:'警告'});}
       });

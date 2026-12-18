@@ -1,3 +1,4 @@
+import {installBiliChatSync} from './bili-chat-sync.js';
 import {cursorFilter,literalSearchPattern} from './feed-cursor.js';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
@@ -136,6 +137,7 @@ export class Store {
     if (!this.all('PRAGMA table_info(compact_chunks)').some(c => c.name === 'keys_hash')) this.db.exec("ALTER TABLE compact_chunks ADD COLUMN keys_hash TEXT NOT NULL DEFAULT ''");
     for(const name of ['avatar','avatar_key'])if(!this.all('PRAGMA table_info(linkmic_people)').some(c=>c.name===name))this.db.exec(`ALTER TABLE linkmic_people ADD COLUMN ${name} TEXT NOT NULL DEFAULT ''`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS jobs_session_status_created ON jobs(session,status,created);
+      CREATE INDEX IF NOT EXISTS sessions_recent_visible ON sessions(created DESC,id DESC) WHERE deleted_at='';
       CREATE INDEX IF NOT EXISTS sources_ingest_active ON sources(closed) WHERE closed<2 AND error='';
       CREATE INDEX IF NOT EXISTS sources_ingest_history ON sources(session,id) WHERE closed=2 AND error='';
       CREATE INDEX IF NOT EXISTS sources_session_start ON sources(session,start);`);
@@ -146,6 +148,7 @@ export class Store {
     installLayoutTracking(this);
     installGifts(this);
     installSenders(this);
+    installBiliChatSync(this);
     installLotteryRecords(this);
     this.recoveryCount=0;
     this.repairRecords();
@@ -155,17 +158,30 @@ export class Store {
     this.chatRules = new ChatRuleIndex(this);
     } catch (error) { try { this.db?.close(); } catch {} throw error; }
   }
-  run(sql, ...args) { return this.db.prepare(sql).run(...args); }
+  // Reuse synchronous writes within one atomic batch only. No statement,
+  // binding or temporary schema assumption escapes the transaction.
+  #batchWrites;
+  run(sql, ...args) {
+    const cache=this.#batchWrites;
+    if (!cache) return this.db.prepare(sql).run(...args);
+    let statement=cache.get(sql);
+    if (!statement) {
+      statement=this.db.prepare(sql);
+      if (cache.size<32) cache.set(sql,statement);
+    }
+    return statement.run(...args);
+  }
   get(sql, ...args) { return this.db.prepare(sql).get(...args); }
   all(sql, ...args) { return this.db.prepare(sql).all(...args); }
   transaction(fn) {
     this.db.exec('BEGIN IMMEDIATE');
+    this.#batchWrites=new Map();
     try { const result = fn(); this.db.exec('COMMIT'); return result; }
     catch (error) {
       // SQLITE_FULL can roll back the transaction itself.
       if (this.db.isTransaction) this.db.exec('ROLLBACK');
       throw error;
-    }
+    } finally { this.#batchWrites=undefined; }
   }
   createSession({ id = randomUUID(), title = '未命名录像', room = 0, created = new Date().toISOString(), status = 'recording' } = {}) {
     this.run('INSERT OR IGNORE INTO sessions(id,title,room,created,status) VALUES(?,?,?,?,?)', id, title, room, created, status);

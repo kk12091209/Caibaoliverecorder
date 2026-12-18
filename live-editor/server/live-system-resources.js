@@ -14,7 +14,7 @@ export function liveResourceHelperPath({env=process.env,root=appRoot}={}) {
   return path.join(path.dirname(root),bundled?'runtime':'.tools/runtime','resources','live-system-resources');
 }
 
-function cpuTotals(cpus) {
+export function cpuTotals(cpus=os.cpus()) {
   let total=0,idle=0;
   for(const cpu of cpus){idle+=cpu.times.idle;total+=Object.values(cpu.times).reduce((sum,value)=>sum+value,0);}
   return {total,idle};

@@ -69,6 +69,24 @@ test('大批历史弹幕按有界批次让出事件循环，重复检测缓存�
   assert.equal(repeat.groups.size,2000);
 });
 
+test('重复使用弹幕查询时重新检查场次可见性和各自的游标',async t=>{
+  const f=await fixture(t),rules=f.store.chatRules;
+  f.add('首条',0);
+  await rules.prepare('one');
+  const cursor=rules.sessions.get('one').cursor;
+  f.store.run("UPDATE sessions SET deleted_at='hidden' WHERE id='one'");
+  f.add('隐藏时写入',1);
+  f.add('另一场',2,'two');
+  await rules.prepare('two');
+  await rules.prepare('one');
+  assert.equal(rules.sessions.get('one').cursor,cursor);
+  assert.ok(rules.sessions.get('two').cursor>cursor);
+  f.store.run("UPDATE sessions SET deleted_at='' WHERE id='one'");
+  await rules.prepare('one');
+  assert.deepEqual(f.store.messages('one').map(m=>m.text),['首条','隐藏时写入']);
+  assert.deepEqual(f.store.messages('two').map(m=>m.text),['另一场']);
+});
+
 test('异步空索引完成后继续接收新消息，渲染、列表使用相同过滤且不改原始记录',async t=>{
   const f=await fixture(t);await f.store.chatRules.prepare('one');
   for(let i=0;i<5;i++)f.add('同文',i);f.add('字'.repeat(30),5);const normal=f.add('保留正常聊天',6);

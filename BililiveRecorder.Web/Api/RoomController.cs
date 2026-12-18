@@ -361,11 +361,23 @@ namespace BililiveRecorder.Web.Api
                 return this.NotFound(new RestApiError { Code = RestApiErrorCode.RoomNotFound, Message = "Room not found" });
 
             // Empty query values bind to null. Only an omitted parameter can request an unconditional stop.
-            if (this.HttpContext is { } context && context.Request.Query.TryGetValue(nameof(expectedTaskId), out var ids)
+            var query = this.HttpContext?.Request.Query;
+            if (query != null && query.TryGetValue(nameof(expectedTaskId), out var ids)
                 && (ids.Count != 1 || !expectedTaskId.HasValue))
                 return this.BadRequest();
 
-            room.StopRecord(expectedTaskId);
+            // Only the watchdog asks for a temporary video-only stop. A task ID
+            // by itself is a conditional user stop and closes the chat writer.
+            if (query != null && query.TryGetValue("recover", out var recover))
+            {
+                if (recover.Count != 1 || recover[0] != "1" || expectedTaskId is not Guid target)
+                    return this.BadRequest();
+                if (room is IRecordingRecoveryRoom recovery)
+                    recovery.StopForRecordingRecovery(target);
+                else
+                    room.StopRecord(target);
+            }
+            else room.StopRecord(expectedTaskId);
 
             return RestMapping.Room(room);
         }

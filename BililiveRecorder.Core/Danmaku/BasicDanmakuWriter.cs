@@ -16,7 +16,7 @@ using Serilog;
 #nullable enable
 namespace BililiveRecorder.Core.Danmaku
 {
-    internal class BasicDanmakuWriter : IBasicDanmakuWriter
+    internal partial class BasicDanmakuWriter : IBasicDanmakuWriter
     {
         private static readonly XmlWriterSettings xmlWriterSettings = new XmlWriterSettings
         {
@@ -40,7 +40,8 @@ namespace BililiveRecorder.Core.Danmaku
         private readonly BoundedDanmakuBuffer<PendingMessage> pending = new BoundedDanmakuBuffer<PendingMessage>();
         private readonly CancellationTokenSource pumpCancellation = new CancellationTokenSource();
         private readonly object pumpGate = new object();
-        private Task? pump;
+        private readonly SemaphoreSlim pumpSignal = new SemaphoreSlim(0, 1);
+        private volatile Task? pump;
         private int generation;
         private sealed class PendingMessage
         {
@@ -50,6 +51,7 @@ namespace BililiveRecorder.Core.Danmaku
             internal string? Raw;
             internal string? GiftXml;
             internal long UserId, Stamp;
+            internal string? ClockState;
             internal int Type, Size, Color;
         }
 
@@ -70,6 +72,12 @@ namespace BililiveRecorder.Core.Danmaku
 
         [SuppressMessage("Usage", "VSTHRD002", Justification = "The writer lifecycle is synchronous; all drain awaits use ConfigureAwait(false) and hold the writer semaphore.")]
         public (bool Created, long? CreatedUnixMs) EnableWithPath(string path, IRoom room)
+        {
+            lock (this.receiptGate) return this.RotateFile(path, room, Interlocked.Exchange(ref this.nextClock, 0) != 0);
+        }
+
+        [SuppressMessage("Usage", "VSTHRD002", Justification = "Serialize XML rotation and drain the previous generation before opening another file.")]
+        private (bool Created, long? CreatedUnixMs) RotateFile(string path, IRoom room, bool clocked)
         {
             if (this.disposedValue) return (false, null);
 
@@ -93,8 +101,8 @@ namespace BililiveRecorder.Core.Danmaku
 
                 try { this.xmlWriter = XmlWriter.Create(stream, xmlWriterSettings); }
                 catch { stream.Dispose(); throw; }
-                WriteStartDocument(this.xmlWriter, room);
-                this.dmTime.Restart();
+                WriteStartDocument(this.xmlWriter, room, clocked);
+                this.OpenClock(clocked);
                 this.writeCount = 0;
                 this.generation = this.pending.Begin();
                 return (true, Event.RecordFileOpeningEventArgs.CreatedUnixMs(stream));
@@ -135,6 +143,7 @@ namespace BililiveRecorder.Core.Danmaku
 
         private void DisableCore()
         {
+            this.CloseClock();
             this.pending.Clear();
             try
             {
@@ -154,10 +163,23 @@ namespace BililiveRecorder.Core.Danmaku
 
         public Task WriteAsync(DanmakuModel danmakuModel)
         {
-            if (this.disposedValue)
+            // Only snapshot the file generation under this gate. Never run a
+            // user-supplied callback while the video producer waits to rotate.
+            // Add checks the generation again after parsing the payload.
+            int receiptGeneration;
+            double time;
+            long bridge;
+            bool useClock;
+            lock (this.receiptGate)
+            {
+                if (this.disposedValue) return Task.CompletedTask;
+                receiptGeneration = this.generation;
+                time = this.recordingTime();
+                bridge = Interlocked.Read(ref this.bridgeUntil);
+                useClock = this.clocked;
+            }
+            if (bridge != 0 && (Stopwatch.GetTimestamp() >= bridge || danmakuModel.MsgType != DanmakuMsgType.Comment))
                 return Task.CompletedTask;
-            var receiptGeneration = this.generation;
-            var time = this.recordingTime();
 
             // Unknown lottery events still carry the server-confirmed phrase and validity window.
             // Observe them synchronously before quota accounting and without one Task.Run per event.
@@ -183,7 +205,7 @@ namespace BililiveRecorder.Core.Danmaku
                 {
                     if (!ulong.TryParse(id.ToString(), out var value) || value == 0) continue;
                     var marker = FormattableString.Invariant($"<sc_retract scid=\"{value}\"/>");
-                    this.pending.Add(new PendingMessage { Time = time, GiftXml = marker }, 640, (long)time, receiptGeneration, false);
+                    this.Enqueue(new PendingMessage { Time = time, GiftXml = marker }, 640, (long)time, receiptGeneration, false);
                 }
                 return Task.CompletedTask;
             }
@@ -208,9 +230,8 @@ namespace BililiveRecorder.Core.Danmaku
                     foreach (var xml in GiftEventXml.Create(danmakuModel, time))
                     {
                         if (xml.Length == 0 || xml.Length * 2 + 512 > 16 * 1024) continue;
-                        this.pending.Add(new PendingMessage { Time = time, GiftXml = xml }, xml.Length * 2 + 512, (long)time, receiptGeneration, false);
+                        this.Enqueue(new PendingMessage { Time = time, GiftXml = xml }, xml.Length * 2 + 512, (long)time, receiptGeneration, false);
                     }
-                    lock (this.pumpGate) if (!this.disposedValue && (this.pump is null || this.pump.IsCompleted)) this.pump = this.PumpAsync();
                 }
                 catch (Exception ex) { this.logger.Debug(ex, "忽略格式异常的礼物"); }
                 return Task.CompletedTask;
@@ -225,6 +246,7 @@ namespace BililiveRecorder.Core.Danmaku
                     // Drop profiles and unrelated protocol metadata before buffering.
                     // A large incoming profile must not discard an otherwise short comment.
                     message = new PendingMessage {
+                        ClockState = useClock ? (bridge != 0 ? "gap" : "1") : null,
                         Time = time, Text = danmakuModel.CommentText ?? string.Empty,
                         User = danmakuModel.UserName ?? string.Empty, UserId = danmakuModel.UserID,
                         Type = danmakuModel.RawObject?["info"]?[0]?[1]?.ToObject<int>() ?? 1,
@@ -247,20 +269,66 @@ namespace BililiveRecorder.Core.Danmaku
                 }
             }
             catch (Exception ex) { this.logger.Debug(ex, "忽略格式异常的弹幕"); return Task.CompletedTask; }
-            if (this.pending.Add(message, retainedBytes, (long)time, receiptGeneration, danmakuModel.MsgType == DanmakuMsgType.Comment))
-                lock (this.pumpGate) if (!this.disposedValue && (this.pump is null || this.pump.IsCompleted)) this.pump = this.PumpAsync();
+            this.Enqueue(message, retainedBytes, (long)time, receiptGeneration, danmakuModel.MsgType == DanmakuMsgType.Comment);
             return Task.CompletedTask;
+        }
+
+        private void Enqueue(PendingMessage message, int bytes, long second, int generation, bool comment)
+        {
+            var accepted = this.pending.Add(message, bytes, second, generation, comment, out var opened);
+            // A failed pump can leave a partially filled second behind. The
+            // next receipt must restart it even when no new window is opened.
+            if (opened || (accepted && this.pump?.IsCompleted == true)) this.SignalPump();
+        }
+
+        // At most one pending wakeup. Signals are sent after releasing the
+        // queue lock. No timer runs in a quiet room or after a recording stops.
+        private void SignalPump()
+        {
+            lock (this.pumpGate)
+            {
+                if (this.disposedValue) return;
+                if (this.pump is null || this.pump.IsCompleted) this.pump = this.PumpAsync();
+                if (this.pumpSignal.CurrentCount == 0) this.pumpSignal.Release();
+            }
+        }
+
+        private int NextDrainDelay()
+        {
+            var delay = double.PositiveInfinity;
+            lock (this.clocks)
+            {
+                var now = Stopwatch.GetTimestamp();
+                if (this.clocks.Count != 0)
+                    delay = (this.clockFlushAt - now) / (double)Stopwatch.Frequency;
+                if (this.bridgeUntil != 0)
+                    delay = Math.Min(delay, (this.bridgeUntil - now) / (double)Stopwatch.Frequency);
+            }
+            if (this.pending.FirstSecond is long first)
+                delay = Math.Min(delay, first + 1d - this.recordingTime());
+            return double.IsPositiveInfinity(delay) ? Timeout.Infinite
+                : (int)Math.Min(int.MaxValue, Math.Max(0, Math.Ceiling(delay * 1000d)));
         }
 
         private async Task PumpAsync()
         {
             try
             {
+                var token = this.pumpCancellation.Token;
+                await this.pumpSignal.WaitAsync(token).ConfigureAwait(false);
                 while (true)
                 {
-                    await Task.Delay(100, this.pumpCancellation.Token).ConfigureAwait(false);
-                    await this.semaphoreSlim.WaitAsync(this.pumpCancellation.Token).ConfigureAwait(false);
-                    try { await this.DrainLockedAsync(false).ConfigureAwait(false); }
+                    var delay = this.NextDrainDelay();
+                    if (delay != 0 && await this.pumpSignal.WaitAsync(delay, token).ConfigureAwait(false)) continue;
+                    await this.semaphoreSlim.WaitAsync(token).ConfigureAwait(false);
+                    try
+                    {
+                        var until = Interlocked.Read(ref this.bridgeUntil);
+                        var expired = until != 0 && Stopwatch.GetTimestamp() >= until;
+                        if (expired) this.pending.End();
+                        await this.DrainLockedAsync(expired).ConfigureAwait(false);
+                        if (expired) this.DisableCore();
+                    }
                     finally { this.semaphoreSlim.Release(); }
                 }
             }
@@ -272,11 +340,14 @@ namespace BililiveRecorder.Core.Danmaku
         {
             using var batch = this.pending.Take((long)this.recordingTime(), force);
             if (this.xmlWriter is null || this.config is null) return;
+            bool wroteClock;
             try
             {
+                wroteClock = await this.WriteClocksAsync().ConfigureAwait(false);
                 foreach (var density in batch.Density)
                 {
                     await this.xmlWriter.WriteStartElementAsync(null, "density", null).ConfigureAwait(false);
+                    if (this.clocked) await this.xmlWriter.WriteAttributeStringAsync(null, "cb", null, "1").ConfigureAwait(false);
                     await this.xmlWriter.WriteAttributeStringAsync(null, "ts", null, density.Second.ToString(System.Globalization.CultureInfo.InvariantCulture)).ConfigureAwait(false);
                     await this.xmlWriter.WriteAttributeStringAsync(null, "count", null, density.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)).ConfigureAwait(false);
                     await this.xmlWriter.WriteAttributeStringAsync(null, "kept", null, density.Kept.ToString(System.Globalization.CultureInfo.InvariantCulture)).ConfigureAwait(false);
@@ -300,7 +371,7 @@ namespace BililiveRecorder.Core.Danmaku
                 this.DisableCore();
                 return;
             }
-            if (batch.Items.Count > 0 && this.xmlWriter != null)
+            if ((wroteClock || batch.Density.Count > 0 || batch.Items.Count > 0) && this.xmlWriter != null)
             {
                 try { await this.xmlWriter.FlushAsync().ConfigureAwait(false); }
                 catch (Exception ex) { this.logger.Warning(ex, "写入弹幕时发生错误"); this.DisableCore(); }
@@ -315,6 +386,8 @@ namespace BililiveRecorder.Core.Danmaku
                 await this.xmlWriter.WriteStartElementAsync(null, "d", null).ConfigureAwait(false);
                 await this.xmlWriter.WriteAttributeStringAsync(null, "p", null,
                     FormattableString.Invariant($"{message.Time:F3},{message.Type},{message.Size},{message.Color},{message.Stamp},0,{message.UserId},0")).ConfigureAwait(false);
+                if (message.ClockState != null)
+                    await this.xmlWriter.WriteAttributeStringAsync(null, "cb", null, message.ClockState).ConfigureAwait(false);
                 await this.xmlWriter.WriteAttributeStringAsync(null, "user", null, RemoveInvalidXMLChars(message.User)).ConfigureAwait(false);
                 if(message.Raw != null) await this.xmlWriter.WriteAttributeStringAsync(null, "raw", null, RemoveInvalidXMLChars(message.Raw)).ConfigureAwait(false);
                 this.xmlWriter.WriteValue(RemoveInvalidXMLChars(message.Text));
@@ -424,7 +497,7 @@ namespace BililiveRecorder.Core.Danmaku
             await writer.WriteEndElementAsync().ConfigureAwait(false);
         }
 
-        private static void WriteStartDocument(XmlWriter writer, IRoom room)
+        private static void WriteStartDocument(XmlWriter writer, IRoom room, bool clocked)
         {
             writer.WriteStartDocument();
             writer.WriteProcessingInstruction("xml-stylesheet", "type=\"text/xsl\" href=\"#s\"");
@@ -443,6 +516,7 @@ namespace BililiveRecorder.Core.Danmaku
             writer.WriteEndElement();
 
             writer.WriteStartElement("BililiveRecorderRecordInfo");
+            if (clocked) writer.WriteAttributeString("cbclock", "1");
             writer.WriteAttributeString("roomid", room.RoomConfig.RoomId.ToString());
             writer.WriteAttributeString("shortid", room.ShortId.ToString());
             writer.WriteAttributeString("name", RemoveInvalidXMLChars(room.Name));
@@ -474,6 +548,7 @@ namespace BililiveRecorder.Core.Danmaku
                     lock (this.pumpGate) { this.disposedValue = true; this.pumpCancellation.Cancel(); }
                     this.pump?.GetAwaiter().GetResult();
                     this.pumpCancellation.Dispose();
+                    this.pumpSignal.Dispose();
                     this.semaphoreSlim.Dispose();
                     this.xmlWriter?.Close();
                     this.xmlWriter?.Dispose();

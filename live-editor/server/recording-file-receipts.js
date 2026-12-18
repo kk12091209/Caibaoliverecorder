@@ -4,6 +4,7 @@ import {createHash} from 'node:crypto';
 import {checkedFile, fingerprint, inside} from './storage-files.js';
 import {readCleanupVolume} from './cleanup-volume.js';
 import {recordingAnchor as anchor,sealRecordingContent} from './recording-content.js';
+import {matchesIndexedChat} from './interrupted-recording-receipts.js';
 
 export function initRecordingFileReceipts(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS interrupted_xml_ranges(
@@ -132,6 +133,50 @@ export async function sealWrittenRecordingFiles(store,source,[flv,xml]) {
   releaseXmlRecoveryEvidence(store,source);
 }
 
+// FileClosed is a video event. With bridged chat the XML is still owned by
+// the core until its final </i>. Remember the matched callback across restarts
+// without giving an incomplete file a cleanup fingerprint.
+async function deferClockedXml(store,source,stat,opening) {
+  const file=await fs.open(source.xml,'r');
+  try {
+    const initial=store.get('SELECT end,sha256 FROM interrupted_xml_ranges WHERE source=? AND start=-1',source.id);
+    const head=Buffer.alloc(Number(stat.size<16384n?stat.size:16384n));
+    const {bytesRead}=await file.read(head,0,head.length,0);
+    const current=await file.stat({bigint:true});
+    if (!usable(current) || anchor(current)!==anchor(stat) || bytesRead!==head.length) return true;
+    if (initial && (initial.end>bytesRead || createHash('sha256').update(head.subarray(0,initial.end)).digest('hex')!==initial.sha256)) return true;
+    if (!/<BililiveRecorderRecordInfo\s+[^>]*\bcbclock="1"/.test(head.toString('utf8'))) return false;
+    const changed=store.run(`UPDATE source_file_receipts SET opening='clock-closed:'||opening
+      WHERE source=? AND path=? AND anchor=? AND opening=? AND fingerprint=''`,
+      source.id,source.xml,anchor(stat),opening);
+    // A scan or StreamEnded webhook may have reached EOF before FileClosed.
+    const state=store.ingestor?.xmlStates?.get(source.id);
+    if (changed.changes && state?.complete) {
+      state.complete=false;state.nextCheck=0;
+      store.ingestor.queueXml(source.id);
+    }
+    return true;
+  } finally {await file.close();}
+}
+
+// Called once the ingestor has committed all complete records up to EOF.
+// Reuse its open handle and XML range hashes; never adopt an imported file,
+// a same-path replacement, or an edit to already indexed chat.
+export async function sealDeferredRecordingXml(store,source,stat,reader) {
+  return tryReceipt(store,async()=>{
+    const row=store.get(`SELECT r.opening,r.anchor,s.xmlpos FROM source_file_receipts r
+      JOIN sources s ON s.id=r.source
+      WHERE r.source=? AND r.path=? AND r.opening LIKE 'clock-closed:%'
+      AND r.fingerprint='' AND r.path=s.xml AND s.closed=2`,source.id,source.xml);
+    if (!row || !usable(stat) || row.anchor!==anchor(stat)) return false;
+    const session=store.session(source.session);
+    if (!session || !await matchesIndexedChat(store,{...source,xmlpos:row.xmlpos},reader,stat,session,null,{requireClock:true})) return false;
+    if (!await seal(store,source,source.xml,stat,new Map(),row.opening,reader)) return false;
+    releaseXmlRecoveryEvidence(store,source);
+    return true;
+  });
+}
+
 // The Bilibili core runs out of process. Bind a live opening observation to
 // its matching close. Historical scans, disabled XML and optional text logs
 // without exclusive creation evidence never create ownership records.
@@ -161,6 +206,7 @@ export async function observeCoreRecordingFiles(store,source,type,event) {
         const stat=await checkedFile(root,row.path,{missing:true});
         if (!usable(stat) || anchor(stat)!==row.anchor) return false;
         if (row.path===source.path && (!Number.isSafeInteger(event.FileSize) || BigInt(event.FileSize)!==stat.size)) return false;
+        if (row.path===source.xml && await deferClockedXml(store,source,stat,opening)) return false;
         return seal(store,source,row.path,stat,volumes,opening);
       });
       if (sealed && row.path===source.path) sealedVideo=true;

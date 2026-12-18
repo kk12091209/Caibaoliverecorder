@@ -54,6 +54,8 @@ node live-editor/scripts/build-live-resource-helper.mjs "$RESOURCES/runtime/reso
 node live-editor/scripts/build-cookie-helper.mjs "$RESOURCES/runtime/credentials/cookie-protection"
 cp -R live-editor/server live-editor/shared live-editor/dist "$RESOURCES/live-editor/"
 cp live-editor/package.json "$RESOURCES/live-editor/"
+mkdir -p "$RESOURCES/shared"
+cp shared/recording-policy.mjs "$RESOURCES/shared/"
 UPLOAD_SDK="$RESOURCES/live-editor/server/bilibili-upload-sdk.cjs"
 node live-editor/scripts/build-bilibili-upload-sdk.mjs "$UPLOAD_SDK" "$RESOURCES/licenses/bilibili-upload-sdk-NOTICES.txt"
 # Installed 0.1.6 Mac helpers require this field before replacing an app.

@@ -384,6 +384,36 @@ test('临时文件按项重试，重启后保留同路径的替换文件和新�
   await fs.access(path.join(directory,markerName));
 });
 
+test('Mac 单个临时文件禁止删除时仍清理下一项，恢复后重启可重试', {skip:process.platform!=='darwin'},async t=>{
+  const f=await fixture(t),before=f.manager();
+  const directory=await before.create('bili-export-','mac-retry');
+  const locked=path.join(directory,'part-0.mp4'),free=path.join(directory,'part-1.mp4');
+  await fs.writeFile(locked,'held');await fs.writeFile(free,'free');before.active.clear();
+  // An open handle doesn't block unlink on macOS. Restrict the parent
+  // for one real unlink only. Changing the file would invalidate its receipt.
+  const mode=(await fs.stat(directory)).mode&0o777, unlink=fs.unlink.bind(fs);
+  let denied;
+  const attempt=t.mock.method(fs,'unlink',async file=>{
+    if(file!==locked)return unlink(file);
+    await fs.chmod(directory,0o500);
+    try { return await unlink(file); }
+    catch(error){denied=error.code;throw error;}
+    finally {await fs.chmod(directory,mode);}
+  });
+  try {
+    await before.cleanupStale();
+    assert.ok(['EACCES','EPERM'].includes(denied));
+    await missing(free);
+    assert.equal(await fs.readFile(locked,'utf8'),'held');
+    const review=await before.review();
+    assert.equal(review[0].files.find(file=>file.name==='part-0.mp4').status,'waiting');
+  } finally {
+    attempt.mock.restore();
+  }
+  await f.restart().cleanupStale();
+  await missing(directory);
+});
+
 test('在 Windows 上确实持有 NTFS 删除共享锁时，下一文件仍可释放且解锁后可重试', { skip: process.platform !== 'win32' }, async t => {
   const f = await fixture(t), before = f.manager();
   const directory = await before.create('bili-export-','ntfs-fixture');

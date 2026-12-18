@@ -15,6 +15,14 @@ using Nerdbank.Streams;
 
 namespace BililiveRecorder.Core.Api.Danmaku
 {
+#if NET8_0_OR_GREATER
+    internal sealed class DanmakuGatewayUnavailableException : HttpRequestException
+    {
+        internal DanmakuGatewayUnavailableException(HttpStatusCode status, WebSocketException error)
+            : base("弹幕网关暂时不可用。", error, status) { }
+    }
+#endif
+
     internal class DanmakuTransportWebSocket : IDanmakuTransport
     {
         private readonly ClientWebSocket socket;
@@ -52,6 +60,10 @@ namespace BililiveRecorder.Core.Api.Danmaku
             this.bindAddress = bindAddress;
             this.socket = new ClientWebSocket();
             var options = this.socket.Options;
+#if NET8_0_OR_GREATER
+            // Inspect the status and Retry-After only; never log response headers.
+            options.CollectHttpResponseDetails = true;
+#endif
             options.UseDefaultCredentials = false;
             options.Credentials = null;
             options.Proxy = null;
@@ -70,25 +82,40 @@ namespace BililiveRecorder.Core.Api.Danmaku
             var b = new UriBuilder(this.Scheme, host, port, "/sub");
 
             // 连接超时 10 秒
-            var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             cts.CancelAfter(TimeSpan.FromSeconds(10));
 
 #if NET8_0_OR_GREATER
-            if (!string.IsNullOrWhiteSpace(this.bindAddress))
+            try
             {
-                var handler = HttpClientWithBindAddress.CreateHandler(this.bindAddress, useProxy: false);
-                using var invoker = new HttpMessageInvoker(handler, disposeHandler: true);
-                await this.socket.ConnectAsync(b.Uri, invoker, cts.Token).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(this.bindAddress))
+                {
+                    var handler = HttpClientWithBindAddress.CreateHandler(this.bindAddress, useProxy: false);
+                    using var invoker = new HttpMessageInvoker(handler, disposeHandler: true);
+                    await this.socket.ConnectAsync(b.Uri, invoker, cts.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    await this.socket.ConnectAsync(b.Uri, cts.Token).ConfigureAwait(false);
+                }
             }
-            else
+            catch (WebSocketException error) when (!cancellationToken.IsCancellationRequested &&
+                IsTemporaryGatewayFailure(this.socket.HttpStatusCode, this.socket.HttpResponseHeaders?.ContainsKey("Retry-After") == true))
             {
-                await this.socket.ConnectAsync(b.Uri, cts.Token).ConfigureAwait(false);
+                throw new DanmakuGatewayUnavailableException(this.socket.HttpStatusCode, error);
+            }
+            catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested && cts.IsCancellationRequested)
+            {
+                throw new TimeoutException("弹幕服务器连接超时。", error);
             }
 #else
             await this.socket.ConnectAsync(b.Uri, cts.Token).ConfigureAwait(false);
 #endif
             return this.socket.UsePipeReader();
         }
+
+        internal static bool IsTemporaryGatewayFailure(HttpStatusCode status, bool retryAfter) =>
+            !retryAfter && status is HttpStatusCode.BadGateway or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout;
 
         public async Task SendAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken = default)
             => await this.socket.SendAsync(new ArraySegment<byte>(buffer, offset, count), WebSocketMessageType.Binary, true, cancellationToken).ConfigureAwait(false);

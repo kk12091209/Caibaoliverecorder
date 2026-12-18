@@ -13,6 +13,12 @@ namespace BililiveRecorder.Core.Api.Danmaku
             Connected = false
         };
 
-        public bool Connected { get; set; }
+        internal static readonly StatusChangedEventArgs Interrupted = new StatusChangedEventArgs
+        {
+            TransportInterrupted = true
+        };
+
+        public bool Connected { get; private set; }
+        internal bool TransportInterrupted { get; private set; }
     }
 }

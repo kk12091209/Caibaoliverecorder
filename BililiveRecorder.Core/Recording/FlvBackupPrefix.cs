@@ -21,13 +21,14 @@ namespace BililiveRecorder.Core.Recording
         private IDisposable? budget;
         private Task<int>? pendingRead;
 
-        private FlvBackupPrefix(Stream input, byte[] prefix, int length, FlvSeamTimeline timeline,
+        private FlvBackupPrefix(Stream input, byte[] prefix, int length, FlvSeamTimeline timeline, FlvReadTimes readTimes,
             bool continued = false, Task<int>? pendingRead = null)
         {
             this.input = input;
             this.prefix = prefix;
             this.length = length;
             this.Timeline = timeline;
+            this.ReadTimes = readTimes;
             this.HasContinuedMedia = continued;
             this.pendingRead = pendingRead;
             if (pendingRead != null) ObserveReadFailure(pendingRead);
@@ -35,6 +36,7 @@ namespace BililiveRecorder.Core.Recording
 
         internal int BufferedBytes => this.length;
         internal FlvSeamTimeline Timeline { get; }
+        internal FlvReadTimes ReadTimes { get; }
         internal bool HasContinuedMedia { get; }
         internal void HoldBudget(IDisposable lease) => this.budget = lease;
         internal void ReleaseBudget() => Interlocked.Exchange(ref this.budget, null)?.Dispose();
@@ -48,6 +50,7 @@ namespace BililiveRecorder.Core.Recording
             var keyframes = 0;
             var hasAvcHeader = false;
             var timeline = new FlvSeamTimeline();
+            var readTimes = new FlvReadTimes();
             long? reviewedVideo = null, reviewedAudio = null;
             var clock = evaluate == null ? null : Stopwatch.StartNew();
             long? sampledAt = null;
@@ -70,16 +73,17 @@ namespace BililiveRecorder.Core.Recording
                 {
                     if (token.IsCancellationRequested) ObserveReadFailure(read);
                     token.ThrowIfCancellationRequested();
-                    return new FlvBackupPrefix(input, data, length, timeline, Continued(), read);
+                    return new FlvBackupPrefix(input, data, length, timeline, readTimes, Continued(), read);
                 }
                 var count = await read.ConfigureAwait(false);
                 var receivedAt = clock?.ElapsedMilliseconds ?? 0;
                 if (count == 0)
                 {
-                    if (observationDeadline != null) return new FlvBackupPrefix(input, data, length, timeline, Continued());
+                    if (observationDeadline != null) return new FlvBackupPrefix(input, data, length, timeline, readTimes, Continued());
                     throw new EndOfStreamException("备线在提供有效音视频前结束");
                 }
                 length += count;
+                readTimes.Received(length, Stopwatch.GetTimestamp(), false);
                 onRead?.Invoke(count);
                 var beforeVideo = timeline.LastVideo;
                 var beforeAudio = timeline.LastAudio;
@@ -134,7 +138,7 @@ namespace BililiveRecorder.Core.Recording
                             (!reviewedVideo.HasValue || video - reviewedVideo >= 120 || audio - reviewedAudio >= 120))
                         {
                             if (evaluate?.Invoke(timeline) != FlvBackupFit.Stale)
-                                return new FlvBackupPrefix(input, data, length, timeline, Continued());
+                                return new FlvBackupPrefix(input, data, length, timeline, readTimes, Continued());
                             reviewedVideo = video;
                             reviewedAudio = audio;
                         }
@@ -145,11 +149,11 @@ namespace BililiveRecorder.Core.Recording
                 if (observationDeadline?.IsCompleted == true)
                 {
                     token.ThrowIfCancellationRequested();
-                    return new FlvBackupPrefix(input, data, length, timeline, Continued());
+                    return new FlvBackupPrefix(input, data, length, timeline, readTimes, Continued());
                 }
             }
 
-            if (observationDeadline != null) return new FlvBackupPrefix(input, data, length, timeline, Continued());
+            if (observationDeadline != null) return new FlvBackupPrefix(input, data, length, timeline, readTimes, Continued());
             throw new InvalidDataException(requireAudio && keyframes >= 2
                 ? "备线未能在预收上限内提供有效音频"
                 : "备线未能在预收上限内提供有效关键帧");
@@ -220,6 +224,7 @@ namespace BililiveRecorder.Core.Recording
             this.pendingRead = null;
             if (count == 0) this.prefix = null;
             this.length += count;
+            this.ReadTimes.Received(this.length, Stopwatch.GetTimestamp(), false);
             return count != 0;
         }
 

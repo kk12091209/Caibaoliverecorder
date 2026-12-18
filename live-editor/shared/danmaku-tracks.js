@@ -8,8 +8,18 @@ export const danmakuGap = size => Math.max(12, Math.ceil(size * 0.6));
 // Reserve more than a glyph's advance, including outline and font overhang.
 // Imported fonts supply their maximum horizontal advance in em units.
 export function danmakuTextWidth(text, size, font) {
+  return textAdvance(danmakuText(text), size, font);
+}
+
+// Count the same Unicode code points as string iteration, without creating
+// an array of glyphs or sanitizing already normalized layout text twice.
+function textAdvance(text, size, font) {
   const ratio = Math.max(1.25, Number(font?.advanceRatio) || 0);
-  return Math.ceil([...danmakuText(text)].length * size * ratio + 8);
+  let length = text.length;
+  for (let i = 0; i < text.length - 1; i++) {
+    if (text.codePointAt(i) > 0xffff) { length--; i++; }
+  }
+  return Math.ceil(length * size * ratio + 8);
 }
 
 // Breadth-first gap splitting uses both halves before filling adjacent rows.
@@ -39,29 +49,40 @@ export function* scrollingTrackEvents(messages, { width, height, clipTop = 0, cl
   const slotOrder = trackOrder(slots), rowSlot = lane => lanes > 1 ? lane * subdivisions : Math.round((slots - 1) / 2);
   const scores = new Float64Array(slots), peaks = new Float64Array(slots);
   const collisionScratch = new Float64Array(8);
+  // Many dense rows share one rounded baseline. Cache their vertical factors
+  // only within this layout and only for the unmodified, standard-size grid.
+  // Keep the original accumulation order and double precision for ties.
+  const normalStep = slots > 1 ? (lastY - firstY) / (slots - 1) : lineHeight;
+  const overlaps = slots <= 129 && normalStep > 0 && normalStep * 6 <= glyphHeight ? new Map() : null;
   // The server already orders its admitted messages. Browser callers retain
   // the public unsorted-input behavior; a checkpoint is private to one layout.
   const feed = ordered ? messages : messages.map((message, index) => ({ ...message, id: message.id ?? String(index) }))
     .sort((a, b) => a.time - b.time || (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0));
   let previousEntry = state.previousEntry ?? -Infinity;
+  const maxDelay = .5 * duration / DANMAKU_SECONDS, entryStep = .01 * duration / DANMAKU_SECONDS;
   let index=0;
   for (const raw of feed) {
     const original=raw.id==null?{...raw,id:String(index)}:raw;index++;
-    const presentation=highlightPresentation(original,size,highlightStyle),text=danmakuText(presentation.text);
-    const message=original.highlighted===true?{...original,fontSize:presentation.fontSize,renderColor:presentation.renderColor}:original,fontSize=presentation.fontSize,currentHeight=fontSize*1.4+4;
+    let message = original, fontSize = size, text;
+    if (original.highlighted === true) {
+      const presentation = highlightPresentation(original, size, highlightStyle);
+      fontSize = presentation.fontSize;
+      text = danmakuText(presentation.text);
+      message = { ...original, fontSize, renderColor: presentation.renderColor };
+    } else text = danmakuText(original.text);
+    const currentHeight = fontSize * 1.4 + 4;
     const allowedBottom=Math.max(clipTop,clipBottom-20-currentHeight),currentFirst=message.highlighted?Math.min(firstY,allowedBottom):firstY;
     const currentLast=message.highlighted?Math.max(currentFirst,Math.min(lastY,allowedBottom)):lastY;
     const step=slots>1?(currentLast-currentFirst)/(slots-1):lineHeight,slotY=slot=>currentFirst+slot*step;
     const painted = measure?.(text,fontSize);
     // Browser measurement only sizes a sprite; layout and velocity are shared.
-    const textWidth = danmakuTextWidth(text, fontSize, font), old = previous.get(message.id);
+    const textWidth = textAdvance(text, fontSize, font), old = previous.get(message.id);
     // Integer timestamps can put an entire second's messages on one instant.
     // Spread that burst by 10 ms per comment, capped at half a second. Keep
     // the original timestamp and end, so no delay backlog or extra video tail.
-    const maxDelay = .5 * duration / DANMAKU_SECONDS, entryStep = .01 * duration / DANMAKU_SECONDS;
     const entry = Math.min(message.time + maxDelay, Math.max(message.time, previousEntry + entryStep));
     const entryDelay = old && old.time === message.time && old.textWidth === textWidth &&
-      Math.abs(old.end - old.time - duration) < 1e-8 && Number.isFinite(old.entryDelay) && old.entryDelay >= 0 && old.entryDelay <= maxDelay ? old.entryDelay : Number((entry - message.time).toFixed(6));
+      Math.abs(old.end - old.time - duration) < 1e-8 && Number.isFinite(old.entryDelay) && old.entryDelay >= 0 && old.entryDelay <= maxDelay ? old.entryDelay : entry === message.time ? 0 : Number((entry - message.time).toFixed(6));
     state.previousEntry = previousEntry = message.time + entryDelay;
     const speed = (width + textWidth) / (duration - entryDelay);
     // Reuse already displayed positions before doing any collision scoring.
@@ -75,6 +96,7 @@ export function* scrollingTrackEvents(messages, { width, height, clipTop = 0, cl
     }
     let remaining = 0;
     scores.fill(0); peaks.fill(0);
+    const regular = overlaps && currentHeight === glyphHeight && currentFirst === firstY && step === normalStep;
     for (const before of active) {
       if (before.end <= message.time) continue;
       active[remaining++] = before;
@@ -82,6 +104,25 @@ export function* scrollingTrackEvents(messages, { width, height, clipTop = 0, cl
       if (!weight) continue;
       const y = before.y;
       const beforeHeight=before.glyphHeight??glyphHeight;
+      if (regular && beforeHeight === glyphHeight) {
+        let factors = overlaps.get(y);
+        if (!factors && overlaps.size < slots) {
+          const first = Math.max(0, Math.ceil((y-glyphHeight-firstY)/step));
+          const last = Math.min(slots-1, Math.floor((y+glyphHeight-firstY)/step));
+          const values = new Float64Array(Math.max(0, last - first + 1));
+          for (let slot = first; slot <= last; slot++) values[slot-first] = Math.max(0, 1-Math.abs(slotY(slot)-y)/glyphHeight);
+          factors = { first, values };
+          overlaps.set(y, factors);
+        }
+        if (factors) {
+          const { first, values } = factors;
+          for (let i = 0; i < values.length; i++) {
+            const slot = first + i, cost = weight * values[i];
+            scores[slot] += cost; peaks[slot] = Math.max(peaks[slot], cost);
+          }
+          continue;
+        }
+      }
       const first = step>0?Math.max(0, Math.ceil((y-currentHeight-currentFirst)/step)):0;
       const last = step>0?Math.min(slots-1,Math.floor((y+beforeHeight-currentFirst)/step)):slots-1;
       for (let slot = first; slot <= last; slot++) {

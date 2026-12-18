@@ -178,3 +178,100 @@ test('连麦索引轮转已选择场次的各个原片，并跳过删除的场�
   store.run("UPDATE sessions SET deleted_at='deleted' WHERE id=?",session.id);
   visited.length=0; await ingestor.tick(); assert.deepEqual(visited,[]);
 });
+
+test('large chat reads yield at complete records and resume after an injected mid-read rollback',async t=>{
+  const rows=Array.from({length:1700},(_,i)=>message(i,'测试🌟'+i));
+  const huge='<gift ts="120">'+('天'.repeat(80000))+'</gift>';
+  const text='<i>'+rows.slice(0,512).join('')+huge+rows.slice(512).join('')+'</i>';
+  const {store,source,ingestor}=await setup(t,text);
+  store.db.exec(`CREATE TEMP TRIGGER stop_chat BEFORE INSERT ON danmaku WHEN NEW.text='测试🌟800'
+    BEGIN SELECT RAISE(ABORT,'simulated index error'); END;`);
+  await assert.rejects(ingestor.readDanmaku(source),/simulated index error/);
+  const before=store.get('SELECT xmlpos FROM sources WHERE id=?',source.id).xmlpos;
+  assert.ok(before>0&&before<Buffer.byteLength(text)-4);
+  assert.equal(store.get('SELECT pos FROM sender_index_sources WHERE source=?',source.id).pos,before);
+  assert.equal(store.get('SELECT pos FROM gift_sender_index_sources WHERE source=?',source.id).pos,before);
+  assert.equal(ingestor.xmlStates.get(source.id).complete,false);
+  store.db.exec('DROP TRIGGER stop_chat');
+  const resumed=new Ingestor(store);
+  await resumed.readDanmaku(source);
+  assert.equal(resumed.xmlStates.get(source.id).complete,true);
+  assert.equal(store.get('SELECT xmlpos FROM sources WHERE id=?',source.id).xmlpos,Buffer.byteLength(text)-4);
+  assert.equal(store.get('SELECT COUNT(*) AS count FROM danmaku').count,rows.length);
+  const bytes=Buffer.from(text);
+  for(const i of [0,510,511,512,513,800,1699]){
+    const id=createHash('sha256').update(source.id+':'+bytes.indexOf(Buffer.from(rows[i]))).digest('hex').slice(0,32);
+    assert.equal(store.get('SELECT text FROM danmaku WHERE id=?',id).text,'测试🌟'+i);
+  }
+  assert.equal(await fs.readFile(source.xml,'utf8'),text);
+  resumed.stop();
+});
+
+test('an asynchronous delete between batches stops the remaining import before it can repopulate the session',async t=>{
+  const xml='<i>'+Array.from({length:1600},(_,i)=>message(i,'批量消息'+i)).join('')+'</i>';
+  const {ingestor,store,session,source}=await setup(t,xml);
+  const transaction=store.transaction.bind(store);
+  let removed=false;
+  store.transaction=fn=>{
+    const res=transaction(fn);
+    if(!removed) setImmediate(()=>{
+      removed=true;
+      store.run("UPDATE sessions SET deleted_at='deleted' WHERE id=?",session.id);
+      store.run('DELETE FROM danmaku WHERE session=?',session.id);
+    });
+    return res;
+  };
+  await ingestor.readDanmaku(source);
+  assert.ok(removed);
+  assert.equal(store.get('SELECT COUNT(*) n FROM danmaku').n,0);
+  assert.equal(ingestor.xmlStates.get(source.id).complete,false);
+});
+
+test('a recovering archive shares the turn with a live recording and a long XML event never stalls the cursor',async t=>{
+  const {store,session,ingestor,root,source}=await setup(t,'<i>'+message(0,'归档')+'</i>');
+  const first=store.addSource(session.id,path.join(root,'room-a.flv'));
+  const second=store.addSource(session.id,path.join(root,'room-b.flv'));
+  await Promise.all([first,second].map(row=>fs.writeFile(row.path,FLV_HEADER)));
+  const body='<i>'+Array.from({length:4800},(_,i)=>message(i,'多字节标记🐼'+i)).join('')+
+    '<gift ts="8000">'+('甲'.repeat(70000))+'</gift>'+message(5000,'末条');
+  await fs.writeFile(first.xml,body);
+  await fs.writeFile(second.xml,'<i>'+message(3,'另一房间'));
+  const positions=[];
+  const index=ingestor.indexChatBatch.bind(ingestor);
+  t.mock.method(ingestor,'indexChatBatch', (row,...args)=>{
+    const pos=index(row,...args);
+    positions.push({id:row.id,pos});return pos;
+  });
+  await ingestor.tick();
+  for (let i=0;i<20 && store.get('SELECT xmlpos FROM sources WHERE id=?',first.id).xmlpos<Buffer.byteLength(body);i++)
+    await ingestor.tick();
+  const aEnd=positions.findIndex(row=>row.id===first.id && row.pos===Buffer.byteLength(body));
+  assert.ok(aEnd>0);
+  for(const row of [second,source]){
+    const at=positions.findIndex(x=>x.id===row.id);
+    assert.ok(at>=0&&at<aEnd);
+  }
+  assert.equal(store.get('SELECT COUNT(*) n FROM danmaku WHERE source=?',first.id).n,4801);
+  assert.equal(store.get('SELECT COUNT(*) n FROM danmaku WHERE source=?',second.id).n,1);
+  assert.equal(store.get('SELECT COUNT(*) n FROM danmaku WHERE source=?',source.id).n,1);
+});
+
+test('after restart a pending gap and its siblings are checked before cold history',async t=>{
+  const {root,store,ingestor}=await setup(t,'<i></i>');
+  const archive=store.createSession({status:'finished'});
+  for(let i=0;i<30;i++){
+    const old=store.addSource(archive.id,path.join(root,'archived-'+i+'.flv'));
+    store.run('UPDATE sources SET closed=2 WHERE id=?',old.id);
+  }
+  const waiting=store.createSession({status:'waiting',room:123});
+  const a=store.addSource(waiting.id,path.join(root,'early.flv'));
+  const b=store.addSource(waiting.id,path.join(root,'late.flv'),5);
+  store.run('UPDATE sources SET closed=2 WHERE session=?',waiting.id);
+  store.run("INSERT INTO danmaku VALUES('gap',?,?,4,'u','g','cb-gap','1')",waiting.id,a.id);
+  store.run("INSERT INTO bili_chat_cleanup VALUES('gap',?,4)",waiting.id);
+  const visited=[];
+  t.mock.method(ingestor,'readDanmaku',async row=>{visited.push(row.id);});
+  await ingestor.tick();
+  assert.deepEqual(new Set(visited.slice(0,2)),new Set([a.id,b.id]));
+  assert.equal(visited.length,4);
+});

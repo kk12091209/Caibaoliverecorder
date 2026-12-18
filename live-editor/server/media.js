@@ -1,4 +1,5 @@
 import { stopChild } from './child-stop.js';
+import {beginAssSample,renderAss} from './dense-ass.js';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { DanmakuFonts, danmakuAssSize } from './danmaku-font.js';
@@ -55,8 +56,11 @@ export function presentationClock(sources,source,start,end,base,rate,{danmaku=fa
   return `settb=AVTB,setpts=PTS+(${base+phase})/TB,tpad=stop_mode=clone:stop_duration=0.2,fps=fps=${rate}:start_time=${span.from}:round=near,trim=start=${span.from}:end=${span.to},${danmaku?'settb=AVTB,':''}setpts=PTS-${base}/TB`;
 }
 
+const assDigits = Array.from({length: 100}, (_, n) => String(n).padStart(2, '0'));
+const pad = value => assDigits[value] ?? String(value).padStart(2, '0');
+const assHex = Array.from({length: 256}, (_, n) => n.toString(16).toUpperCase().padStart(2, '0'));
 function assTime(centiseconds) {
-  const seconds=Math.floor(centiseconds/100),pad=value=>String(value).padStart(2,'0');
+  const seconds=Math.floor(centiseconds/100);
   return `${Math.floor(seconds/3600)}:${pad(Math.floor(seconds/60)%60)}:${pad(seconds%60)}.${pad(centiseconds%100)}`;
 }
 export function assText(messages, width = 1280, height = 720, font = null, style,highlightStyle) {
@@ -77,7 +81,7 @@ export function assText(messages, width = 1280, height = 720, font = null, style
     const t1=Math.max(0,Math.round((m.time+delay)*1000)-startCs*10),t2=endMs-startCs*10;
     const movement=delay||t1||t2%10?`,${t1},${t2}`:'';
     const highlighted=m.highlighted===true,color=Number.isFinite(m.renderColor)?m.renderColor:16777215;
-    const bgr=[color&255,color>>8&255,color>>16&255].map(v=>v.toString(16).padStart(2,'0')).join('').toUpperCase();
+    const bgr=highlighted ? assHex[color&255]+assHex[color>>8&255]+assHex[color>>16&255] : '';
     const decoration=`${Number.isFinite(m.fontSize)?'\\fs'+danmakuAssSize(m.fontSize,font):''}${highlighted?'\\1c&H'+bgr+'&':''}`;
     return `Dialogue: 0,${assTime(startCs)},${assTime(endCs)},Default,,0,0,0,,{\\move(${startX},${y},${xEnd},${y}${movement})${clip}${decoration}}${content}\n`;
   }).join('');
@@ -274,7 +278,10 @@ export class Media {
   process(args, options={}) {
     const signal=Media.prototype.exportSignal.call(this,options.signal),{background,interactive}=options;
     return this.scheduled(interactive?'interactive':background?'background':'foreground',signal,
-      ()=>this.processInternal(args,{...options,signal}),options.stage||'media');
+      ()=>{
+        options.parallelAss?.checkStart();
+        return this.processInternal(args,{...options,signal});
+      },options.stage||'media');
   }
   async processExportVideo(args, options) {
     const index=args.findIndex(arg=>arg==='-vf'||arg==='-filter_complex');
@@ -289,7 +296,7 @@ export class Media {
       await fs.unlink(location).catch(()=>{});
     }
   }
-  processInternal(args, { input, output, signal, progress, cwd, background=false, interactive=false, idleMs=120000 } = {}) {
+  processInternal(args, { input, output, signal, progress, cwd, background=false, interactive=false, idleMs=120000, parallelAss } = {}) {
     signal=Media.prototype.exportSignal.call(this,signal);
     const exportSignal=this.exportContext?.getStore()?.controller.signal;
     if(this.closed)return Promise.reject(new Error('视频服务已关闭。'));
@@ -335,6 +342,21 @@ export class Media {
     signal?.addEventListener('abort', abort, { once: true });
     const touch=()=>{if(ioController.signal.aborted)return;clearTimeout(idleTimer);idleTimer=setTimeout(()=>{stalled=true;abort();},idleMs);idleTimer.unref?.();};
     const progressPipe=args.some((value,index)=>value==='-progress'&&args[index+1]==='pipe:2')?child.stderr:child.stdio[3];
+    // An in-flight filter graph cannot change width without restarting its
+    // encoder. Yield CPU on genuine progress notifications instead. No new
+    // polling timer, no lost output and no effect on the recorder process.
+    if (parallelAss && progressPipe) {
+      const yieldOnPressure=()=>{
+        if (child.killed || child.exitCode!=null || child.signalCode!=null || !child.pid) return;
+        try {
+          if (!parallelAss.shouldYield()) return;
+          progressPipe.off('data',yieldOnPressure);
+          os.setPriority(child.pid,os.constants.priority.PRIORITY_LOW);
+        } catch { /* Scheduling is best effort and must never fail an export. */ }
+      };
+      progressPipe.on('data',yieldOnPressure);
+      child.once('close',()=>progressPipe.off('data',yieldOnPressure));
+    }
     progressPipe?.on('data',bytes=>{tail+=bytes;const lines=tail.split('\n');tail=lines.pop().slice(-1000);for(const line of lines){const match=/^(frame|out_time_us|total_size)=(\d+)$/.exec(line);if(match&&counters.get(match[1])!==match[2]){counters.set(match[1],match[2]);touch();}}});
     touch();
     const inputDone = inputStream ? pipeline(inputStream, child.stdin).catch(e => { if (!['EPIPE','ERR_STREAM_DESTROYED','ERR_STREAM_PREMATURE_CLOSE'].includes(e.code) && !signal?.aborted) { stopChild(child); throw e; } }) : (child.stdin.end(), Promise.resolve());
@@ -1059,6 +1081,9 @@ export class Media {
     if(job.scope==='full')job.recordingSeamKey=recordingSeamKey(sources);
     const firstSegment=exportSegments(sources,job.ranges,job.scope)[0];
     if(!firstSegment)throw new Error('选段中没有已录制的画面。');
+    const cpuStart=process.platform==='darwin' && this.exportAcceleration!=='software' &&
+      job.mode!=='clean' && !job.autoPost && !job.gifts?.length && firstSegment.source.closed===2 &&
+      firstSegment.to-firstSegment.from>=10 && job.danmakuStyle?.fps!==30 ? beginAssSample() : undefined;
     const first=firstSegment.source,info=await this.probeSource(first,firstSegment.from);
     const sourcePlan=await sourceExportPlan(this,job,sources,info);
     const copyClean=sourcePlan.canCopyOriginal;
@@ -1125,7 +1150,7 @@ export class Media {
       }
     }
     if(cpuCheckpointed()&&!(copyClean&&cleanOnly))return await exportCpu();
-    try { file=await this.encodeJob(job,encoder,{first,info,copyClean,sourcePlan}); }
+    try { file=await this.encodeJob(job,encoder,{first,info,copyClean,sourcePlan,cpuStart}); }
     catch(e) {
       this.assertExportActive();
       if(['action','temporary'].includes(mediaFailure(e)))throw e;
@@ -1262,13 +1287,18 @@ export class Media {
           return {...event,time:event.time<=start?Math.min(event.time,start-labelPadding):event.time,
             end:event.end>=end?Math.max(event.end,end+labelPadding):event.end};
         });
+        let messages, ass='';
         if(writeDanmaku) {
-          const messages=visibleComments(chatLayout,{excluded,filterLottery:job.filterLottery!==false},start,end);
+          messages=visibleComments(chatLayout,{excluded,filterLottery:job.filterLottery!==false},start,end);
           // ASS uses the input clock, which starts at the preceding keyframe.
           const window={base,from:start,to:end};
           const gifts=giftTrack ? giftSubtitles(giftTrack,width,height,job.giftStyle,window)
             : giftAss(job.gifts||[],width,height,window);
-          await fs.writeFile(path.join(workDir,subFile),assText(messages.map(m=>({...m,time:m.time-base,end:m.end-base})),width,height,layoutFont,job.danmakuStyle)+gifts);
+          if(messages.length || gifts || sourceInfo.pixelFormat!=='yuv420p' || shownLabels.length || job.gifts?.length) {
+            const timed=base===0 ? messages : messages.map(m=>({...m,time:m.time-base,end:m.end-base}));
+            await fs.writeFile(path.join(workDir,subFile),assText(timed,width,height,layoutFont,job.danmakuStyle)+gifts);
+            ass=`ass=${subFile}${fontDirectory?':fontsdir='+fontDirectory:''}`;
+          }
         }
         const cameraEvents=blockCameraEvents(job.cameraEvents,source.id,start,end);
         const geometry=recordingLayoutFilter(cameraEvents,job.recordingStyle??originalRecordingStyle(),width,height,
@@ -1291,7 +1321,7 @@ export class Media {
         const cleanClock=joined&&writeClean?presentationClock(sources,source,start,end,base,cleanFps):'';
         const bakedClock=joined?presentationClock(sources,source,start,end,base,fps,{danmaku:true}):`fps=${fps}`;
         const finish=joined?',setpts=PTS-STARTPTS':padding;
-        const overlayFilter=`${bakedClock},ass=${subFile}${fontDirectory?':fontsdir='+fontDirectory:''}`+(giftFilter?','+giftFilter:'');
+        const overlayFilter=[bakedClock,ass,giftFilter].filter(Boolean).join(',');
         const mux=singlePart&&!videoOnly?['-movflags','+faststart']:[];
         const audio=videoOnly?['-an']:['-map','0:a:0?',...(copyAudio?['-c:a','copy']:['-c:a','aac','-b:a','192k'])];
         const encode=(map,file,baked=false)=>{
@@ -1318,9 +1348,19 @@ export class Media {
           if(chain||videoOnly)filters=['-filter_threads','2','-vf',(chain||'null')+finish];
           outputs=encode('0:v:0',dual&&writeDanmaku?bakedOut:out,writeDanmaku);
         }
+        const parallel=ass && encoder.hardware && !job.autoPost && source.closed===2 && singlePart && !videoOnly &&
+          (bakedOnly || both) && !cleanTrim && !trimMixedClip && !job.gifts?.length && !shownLabels.length &&
+          filter==='null' && sourceInfo.pixelFormat==='yuv420p';
+        // When a clean encode is needed, retain the original split upstream of
+        // the subtitle clock. Only the overlay branch is eligible for fan-out.
+        const before=both && !copyClean ? `null,split=2[clean][overlay];[overlay]${bakedClock}` : bakedClock;
+        const spec=parallel ? {before,ass,events:messages,from:start,to:end,width,height,fps,encoder,cpuStart:prepared.cpuStart,
+          size:danmakuGeometry(height,job.danmakuStyle).size} : null;
         try{
-          await this.processExportVideo(['-stats_period','1','-progress','pipe:2','-nostats',...(joined||clipInput||trimMixedClip?['-copyts']:[]),'-fflags','+genpts','-threads','2','-f','flv','-i','pipe:0',...filters,...outputs],
-            {cwd:workDir,input:clipInput?clipInput.open():sourceStream(this.store,source.id,start,end),stage:copyClean&&job.mode==='clean'?'copy':'render',progress:log=>{
+          await renderAss(this,spec,(graph,parallelAss)=>{
+            const rendered=graph && !both ? encode('[danmaku]',out,true) : outputs;
+            return this.processExportVideo(['-stats_period','1','-progress','pipe:2','-nostats',...(joined||clipInput||trimMixedClip?['-copyts']:[]),'-fflags','+genpts','-threads','2','-f','flv','-i','pipe:0',...(graph||filters),...rendered],
+            {cwd:workDir,parallelAss,input:clipInput?clipInput.open():sourceStream(this.store,source.id,start,end),stage:copyClean&&job.mode==='clean'?'copy':'render',progress:log=>{
               if(this.closed)return;
               const matches=[...log.matchAll(/(?:^|\n)out_time_us=(\d+)/g)],seconds=Number(matches.at(-1)?.[1])/1000000;
               if(!Number.isFinite(seconds)||Date.now()-lastProgress<750)return;
@@ -1328,6 +1368,7 @@ export class Media {
               const progress=outputOffset+(start-from)+Math.max(0,Math.min(end-start,seconds));
               this.store.run('UPDATE jobs SET progress=MAX(progress,?) WHERE id=?',Math.min(.94,.01+.93*progress/totalDuration),job.id);
             }});
+          });
         }catch(error){
           if(error.code==='EXPORT_OVERLAY_EXPRESSION'){
             const layers=error.filter==='drawbox'?['连麦头像']:[

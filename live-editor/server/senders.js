@@ -10,14 +10,14 @@ export function installSenders(store){store.db.exec(`
  CREATE TABLE IF NOT EXISTS gift_sender_index_sources(source TEXT PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,pos INTEGER NOT NULL);
 `);store.senders=new SenderIndex(store);}
 
-export function senderFromXml(attributes,source,store,state={}){
+export function senderFromXml(attributes,source,store,state={},fields){
   // Cache only the session fallback. A record can still declare its own platform.
   const origin=state.senderPlatform??=(store.setting('xiaohongshu-session:'+source.session)?'xiaohongshu':
     store.setting('douyin-session:'+source.session)?'douyin':'bilibili');
   const platform=attributes.platform==='xiaohongshu'||origin==='xiaohongshu'?'xiaohongshu':
     attributes.platform==='douyin'||origin==='douyin'?'douyin':'bilibili';
   // Old Douyin XML used uid for the message ID. Never mistake it for a user ID.
-  const id=platform!=='bilibili'?attributes.sender_id:(attributes.p||'').split(',')[6];
+  const id=platform!=='bilibili'?attributes.sender_id:(fields??(attributes.p||'').split(','))[6];
   return (platform==='xiaohongshu'?/^[a-f0-9]{24}$/:/^[1-9]\d{0,30}$/).test(id||'')?{platform,uid:id}:null;
 }
 

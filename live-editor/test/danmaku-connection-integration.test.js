@@ -11,6 +11,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {DailyDiagnostics} from '../server/diagnostics.js';
 import {Store} from '../server/store.js';
 import {Ingestor} from '../server/ingest.js';
+import {chatEventsWithOffsets,chatMessageId} from '../server/chat-xml.js';
 import {stopChild} from '../server/child-stop.js';
 import {availableLocalPort} from '../server/local-endpoint.js';
 
@@ -79,7 +80,7 @@ test('real core survives rejected auth, missing auth and missing heartbeats whil
  async function files(dir){const out=[];for(const e of await fs.readdir(dir,{withFileTypes:true})){const p=path.join(dir,e.name);if(e.isDirectory())out.push(...await files(p));else if(p.endsWith('.flv'))out.push(p);}return out;}
  await until(async()=>{video=(await files(directory))[0];return !!video;},'Local fixture video did not start. '+coreErrors,30000);
  firstVideoPath=video;const firstBytes=(await fs.stat(video)).size;
- store=new Store(path.join(root,'index'));const session=store.createSession({room:25034104});store.addSource(session.id,video);ingestor=new Ingestor(store);ingestor.start();
+ store=new Store(path.join(root,'index'));const session=store.createSession({room:25034104});const source=store.addSource(session.id,video);ingestor=new Ingestor(store);ingestor.start();
  await until(()=>connections>=3,'Authentication rejection/timeout did not reconnect',35000);
  await until(()=>store.get('SELECT count(*) AS n FROM danmaku').n>0,'Authenticated comments were not indexed');
  assert.equal(videoRequests,1);assert.equal((await files(directory)).length,1);assert.ok((await fs.stat(video)).size>firstBytes);
@@ -93,7 +94,19 @@ test('real core survives rejected auth, missing auth and missing heartbeats whil
  const logs=await fs.readdir(log.directory);const text=(await Promise.all(logs.filter(x=>x.endsWith('.txt')).map(x=>fs.readFile(path.join(log.directory,x),'utf8')))).join('\n');
  for(const expected of ['弹幕认证被拒绝','代码 -101','弹幕认证等待超时','弹幕心跳回应超时','已收到首条普通弹幕'])assert.ok(text.includes(expected),expected);
  for(const sensitive of ['fixture-protocol-secret','fixture-response-secret','fixture-viewer'])assert.ok(!text.includes(sensitive));
- const count=store.get('SELECT count(*) AS n FROM danmaku').n;
- const result={platform:process.platform,connections,danmakuRequests,videoRequests,videoFiles:1,xmlComments:(xml.match(/<d /g)||[]).length,indexedComments:count,authenticationRejection:'passed',authenticationTimeout:'passed',heartbeatRecovery:'passed',continuousVideo:'passed',sanitizedLogs:'passed'};
+ // The standalone fixture does not forward FileClosed. Until this signal the
+ // newest comments may correctly be waiting for a later video clock.
+ const liveRows=store.get('SELECT count(*) AS n FROM danmaku').n;
+ const livePending=store.get('SELECT count(*) AS n FROM bili_chat_wait').n;
+ store.run('UPDATE sources SET closed=1 WHERE id=? AND closed=0',source.id);
+ await until(()=>store.get('SELECT closed FROM sources WHERE id=?',source.id).closed===2 &&
+   ingestor.xmlStates.get(source.id)?.complete,'Final XML and video did not seal',15000);
+ const expected=[...chatEventsWithOffsets(xml,0)].filter(({match})=>match[1]==='d').map(({offset})=>chatMessageId(source,offset));
+ const ids=store.all('SELECT id FROM danmaku WHERE source=? ORDER BY id',source.id).map(row=>row.id);
+ assert.equal(expected.length,(xml.match(/<d /g)||[]).length);
+ assert.deepEqual(ids,expected.sort());
+ assert.equal(store.get('SELECT count(*) AS n FROM bili_chat_wait').n,0);
+ assert.equal(await fs.readFile(source.xml,'utf8'),xml);
+ const result={platform:process.platform,connections,danmakuRequests,videoRequests,videoFiles:1,liveRows,livePending,xmlComments:expected.length,indexedComments:ids.length,authenticationRejection:'passed',authenticationTimeout:'passed',heartbeatRecovery:'passed',continuousVideo:'passed',sanitizedLogs:'passed'};
  console.log(JSON.stringify(result));if(process.env.CAIBO_CHAT_REPORT)await fs.writeFile(process.env.CAIBO_CHAT_REPORT,JSON.stringify(result,null,2)+'\n');
 });

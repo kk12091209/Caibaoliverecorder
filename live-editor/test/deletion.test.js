@@ -90,6 +90,24 @@ test('Windows 大小写不同的来源路径仍作为同一共享文件保护', 
   await f.store.deleteSession(f.session.id, true); await fs.access(f.original); await fs.access(f.xml); await missing(f.chunk);
 });
 
+test('Mac 在忽略大小写的卷上保留另一场次引用的原片和 XML', {skip:process.platform!=='darwin'}, async t=>{
+  const f=await setup('mac-case-sharing',{archive:false});
+  const alias=path.join(path.dirname(f.original),'ORIGINAL.FLV');
+  assert.notEqual(alias,f.original);
+  const actual=await fs.stat(f.original,{bigint:true});
+  const otherPath=await fs.stat(alias,{bigint:true}).catch(error=>{
+    if(error.code!=='ENOENT')throw error;
+  });
+  if(!otherPath)return t.skip('测试目录位于区分大小写的卷');
+  assert.deepEqual([actual.dev,actual.ino],[otherPath.dev,otherPath.ino]);
+  const other=f.store.createSession({status:'finished'});
+  const source=f.store.addSource(other.id,alias,0,new Date().toISOString(),true);
+  f.store.run('UPDATE sources SET closed=2 WHERE id=?',source.id);
+  await f.store.deleteSession(f.session.id,true);
+  await fs.access(alias);await fs.access(f.xml);await missing(f.chunk);
+  assert.ok(f.store.session(other.id));
+});
+
 test('通过目录别名共享的原片日志和导出凭据记录的成片一同保留', async () => {
   const f=await setup('published-and-shared-log',{archive:false});
   const other=f.store.createSession({status:'finished'}), alias=path.join(f.store.root,'imported-room');

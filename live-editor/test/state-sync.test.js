@@ -67,3 +67,25 @@ test('heartbeats keep a quiet stream healthy, patches merge and reconnect replac
   state.message({sessions:[],recording:false});
   assert.deepEqual(state.values.at(-1),{sessions:[],recording:false});
 });
+
+test('session row replacements preserve previous snapshots, other fields and full reconnect semantics',async t=>{
+  const {state,sync}=fixture(t);
+  sync.start();await turn();
+  const sessions=Array.from({length:48},(_,i)=>({id:'s'+i,duration:i}));
+  state.message({sessions,rooms:['one'],toRemove:true});
+  const prior=state.values.at(-1);
+  state.message({workbench:'patch',fields:{rooms:['two']},removed:['toRemove'],sessionRows:{
+    length:48,runs:[[0,[{id:'s0',duration:4}]],[47,[{id:'s47',duration:88}]]]
+  }});
+  const next=state.values.at(-1);
+  assert.deepEqual(prior.sessions,sessions);
+  assert.notEqual(prior.sessions,next.sessions);
+  assert.equal(prior.sessions[19],next.sessions[19]);
+  assert.deepEqual(next.rooms,['two']);assert.equal('toRemove' in next,false);
+  assert.equal(next.sessions[0].duration,4);assert.equal(next.sessions.at(-1).duration,88);
+  const length=state.values.length;
+  state.message({workbench:'patch',fields:{},removed:[],sessionRows:{length:49,runs:[]}});
+  assert.equal(state.values.length,length);assert.equal(state.connections.at(-1),false);
+  state.message({sessions:[{id:'new'}]});
+  assert.deepEqual(state.values.at(-1),{sessions:[{id:'new'}]});
+});
