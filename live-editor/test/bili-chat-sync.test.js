@@ -379,6 +379,32 @@ function clockPairs(origin,count=4) {
 }
 
 const terminalPairs=header+clockPairs(100)+anchor(2.015,5.1,105.1);
+test('later ordinary comments do not overtake a paused receipt in the repeat filter',async t=>{
+  const p=(at,out,ok=1)=>anchor(at,out,100+out,ok);
+  const prefix=header+clockPairs(100)+p(2.35,5.2);
+  const part=prefix+message(3,'同一条')+message(4.1,'同一条')+p(5.36,5.15)+p(5.39,5.75)+
+    p(5.45,6.75,0)+p(5.52,7.75,0)+p(5.65,8.7,0)+p(6,9)+message(6.25,'同一条')+
+    message(6.3,'同一条')+message(6.4,'同一条')+p(7,10);
+  const end=p(8,11)+p(9,12)+'</i>';
+  for(const split of [true,false]) {
+    const f=await setup(t);
+    if(split) {
+      await f.add(part);
+      assert.equal(f.wait(),5);
+      assert.equal(f.rows().length,0);
+      f.close();f.open();
+    }
+    f.seal(13);
+    await f.add((split?'':part)+end);
+    const rows=f.rows(),visible=f.store.messages(f.session.id);
+    assert.equal(f.wait(),0);
+    assert.equal(rows.length,5);
+    assert.deepEqual(rows.map(r=>r.time),rows.map(r=>r.time).toSorted((a,b)=>a-b));
+    assert.deepEqual(visible.map(r=>r.id),[chatMessageId(f.source,Buffer.byteLength(prefix))]);
+    assert.equal(await fs.readFile(f.source.xml,'utf8'),part+end);
+  }
+});
+
 const bufferedPairs=(origin=106)=>header+anchor(-1.5,.04,origin+.04,0)+
   anchor(-1.2,1.04,origin+1.04,0)+anchor(-.4,2.04,origin+2.04,0)+clockPairs(origin);
 

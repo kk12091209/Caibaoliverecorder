@@ -82,7 +82,7 @@ function pairedTime(points, low, elapsed, sealed, duration) {
       const wall=b.at-a.at, media=b.output-a.output;
       // EndFile may flush a final B frame inside the immediately preceding
       // pair. It cannot start a new cadence, but it need not hide that pair.
-      const finalB=sealed && low===points.length && i===low-1 && endsInsidePair(points);
+      const finalB=sealed && low===points.length && i===low-1 && insidePair(points);
       if (wall<0 || wall>2 || (media< -0.125 && !finalB) || media>2 || Math.abs(media-wall)>1) {
         if (i===low) return;
         break;
@@ -157,10 +157,10 @@ function middle(a,b,index) {
   return {at:(a.at+b.at)/2,output:(a.output+b.output)/2,index};
 }
 
-function endsInsidePair(points) {
-  const a=points.at(-3),b=points.at(-2),last=points.at(-1);
+function insidePair(points,index=points.length-1,maxDelay=.25) {
+  const a=points[index-2],b=points[index-1],last=points[index];
   return quickPair(a,b) && usable(last) && sameStreamClock(b,last) &&
-    last.at>=b.at && last.at-b.at<.25 && last.output>=a.output && last.output<=b.output;
+    last.at>=b.at && last.at-b.at<maxDelay && last.output>=a.output && last.output<=b.output;
 }
 
 function cadenceRange(beats) {
@@ -210,7 +210,7 @@ export function sharedInputClock(points,opening,delta) {
   if (!opening || !usable(last) || opening.origin+opening.first<=last.input) return;
   const beats=[];
   let end=points.length-1;
-  if (endsInsidePair(points)) end--;
+  if (insidePair(points)) end--;
   for (let i=end;i>=end-6;i-=2) {
     const a=points[i-1],b=points[i];
     if (!quickPair(a,b) || !sameStreamClock(last,a) || !sameStreamClock(last,b)) return;
@@ -227,6 +227,121 @@ export function sharedInputClock(points,opening,delta) {
     offset:(low+high)/2,past:tail.low-JITTER};
 }
 
+// A fit applies to one interval of an immutable XML read window. Do not
+// retain it across reads: a new anchor can settle a pending measurement.
+const waitForClock=Symbol('pending clock');
+function interpolateFit(a,b) {
+  return elapsed=>interpolate(a,b,elapsed);
+}
+
+// A normal media second can contain both single samples and rapid AVC
+// pairs. Treat each pair as one observation. Three independent observations
+// must all be compatible with the same offset to within the jitter bound.
+function* clockGroups(beats,point,step) {
+  for (let j=beats.length-1;j>0;j--) {
+    const b=beats[j],right=step*(point.at-b.at);
+    if (right>MAX_SPAN) break;
+    if (right<.25 || step*(point.output-b.output)<=0) continue;
+    for (let i=j-1;i>=0;i--) {
+      const a=beats[i],span=step*(point.at-a.at);
+      if (span>MAX_SPAN) break;
+      if (span<.75 || step*(b.at-a.at)<.25 || step*(b.output-a.output)<=0) continue;
+      const lo=Math.min(a.offset,b.offset,point.offset),hi=Math.max(a.offset,b.offset,point.offset);
+      if (hi-lo>2*JITTER) continue;
+      const median=a.offset+b.offset+point.offset-lo-hi;
+      yield {lo,hi,median,at:a.at,edge:beats[0],first:a};
+    }
+  }
+}
+
+function corroborate(left,right,beats) {
+  for (const group of left) {
+    if (Math.max(group.hi,right.hi)-Math.min(group.lo,right.lo)>3*JITTER ||
+        Math.abs(group.median-right.median)>2*JITTER) continue;
+    // Use the two local medians for drift. Nearby packets refine the
+    // result, but a late burst cannot pull it by more than one jitter band.
+    const first=group.edge,last=beats.find(p=>p.offset>=group.median-2*JITTER)??right.first;
+    const slope=(right.median-group.median)/(right.at-group.at);
+    const edgeSlope=(last.offset-first.offset)/(last.at-first.at);
+    return elapsed=>{
+      const fit=group.median+slope*(elapsed-group.at);
+      const measured=first.offset+edgeSlope*(elapsed-first.at);
+      return elapsed+fit+Math.max(-JITTER,Math.min(JITTER,(measured-fit)/2));
+    };
+  }
+}
+
+// Two independently timed pairs at the original cadence can settle a
+// short recovery earlier. Both centers must agree with the preceding group.
+function resumedPairs(left,previous,point) {
+  if (!previous || previous.single || point.single) return;
+  const span=point.at-previous.at;
+  if (span<.5 || span>2 || Math.abs(point.offset-previous.offset)>.1) return;
+  const group=left.find(g=>Math.abs(g.median-point.offset)<=JITTER &&
+    Math.abs(g.median-previous.offset)<=JITTER &&
+    Math.max(g.hi,point.offset,previous.offset)-Math.min(g.lo,point.offset,previous.offset)<=2*JITTER);
+  if (group) return interpolateFit({at:group.at,output:group.at+group.median},previous);
+}
+
+// The recorder emits both adjacent written frames when reads stop for
+// more than a second. Video may catch up in one packet or across several
+// packets. A changed PTS origin, or a broken sequence, ends the search.
+function burstClock(points,low,closed) {
+  const a=points[low-1],b=points[low],wall=b.at-a.at,media=b.output-a.output;
+  if (wall>2*MAX_SPAN || Math.abs(media)>.75 || wall-media<=JITTER ||
+      !usable(a) || !usable(b) || !sameStreamClock(a,b)) return;
+  const left=[];
+  for (const step of [-1,1]) {
+    const before=step<0,from=before?low-1:low,edge=points[from],beats=[];
+    for (let i=from;Math.abs(i-from)<SEARCH;i+=step) {
+      const p=points[i],next=points[i+step];
+      if (!p) {
+        if (!before && !closed) return waitForClock;
+        break;
+      }
+      if (Math.abs(p.at-edge.at)>2*MAX_SPAN || !sameStreamClock(a,p)) break;
+      if (i!==from) {
+        const prior=points[i-step];
+        const move=step*(p.output-prior.output),dt=step*(p.at-prior.at);
+        if (dt<0 || dt>8 || move<-.75 || move>1.5) break;
+        // A sampler-marked burst still proves the PTS origin. Never use
+        // its arrival time to fit the clock, or skip other untrusted rows.
+        if (!usable(p)) {
+          const previous=points[i-1];
+          if (!previous || p.output-previous.output<.75 || p.at-previous.at>=.25) break;
+          continue;
+        }
+        if (!before && dt<.25 && move>=.75) break;
+      }
+      if (!before && p.at-b.at<.25) continue;
+      if (!before && beats.length===1 && beats[0].single && steady(points[low-2],a) &&
+          steady(beats[0].single,p) && Math.abs(beats[0].offset-(a.output-a.at))<=JITTER)
+        return interpolateFit(a,beats[0].single);
+      if (!before && !next && !closed) return waitForClock;
+      const paired=before?quickPair(next,p):quickPair(p,next);
+      if (paired && !sameStreamClock(a,next)) break;
+      const point=paired?middle(p,next,i):{at:p.at,output:p.output,single:p};
+      if (paired) i+=step;
+      point.offset=point.output-point.at;
+      if (!before && beats.length===1 && point.at-beats[0].at<.25) beats.length=0;
+      if (!before) {
+        const fast=resumedPairs(left,beats.at(-1),point);
+        if (fast) return fast;
+      }
+      for (const group of clockGroups(beats,point,step)) {
+        if (before) left.push(group);
+        else {
+          const fit=corroborate(left,group,beats);
+          if (fit) return fit;
+        }
+      }
+      beats.push(point);
+      if (beats.length>=PAIR_SEARCH || (before && left.length>PAIR_SEARCH)) break;
+    }
+    if (!left.length) return;
+  }
+}
+
 // Some AVC streams have no ordinary one-second beats. A stall can split
 // their alternating PTS pairs, followed by several GOPs in one read. Only
 // bridge a short stall when three independent pairs on EACH side agree.
@@ -239,6 +354,12 @@ function pairedCatchUp(points,low,elapsed,closed,duration) {
   // The pause starts at the center of the final pair, not its second packet.
   if (points[low+1] && quickPair(points[low-1],points[low]) &&
       elapsed>=middle(points[low-1],points[low]).at) split++;
+  // A delayed B frame can finish the last complete pair just before the
+  // stall. It is part of that pair, not an independent wall-clock beat.
+  if (insidePair(points,split,1.25)) {
+    if (!points[split+1]) return closed ? undefined : waitForClock;
+    if (points[split+1].at-points[split].at>=1.5) split++;
+  }
   for (;split>0 && low-split<limit;split--) {
     const a=points[split-1],b=points[split];
     if (elapsed-b.at>1.25) return;
@@ -250,7 +371,8 @@ function pairedCatchUp(points,low,elapsed,closed,duration) {
   const valid=i=>{
     const p=points[i-1],q=points[i],step=q.output-p.output;
     return usable(p) && usable(q) && sameStreamClock(a,p) && sameStreamClock(a,q) &&
-      q.at>=p.at && (i===split || q.at-p.at<=2) && step>=-0.125 && step<=1.25;
+      q.at>=p.at && (i===split || q.at-p.at<=2) && step<=1.25 &&
+      (step>=-0.125 || (i===split-1 && insidePair(points,i,1.25)));
   };
   if (!valid(split)) return;
   const triple=(x,y,z)=>y.index-x.index<=PAIR_DISTANCE && z.index-y.index<=PAIR_DISTANCE &&
@@ -262,14 +384,17 @@ function pairedCatchUp(points,low,elapsed,closed,duration) {
     if (quickPair(points[i-1],points[i])) left.unshift(middle(points[i-1],points[i],i));
   }
   if (left.length!==3 || !triple(...left) || split-left[2].index>2) return;
-  const start=left[2].index===split-1 ? left[2] : a;
+  const edge=left[2];
+  const start=edge.index===split-1 || (insidePair(points,split-1,1.25) && a.output<edge.output) ? edge : a;
   const offsets=[...left,start].map(p=>p.output-p.at);
   if (start.output<left[2].output || start.at-left[2].at>1.25 ||
       Math.max(...offsets)-Math.min(...offsets)>JITTER) return;
+  if (elapsed<start.at)
+    return elapsed>=edge.at && insidePair(points,split-1,1.25) ? interpolateFit(edge,start) : undefined;
   const right=[];
   for (let i=split+1;i<split+limit;i++) {
     const p=points[i-1],q=points[i];
-    if (!q) return closed ? undefined : {state:'pending',time:elapsed};
+    if (!q) return closed ? undefined : waitForClock;
     if (q.at-b.at>MAX_SPAN || !valid(i)) return;
     if (!quickPair(p,q)) continue;
     right.push(middle(p,q,i));
@@ -280,7 +405,7 @@ function pairedCatchUp(points,low,elapsed,closed,duration) {
       const times=offsets.concat(right.map(point=>point.output-point.at));
       if (Math.max(...times)-Math.min(...times)<=JITTER && x.output-b.output>=1.25) {
         if (elapsed>x.at || (closed && z.output>=duration)) return;
-        return {state:'aligned',time:interpolate(start,x,elapsed)};
+        return interpolateFit(start,x);
       }
     }
     right.shift();
@@ -368,7 +493,7 @@ function alignedTime(elapsed,sealed,duration,time) {
 // Binary search also permits replaying saved anchors without scanning a
 // whole recording for every message. Unresolved events keep their original
 // time so a later sample or a final seal can be evaluated without rounding.
-export function projectBiliTime(anchors, elapsed, {closed = false, duration = 0, completeTail = true, paired = true} = {}) {
+export function projectBiliTime(anchors, elapsed, {closed = false, duration = 0, completeTail = true, paired = true, memo} = {}) {
   if (!Number.isFinite(elapsed)) return {state:'uncertain', time:0};
   const sealed = closed && Number.isFinite(duration) && duration > 0;
   let low = 0, high = anchors.length;
@@ -378,11 +503,27 @@ export function projectBiliTime(anchors, elapsed, {closed = false, duration = 0,
     else high = mid;
   }
   const a = anchors[low - 1], b = anchors[low];
-  if (completeTail && paired && (!closed || sealed) && (b || sealed)) {
-    const grouped=pairedTime(anchors,low,elapsed,sealed,duration);
-    if (grouped) return grouped;
-    const caughtUp=pairedCatchUp(anchors,low,elapsed,closed,duration);
-    if (caughtUp) return caughtUp;
+  if (completeTail && (!closed || sealed) && (b || sealed)) {
+    let fit;
+    // Only the actual pause has one fit for its entire interval. A
+    // neighboring fast pair can be split at its midpoint, so always
+    // evaluate those edge receipts individually.
+    const wall=a && b ? b.at-a.at : 0;
+    if (memo && wall>=1.5 && memo.low===low) fit=memo.fit;
+    else {
+      if (paired && a && b) fit=pairedCatchUp(anchors,low,elapsed,closed,duration);
+      if (!fit && wall>1) fit=burstClock(anchors,low,closed);
+      if (memo && wall>=1.5) { memo.low=low; memo.fit=fit; }
+    }
+    if (fit===waitForClock) return {state:'pending',time:elapsed};
+    if (fit) {
+      const time=fit(elapsed);
+      if (time>=0 && (!closed || time<duration)) return {state:'aligned',time};
+    }
+    if (paired) {
+      const grouped=pairedTime(anchors,low,elapsed,sealed,duration);
+      if (grouped) return grouped;
+    }
   }
   const regular=steady(a,b);
   // The sampler's regular interval is one media second. A shorter last

@@ -186,6 +186,41 @@ test('a video stall with a complete paired catch-up preserves the buffer through
   }
 });
 
+test('a delayed B frame inside the preceding pair does not erase the clock of a pause',()=>{
+  const left=reordered(3,4);
+  const drain=reordered(3,12).slice(8,20).map((p,i)=>sample(5.365+i*.001,p.output));
+  for (const last of [4.932,5.2]) {
+    const points=[...left,sample(2.35,last),sample(5.36,last-.03),...drain,...reordered(3,16).slice(20)];
+    const memo={};
+    let previous=0;
+    for (let ms=2000;ms<=5600;ms+=5) {
+      const at=ms/1000;
+      const projected=projectBiliTime(points,at,{...seal(12),memo});
+      assert.deepEqual(projected,projectBiliTime(points,at,seal(12)));
+      assert.equal(projected.state,'aligned');
+      assert.ok(Math.abs(projected.time-at-3)<.2);
+      assert.ok(projected.time>=previous);
+      previous=projected.time;
+    }
+  }
+});
+
+test('mixed single and paired samples use real PTS around a burst, not the burst arrival times',()=>{
+  const left=reordered(3,4);
+  const points=[...left,sample(2.35,5.2),sample(5.36,5.15),sample(5.39,5.75),
+    ...[6.75,7.75,8.7].map((time,i)=>sample([5.45,5.52,5.65][i],time,5000+time,false)),
+    ...[6,7,8,9].map(t=>sample(t,t+3))];
+  assert.equal(projectBiliTime(points.slice(0,-2),4.1).state,'pending');
+  const memo={};
+  for(const t of [3,4.1,5,4.6,3.8]) {
+    aligned(points,t,t+3,{...seal(13),memo},.1);
+    assert.deepEqual(projectBiliTime(points,t),projectBiliTime(points,t,seal(13)));
+  }
+  for(const bad of [points.with(12,sample(5.45,6.75,5100,false)),
+    points.with(11,sample(5.39,5.75,5005.75,false)),points.slice(0,-3)])
+    assert.equal(projectBiliTime(bad,4.1,seal(13)).state,'uncertain');
+});
+
 test('paired catch-up requires both cadences, continuous saved frames and matching original PTS',()=>{
   const p=pausedPairs(),t=4.5;
   assert.equal(projectBiliTime(p.slice(0,26),t).state,'pending');

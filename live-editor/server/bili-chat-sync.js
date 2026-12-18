@@ -206,7 +206,8 @@ export function indexBiliChat(store, source, events, {closed,duration,interrupte
   const {anchors:points,opening}=lookahead ?? window;
   const finalTime=closed || lookahead?.closed===true;
   const paired=queued.length>0 && (lookahead ? (lookahead.paired??=hasPairedSteps(points)) : hasPairedSteps(points));
-  const projectionOptions={closed:finalTime,duration,completeTail:!interrupted && !window.xmlChanged,paired};
+  const projectionOptions={closed:finalTime,duration,completeTail:!interrupted && !window.xmlChanged,paired,
+    memo:queued.length>1 ? {} : undefined};
   const fitting=!finalTime && (!points.length || (opening===undefined && points.some(p=>!p.reliable)));
   const latest=lookahead?.latest??window.latest;
   let waiting=lookahead?.waiting??(reuse?prior.waiting:0);
@@ -225,7 +226,11 @@ export function indexBiliChat(store, source, events, {closed,duration,interrupte
       projection={state:'aligned',time:opening.offset+(opening.end-opening.offset)*corrected/opening.until};
     else if (fitting) projection={state:'pending'};
     else projection=projectBiliTime(points,corrected,projectionOptions);
-    if (projection.state==='pending' && latest-elapsed<MAX_AGE && waiting<MAX_WAIT) {
+    // Repeat and rate rules consume insertion order. Do not let a later
+    // visible comment overtake an earlier receipt waiting on this source.
+    // Sealing, age and capacity still force the same bounded release.
+    const hold=projection.state==='pending' || (!finalTime && waiting>0 && projection.state!=='gap');
+    if (hold && latest-elapsed<MAX_AGE && waiting<MAX_WAIT) {
       if (!persisted) {
         savePending??=store.db.prepare('INSERT OR IGNORE INTO bili_chat_wait VALUES(?,?,?,?)');
         savePending.run(source.id,id,elapsed,JSON.stringify(entry));
