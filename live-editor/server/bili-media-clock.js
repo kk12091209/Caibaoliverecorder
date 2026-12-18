@@ -382,3 +382,25 @@ export function openingLowerBound(points, fit) {
   if (!steady(a,b) || !steady(b,c) || a.output>0.25 || a.at>0.25) return null;
   return Math.min(...[a,b,c].map(p=>p.at-p.output))-JITTER;
 }
+
+// A replacement video can already be running before its XML opens. A
+// rejected burst estimate gives no license to extrapolate. Keep only
+// intervals actually bracketed by two written frames at normal speed.
+// This evidence cannot authorize deletion or change the new XML clock.
+export function preOpeningFrames(points) {
+  const first=points[0];
+  if (!usable(first) || first.at>=0 || first.output>0.25) return null;
+  const spans=[];
+  for (let i=1;i<points.length;i++) {
+    const a=points[i-1],b=points[i];
+    if (i>40 || b.at-first.at>MAX_SPAN || !continuous(a,b) || !sameStreamClock(first,b)) return null;
+    if (b.at>=0) {
+      return i>=4 && b.at-first.at>=2 && spans.length && steady(a,b) ? spans : null;
+    }
+    if (!steady(a,b)) continue;
+    // A B frame can move the start back by a few ticks.
+    const start=Math.max(a.output,points[i-2]?.output??0);
+    if (spans.length && start<spans.at(-1)[3]) return null;
+    if (b.output>start) spans.push([a.at,b.at,start,b.output]);
+  }
+}

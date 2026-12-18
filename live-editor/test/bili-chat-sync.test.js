@@ -451,6 +451,65 @@ test('a delayed bridge event must fit after clock correction, and adjacent packe
   assert.deepEqual(rows.filter(r=>r.type==='cb-gap').map(r=>r.text),['缺包','旧包']);
 });
 
+// An opening GOP with reordered AVC timestamps that started arriving before
+// the XML. The two points at -1.90 and -1.30 are both real saved pictures.
+const earlyVideo=()=>[[-2.4,.12],[-2.38,.65],[-2.36,.62],[-2.32,1.2],
+  [-1.9,1.71],[-1.3,2.31],[-.82,2.28],[-.81,2.82],[.03,3.4]]
+  .map(([at,output])=>anchor(at,output,4000+output)).join('');
+
+test('two measured frames before XML opening recover only marked handoff receipts between those frames',async t=>{
+  for (const late of [false,true]) {
+    const f=await setup(t);f.seal(3);
+    const prefix=header+base+message(9.61,'早于可用区间',0,'gap')+message(10.5,'普通消息');
+    const input=prefix+message(10.5,'可恢复',0,'gap')+message(11.5,'未被夹住',0,'gap');
+    await f.add(input+(late?'':'</i>'));
+    const feed=newSegment(f,{duration:160}),first=earlyVideo();
+    await feed(header+first.slice(0,first.indexOf('at="-1.3"')));
+    f.close();f.open();
+    const next=await feed(first.slice(first.indexOf('at="-1.3"'))+
+      Array.from({length:141},(_,i)=>anchor(i+1,i+4.4,4004.4+i)).join(''));
+    assert.ok(f.rows().every(x=>x.type==='cb-gap'));
+    f.close();f.open();
+    await feed('</i>',true);
+    if(late) {
+      assert.ok(f.rows().every(x=>x.type==='cb-gap'));
+      await f.add('</i>');
+    }
+    assert.deepEqual(f.rows().filter(x=>x.type==='d').map(x=>[x.text,+x.time.toFixed(2)]),[['可恢复',24.11]]);
+    const row=f.rows().find(r=>r.text==='可恢复');
+    assert.equal(row.source,f.source.id);
+    assert.equal(row.id,chatMessageId(f.source,Buffer.byteLength(prefix)));
+    assert.equal(f.store.get('SELECT target FROM bili_chat_bridge WHERE message=?',row.id).target,next.id);
+    assert.equal(await fs.readFile(f.source.xml,'utf8'),input+'</i>');
+    const before=f.rows();f.close();f.open();await f.add('');await feed('');
+    assert.deepEqual(f.rows(),before);
+    assert.deepEqual(f.store.all('PRAGMA foreign_key_check'),[]);
+  }
+});
+
+test('early handoff proof rejects a rewritten clock, unreliable frame, missing chunk or keyframe, and changed XML',async t=>{
+  for (const cause of ['origin','order','unreliable','short','wall','key','chunk','changed','last','delayed']) {
+    const f=await setup(t);f.seal(3);
+    const epoch=1797516200000;
+    const calibration=[0,1,2].map(i=>message(i,'标记'+i,epoch+1000*i)).join('');
+    await f.add(header+base+(cause==='last'?anchor(2.1,2.1,2.1,0):'')+calibration+
+      message(10.5,'待确认',cause==='delayed'?epoch+6500:0,'gap')+'</i>');
+    const feed=newSegment(f,{duration:cause==='short'?2:10,key:cause!=='key',chunks:cause!=='chunk',wall:cause==='wall'?9:12});
+    let clocks=earlyVideo();
+    if (cause==='origin') clocks=clocks.replace('input="4002.31"','input="7002.31"');
+    if (cause==='order') clocks=clocks.replace('at="-2.36"','at="-2.39"');
+    if (cause==='unreliable') clocks=clocks.replace(anchor(-1.3,2.31,4002.31),anchor(-1.3,2.31,4002.31,0));
+    if (['order','origin','unreliable'].includes(cause)) assert.notEqual(clocks,earlyVideo());
+    if (cause==='changed') {
+      const next=await feed(header+clocks);
+      await fs.rename(next.xml,next.xml+'.prior');
+      await fs.writeFile(next.xml,header+clocks);
+      await feed('</i>',true);
+    } else await feed(header+clocks+'</i>',true);
+    assert.equal(f.rows().find(r=>r.text==='待确认').type,'cb-gap',cause);
+  }
+});
+
 test('a burst after steady playback cannot move the opening on either live or full-file indexing',async t=>{
   for (const incremental of [false,true]) {
     const f=await setup(t);f.seal(3);

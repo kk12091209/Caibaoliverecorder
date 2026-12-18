@@ -54,6 +54,7 @@ export class RepeatWindow {
 // Policy flags use the existing filter table. Originals, XML, manual exclusions
 // and lottery flags remain intact. API/render callers await bounded batches, so
 // opening a long existing recording does not block the editor's event loop.
+const RULE_BATCH_SIZE=2048;
 export class ChatRuleIndex {
   #batchQuery;
   constructor(store) { this.store = store; this.sessions = new Map(); this.closed = false; }
@@ -76,7 +77,7 @@ export class ChatRuleIndex {
       f.reason='lottery' AS lottery
       FROM danmaku d LEFT JOIN danmaku_filters f ON f.message=d.id
       WHERE d.session=? AND d.rowid>? AND EXISTS(SELECT 1 FROM sessions WHERE id=? AND deleted_at='')
-      ORDER BY d.rowid LIMIT 2048`);
+      ORDER BY d.rowid LIMIT ${RULE_BATCH_SIZE}`);
     const rows=this.#batchQuery.all(id,state.cursor,id);
     if (!rows.length) return false;
     let reclassified = false;
@@ -101,7 +102,10 @@ export class ChatRuleIndex {
       }
     });
     if (reclassified) this.store.density?.invalidate(id);
-    return true;
+    // Only a full page can have more rows. A partial page finishes in the
+    // same turn, so readers can surface their own errors without waiting
+    // for an unnecessary empty query. Later appends resume at the cursor.
+    return rows.length===RULE_BATCH_SIZE;
   }
   sync(id) { const state = this.state(id); while (this.batch(id, state)) {} }
   async prepare(id) {

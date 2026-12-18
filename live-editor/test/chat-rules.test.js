@@ -69,6 +69,19 @@ test('大批历史弹幕按有界批次让出事件循环，重复检测缓存�
   assert.equal(repeat.groups.size,2000);
 });
 
+test('弹幕规则只在读满一页后续查，最后一批完成后从原游标补读',async t=>{
+  const f=await fixture(t),rules=f.store.chatRules,counts=[];
+  const batch=rules.batch.bind(rules);
+  rules.batch=(id,s)=>{const more=batch(id,s);counts.push([s.cursor,more]);return more;};
+  f.store.transaction(()=>{for(let i=0;i<2049;i++)f.add('消息'+i,i/30);});
+  await rules.prepare('one');
+  assert.deepEqual(counts,[[2048,true],[2049,false]]);
+  f.add('新增',70);
+  await rules.prepare('one');
+  assert.deepEqual(counts.at(-1),[2050,false]);
+  assert.equal(f.store.messages('one',70,71).length,1);
+});
+
 test('重复使用弹幕查询时重新检查场次可见性和各自的游标',async t=>{
   const f=await fixture(t),rules=f.store.chatRules;
   f.add('首条',0);

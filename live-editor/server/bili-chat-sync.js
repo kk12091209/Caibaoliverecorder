@@ -1,7 +1,7 @@
 // Per-source receipt clocks. Keep the XML byte offset as the stable message ID.
 // The XML cursor, pending messages and usable clock window commit together.
 import {reconcileBiliBridge} from './bili-chat-bridge.js';
-import {hasPairedSteps,openingBuffer,openingLowerBound,projectBiliTime} from './bili-media-clock.js';
+import {hasPairedSteps,openingBuffer,openingLowerBound,preOpeningFrames,projectBiliTime} from './bili-media-clock.js';
 import {createHash} from 'node:crypto';
 import {clockedTime,chatEventPattern,chatEventsWithOffsets,chatEventTime,xmlAttributes} from './chat-xml.js';
 
@@ -40,7 +40,10 @@ export function clockPoint(attributes) {
 
 function appendAnchor(window, point) {
   if (point.at >= (window.anchors.at(-1)?.at ?? -Infinity)) window.anchors.push(point);
-  else if (window.opening===undefined) window.opening=openingBuffer(window.anchors) ?? null;
+  else {
+    if (window.anchors.at(-1).at<0) window.beforeOpen=null;
+    if (window.opening===undefined) window.opening=openingBuffer(window.anchors) ?? null;
+  }
 }
 
 export function isClockedChat(attributes,time,start) {
@@ -189,6 +192,10 @@ export function indexBiliChat(store, source, events, {closed,duration,interrupte
     }
   }
   if (window.opening===undefined) window.opening=openingBuffer(anchors);
+  // The rolling live window will discard its first frames. A late XML
+  // footer on the previous file may still need those exact bounds.
+  if (window.opening===null && window.beforeOpen===undefined && source.start>0 && anchors[0]?.at<0)
+    window.beforeOpen=preOpeningFrames(anchors);
   if ((window.firstPicture===undefined && (anchors.length>=3 || closed)) ||
       (window.opening && window.firstPicture===null))
     window.firstPicture=openingLowerBound(anchors,window.opening);
@@ -267,7 +274,8 @@ export function indexBiliChat(store, source, events, {closed,duration,interrupte
     window.sealed=true;
     window.xmlFingerprint??=xmlFingerprint;
   }
-  const ready=window.opening && duration>=window.opening.high && !window.checked;
+  const ready=!window.checked && (window.opening && duration>=window.opening.high ||
+    window.sealed && window.beforeOpen && duration>=window.beforeOpen.at(-1)[3]);
   if (ready) window.checked=true;
   // Do not keep an entire broadcast in RAM. XML retains the original samples.
   window.anchors=anchors.slice(-300).filter(a=>a.at>=window.latest-HORIZON);

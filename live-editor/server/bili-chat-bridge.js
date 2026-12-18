@@ -12,24 +12,35 @@ function restoreBridge(store, session, old, next) {
   const prev=store.get('SELECT window FROM bili_chat_clock WHERE source=?',old.id);
   const current=store.get('SELECT window FROM bili_chat_clock WHERE source=?',next.id);
   if (!prev || !current) return;
-  const {sealed,anchors}=JSON.parse(prev.window), last=anchors.at(-1);
-  const fit=JSON.parse(current.window).opening;
-  if (!sealed || !last || !fit || delta<=last.at || delta-last.at>90 || next.duration<fit.high) return;
+  const {sealed,anchors,xmlChanged}=JSON.parse(prev.window), last=anchors.at(-1);
+  const {opening:fit,beforeOpen,sealed:done,xmlChanged:changed}=JSON.parse(current.window);
+  if (!sealed || !last || delta<=last.at || delta-last.at>90) return;
+  if (fit ? next.duration<fit.high :
+      !beforeOpen || !done || !last.reliable || xmlChanged || changed ||
+      next.closed!==2 || next.duration<beforeOpen.at(-1)[3]) return;
   const key=store.get('SELECT time FROM keyframes WHERE source=? ORDER BY time LIMIT 1',next.id);
   if (!key || key.time<next.start) return;
-  const first=Math.max(fit.first,key.time-next.start);
+  const first=Math.max(fit?.first??0,key.time-next.start);
   let restored=0;
   for (const {message,elapsed,corrected} of store.all(
     'SELECT message,elapsed,corrected FROM bili_chat_bridge WHERE source=? AND target IS NULL',old.id)) {
     const relative=corrected-delta;
-    // Even the extremes of the measured offset must land inside buffered
-    // footage. Never push an unsupported message onto the first/last frame.
-    if (corrected<last.at || elapsed>=delta || relative+fit.low<first ||
-        elapsed-delta+fit.high>=next.duration) continue;
-    // A prewarmed opening only brackets the interval after its rapid
-    // delivery. Stay on the same slope used for the new XML's first rows.
-    if (fit.prefetch!==undefined && relative<fit.prefetch) continue;
-    const time=next.start+(relative*(fit.rate??1)+fit.offset);
+    if (corrected<last.at || elapsed>=delta) continue;
+    let time;
+    if (fit) {
+      // Even the extremes of the measured offset must land inside buffered
+      // footage. Keep the same slope as the new XML's first rows.
+      if (relative+fit.low<first || elapsed-delta+fit.high>=next.duration ||
+          (fit.prefetch!==undefined && relative<fit.prefetch)) continue;
+      time=next.start+(relative*(fit.rate??1)+fit.offset);
+    } else {
+      // Both the raw receipt and any correction must lie in the same
+      // measured interval. Do not interpolate across a burst.
+      const span=beforeOpen.find(([a,b])=>relative>=a && elapsed-delta<=b);
+      if (!span || corrected>elapsed || span[2]<first || span[3]>=next.duration) continue;
+      const [a,b,left,right]=span;
+      time=next.start+left+(right-left)*(relative-a)/(b-a);
+    }
     // end is the timestamp of the last packet, not the end of its frame.
     // Accept a sub-frame interval across adjacent chunks, never a missing seq.
     const chunk=store.get('SELECT seq,end FROM chunks WHERE source=? AND start<=? ORDER BY start DESC LIMIT 1',
