@@ -159,6 +159,60 @@ test('grouped timing requires independent pairs and does not cross a missing pic
   assert.equal(projectBiliTime(first,3,{...seal(5.35),completeTail:false}).state,'uncertain');
 });
 
+// The video is buffered by seven seconds. Only packet delivery stops.
+// The independent media timeline continues advancing throughout the pause.
+function pausedPairs(count=6) {
+  return reordered(7,28).map((p,i)=>i>=14 && i<14+2*count ?
+    sample(3.512+count/2+(i-14)*.001,p.output,p.input) : p);
+}
+
+test('a video stall with a complete paired catch-up preserves the buffer through both edges',()=>{
+  for (const count of [4,6,8,12]) {
+    const points=pausedPairs(count);
+    let previous=0;
+    for (let ms=3450;ms<=3550+500*count;ms+=5) {
+      const t=ms/1000,result=projectBiliTime(points,t,seal(25));
+      assert.equal(result.state,'aligned');
+      assert.ok(Math.abs(result.time-t-7)<.04);
+      assert.ok(result.time>=previous);
+      previous=result.time;
+      for(let end=points.findIndex(p=>p.at>=t)+1;end<=points.length;end++) {
+        const partial=projectBiliTime(points.slice(0,end),t);
+        if (partial.state==='pending') continue;
+        assert.deepEqual(partial,result);
+        break;
+      }
+    }
+  }
+});
+
+test('paired catch-up requires both cadences, continuous saved frames and matching original PTS',()=>{
+  const p=pausedPairs(),t=4.5;
+  assert.equal(projectBiliTime(p.slice(0,26),t).state,'pending');
+  const rejected=[
+    p.slice(0,26),p.slice(10),p.filter((_,i)=>i<16 || i>=22),
+    p.map((v,i)=>i===18?{...v,reliable:false}:v),
+    p.map((v,i)=>i>=16?{...v,input:v.input+25}:v),
+    p.map((v,i)=>i>=26?{...v,at:v.at+1}:v)
+  ];
+  for(const points of rejected) assert.equal(projectBiliTime(points,t,seal(25)).state,'uncertain');
+  assert.equal(projectBiliTime(p,t,{...seal(25),completeTail:false}).state,'uncertain');
+  const edge=p[13],jump=sample(edge.at+3,edge.output+.02,edge.input+3);
+  assert.equal(projectBiliTime([...p.slice(0,14),jump],t,seal(25)).state,'gap');
+});
+
+test('a late receipt must not displace the final paired cadence of a sealed recording',()=>{
+  const p=reordered(7,12),at=11.45;
+  assert.equal(projectBiliTime(p,at).state,'pending');
+  assert.equal(projectBiliTime(p,at,seal(13.6)).state,'gap');
+  assert.equal(projectBiliTime(p,at,{...seal(13.6),completeTail:false}).state,'uncertain');
+  assert.equal(projectBiliTime(p,at,seal(19)).state,'uncertain');
+  assert.equal(projectBiliTime(p,12.5,seal(13.6)).state,'uncertain');
+  assert.equal(projectBiliTime(p.slice(-4),at,seal(13.6)).state,'uncertain');
+  const bad=p.with(-1,{...p.at(-1),reliable:false});
+  assert.equal(projectBiliTime(bad,at,seal(13.6)).state,'uncertain');
+});
+
 test('a jittery beat between matching video clocks keeps the measured backlog, even on a partial read',()=>{
   // Two seconds of normal video, then one second arriving in 300 ms.
   // Neither last packet nor the beat on its own is evidence of a new clock.

@@ -64,13 +64,17 @@ export function hasPairedSteps(points,first=1) {
 function pairedTime(points, low, elapsed, sealed, duration) {
   if (!low || !usable(points[low-1])) return;
   const center=points[low-1], pairs=[];
+  // For a sealed tail, measure the last cadence at the last written frame.
+  // Otherwise a later chat receipt can push its supporting pairs out of
+  // view. The separate limit from the receipt to the last pair still applies.
+  const reference=sealed && low===points.length ? center.at : elapsed;
   // Inspect at most three pairs per side. Never connect across a missing
   // timestamp, a PTS rewrite, or a pause followed by a buffered catch-up.
   for (const direction of [-1,1]) {
     let found=0;
     for (let i=direction<0?low-1:low;i>0 && i<points.length && Math.abs(i-low)<PAIR_SEARCH;i+=direction) {
       const a=points[i-1],b=points[i];
-      if (!usable(a) || !usable(b) || elapsed-a.at>MAX_SPAN || b.at-elapsed>MAX_SPAN ||
+      if (!usable(a) || !usable(b) || reference-a.at>MAX_SPAN || b.at-elapsed>MAX_SPAN ||
           !sameStreamClock(center,a) || !sameStreamClock(center,b)) {
         if (i===low) return;
         break;
@@ -148,6 +152,66 @@ function quickPair(a,b) {
 
 function middle(a,b,index) {
   return {at:(a.at+b.at)/2,output:(a.output+b.output)/2,index};
+}
+
+// Some AVC streams have no ordinary one-second beats. A stall can split
+// their alternating PTS pairs, followed by several GOPs in one read. Only
+// bridge a short stall when three independent pairs on EACH side agree.
+// Timestamps inside the drain are evidence of saved frames, never a rate.
+function pairedCatchUp(points,low,elapsed,closed,duration) {
+  if (!low || !points[low]) return;
+  // Allow a full catch-up window plus the three confirming pairs.
+  const limit=PAIR_SEARCH+3*PAIR_DISTANCE;
+  let split=low;
+  // The pause starts at the center of the final pair, not its second packet.
+  if (points[low+1] && quickPair(points[low-1],points[low]) &&
+      elapsed>=middle(points[low-1],points[low]).at) split++;
+  for (;split>0 && low-split<limit;split--) {
+    const a=points[split-1],b=points[split];
+    if (elapsed-b.at>1.25) return;
+    if (b.at-a.at>=1.5 && b.output-a.output<=0.5) break;
+  }
+  if (!split || low-split===limit) return;
+  const a=points[split-1],b=points[split];
+  if (!usable(a) || b.at-a.at>MAX_SPAN || !sameStreamClock(a,b)) return;
+  const valid=i=>{
+    const p=points[i-1],q=points[i],step=q.output-p.output;
+    return usable(p) && usable(q) && sameStreamClock(a,p) && sameStreamClock(a,q) &&
+      q.at>=p.at && (i===split || q.at-p.at<=2) && step>=-0.125 && step<=1.25;
+  };
+  if (!valid(split)) return;
+  const triple=(x,y,z)=>y.index-x.index<=PAIR_DISTANCE && z.index-y.index<=PAIR_DISTANCE &&
+    z.at-x.at>=0.75 && z.at-x.at<=MAX_SPAN && y.at-x.at>=0.25 && z.at-y.at>=0.25 &&
+    y.output>x.output && z.output>y.output;
+  const left=[];
+  for (let i=split-1;i>0 && split-i<=2+2*PAIR_DISTANCE && left.length<3;i--) {
+    if (!valid(i)) return;
+    if (quickPair(points[i-1],points[i])) left.unshift(middle(points[i-1],points[i],i));
+  }
+  if (left.length!==3 || !triple(...left) || split-left[2].index>2) return;
+  const start=left[2].index===split-1 ? left[2] : a;
+  const offsets=[...left,start].map(p=>p.output-p.at);
+  if (start.output<left[2].output || start.at-left[2].at>1.25 ||
+      Math.max(...offsets)-Math.min(...offsets)>JITTER) return;
+  const right=[];
+  for (let i=split+1;i<split+limit;i++) {
+    const p=points[i-1],q=points[i];
+    if (!q) return closed ? undefined : {state:'pending',time:elapsed};
+    if (q.at-b.at>MAX_SPAN || !valid(i)) return;
+    if (!quickPair(p,q)) continue;
+    right.push(middle(p,q,i));
+    if (right.length<3) continue;
+    const [x,y,z]=right;
+    if (x.at-b.at>1.25) return;
+    if (triple(x,y,z)) {
+      const times=offsets.concat(right.map(point=>point.output-point.at));
+      if (Math.max(...times)-Math.min(...times)<=JITTER && x.output-b.output>=1.25) {
+        if (elapsed>x.at || (closed && z.output>=duration)) return;
+        return {state:'aligned',time:interpolate(start,x,elapsed)};
+      }
+    }
+    right.shift();
+  }
 }
 
 // Drift around one beat need not erase an established buffer offset. Look
@@ -244,6 +308,8 @@ export function projectBiliTime(anchors, elapsed, {closed = false, duration = 0,
   if (completeTail && paired && (!closed || sealed) && (b || sealed)) {
     const grouped=pairedTime(anchors,low,elapsed,sealed,duration);
     if (grouped) return grouped;
+    const caughtUp=pairedCatchUp(anchors,low,elapsed,closed,duration);
+    if (caughtUp) return caughtUp;
   }
   const regular=steady(a,b);
   // The sampler's regular interval is one media second. A shorter last

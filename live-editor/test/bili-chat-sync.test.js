@@ -263,6 +263,43 @@ test('reordered AVC pairs give the same layout in one read, incremental indexing
   }
 });
 
+test('a chat receipt during a video-only pause survives a split pair, catch-up and database restart',async t=>{
+  const point=(time,output)=>anchor(time,output,600+output);
+  const pair=(center,arrival)=>point(arrival??center-.012,center+7-.267)+
+    point(arrival===undefined?center+.012:arrival+.001,center+7+.267);
+  const before=header+Array.from({length:6},(_,i)=>pair((i+1)/2)).join('')+
+    point(3.5,10.2)+message(4.4,'暂停中');
+  const burst=point(6.5,10.26)+Array.from({length:7},(_,i)=>pair(3.5+i/2,6.502+i*.002)).join('');
+  const after=Array.from({length:7},(_,i)=>pair(7+i/2)).join('');
+  const tail=message(15.45,'片尾无画面')+'</i>';
+  const xml=before+burst+after+tail;
+  let expected;
+  for (const incremental of [false,true]) {
+    const f=await setup(t);
+    if(incremental) {
+      await f.add(before);
+      assert.equal(f.wait(),1);
+      await f.add(burst);
+      assert.equal(f.wait(),1);
+      assert.equal(f.rows().length,0);
+      f.close();f.open();
+      await f.add(after);
+      assert.equal(f.wait(),0);
+      assert.equal(f.rows().length,1);
+    }
+    f.seal(17.6);
+    await f.add(incremental?tail:xml);
+    const rows=f.rows().map(({text,time,type})=>({text,time,type}));
+    assert.equal(rows.length,2);
+    assert.equal(rows[0].type,'d');
+    assert.ok(Math.abs(rows[0].time-f.source.start-11.4)<.3);
+    assert.equal(rows[1].type,'cb-gap');
+    if (expected) assert.deepEqual(rows,expected);
+    else expected=rows;
+    assert.equal(await fs.readFile(f.source.xml,'utf8'),xml);
+  }
+});
+
 test('a short delayed batch uses a validated platform clock, never an invalid or unrelated timestamp',async t=>{
   const f=await setup(t);
   f.seal(14);
