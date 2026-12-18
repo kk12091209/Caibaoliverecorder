@@ -379,6 +379,39 @@ function clockPairs(origin,count=4) {
 }
 
 const terminalPairs=header+clockPairs(100)+anchor(2.015,5.1,105.1);
+test('an early receipt in a cached file survives a restart with its XML identity and no cleanup permission',async t=>{
+  const frame=(at,out,ok=1)=>anchor(at,out,100+out,ok);
+  const prefix=header+frame(-.08,.13)+frame(-.07,.66)+frame(-.05,.63)+frame(-.04,1.2)+
+    Array.from({length:7},(_,i)=>frame((i+1)*.008,2.2+i,0)).join('');
+  const lines=message(.413,'开头甲')+message(.683,'开头乙');
+  const cadence=Array.from({length:9},(_,i)=>{
+    const at=1+i*.75;
+    return frame(at-.01,8+at-.27)+frame(at+.01,8+at+.27);
+  });
+  const xml=prefix+lines+cadence.join('')+'</i>';
+  for (const split of [true,false]) {
+    const f=await setup(t);
+    if (split) {
+      await f.add(prefix+lines+cadence[0]);
+      assert.equal(f.wait(),2);
+      assert.equal(f.rows().length,0);
+      f.close();f.open();
+      await f.add(cadence.slice(1).join(''));
+      assert.equal(f.wait(),0);
+    }
+    f.seal(18);
+    await f.add(split?'</i>':xml);
+    const rows=f.rows();
+    assert.deepEqual(rows.map(r=>[r.type,+r.time.toFixed(3)]),[['d',18.413],['d',18.683]]);
+    assert.equal(rows[0].id,chatMessageId(f.source,Buffer.byteLength(prefix)));
+    assert.equal(f.store.get('SELECT COUNT(*) n FROM bili_chat_cleanup').n,0);
+    assert.equal(f.store.get('SELECT COUNT(*) n FROM bili_chat_bridge').n,0);
+    const state=JSON.parse(f.store.get('SELECT window FROM bili_chat_clock').window);
+    assert.equal(state.firstPicture,null);
+    assert.equal(await fs.readFile(f.source.xml,'utf8'),xml);
+  }
+});
+
 test('later ordinary comments do not overtake a paused receipt in the repeat filter',async t=>{
   const p=(at,out,ok=1)=>anchor(at,out,100+out,ok);
   const prefix=header+clockPairs(100)+p(2.35,5.2);

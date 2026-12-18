@@ -19,6 +19,49 @@ test('initial GOP receipt can predate the file; arbitrary input origin and disk 
   aligned([sample(0,0,0), sample(1,1,1)], 0.25, 0.25);
 });
 
+// The CDN sent eight seconds of pictures before the first ordinary beat.
+// The first two timestamps look reliable even though they were buffered.
+function cachedOpening(first=1) {
+  const cache=[sample(-.08,.13),sample(-.07,.66),sample(-.05,.63),sample(-.04,1.2)];
+  for (let i=1;i<=7;i++) cache.push(sample(i*.008,1.2+i,5001.2+i,false));
+  const live=Array.from({length:8},(_,i)=>{
+    const at=first+i*.75;
+    return [sample(at-.01,8+at-.27),sample(at+.01,8+at+.27)];
+  });
+  return [...cache,...live.flat()];
+}
+
+test('cached AVC pairs use the recovered clock for the first receipts, through every partial read',()=>{
+  for (const delay of [.62,1,1.68]) {
+    const points=cachedOpening(delay);
+    const reads=points.map((_,i)=>({prefix:points.slice(0,i+1),memo:{}}));
+    const options={...seal(18),memo:{}};
+    let previous=0;
+    for (const t of [...Array.from({length:221},(_,i)=>i/100),.413,.683].sort((a,b)=>a-b)) {
+      const result=projectBiliTime(points,t,options);
+      assert.equal(result.state,'aligned');
+      assert.ok(result.time>=previous && Math.abs(result.time-8-t)<1e-6);
+      previous=result.time;
+      let visible;
+      for (const {prefix,memo} of reads) {
+        const part=projectBiliTime(prefix,t,{memo});
+        if (part.state!=='pending') { visible=part;break; }
+      }
+      assert.deepEqual(visible,result);
+    }
+  }
+});
+
+test('an opening fit cannot assert a gap or borrow a cadence across an interrupted or rewritten source',()=>{
+  const tape=cachedOpening();
+  for (const points of [tape.slice(0,14),tape.with(7,{...tape[7],input:5030}),
+    tape.with(11,{...tape[11],reliable:false}),tape.map((p,i)=>i>=11?{...p,input:p.output}:p)])
+    assert.deepEqual(projectBiliTime(points,.413,seal(18)),{state:'uncertain',time:.413});
+  assert.equal(projectBiliTime(tape,.413,{...seal(18),completeTail:false}).state,'uncertain');
+  assert.equal(projectBiliTime(tape,.413,seal(7)).state,'uncertain');
+  assert.equal(projectBiliTime(tape.slice(0,14),.413).state,'pending');
+});
+
 for (const seconds of [3, 10, 30, 60]) {
   test(`a ${seconds}s stall followed by complete catch-up preserves timing and message spacing`, () => {
     const points = [sample(0), sample(1), sample(2)];

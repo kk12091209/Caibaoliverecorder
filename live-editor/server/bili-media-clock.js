@@ -562,6 +562,55 @@ function missing(a, b, time) {
     time > a.at + margin && time < b.at - margin;
 }
 
+// The start of a cached GOP can contain apparently regular pairs even
+// while multiple seconds of pictures arrive in milliseconds. Only fit
+// receipts inside this file. Never lend this evidence to a bridge or
+// cleanup. Join the ordinary projection after the burst without a step.
+const OPENING_LIMIT=2;
+function openingReceiptClock(points,closed,duration,paired) {
+  const first=points[0];
+  if (!first || first.at>.25 || first.output>.25) return;
+  const beats=[];
+  let burst=false,buffered=false;
+  for (let i=0;i<SEARCH;i++) {
+    const p=points[i],q=points[i+1],prev=points[i-1];
+    if (!p) return closed ? undefined : waitForClock;
+    if (p.at>MAX_SPAN || !sameStreamClock(first,p)) return;
+    if (prev) {
+      const media=p.output-prev.output,wall=p.at-prev.at;
+      if (wall<0 || media>1.75 || media<-.25) return;
+      if (p.at<=.25 && wall<.25 && media-wall>JITTER) burst=true;
+    }
+    if (p.at<=.25 && p.output>=1.5) buffered=true;
+    if (p.at>.25 && (!burst || !buffered || !usable(p))) return;
+    if (p.at<0 || !usable(p)) { beats.length=0; continue; }
+    if (!q) return closed ? undefined : waitForClock;
+    const pair=quickPair(p,q);
+    if (pair && !sameStreamClock(first,q)) return;
+    if (pair && q.at<=.25) {
+      burst=true;
+      if (q.output>=1.5) buffered=true;
+    }
+    const mark=pair ? middle(p,q,++i) : p;
+    if (closed && mark.output>duration) return;
+    const value={...mark,offset:mark.output-mark.at};
+    if (mark.at>=OPENING_LIMIT) {
+      for (const group of clockGroups(beats,value,1)) {
+        if (group.first.at>OPENING_LIMIT || group.median<1.5) continue;
+        if (openingBuffer(points)!==null) return;
+        const target=projectFrameTime(points,OPENING_LIMIT,closed,duration,true,paired);
+        if (target.state==='pending') return waitForClock;
+        const delta=target.time-OPENING_LIMIT;
+        if (target.state!=='aligned' || Math.abs(delta-group.median)>2*JITTER) return;
+        const start=Math.max(delta-JITTER,Math.min(delta+JITTER,group.median));
+        return t=>start+(target.time-start)*t/OPENING_LIMIT;
+      }
+    }
+    if (beats.length===PAIR_SEARCH) beats.shift();
+    beats.push(value);
+  }
+}
+
 // Shared by every receipt. Keep the original time for rejected projections
 // without allocating a new pair of closures for each comment in a burst.
 function alignedTime(elapsed,sealed,duration,time) {
@@ -575,6 +624,17 @@ function alignedTime(elapsed,sealed,duration,time) {
 // time so a later sample or a final seal can be evaluated without rounding.
 export function projectBiliTime(anchors, elapsed, {closed = false, duration = 0, completeTail = true, paired = true, memo} = {}) {
   if (!Number.isFinite(elapsed)) return {state:'uncertain', time:0};
+  if (completeTail && elapsed>=0 && elapsed<OPENING_LIMIT && anchors[0]?.output<=.25 &&
+      (closed ? duration>0 && Number.isFinite(duration) : anchors.at(-1).at>=elapsed)) {
+    const head=memo && 'head' in memo ? memo.head : openingReceiptClock(anchors,closed,duration,paired);
+    if (memo) memo.head=head;
+    if (head===waitForClock) return {state:'pending',time:elapsed};
+    if (head) return {state:'aligned',time:head(elapsed)};
+  }
+  return projectFrameTime(anchors,elapsed,closed,duration,completeTail,paired,memo);
+}
+
+function projectFrameTime(anchors,elapsed,closed,duration,completeTail,paired,memo) {
   const sealed = closed && Number.isFinite(duration) && duration > 0;
   let low = 0, high = anchors.length;
   while (low < high) {
