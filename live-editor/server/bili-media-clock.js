@@ -80,7 +80,10 @@ function pairedTime(points, low, elapsed, sealed, duration) {
         break;
       }
       const wall=b.at-a.at, media=b.output-a.output;
-      if (wall<0 || wall>2 || media< -0.125 || media>2 || Math.abs(media-wall)>1) {
+      // EndFile may flush a final B frame inside the immediately preceding
+      // pair. It cannot start a new cadence, but it need not hide that pair.
+      const finalB=sealed && low===points.length && i===low-1 && endsInsidePair(points);
+      if (wall<0 || wall>2 || (media< -0.125 && !finalB) || media>2 || Math.abs(media-wall)>1) {
         if (i===low) return;
         break;
       }
@@ -152,6 +155,76 @@ function quickPair(a,b) {
 
 function middle(a,b,index) {
   return {at:(a.at+b.at)/2,output:(a.output+b.output)/2,index};
+}
+
+function endsInsidePair(points) {
+  const a=points.at(-3),b=points.at(-2),last=points.at(-1);
+  return quickPair(a,b) && usable(last) && sameStreamClock(b,last) &&
+    last.at>=b.at && last.at-b.at<.25 && last.output>=a.output && last.output<=b.output;
+}
+
+function cadenceRange(beats) {
+  if (beats.length!==4 || beats[3].at-beats[0].at<1.5 || beats[3].at-beats[0].at>MAX_SPAN) return;
+  for (let i=1;i<beats.length;i++) {
+    const a=beats[i-1],b=beats[i];
+    if (b.at-a.at<.25 || b.at-a.at>2 || b.output<=a.output) return;
+  }
+  const offsets=beats.map(p=>p.output-p.at);
+  const low=Math.min(...offsets),high=Math.max(...offsets);
+  if (high-low<=JITTER) return {low,high};
+}
+
+// Save only a bounded summary before the rolling window loses the opening.
+// A prefetched packet proves its original and saved PTS, never its arrival
+// offset. That requires four independent, reliable beats after opening.
+export function openingInputClock(points) {
+  const first=points[0];
+  if (!first) return;
+  if (first.at>=0 || first.output>.25 || first.input<=first.output) return null;
+  const beats=[];
+  for (let i=0;i<SEARCH;i++) {
+    const p=points[i],q=points[i+1];
+    if (!p) return;
+    if (p.at>MAX_SPAN || !sameStreamClock(first,p)) return null;
+    if (i && (p.output-points[i-1].output>1.75 || p.output-points[i-1].output<-.25)) return null;
+    if (p.at<0 || !usable(p)) { beats.length=0; continue; }
+    if (!q) return;
+    if (quickPair(p,q)) {
+      if (!sameStreamClock(first,q)) return null;
+      beats.push(middle(p,q,++i));
+    } else beats.push(p);
+    if (beats.length>4) beats.shift();
+    if (beats[0].at>1.25) return null;
+    const range=cadenceRange(beats);
+    if (range && range.low>=1.5) return {...range,first:first.output,origin:first.input-first.output,
+      through:beats[3].output};
+  }
+  return null;
+}
+
+// A stall may begin before the recorder declares a handoff. A late receipt
+// is transferable only if the two files independently establish the same
+// original PTS clock. A new CDN timestamp origin must fail this check.
+export function sharedInputClock(points,opening,delta) {
+  const last=points.at(-1);
+  if (!opening || !usable(last) || opening.origin+opening.first<=last.input) return;
+  const beats=[];
+  let end=points.length-1;
+  if (endsInsidePair(points)) end--;
+  for (let i=end;i>=end-6;i-=2) {
+    const a=points[i-1],b=points[i];
+    if (!quickPair(a,b) || !sameStreamClock(last,a) || !sameStreamClock(last,b)) return;
+    beats.unshift(middle(a,b,i));
+  }
+  const tail=cadenceRange(beats);
+  if (!tail || last.output-last.at<tail.low-JITTER || last.output-last.at>tail.high+JITTER) return;
+  const shift=last.input-last.output-opening.origin;
+  const low=Math.min(tail.low+shift,opening.low-delta);
+  const high=Math.max(tail.high+shift,opening.high-delta);
+  // Include every observed offset and the common jitter interval.
+  if (high-low>2*JITTER) return;
+  return {low:Math.min(low,high-JITTER),high:Math.max(high,low+JITTER),
+    offset:(low+high)/2,past:tail.low-JITTER};
 }
 
 // Some AVC streams have no ordinary one-second beats. A stall can split

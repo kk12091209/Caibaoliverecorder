@@ -371,6 +371,103 @@ function newSegment(f, {duration=10,wall=12,session=f.session.id,key=true,chunks
   };
 }
 
+function clockPairs(origin,count=4) {
+  return Array.from({length:count},(_,i)=>{
+    const at=(i+1)/2,left=3+at-.267,right=3+at+.267;
+    return anchor(at-.012,left,origin+left)+anchor(at+.012,right,origin+right);
+  }).join('');
+}
+
+const terminalPairs=header+clockPairs(100)+anchor(2.015,5.1,105.1);
+const bufferedPairs=(origin=106)=>header+anchor(-1.5,.04,origin+.04,0)+
+  anchor(-1.2,1.04,origin+1.04,0)+anchor(-.4,2.04,origin+2.04,0)+clockPairs(origin);
+
+test('a pre-handoff tail can follow a continuous original clock after both files seal, including across adjacent chunks',async t=>{
+  const f=await setup(t);
+  f.seal(5.35);
+  const id=chatMessageId(f.source,Buffer.byteLength(terminalPairs));
+  const xml=terminalPairs+message(4,'停顿中')+message(4.6,'换线中',0,'gap')+
+    message(2.9,'画面以前')+message(6.1,'下一段已打开',0,'gap')+'</i>';
+  await f.add(xml);
+  assert.equal(f.rows()[0].type,'cb-gap');
+  const feed=newSegment(f,{start:16,wall:6,chunks:false});
+  const next=await feed(bufferedPairs());
+  f.store.run('INSERT INTO chunks VALUES(?,0,16,16.98,?,1234)',next.id,next.path);
+  f.store.run('INSERT INTO chunks VALUES(?,1,17,26,?,1234)',next.id,next.path);
+  assert.equal(f.store.messages(f.session.id).length,0);
+  f.close();f.open();
+  await feed('</i>',true);
+  const rows=f.rows();
+  assert.deepEqual(rows.filter(r=>r.type==='d').map(r=>[r.text,+r.time.toFixed(3)]),[['停顿中',17],['换线中',17.6]]);
+  assert.equal(rows[0].id,id);
+  assert.equal(rows[0].source,f.source.id);
+  assert.equal(f.store.get('SELECT target FROM bili_chat_bridge WHERE message=?',id).target,next.id);
+  assert.equal(await fs.readFile(f.source.xml,'utf8'),xml);
+  assert.equal(await fs.readFile(next.xml,'utf8'),bufferedPairs()+'</i>');
+});
+
+test('the old footer may arrive after the new opening rolled away, without recovering the tail twice',async t=>{
+  const f=await setup(t);
+  await f.add(terminalPairs+message(4,'迟到封口'));
+  const feed=newSegment(f,{start:16,wall:6,duration:156});
+  const next=await feed(bufferedPairs());
+  await feed(Array.from({length:150},(_,i)=>anchor(i+3,i+6,112+i)).join('')+'</i>',true);
+  const clock=JSON.parse(f.store.get('SELECT window FROM bili_chat_clock WHERE source=?',next.id).window);
+  assert.ok(clock.anchors[0].at>6 && clock.inputClock);
+  assert.equal(f.wait(),1);
+  f.close();f.open();
+  f.seal(5.35);
+  await f.add('</i>');
+  await f.add('');
+  assert.equal(f.rows().length,1);
+  assert.equal(f.rows()[0].time,17);
+  const counts=f.store.get('SELECT adjusted,gaps,indexed FROM bili_chat_clock WHERE source=?',f.source.id);
+  assert.deepEqual([counts.adjusted,counts.gaps,counts.indexed],[1,0,1]);
+});
+
+test('a failed transfer rolls back the visible row and cursor and can retry after a restart',async t=>{
+  const f=await setup(t);f.seal(5.35);
+  await f.add(terminalPairs+message(4,'重启')+'</i>');
+  const feed=newSegment(f,{start:16,wall:6});
+  const next=await feed(bufferedPairs());
+  const pos=()=>f.store.get('SELECT xmlpos FROM sources WHERE id=?',next.id).xmlpos;
+  const before=pos();
+  f.store.db.exec("CREATE TEMP TRIGGER fail_bridge BEFORE INSERT ON bili_chat_bridge BEGIN SELECT RAISE(ABORT,'transfer failed'); END");
+  await assert.rejects(feed('</i>',true),/transfer failed/);
+  assert.equal(pos(),before);
+  assert.equal(f.rows()[0].type,'cb-gap');
+  f.close();f.open();
+  await feed('',true);
+  assert.equal(f.rows()[0].type,'d');
+  assert.equal(f.rows()[0].time,17);
+  assert.equal(f.store.get('SELECT count(*) n FROM bili_chat_bridge').n,1);
+});
+
+test('a reset, changed input, unsafe clock, missing keyframe or partial coverage cannot move an ordinary tail',async t=>{
+  for(const reason of ['reset','offset','prefix','weak','reordered','missing-key','chunk-gap','seq-gap',
+    'changed','no-proof','shifted','old-order']){
+    const f=await setup(t);f.seal(5.35);
+    await f.add(terminalPairs+message(4,'停顿中')+'</i>');
+    assert.equal(f.rows()[0].type,'cb-gap');
+    if(reason==='changed')f.store.run("UPDATE bili_chat_clock SET window=json_set(window,'$.xmlChanged',1)");
+    if(reason==='no-proof')f.store.run('DELETE FROM bili_chat_cleanup');
+    if(reason==='shifted')f.store.run('UPDATE bili_chat_cleanup SET corrected=3.15');
+    if(reason==='old-order')f.store.run("UPDATE bili_chat_clock SET window=json_set(window,'$.outOfOrder',1)");
+    const feed=newSegment(f,{start:16,wall:6,key:reason!=='missing-key',chunks:false});
+    let xml=bufferedPairs(reason==='reset'?0:reason==='offset'?107:106);
+    if(reason==='prefix')xml=xml.replace('input="107.04"','input="110.04"');
+    if(reason==='weak')xml=xml.replace('reliable="1"','reliable="0"');
+    if(reason==='reordered')xml+=anchor(.1,4,110);
+    const next=await feed(xml);
+    f.store.run('INSERT INTO chunks VALUES(?,0,16,16.98,?,1234)',next.id,next.path);
+    f.store.run('INSERT INTO chunks VALUES(?,?,?,26,?,1234)',next.id,reason==='seq-gap'?2:1,
+      reason==='chunk-gap'?17.2:17,next.path);
+    await feed('</i>',true);
+    assert.equal(f.rows()[0].type,'cb-gap',reason);
+    assert.equal(f.store.get('SELECT count(*) n FROM bili_chat_bridge').n,0,reason);
+  }
+});
+
 test('only marked messages covered by recovered pictures cross a reset, without changing XML identity or flags',async t=>{
   const f=await setup(t); f.seal(3);
   const before=header+base+message(8.8,'早于首帧',0,'gap')+message(9.4,'已断流');

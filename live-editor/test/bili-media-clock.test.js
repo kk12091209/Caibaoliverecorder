@@ -213,6 +213,18 @@ test('a late receipt must not displace the final paired cadence of a sealed reco
   assert.equal(projectBiliTime(bad,at,seal(13.6)).state,'uncertain');
 });
 
+test('a final B frame inside the preceding pair preserves its cadence without relaxing other steps',()=>{
+  const p=reordered(3,4),last=p.at(-1);
+  const t=last.at+.003,out=last.output-.167;
+  const project=final=>projectBiliTime([...p,final],4,seal(5.35)).state;
+  assert.equal(project(sample(t,out)),'gap');
+  assert.equal(project(sample(t,out,5001+out)),'uncertain');
+  assert.equal(project(sample(t,out,5000+out,false)),'uncertain');
+  assert.equal(project(sample(t,p.at(-2).output-.01)),'uncertain');
+  assert.equal(project(sample(t+.3,out)),'uncertain');
+  assert.equal(projectBiliTime([...p,sample(t,out)],4).state,'pending');
+});
+
 test('a jittery beat between matching video clocks keeps the measured backlog, even on a partial read',()=>{
   // Two seconds of normal video, then one second arriving in 300 ms.
   // Neither last packet nor the beat on its own is evidence of a new clock.

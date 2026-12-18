@@ -1,7 +1,7 @@
 // Per-source receipt clocks. Keep the XML byte offset as the stable message ID.
 // The XML cursor, pending messages and usable clock window commit together.
 import {reconcileBiliBridge} from './bili-chat-bridge.js';
-import {hasPairedSteps,openingBuffer,openingLowerBound,preOpeningFrames,projectBiliTime} from './bili-media-clock.js';
+import {hasPairedSteps,openingBuffer,openingInputClock,openingLowerBound,preOpeningFrames,projectBiliTime} from './bili-media-clock.js';
 import {createHash} from 'node:crypto';
 import {clockedTime,chatEventPattern,chatEventsWithOffsets,chatEventTime,xmlAttributes} from './chat-xml.js';
 
@@ -41,6 +41,8 @@ export function clockPoint(attributes) {
 function appendAnchor(window, point) {
   if (point.at >= (window.anchors.at(-1)?.at ?? -Infinity)) window.anchors.push(point);
   else {
+    window.outOfOrder=true;
+    window.inputClock=null;
     if (window.anchors.at(-1).at<0) window.beforeOpen=null;
     if (window.opening===undefined) window.opening=openingBuffer(window.anchors) ?? null;
   }
@@ -196,6 +198,8 @@ export function indexBiliChat(store, source, events, {closed,duration,interrupte
   // footer on the previous file may still need those exact bounds.
   if (window.opening===null && window.beforeOpen===undefined && source.start>0 && anchors[0]?.at<0)
     window.beforeOpen=preOpeningFrames(anchors);
+  if (window.beforeOpen===null && window.inputClock===undefined && source.start>0)
+    window.inputClock=openingInputClock(anchors);
   if ((window.firstPicture===undefined && (anchors.length>=3 || closed)) ||
       (window.opening && window.firstPicture===null))
     window.firstPicture=openingLowerBound(anchors,window.opening);
@@ -251,8 +255,10 @@ export function indexBiliChat(store, source, events, {closed,duration,interrupte
       const last=points.at(-1);
       // Without a duration cutoff only a measured PTS jump can be a gap.
       const inside=!bridge && last && corrected<last.at && projectBiliTime(points,corrected).state==='gap';
-      if (inside || bridge || (last?.reliable && corrected>last.at))
+      if (inside || bridge || (last?.reliable && corrected>last.at)) {
         store.run('INSERT INTO bili_chat_cleanup VALUES(?,?,?)',id,source.session,inside?null:corrected);
+        if (!inside && !bridge) window.clockTail=true;
+      }
     }
     // This queue belongs to this call. Only reuse slots already consumed
     // by the iterator, in insertion order, without touching the input array.
@@ -275,7 +281,8 @@ export function indexBiliChat(store, source, events, {closed,duration,interrupte
     window.xmlFingerprint??=xmlFingerprint;
   }
   const ready=!window.checked && (window.opening && duration>=window.opening.high ||
-    window.sealed && window.beforeOpen && duration>=window.beforeOpen.at(-1)[3]);
+    window.sealed && window.beforeOpen && duration>=window.beforeOpen.at(-1)[3] ||
+    window.sealed && window.inputClock && duration>=window.inputClock.through);
   if (ready) window.checked=true;
   // Do not keep an entire broadcast in RAM. XML retains the original samples.
   window.anchors=anchors.slice(-300).filter(a=>a.at>=window.latest-HORIZON);
@@ -289,6 +296,6 @@ export function indexBiliChat(store, source, events, {closed,duration,interrupte
     window=excluded.window,indexed=excluded.indexed,adjusted=excluded.adjusted,gaps=excluded.gaps,
     uncertain=excluded.uncertain,dropped=excluded.dropped,reported=excluded.reported`,
     source.id,JSON.stringify(window),indexed,adjusted,gaps,uncertain,dropped,reported);
-  reconcileBiliBridge(store,source,window.sealed && window.bridged,ready);
+  reconcileBiliBridge(store,source,window.sealed && (window.bridged || window.clockTail),ready);
   return waiting;
 }

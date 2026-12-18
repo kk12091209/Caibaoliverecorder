@@ -42,7 +42,7 @@ function beyondPictures(file, next, corrected, received) {
 
 function prune(store,id,files) {
   // Give a late XML closure or a newly committed chunk one final chance.
-  for (const file of files) if (file.clock.bridged) reconcileBiliBridge(store,file,true,false);
+  for (const file of files) if (file.clock.bridged || file.clock.clockTail) reconcileBiliBridge(store,file,true,false);
   const positions=new Map(files.map((file,index)=>[file.id,index]));
   const counts=new Map();
   const rows=store.all(`SELECT d.id,d.source,d.time,q.corrected FROM bili_chat_cleanup q
