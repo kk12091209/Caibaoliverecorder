@@ -205,6 +205,46 @@ test('a delayed B frame inside the preceding pair does not erase the clock of a 
   }
 });
 
+// Several pairs arrive close together before the pause. The last eight
+// packets cover less than two seconds, but the preceding pairs establish
+// a stable clock. Delivery then stops for three seconds and drains at once.
+const boundaryTape=()=>{
+ const lead=[[.45,4.22],[1.02,4.78],[1.86,5.61],[2.03,6.14],[2.63,6.67],
+   [2.72,7.22],[3.18,7.76]].flatMap(([at,out])=>[sample(at,out),sample(at+.012,out+.533)]);
+ const after=[[7.92,12.56],[8.11,12.73],[8.16,13.26],[9.20,13.76],[9.24,14.29],[10,14.66],[10.01,15.22],
+   [10.6,15.18],[10.62,15.75],[11.6,16.15],[11.63,16.7]].map(([t,out])=>sample(t,out));
+ return [...lead,sample(3.79,8.63),sample(6.90,8.53),sample(6.901,9.70,5009.70,false),
+   sample(6.902,9.8),sample(6.903,10.4),sample(6.906,11),sample(6.907,11.56),...after];
+};
+
+test('both edges of a delivery pause stay on the fitted clock, independent of XML read boundaries',()=>{
+  const tape=boundaryTape(),memo={};
+  let previous=0;
+  for(let ms=3210;ms<=10000;ms+=5) {
+    const t=ms/1000;
+    const result=projectBiliTime(tape,t,{...seal(18),memo});
+    assert.equal(result.state,'aligned');
+    assert.ok(result.time>=previous);
+    assert.ok(Math.abs(result.time-t-4.84)<.21);
+    previous=result.time;
+    let first;
+    for(let end=tape.findIndex(q=>q.at>=t)+1;end<=tape.length;end++) {
+      const r=projectBiliTime(tape.slice(0,end),t);
+      if (r.state!=='pending') {first=r;break;}
+    }
+    assert.deepEqual(first,result);
+  }
+  aligned(tape,3.455,8.295,seal(18),.001);
+});
+
+test('the edge fallback cannot cross a changed PTS origin or skip an untrusted non-burst sample',()=>{
+  const tape=boundaryTape();
+  for(const invalid of [tape.with(16,{...tape[16],input:tape[16].input+1.5}),
+    tape.with(17,{...tape[17],reliable:false}),tape.map((p,i)=>i>15?{...p,input:p.input+8}:p)]) {
+    for (const t of [4.2,6.902]) assert.equal(projectBiliTime(invalid,t,seal(18)).state,'uncertain');
+  }
+});
+
 test('mixed single and paired samples use real PTS around a burst, not the burst arrival times',()=>{
   const left=reordered(3,4);
   const points=[...left,sample(2.35,5.2),sample(5.36,5.15),sample(5.39,5.75),
