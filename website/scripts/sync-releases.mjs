@@ -26,7 +26,9 @@ const config = validateConfig(
   JSON.parse(await readFile(process.env.SYNC_CONFIG || join(root, 'deploy/products.json'), 'utf8')),
 )
 const dryRun = process.argv.includes('--dry-run')
-const betaTag = process.argv.find((arg) => arg.startsWith('--recorder-beta='))?.slice('--recorder-beta='.length)
+const betaTag = process.argv
+  .find((arg) => arg.startsWith('--recorder-beta='))
+  ?.slice('--recorder-beta='.length)
 const macBeta = process.argv.includes('--recorder-mac-beta')
 if (betaTag !== undefined) betaVersionOf(betaTag)
 if (betaTag && macBeta) throw new Error('请选择一个测试发布渠道')
@@ -219,14 +221,22 @@ try {
   }
   const token = await githubToken()
   const catalog = previewOnly ? null : await readCatalog(catalogPath)
-  const products = previewOnly ? config.products.filter((product) => product.slug === 'caibo-recorder') : config.products
+  const products = previewOnly
+    ? config.products.filter((product) => product.slug === 'caibo-recorder')
+    : config.products
   if (!products.length) throw new Error('缺少录包机发布配置')
-  const betaPath = join(dirname(catalogPath), macBeta ? 'caibo-recorder-mac-beta-update.json' : 'caibo-recorder-beta-update.json')
+  const betaPath = join(
+    dirname(catalogPath),
+    macBeta ? 'caibo-recorder-mac-beta-update.json' : 'caibo-recorder-beta-update.json',
+  )
   let previousTag
   if (previewOnly) {
     try {
       const previous = readSignedManifest(JSON.parse(await readFile(betaPath, 'utf8')))
-      previousTag = previous.channel === 'beta' ? `v${previous.version}-beta.${previous.revision}` : 'v' + previous.version
+      previousTag =
+        previous.channel === 'beta'
+          ? `v${previous.version}-beta.${previous.revision}`
+          : 'v' + previous.version
     } catch (error) {
       if (error.code !== 'ENOENT') throw error
     }
@@ -291,7 +301,10 @@ try {
         },
       )
       if (desktopEnvelope)
-        await atomicJson(previewOnly ? betaPath : join(dirname(catalogPath), `${product.slug}-update.json`), desktopEnvelope)
+        await atomicJson(
+          previewOnly ? betaPath : join(dirname(catalogPath), `${product.slug}-update.json`),
+          desktopEnvelope,
+        )
       if (catalog && JSON.stringify(catalog.products[product.slug]) !== JSON.stringify(published)) {
         catalog.products[product.slug] = published
         changed = true
