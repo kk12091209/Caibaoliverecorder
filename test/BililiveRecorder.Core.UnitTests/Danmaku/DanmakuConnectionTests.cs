@@ -25,7 +25,7 @@ using Xunit;
 
 namespace BililiveRecorder.Core.UnitTests.Danmaku
 {
-    public class DanmakuConnectionTests
+    public partial class DanmakuConnectionTests
     {
         private sealed class Api : IDanmakuServerApiClient, IApiClient
         {

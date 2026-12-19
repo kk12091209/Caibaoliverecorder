@@ -154,3 +154,22 @@ test('a failed sender cursor write rolls back the entire ingestion batch and all
   assert.deepEqual(giftIds(store),['33']);
   assert.equal(store.get('SELECT extra FROM danmaku_density').extra,10);
 });
+
+test('rate limits and XML replay never create an orphan or lose the sender on an existing message',async t=>{
+  const {store,source,read}=await fixture(t);
+  store.setting('danmaku-per-second',1);
+  const lottery=d(2,22).replace('<d ','<d lottery="anchor:42" ');
+  const text='<i>'+d(1,11)+d(1,12)+d(3,0)+lottery+'</i>';
+  await fs.writeFile(source.xml,text);
+  await read();
+  const senders=()=>store.all('SELECT uid FROM danmaku_senders ORDER BY uid').map(row=>row.uid);
+  assert.deepEqual(senders(),['11','22']);
+  store.run("DELETE FROM danmaku_senders WHERE uid='11'");
+  store.run('UPDATE sources SET xmlpos=0 WHERE id=?',source.id);
+  await new Ingestor(store).readDanmaku(source);
+  assert.deepEqual(senders(),['11','22']);
+  assert.equal(store.get('SELECT count(*) n FROM danmaku').n,3);
+  const tags=store.all("SELECT uid FROM danmaku_filters JOIN danmaku_senders USING(message) WHERE reason='lottery'");
+  assert.deepEqual(tags.map(row=>row.uid),['22']);
+  assert.deepEqual(store.all('PRAGMA foreign_key_check'),[]);
+});

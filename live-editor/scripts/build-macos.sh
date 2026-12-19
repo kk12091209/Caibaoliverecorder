@@ -69,6 +69,11 @@ PY
 cp "$CAIBO_MAC_NODE_ROOT/bin/node" "$RESOURCES/runtime/node/"
 "$RESOURCES/runtime/node/node" -e 'const { Client } = require(require("node:path").resolve(process.argv[1])); new Client();' "$UPLOAD_SDK"
 cp .tools/runtime/ffmpeg/ffmpeg .tools/runtime/ffmpeg/ffprobe "$RESOURCES/runtime/ffmpeg/"
+if [[ "${CAIBO_MAC_ASS_RENDERER:-0}" == 1 ]]; then
+  # Rebuild inside the new bundle. A hash or frame comparison failure stops
+  # packaging before the normal nested signing and manifest checks.
+  /bin/bash live-editor/scripts/build-ass-renderer-macos.sh "$RESOURCES/runtime/ffmpeg/ass"
+fi
 python3 - "$PUBLISH" "$RESOURCES/runtime/recorder" <<'PY'
 import shutil,sys
 # Local CLI runs can create logs beside cached binaries. Never publish those

@@ -1,4 +1,4 @@
-import {hash} from 'node:crypto';
+import {hash,randomUUID} from 'node:crypto';
 
 export const CHAT_BATCH_SIZE=512;
 
@@ -40,6 +40,13 @@ export function* chatBatches(text,start,limit=CHAT_BATCH_SIZE) {
   yield {records,final:true};
 }
 
+// Mark new sources for receipt-order placement without changing the
+// byte-based identity used by edits, sender lookups and XML recovery.
+export function newSourceId() {
+  const id=randomUUID();
+  return id.slice(0,14)+'8cb8'+id.slice(18);
+}
+
 export function chatMessageId(source, offset) {
   return hash('sha256',`${source.id}:${offset}`,'hex').slice(0,32);
 }
@@ -51,17 +58,21 @@ export const decodeXML = s => !s.includes('&') ? s : s.replace(/&#x([0-9a-f]+);|
 // duplicate attributes must still go through the full parser.
 const clockedFields=/^(?:p="([^"]*)" cb="(1|gap)"|cb="(1|gap)" p="([^"]*)")(?: user="([^"]*)")?$/;
 
-// The horizon needs only the receipt timestamp. Use the same strict
-// shape as the full parser and fall back for non-recorder XML.
 export function clockedTime(text,start) {
-  const fast=clockedFields.exec(text);
-  if (!fast) return;
-  const p=decodeXML(fast[1]??fast[4]), separator=p.indexOf(',');
+  // Lookahead only needs the timestamp. Validate the same grammar without
+  // allocating all capture groups for every comment in the recording.
+  if (!clockedFields.test(text)) return;
+  const from=text.indexOf('p="')+3;
+  const p=decodeXML(text.slice(from,text.indexOf('"',from))), separator=p.indexOf(',');
   const time=separator<0?p:p.slice(0,separator);
   return Number(time||0)+start;
 }
 
 export function xmlAttributes(text) {
+  // Only a bare p field is unambiguous. More attributes and duplicate
+  // fields still use the full decoder, preserving their order.
+  if (text.startsWith('p="') && text.indexOf('"',3)===text.length-1)
+    return {p:decodeXML(text.slice(3,-1))};
   const fast=clockedFields.exec(text);
   if (fast) {
     const values=fast[1]!==undefined ? {p:decodeXML(fast[1]),cb:fast[2]} : {cb:fast[3],p:decodeXML(fast[4])};

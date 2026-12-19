@@ -1,7 +1,7 @@
 {
   "name": "bili-live-editor",
-  "version": "0.4.16",
-  "buildRevision": 3,
+  "version": "0.4.17",
+  "buildRevision": 1,
   "releaseChannel": "stable",
   "private": true,
   "type": "module",

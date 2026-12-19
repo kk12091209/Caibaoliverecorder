@@ -75,7 +75,7 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
     const id=match[1],input=await body(req);
     const previous=store.edit(id),saved=store.saveEdit(id,input);
     const visibility=edit=>JSON.stringify([edit.filterLottery!==false,[...edit.excluded].sort(),[...(edit.highlighted||[])].sort(),messageEditsKey(edit.messageEdits)]);
-    if(visibility(previous)!==visibility(saved))await preparation.invalidate(id);
+    if(visibility(previous)!==visibility(saved))await preparation.invalidate(id,{keepLayout:true});
     else if(selectedIntervals(previous)!==selectedIntervals(saved))await preparation.selectionChanged(id);
     return json(res,saved);
   }

@@ -1,323 +1,151 @@
-import {sourcePlaybackEnd,recordingSeamAliases,projectedEventTime} from '../shared/recording-seams.js';
-import { createHash } from 'node:crypto';
-import { isStickerPlaceholder } from './chat-filter.js';
+import { recordingSeamAliases, projectedEventTime } from '../shared/recording-seams.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
-import { sourceStream, seekBase } from './ingest.js';
-import {availableSegments,exportSegments,exportPictureSize,sourceExportPlan,copyOriginal,connectedClip,clipDecodeInput,clipPreroll} from './export-plan.js';
-import {copyFullAudio,audioSourceStream} from './export-audio.js';
-import {cachedVideoIndex,splitCachedVideo} from './cached-video-slice.js';
-import {sequenceEligible,renderRendezvous} from './render-sequence.js';
-import {mediaFailure} from './media-retry.js';
-import {foregroundRenderConcurrency} from './foreground-render-policy.js';
-import {renderAss} from './dense-ass.js';
-export {exportSegments} from './export-plan.js';
+import { sourceStream, seekBase } from './source-stream.js';
+import { availableSegments, exportSegments, exportPictureSize, sourceExportPlan, copyOriginal, connectedClip, clipDecodeInput, clipPreroll } from './export-plan.js';
+import { copyFullAudio, audioSourceStream } from './export-audio.js';
+import { cachedVideoIndex, splitCachedVideo } from './cached-video-slice.js';
+import { sequenceEligible, renderRendezvous } from './render-sequence.js';
+import { mediaFailure } from './media-retry.js';
+import { foregroundRenderConcurrency } from './foreground-render-policy.js';
+import { renderAss } from './dense-ass.js';
 import { preparedEncoderArguments, checkpointEncoderArguments, videoGeometryFilter, canCopyFullSource } from './export-encoding.js';
 import { clipFile } from './output-names.js';
-import {danmakuAssSize} from './danmaku-font.js';
-import { savedDanmakuStyle, normalizedDanmakuStyle, danmakuGeometry, danmakuDuration } from '../shared/danmaku-style.js';
+import { danmakuAssSize } from './danmaku-font.js';
+import { savedDanmakuStyle, normalizedDanmakuStyle, danmakuGeometry } from '../shared/danmaku-style.js';
 import { linkmicAss } from './linkmic.js';
 import { avatarBudgetExceeded, avatarFilter, radioBackdropFilter } from './linkmic-avatars.js';
 import { hasLinkmicOverlay, isRadioStage } from '../shared/linkmic-labels.js';
-import { scrollingTracks, scrollingTrackEvents } from '../shared/danmaku-tracks.js';
-import {chatRate,validateChatRate} from './chat-rules.js';
+import { chatRate, validateChatRate } from './chat-rules.js';
 import { stableSourceFingerprint, stableSourceRangeStatus, codecHeaderSignature } from './source-range-identity.js';
 import { liveRenderBlocks, liveMetadataReady, blockLinkmicEvents, liveLayoutWithinBudget } from './render-live-state.js';
 import { savedRecordingStyle, normalizedRecordingStyle, originalRecordingStyle, blockCameraEvents } from '../shared/recording-style.js';
 import { recordingLayoutFilter } from './recording-layout.js';
-import {savedHighlightStyle,normalizedHighlightStyle} from '../shared/highlight-style.js';
-import {applyMessageEdit,messageEditsKey} from '../shared/message-edits.js';
+import { savedHighlightStyle, normalizedHighlightStyle } from '../shared/highlight-style.js';
+import { messageEditsKey } from '../shared/message-edits.js';
+import { CPU_CHECKPOINT_SECONDS, presentationSegments, seamFramePhase, renderBlocks, preparationIntervals, splitForCache, frameSpan, balancedSpans, checkpointSpans, cleanCheckpointParts, completeMixedSources } from './render-timeline.js';
+import { hashRender, orderedLayout, affectedSecond, editSecond, resumeBefore, layoutCommentsAsync, visibleComments, commentSignature, assertRenderActive } from './render-layout.js';
+
+export {exportSegments} from './export-plan.js';
+export {
+  CPU_CHECKPOINT_SECONDS, presentationSegments, seamFramePhase, renderBlocks,
+  splitForCache, frameSpan, balancedSpans, checkpointSpans,
+  cleanCheckpointParts
+} from './render-timeline.js';
+export {
+  hashRender, layoutComments, layoutCommentsAsync, visibleComments,
+  commentSignature
+} from './render-layout.js';
 
 export const RENDER_VERSION = 11;
 export const DANMAKU_MOTION_VERSION = 2;
 export const CPU_EXPORT_ROUTE = 'cpu-chunks-v1';
-export const CPU_CHECKPOINT_SECONDS = 60;
-export const hashRender = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-
-function eligibleComments(messages, rate, highlighted, edits, state) {
-  let second = state?.second ?? -Infinity, count = state?.count ?? 0;
-  const marked = highlighted ? new Set(highlighted) : null;
-  const feed = messages.filter(m => m.type === 'd' && Number.isFinite(m.time) && !m.policyFiltered && !isStickerPlaceholder(m.text))
-    .sort((a, b) => a.time - b.time || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  // The resume cursor also covers messages beyond the per-second limit.
-  // Save it once. Only admitted messages need a copy for highlighting/edits.
-  const last = feed.at(-1);
-  let admitted = 0;
-  for (let message of feed) {
-    const current = Math.floor(message.time);
-    if (current !== second) { second = current; count = 0; }
-    if (!(count++ < rate)) continue;
-    if (marked) message = { ...message, highlighted: marked.has(message.id) };
-    feed[admitted++] = edits ? applyMessageEdit(message, edits) : message;
-  }
-  if (state && last) {
-    state.second = second;
-    state.count = count;
-    state.lastInput = { time: last.time, id: String(last.id) };
-  }
-  feed.length = admitted;
-  return feed;
-}
-
-export function layoutComments(messages, { rate = 50, width = 1280, height = 720, style, font,highlightStyle,highlighted,messageEdits } = {}) {
-  const eligible = eligibleComments(messages, rate, highlighted, messageEdits);
-  return scrollingTracks(eligible, { width, height, ...danmakuGeometry(height, style), duration: danmakuDuration(style), font,highlightStyle, ordered: eligible.every(m=>typeof m.id==='string') });
-}
-
-// Long recordings may contain hundreds of thousands of comments. Yield between
-// bounded batches so dense layout cannot block recording, cleanup or cancellation.
-export async function layoutCommentsAsync(messages, { rate = 50, width = 1280, height = 720, style, font,highlightStyle,highlighted,messageEdits, signal, state = {} } = {}) {
-  canceled(signal);
-  const eligible = eligibleComments(messages, rate, highlighted, messageEdits, state);
-  const result = [], events = scrollingTrackEvents(eligible, { width, height, ...danmakuGeometry(height, style), duration: danmakuDuration(style), font,highlightStyle, ordered: eligible.every(m=>typeof m.id==='string'), state });
-  for (const event of events) {
-    result.push(event);
-    if (result.length % 512 === 0) { await yieldTurn(); canceled(signal); }
-  }
-  canceled(signal);
-  return result;
-}
-
-const intervalIndexes = new WeakMap();
-function commentIndex(layout) {
-  let index = intervalIndexes.get(layout);
-  if (!index) {
-    // Layouts are immutable. Prefix maxima cover variable comment lifetimes.
-    const ends = new Float64Array(layout.length); let end = -Infinity, sorted = true;
-    for (let i = 0; i < layout.length; i++) {
-      if (i && layout[i].time < layout[i-1].time) sorted = false;
-      ends[i] = end = Math.max(end, layout[i].end ?? layout[i].time + 6);
-    }
-    index = { ends, sorted }; intervalIndexes.set(layout, index);
-  }
-  return index;
-}
-export function visibleComments(layout, snapshot, from, to) {
-  const excluded = snapshot.excluded instanceof Set ? snapshot.excluded : new Set(snapshot.excluded || []);
-  const index = commentIndex(layout); let low = 0, high = layout.length;
-  if (index.sorted) while (low < high) { const mid = (low + high) >>> 1; if (index.ends[mid] <= from) low = mid + 1; else high = mid; }
-  const result = [];
-  for (let i = index.sorted ? low : 0; i < layout.length; i++) {
-    const m = layout[i]; if (index.sorted && m.time >= to) break;
-    if (m.time < to && (m.end ?? m.time + 6) > from && !excluded.has(m.id) && (snapshot.filterLottery === false || !m.lottery)) result.push(m);
-  }
-  return result;
-}
-
-// Cached video is selected by presentation time. The FLV index and clean
-// packet-copy bounds use DTS, which can precede an IDR's PTS on B-frame streams.
-function visibleSourceEnd(source) {
-  const cut=sourcePlaybackEnd(source);
-  return Math.min(source.start+source.duration,cut+Math.max(0,source.seamToNext?.compositionMs??0)/1000);
-}
-
-export function presentationSegments(segments) {
-  const video=segments.map(s=>({...s}));
-  for(let i=0;i+1<video.length;i++){
-    const old=video[i],next=video[i+1],seam=old.seamEnd;
-    if(!seam || seam.next!==next.source.id || next.from>seam.nextVideoStart+.001)continue;
-    const shift=Math.min(Math.max(0,seam.compositionMs??0)/1000,old.source.start+old.source.duration-old.to,
-      next.to-next.from);
-    // Preserve the total selected A/V interval. Only move this boundary
-    // if the right interval actually contains frames from the shared GOP.
-    if(shift>0){old.to+=shift;next.from+=shift;}
-  }
-  return video.filter(segment=>segment.to>segment.from);
-}
-
-// The new file has its own wall-clock origin. Align its sampling phase to
-// the shared keyframe so a 30→60 conversion chooses the same frames as a
-// continuous decoder. Keep cache block and subtitle coordinates in wall time.
-export function seamFramePhase(sources,source,fps) {
-  let phase=0;
-  for(let i=0;i<(sources?.length??0);i++){
-    if(sources[i].id===source.id)return phase;
-    const seam=sources[i].seamToNext;
-    if(!seam || seam.next!==sources[i+1]?.id){phase=0;continue;}
-    const cts=(seam.compositionMs??0)/1000;
-    const old=seam.videoCut+cts+phase,next=seam.nextVideoStart+cts;
-    phase=old-next+(Math.round(next*fps)-Math.round(old*fps))/fps;
-  }
-  return 0;
-}
-
-export function renderBlocks(sources, seconds = 60, fps = 60, ranges) {
-  const result = [];
-  const selected = ranges && Map.groupBy(
-    ranges.filter(r=>r.selected!==false).flatMap(r=>presentationSegments(availableSegments(sources,r))), segment=>segment.source.id);
-  for (const source of sources) {
-    const segments = selected?.get(source.id);
-    if (selected && !segments) continue;
-    const start = Math.round(source.start * 1000), end = Math.round(visibleSourceEnd(source) * 1000);
-    for (let from = start; from < end; from += seconds * 1000) {
-      const to = Math.min(end, from + seconds * 1000);
-      if (segments && !segments.some(s => frameSpan(Math.max(s.from, from/1000), Math.min(s.to, to/1000), fps).frames)) continue;
-      // Keep existing cache boundaries. A rounded zero-frame tail contributes
-      // no output frames and must not become an impossible encoding task.
-      if (frameSpan(from / 1000, to / 1000, fps).frames) result.push({ source, startMs: from, endMs: to });
-    }
-  }
-  return result;
-}
-
-// Verify only the covered source intervals. Adjacent selected blocks share a
-// single audit, while a gap between selections never pulls in unrelated media.
-function preparationIntervals(plan, scoped) {
-  if (!scoped && !plan.live) return plan.sources.map(source => ({source, from:source.start, to:visibleSourceEnd(source)}));
-  const result = [];
-  for (const block of plan.blocks) {
-    const previous = result.at(-1), from = block.startMs / 1000, to = block.endMs / 1000;
-    if (previous?.source.id === block.source.id && previous.to === from) previous.to = to;
-    else result.push({source:block.source, from, to});
-  }
-  return result;
-}
-
-export function splitForCache(segment, blocks) {
-  const result = [];
-  for (const block of blocks) {
-    if (block.source.id !== segment.source.id) continue;
-    const from = Math.max(segment.from, block.startMs / 1000), to = Math.min(segment.to, block.endMs / 1000);
-    if (to <= from) continue;
-    result.push({ ...block, from, to, complete: Math.abs(from * 1000 - block.startMs) < .001 && Math.abs(to * 1000 - block.endMs) < .001 });
-  }
-  return result;
-}
-
-export function frameSpan(from, to, fps = 60) {
-  const start = Math.round(from * fps), end = Math.round(to * fps);
-  return { from: start / fps, to: end / fps, frames: Math.max(0, end - start), duration: Math.max(0, end - start) / fps };
-}
-
-export function balancedSpans(from,to,fps=60) {
-  const span=frameSpan(from,to,fps);if(!span.frames)return [];
-  const count=Math.max(span.duration>=60?2:1,Math.ceil(span.duration/60)),first=Math.round(span.from*fps);
-  return Array.from({length:count},(_,index)=>({
-    from:(first+Math.round(span.frames*index/count))/fps,
-    to:(first+Math.round(span.frames*(index+1)/count))/fps
-  }));
-}
-
-export function checkpointSpans(from,to,fps=60) {
-  const span=frameSpan(from,to,fps),first=Math.round(span.from*fps),step=Math.max(1,Math.floor(CPU_CHECKPOINT_SECONDS*fps)),result=[];
-  for(let frame=first;frame<first+span.frames;frame+=step)
-    result.push({from:frame/fps,to:Math.min(first+span.frames,frame+step)/fps});
-  return result;
-}
-
-export function cleanCheckpointParts(segments,audioFps,fps) {
-  let audioFrames=0,frames=0;
-  return segments.flatMap(segment=>{
-    audioFrames+=frameSpan(segment.from,segment.to,audioFps).frames;
-    const end=Math.round(audioFrames*fps/audioFps),from=Math.round(segment.from*fps)/fps;
-    const parts=checkpointSpans(from,from+(end-frames)/fps,fps);frames=end;
-    // Distribute sub-frame rounding on the output clock, not once per source
-    // or clip. Any last held frame comes from inside the selected interval.
-    return parts.map(part=>({...part,source:segment.source,readTo:Math.min(part.to,segment.to)}));
-  });
-}
-
-// Source.duration ends at a packet timestamp. At a sealed file's end this
-// can be the *start* of the last video frame. Give that frame an output slot
-// on the same audio/video clock when joining whole files with different rates.
-async function completeMixedSources(store,segments,sourcePlan,audioFps,signal) {
-  const {cleanFps}=sourcePlan;
-  if(sourcePlan.entries.every(entry=>entry.info.fps===cleanFps))return segments;
-  const completed=[];
-  for(const [i,segment] of segments.entries()){
-    const {source,to}=segment;
-    if(source.closed!==2||segment.seamEnd||Math.abs(to-source.start-source.duration)>.000001){completed.push(segment);continue;}
-    const base=seekBase(store,source.id,to);
-    let last=-Infinity;
-    // Only the final GOP is read. The full export includes presentations
-    // beginning at its last indexed packet, even if rounding puts it on EOF.
-    const packets=sourceStream(store,source.id,to,to,{signal,onVideoPts:ms=>{
-      last=Math.max(last,base+ms/1000);
-    }});
-    for await(const bytes of packets)void bytes;
-    const info=sourcePlan.entries[i].info;
-    // An invalid composition timestamp must not turn the tail into hours of padding.
-    if(last>to+((info.bFrames||0)+2)/info.fps){completed.push(segment);continue;}
-    const videoEnd=(Math.round(last*cleanFps)+1)/cleanFps;
-    const end=Math.ceil(videoEnd*audioFps-.000001)/audioFps;
-    completed.push(end>to?{...segment,to:end}:segment);
-  }
-  return completed;
-}
-
-export function commentSignature(events) {
-  return hashRender(events.map(m => [m.id, m.time, m.text, m.lane, m.y, m.textWidth, m.speed, m.entryDelay, m.color,m.fontSize,m.renderColor,m.highlighted]));
-}
-
-function canceled(signal) {
-  if(signal?.aborted)throw Object.assign(new Error('后台预处理已暂停。'),{name:'AbortError',code:'PREP_CANCELLED'});
-}
 const concatPath = file => path.resolve(file).replace(/\\/g,'/').replace(/'/g,"'\\''");
+
+// Keep the row limit fixed across yields and any full rebuild.
+async function readLayoutRows(store,id,from,until,aliases,signal) {
+  const rows=[];
+  let cursor=from;
+  while(cursor<until) {
+    assertRenderActive(signal);
+    const batch=store.all(`SELECT d.rowid AS rowid,d.*,COALESCE(f.reason='lottery',0) AS lottery,
+      COALESCE(f.reason IN ('length','repeat'),0) AS policyFiltered
+      FROM danmaku d LEFT JOIN danmaku_filters f ON f.message=d.id WHERE d.session=? AND d.rowid>? AND d.rowid<=? ORDER BY d.rowid LIMIT 2048`,id,cursor,until);
+    if(!batch.length)break;
+    if(aliases?.size)for(const row of batch)row.time=projectedEventTime(aliases,row.source,row.time);
+    rows.push(...batch);cursor=batch.at(-1).rowid;await yieldTurn();
+  }
+  return rows;
+}
 
 export class RenderPipeline {
   constructor(media, assText, {blockSeconds=60}={}) {
     this.media=media;this.store=media.store;this.assText=assText;this.blockSeconds=blockSeconds;
     this.layouts=new Map();this.encodedInfo=new Map();this.operations=new Set();this.preparationPlans=new Map();this.sliceIndexes=new Map();
   }
-  invalidate(id){this.layouts.delete(id);this.preparationPlans.delete(id);this.media.idlePolicy?.reset(id);}
+  invalidate(id,{keepLayout=false}={}){
+    // Edits invalidate prepared video. The previous immutable layout is
+    // usable only after the revision, geometry and edit checks in layout().
+    if(!keepLayout)this.layouts.delete(id);
+    this.preparationPlans.delete(id);
+    this.media.idlePolicy?.reset(id);
+  }
   async layout(id,signal,rate=chatRate(this.store),geometry={}) {
     validateChatRate(rate);
     await this.store.chatRules?.prepare(id);
     const revision=this.store.layoutVersion?.(id), external=this.store.get('PRAGMA data_version').data_version;
-    const aliases=recordingSeamAliases(this.store.seamSessions?.has(id)?this.store.sources(id):[]);
-    const signature=JSON.stringify([revision,external,rate,geometry,...aliases]),cached=this.layouts.get(id);
+    const aliases=this.store.seamSessions?.has(id) ? recordingSeamAliases(this.store.sources(id)) : null;
+    const {highlighted,messageEdits,...style}=geometry;
+    const signature=JSON.stringify([revision,external,rate,style,!!highlighted,...(aliases??[])]),cached=this.layouts.get(id);
+    const edits=JSON.stringify([highlighted instanceof Set ? [...highlighted] : highlighted??[],messageEdits??{}]);
     const inTransaction=this.store.db?.isTransaction;
-    const same=!inTransaction && revision!==undefined && cached?.signature===signature;
+    const match=!inTransaction && revision!==undefined && cached?.signature===signature;
+    const same=match && cached.edits===edits;
     // Capture before yielding. An append while we are laying out an older
     // range must be seen on the next call. Writes in other rooms are irrelevant.
     const appends=this.store.layoutAppends?.(id);
-    if(same && appends!==undefined && appends===cached.appends) return cached.messages;
-    // Recheck the count even for an insertion below the old high-water mark.
+    const unchanged=match && appends!==undefined && appends===cached.appends;
+    if(same && unchanged)return cached.messages;
     const stamp=this.store.get('SELECT COALESCE(MAX(rowid),0) AS last FROM danmaku WHERE session=?',id);
-    if(same) stamp.count=this.store.get('SELECT COUNT(*) AS count FROM danmaku WHERE session=?',id).count;
-    const append=same&&stamp.last>=cached.stamp.last&&stamp.count>=cached.stamp.count;
-    if(append&&stamp.last===cached.stamp.last&&stamp.count===cached.stamp.count){
-      cached.appends=appends;
-      return cached.messages;
+    const readRows=from=>readLayoutRows(this.store,id,from,stamp.last,aliases,signal);
+    const previous=same ? cached.stamp : null;
+    if (previous && stamp.last===previous.last) {
+      const {count}=this.store.get('SELECT COUNT(*) AS count FROM danmaku WHERE session=?',id);
+      if (count===previous.count) {
+        cached.appends=appends;
+        return cached.messages;
+      }
     }
-    const readRows=async(from)=>{
-    const rows=[];let cursor=from;
-    while(cursor<stamp.last) {
-      canceled(signal);
-      const batch=this.store.all(`SELECT d.rowid AS rowid,d.*,COALESCE(f.reason='lottery',0) AS lottery,
-        COALESCE(f.reason IN ('length','repeat'),0) AS policyFiltered
-        FROM danmaku d LEFT JOIN danmaku_filters f ON f.message=d.id WHERE d.session=? AND d.rowid>? AND d.rowid<=? ORDER BY d.rowid LIMIT 2048`,id,cursor,stamp.last);
-      if(!batch.length)break;
-      if(aliases.size)for(const row of batch)row.time=projectedEventTime(aliases,row.source,row.time);
-      rows.push(...batch);cursor=batch.at(-1).rowid;await yieldTurn();
+    // Seam aliases may project a later source into an earlier second.
+    const replay=second=>!aliases?.size && Number.isFinite(second)
+      ? resumeBefore(this.store,id,cached,second,stamp.last) : null;
+    let incremental=!!previous && stamp.last>previous.last,rows,resume;
+    if(incremental){
+      rows=await readRows(previous.last);
+      const delta=appends-cached.appends;
+      if(delta!==rows.length || this.store.layoutAppends?.(id)!==appends){
+        const prefix=this.store.get('SELECT COUNT(*) AS count FROM danmaku WHERE session=? AND rowid<=?',id,previous.last);
+        incremental=prefix.count===previous.count;
+      }
+      if(incremental){
+        stamp.count=previous.count+rows.length;
+        const second=affectedSecond(rows,cached.state.lastInput);
+        if(Number.isFinite(second)){resume=replay(second);incremental=false;}
+      }
+    }else if(unchanged && !same && !aliases?.size && cached.messages.length>=2048 && stamp.last===cached.stamp.last){
+      resume=replay(editSecond(this.store,id,cached.edits,edits));
+      if(resume)stamp.count=cached.stamp.count;
     }
-    return rows;
-    };
-    let rows=await readRows(append?cached.stamp.last:0), incremental=append;
-    const last=cached?.state.lastInput;
-    // A late insertion (including an earlier ID at the same timestamp) can
-    // change every later lane. Preserve correctness with a full rebuild.
-    if(incremental&&(rows.length!==stamp.count-cached.stamp.count||rows.some(m=>m.type==='d'&&Number.isFinite(m.time)&&!m.policyFiltered&&!isStickerPlaceholder(m.text)&&last&&(m.time<last.time||(m.time===last.time&&String(m.id)<=last.id))))){
-      rows=await readRows(0);incremental=false;
+    let fetched;
+    if(resume){
+      const tail=await readRows(resume.first-1);
+      fetched=(rows?.length??0)+tail.length;
+      rows=tail.filter(m=>m.time>=resume.second);
     }
-    if(!incremental) stamp.count=rows.length;
-    const state=incremental?{...cached.state,active:cached.state.active.slice(),rowUses:cached.state.rowUses.slice()}:{};
+    else if(!incremental){ rows=await readRows(0);stamp.count=rows.length; }
+    const state=resume?.state??(incremental?{...cached.state,active:cached.state.active.slice(),rowUses:cached.state.rowUses.slice()}:{});
     const added=await layoutCommentsAsync(rows,{rate,...geometry,signal,state});
-    canceled(signal);
+    assertRenderActive(signal);
     if(revision!==this.store.layoutVersion?.(id)||external!==this.store.get('PRAGMA data_version').data_version)throw Object.assign(new Error('弹幕规则已更新，请重试。'),{code:'PREP_STALE'});
-    const messages=incremental?cached.messages.concat(added):added;
-    this.lastLayoutWork={incremental,readRows:rows.length,laidOut:added.length,total:messages.length};
+    let messages=incremental?cached.messages.concat(added):added;
+    if(resume){
+      messages=cached.messages.slice(0,resume.from);
+      for(const m of added)messages.push(m);
+    }
+    orderedLayout(messages);
+    this.lastLayoutWork={incremental,readRows:fetched??rows.length,laidOut:added.length,total:messages.length,...(resume?{reused:resume.from}:{})};
+
     // SQLite triggers run before a potential rollback. Never make a
     // checkpoint out of the contents of an open local transaction.
     if(inTransaction || this.store.db?.isTransaction) return messages;
-    this.layouts.delete(id);this.layouts.set(id,{signature,messages,stamp,state,appends});
+    this.layouts.delete(id);this.layouts.set(id,{signature,edits,messages,stamp,state,appends});
     while(this.layouts.size>2)this.layouts.delete(this.layouts.keys().next().value);
     return messages;
   }
   async encoder(options={}) {
     try{return await this.media.selectExportEncoder(options);}
-    finally{canceled(options.signal);}
+    finally{assertRenderActive(options.signal);}
   }
   async describe(id,snapshot,encoder,options={}) {
     await this.store.indexRecordingSeams?.(id);
@@ -325,7 +153,7 @@ export class RenderPipeline {
     const live=options.live?(typeof options.live==='object'?options.live:{}):null;
     if(!live)this.media.assertFullReady(session,sources);
     else if(!session||!sources.length||sources.some(source=>source.error))return {waiting:'metadata',live:true,blocks:[]};
-    canceled(options.signal);
+    assertRenderActive(options.signal);
     if(live&&!liveLayoutWithinBudget(this.store,id))return {waiting:'layout-budget',retryAfterMs:30000,live:true,blocks:[]};
     const danmakuStyle=(Object.hasOwn(snapshot,'danmakuStyle')||Object.hasOwn(snapshot,'mode'))?normalizedDanmakuStyle(snapshot.danmakuStyle):savedDanmakuStyle(this.store);
     const allBlocks=renderBlocks(sources,this.blockSeconds,danmakuStyle.fps,options.ranges);
@@ -431,7 +259,7 @@ export class RenderPipeline {
     const {base}=input;
     const workDir=await m.temporaryDirectory('bili-export-',plan.id);
     try {
-      canceled(options.signal);
+      assertRenderActive(options.signal);
       const events=plan.cleanVideo?[]:visibleComments(plan.layout,plan.snapshot,span.from,span.to);
       if(events.length)await fs.writeFile(path.join(workDir,'part-0.ass'),this.assText(events,plan.profile.width,plan.profile.height,plan.font,plan.profile.danmakuStyle));
       const fontDirectory=plan.cleanVideo?null:await m.fonts.stage(plan.font,workDir);
@@ -457,16 +285,17 @@ export class RenderPipeline {
       const parallel=ass && plan.profile.encoder?.hardware && !plan.live && !plan.automatic && source.closed===2 &&
         !labels.length && geometry==='null' && sourceInfo.pixelFormat==='yuv420p' && !phasing.length;
       const spec=parallel ? {before,ass,after,events,from:span.from,to:span.to,fps,signal:options.signal,
+        fullSource:plan.fullExport && !options.background ? sourceInfo : undefined,
         encoder:plan.profile.encoder,width:plan.profile.width,height:plan.profile.height,
         size:danmakuGeometry(plan.profile.height,plan.profile.danmakuStyle).size} : null;
-      await renderAss(m,spec,(graph,parallelAss)=>{
-        canceled(options.signal);
+      await renderAss(m,spec,(graph,parallelAss,assTool)=>{
+        assertRenderActive(options.signal);
         const filters=graph ? [...graph,'-map','[danmaku]','-an'] : ['-map','0:v:0','-an','-filter_threads',threads,'-vf',chain];
         return m.processExportVideo(['-copyts','-fflags','+genpts','-threads',threads,'-f','flv','-i','pipe:0',...filters,
           ...plan.profile.arguments,'-frames:v',String(span.frames),'-r',String(fps),...output],
-        {cwd:workDir,parallelAss,input:input.open(options.signal),signal:options.signal,background:options.background,stage:'render'});
+        {cwd:workDir,parallelAss,assTool,input:input.open(options.signal),signal:options.signal,background:options.background,stage:'render'});
       });
-      canceled(options.signal);
+      assertRenderActive(options.signal);
       const infos=[];let signature;
       for(let i=0;i<parts.length;i++){
         const file=parts.length===1?parts[i].file:path.join(workDir,`sequence-${i}.mp4`),info=await m.probe(file,options);
@@ -539,7 +368,7 @@ export class RenderPipeline {
     return {...lease,spec};
   }
   async prepareNext(id,{signal,onProgress,live,automatic,ranges}={}) {
-    canceled(signal);
+    assertRenderActive(signal);
     const empty={done:true,preparedSeconds:0,totalSeconds:0,bytes:0};
     if(ranges && !ranges.some(range=>range.selected!==false)){
       this.preparationPlans.delete(id);return empty;
@@ -564,7 +393,7 @@ export class RenderPipeline {
       const resume=incremental&&state?.missing.length&&state.scope===scope&&state.sourceShape===sourceShape&&state.layout===plan.layout&&state.revision===cache.revision;
       const fingerprints=resume?state.fingerprints:[],liveComments=live?[]:null,liveLabels=live?[]:null,liveCameras=live?[]:null;
       if(!resume)for(const {source,from,to} of intervals){
-        canceled(signal);
+        assertRenderActive(signal);
         fingerprints.push(await this.sourceFingerprint(source,from,to));
         if(live){liveComments.push(commentSignature(visibleComments(plan.layout,plan.snapshot,from,to)));liveLabels.push(blockLinkmicEvents(plan.linkmicEvents,source.id,from,to));liveCameras.push(blockCameraEvents(plan.cameraEvents,source.id,from,to));}
       }
@@ -572,7 +401,7 @@ export class RenderPipeline {
       const pinReady=async entries=>{
         const unavailable=new Set();
         for(const ready of entries) {
-          canceled(signal);const lease=await cache.acquire(ready.spec);
+          assertRenderActive(signal);const lease=await cache.acquire(ready.spec);
           if(lease)leases.push(lease);
           else unavailable.add(ready);
         }
@@ -585,7 +414,7 @@ export class RenderPipeline {
       if(!state||state.signature!==signature||state.sourceShape!==sourceShape||(!live&&state.layout!==plan.layout)||state.revision!==cache.revision) {
         state={signature,scope,sourceShape,fingerprints,layout:plan.layout,preparedSeconds:0,totalSeconds,bytes:0,missing:[],ready:[]};
         for(const block of plan.blocks) {
-          canceled(signal);const spec=await this.spec(plan,block),lease=await cache.acquire(spec);
+          assertRenderActive(signal);const spec=await this.spec(plan,block),lease=await cache.acquire(spec);
           if(lease){state.preparedSeconds+=seconds(block);state.bytes+=lease.bytes;leases.push(lease);state.ready.push({block,spec,bytes:lease.bytes});}
           else state.missing.push(block);
         }
@@ -618,7 +447,7 @@ export class RenderPipeline {
             const sequence=capacity===1&&this.sequenceAllowed(plan,parts)?renderRendezvous(parts.length,async(files,signal)=>{
               const selected=parts.flatMap((p,i)=>files[i]?[{...p,file:files[i]}]:[]);
               try{if(selected.length)await this.renderSequence(plan,selected[0].source,selected,{signal,background:true});}
-              catch(error){canceled(signal);this.media.assertExportActive?.();if(this.media.closed||mediaFailure(error)==='action')throw error;
+              catch(error){assertRenderActive(signal);this.media.assertExportActive?.();if(this.media.closed||mediaFailure(error)==='action')throw error;
                 for(const p of selected)await this.renderVideo(plan,p.source,p.from,p.to,p.file,{signal,background:true});}
             }):null;
             const results=await Promise.allSettled(blocks.map(async(block,index)=>{
@@ -653,12 +482,12 @@ export class RenderPipeline {
           if(!live&&!signal?.aborted&&wait<Math.max(50,elapsed*.05)&&!['short-block','last-block'].includes(decision.reason))policy?.observe(id,signature,decision,batch.reduce((sum,block)=>sum+seconds(block),0),elapsed);
           if(!live&&timing&&policy?.last)timing.policy={...policy.last};
         }
-        canceled(signal);
+        assertRenderActive(signal);
         if(incremental&&!state.missing.length&&state.revision===cache.revision){
           // Files/sidecars can also change outside the process, without a cache
           // revision. Audit the complete source and released leases before ready.
           for(const [i,{source,from,to}] of intervals.entries()){
-            canceled(signal);
+            assertRenderActive(signal);
             if(await this.sourceFingerprint(source,from,to)!==fingerprints[i]){
               this.preparationPlans.delete(id);return {done:false,preparedSeconds:0,totalSeconds,bytes:0};
             }
@@ -743,9 +572,9 @@ export class RenderPipeline {
             const renderUnit=async()=>{
             if(unit.length>1){
               try{await this.renderSequence(plan,unit[0].source,unit,{signal:controller.signal});}
-              catch(error){this.media.assertExportActive?.();canceled(controller.signal);if(this.media.closed||mediaFailure(error)==='action'||mediaFailure(error)==='temporary')throw error;
+              catch(error){this.media.assertExportActive?.();assertRenderActive(controller.signal);if(this.media.closed||mediaFailure(error)==='action'||mediaFailure(error)==='temporary')throw error;
                 for(const part of unit)await this.renderVideo(plan,part.source,part.from,part.to,part.file,{signal:controller.signal});}
-              canceled(controller.signal);
+              assertRenderActive(controller.signal);
               return;
             }
             const part=unit[0],renderOptions={signal:controller.signal,...(part.readTo===undefined?{}:{readTo:part.readTo})};
@@ -760,7 +589,7 @@ export class RenderPipeline {
                   Math.abs(info.duration-(r.to-r.from))>.00001||info.encodingSignature!==r.signature)throw new Error('缓存裁剪的帧数、时间或编码签名不一致。');
                 part.reusedSlice=true;
               }catch(error){
-                this.media.assertExportActive?.();canceled(controller.signal);if(this.media.closed||mediaFailure(error)==='action'||mediaFailure(error)==='temporary')throw error;
+                this.media.assertExportActive?.();assertRenderActive(controller.signal);if(this.media.closed||mediaFailure(error)==='action'||mediaFailure(error)==='temporary')throw error;
                 this.encodedInfo.delete(part.file);part.reuseFallback=error.message;
                 await this.renderVideo(plan,part.source,part.from,part.to,part.file,renderOptions);
               }
@@ -768,7 +597,7 @@ export class RenderPipeline {
             };
             if(checkpoint)await checkpoint.run(hashRender(unit.map(p=>[p.source.id,p.from,p.to,path.basename(p.file)])),renderUnit,unit.map(p=>path.basename(p.file)));
             else await renderUnit();
-            canceled(controller.signal);for(const part of unit){completedParts.add(part);completed+=part.duration;}progress(completed);
+            assertRenderActive(controller.signal);for(const part of unit){completedParts.add(part);completed+=part.duration;}progress(completed);
           }catch(error){firstError??=error;controller.abort();throw error;}
         }
       };
@@ -903,6 +732,7 @@ export class RenderPipeline {
   }
   async exportJob(job,encoder,sourcePlan,{cpuCheckpoints=false,prepareSelected}={}) {
     const m=this.media,plan=await this.describe(job.session,job,encoder,{cpuCheckpoints});
+    plan.fullExport=job.scope==='full';
     let segments=exportSegments(plan.sources,job.ranges,job.scope);
     sourcePlan??=await sourceExportPlan(m,job,plan.sources,segments[0]?.source.id===plan.sources[0].id?plan.info:undefined);
     plan.sourceExport=sourcePlan;

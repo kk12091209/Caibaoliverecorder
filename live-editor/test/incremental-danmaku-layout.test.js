@@ -6,7 +6,7 @@ import os from 'node:os';
 import {DatabaseSync} from 'node:sqlite';
 import {createHash} from 'node:crypto';
 import {Store} from '../server/store.js';
-import {RenderPipeline,layoutComments,layoutCommentsAsync} from '../server/render-plan.js';
+import {RenderPipeline,layoutComments,layoutCommentsAsync,visibleComments} from '../server/render-plan.js';
 import {scrollingTracks} from '../shared/danmaku-tracks.js';
 import {danmakuGeometry,danmakuDuration} from '../shared/danmaku-style.js';
 
@@ -56,6 +56,56 @@ test('late arrival and an earlier ID at an equal timestamp rebuild the complete 
   for(const late of [{id:'late',time:2,text:'迟到'}, {id:'00000a',time:0,text:'同秒插入'}]){
     const f=await fixture(t);f.add(messages.slice(0,600));await f.layout();f.add([late]);const actual=await f.layout();
     assert.equal(f.pipeline.lastLayoutWork.incremental,false);assert.deepEqual(actual,layoutComments(f.all(),f.geometry));
+  }
+});
+
+test('late packets reflow a whole second with its rate limit, live tracks and immutable prefix',async t=>{
+  const f=await fixture(t);
+  f.add(Array.from({length:3600},(_,i)=>({...messages[i%1200],id:String(10000+i),time:Math.floor(i/60)})));
+  const before=await f.layout(),saved=JSON.stringify(before);
+  f.add([{id:'00001',time:56,text:'同秒先到'}, {id:'extra',time:59.9,text:'超额'}]);
+  const after=await f.layout(),work=f.pipeline.lastLayoutWork;
+  assert.equal(work.reused,56*50);
+  assert.ok(work.readRows<250);
+  assert.equal(after[work.reused-1],before[work.reused-1]);
+  assert.equal(after[work.reused].id,'00001');
+  assert.equal(after.length,before.length);
+  assert.equal(JSON.stringify(before),saved);
+  assert.deepEqual(after,layoutComments(f.all(),f.geometry));
+  assert.deepEqual(visibleComments(after,{excluded:['00001']},56,57),
+    after.filter(m=>m.end>56&&m.time<57&&m.id!=='00001'));
+  f.add([{id:'last',time:60,text:'恢复顺序写入'}]);
+  assert.deepEqual(await f.layout(),layoutComments(f.all(),f.geometry));
+  assert.equal(f.pipeline.lastLayoutWork.readRows,1);
+});
+
+test('edits may reuse a safe prefix but filter, early edit and explicit resets invalidate it',async t=>{
+  const f=await fixture(t),id=f.session.id;
+  f.add(Array.from({length:2300},(_,i)=>({id:String(i),time:i/10,text:'消息'+i})));
+  f.geometry.highlighted=[];
+  const first=await f.layout();
+  for(const change of [
+    {highlighted:['2261']},
+    {messageEdits:{'2243':{user:'改名',text:'修正文案'}}},
+    {highlighted:[],messageEdits:{}}
+  ]){
+    Object.assign(f.geometry,change);
+    f.pipeline.preparationPlans.set(id,{});
+    f.pipeline.invalidate(id,{keepLayout:true});
+    assert.equal(f.pipeline.preparationPlans.has(id),false);
+    const updated=await f.layout();
+    assert.equal(updated[0],first[0]);
+    assert.ok(f.pipeline.lastLayoutWork.laidOut<=60);
+    assert.deepEqual(updated,layoutComments(f.all(),f.geometry));
+  }
+  for(const reset of [
+    ()=>{f.geometry.highlighted=['1','2261'];},
+    ()=>f.store.run("INSERT INTO danmaku_filters VALUES('2250','repeat')"),
+    ()=>f.pipeline.invalidate(id)
+  ]){
+    reset();
+    assert.deepEqual(await f.layout(),layoutComments(f.all(),f.geometry));
+    assert.equal(f.pipeline.lastLayoutWork.readRows,2300);
   }
 });
 
@@ -262,4 +312,26 @@ test('in-flight appends survive a yield and rollback cannot publish a phantom ro
   }finally{f.store.db.exec('ROLLBACK');}
   assert.equal(await f.layout(),stable);
   assert.deepEqual(stable,layoutComments(f.all(),f.geometry));
+});
+
+test('append counters distinguish backfilled rowids from committed appends after rollback',async t=>{
+  const f=await fixture(t);
+  const id=f.session.id;
+  const insert=(rowid,key,time)=>f.store.run(
+    'INSERT INTO danmaku(rowid,id,session,source,time,user,text,type,color) VALUES(?,?,?,?,?,?,?,?,?)',
+    rowid,key,id,'source',time,'viewer',key,'d','16777215');
+  insert(1,'first',0);insert(4,'fourth',3);
+  const first=await f.layout();
+  assert.throws(()=>f.store.transaction(()=>{insert(5,'rollback',4);throw Error('rollback');}),/rollback/);
+  assert.equal(await f.layout(),first);
+  insert(2,'second',1);insert(5,'fifth',4);
+  assert.deepEqual(await f.layout(),layoutComments(f.all(),f.geometry));
+  assert.equal(f.pipeline.lastLayoutWork.incremental,false);
+  assert.throws(()=>f.store.transaction(()=>{insert(6,'again',5);throw Error('rollback');}),/rollback/);
+  insert(6,'sixth',5);
+  assert.deepEqual(await f.layout(),layoutComments(f.all(),f.geometry));
+  assert.equal(f.pipeline.lastLayoutWork.readRows,1);
+  insert(3,'third',2);
+  assert.deepEqual(await f.layout(),layoutComments(f.all(),f.geometry));
+  assert.equal(first.length,2);
 });

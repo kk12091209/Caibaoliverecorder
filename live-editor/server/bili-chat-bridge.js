@@ -1,4 +1,5 @@
 import {sharedInputClock} from './bili-media-clock.js';
+import {verifiedHandoff} from './bili-clock-continuity.js';
 
 // Across a clock reset, only explicit handoff rows are eligible. A verified
 // tail from before the handoff needs independent proof of a common input PTS.
@@ -16,7 +17,8 @@ function restoreBridge(store, session, old, next) {
   if (!prev || !current) return;
   const prior=JSON.parse(prev.window);
   const {sealed,anchors,xmlChanged,outOfOrder,deferredTail}=prior, last=anchors.at(-1);
-  const {opening:fit,beforeOpen,inputClock,sealed:done,xmlChanged:changed}=JSON.parse(current.window);
+  const window=JSON.parse(current.window);
+  const {opening:fit,beforeOpen,inputClock,sealed:done,xmlChanged:changed}=window;
   if (!sealed || !last || delta<=last.at || delta-last.at>90) return;
   let shared;
   if (fit) {
@@ -26,14 +28,14 @@ function restoreBridge(store, session, old, next) {
     if (beforeOpen) {
       if (next.duration<beforeOpen.at(-1)[3]) return;
     } else {
-      if (outOfOrder || !inputClock) return;
-      shared=sharedInputClock(anchors,inputClock,delta);
-      if (!shared || next.duration<inputClock.through) return;
+      if (outOfOrder) return;
+      shared=sharedInputClock(anchors,inputClock,delta)??verifiedHandoff(store,old,next,prior,window,delta);
+      if (!shared || next.duration<(shared.through??inputClock.through)) return;
     }
   }
   const key=store.get('SELECT time FROM keyframes WHERE source=? ORDER BY time LIMIT 1',next.id);
   if (!key || key.time<next.start) return;
-  const first=Math.max(fit?.first??inputClock?.first??0,key.time-next.start);
+  const first=Math.max(fit?.first??shared?.first??inputClock?.first??0,key.time-next.start);
   // Never scan or reclassify historical gaps, ordinary visible rows or edits.
   const candidates=shared ? store.all(`SELECT q.message,d.time-? AS elapsed,q.corrected
     FROM bili_chat_cleanup q JOIN danmaku d ON d.id=q.message AND d.session=q.session
@@ -57,7 +59,7 @@ function restoreBridge(store, session, old, next) {
       from=next.start+corrected+shared.low;
       to=next.start+elapsed+shared.high;
       if (corrected>elapsed+.000001 || corrected+shared.past<=old.duration ||
-          from<next.start+first || to>=next.start+inputClock.through) continue;
+          from<next.start+first || to>=next.start+(shared.through??inputClock.through)) continue;
       time=next.start+corrected+shared.offset;
     } else if (fit) {
       // Even the extremes of the measured offset must land inside buffered

@@ -10,6 +10,9 @@ export function installSenders(store){store.db.exec(`
  CREATE TABLE IF NOT EXISTS gift_sender_index_sources(source TEXT PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,pos INTEGER NOT NULL);
 `);store.senders=new SenderIndex(store);}
 
+const numericSender=/^[1-9]\d{0,30}$/;
+const xhsSender=/^[a-f0-9]{24}$/;
+
 export function senderFromXml(attributes,source,store,state={},fields){
   // Cache only the session fallback. A record can still declare its own platform.
   const origin=state.senderPlatform??=(store.setting('xiaohongshu-session:'+source.session)?'xiaohongshu':
@@ -18,7 +21,13 @@ export function senderFromXml(attributes,source,store,state={},fields){
     attributes.platform==='douyin'||origin==='douyin'?'douyin':'bilibili';
   // Old Douyin XML used uid for the message ID. Never mistake it for a user ID.
   const id=platform!=='bilibili'?attributes.sender_id:(fields??(attributes.p||'').split(','))[6];
-  return (platform==='xiaohongshu'?/^[a-f0-9]{24}$/:/^[1-9]\d{0,30}$/).test(id||'')?{platform,uid:id}:null;
+  return (platform==='xiaohongshu'?xhsSender:numericSender).test(id||'')?{platform,uid:id}:null;
+}
+
+// Only use this statement for messages inserted successfully in this
+// transaction. Backfills and retries must still go through saveSender.
+export function prepareSenderInsert(store) {
+  return store.db.prepare('INSERT OR IGNORE INTO danmaku_senders(message,platform,uid) VALUES(?,?,?)');
 }
 
 export function saveSender(store,message,sender){

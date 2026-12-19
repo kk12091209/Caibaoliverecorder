@@ -7,10 +7,25 @@ import path from 'node:path';
 import {xhsFrame, xhsComments, xhsUserStatus, xhsLoginStatus, MAX_XHS_FRAME} from '../server/xiaohongshu-protocol.js';
 import {XiaohongshuWebSession} from '../server/xiaohongshu-web-session.js';
 import {XiaohongshuSocketChat} from '../server/xiaohongshu-socket-chat.js';
+import {XiaohongshuChat} from '../server/xiaohongshu-chat.js';
 import {XiaohongshuPlatform} from '../server/xiaohongshu-platform.js';
 import {Store} from '../server/store.js';
 import {appendChatXml, openChatXml} from '../server/flv-recorder.js';
 import {XiaohongshuResolver} from '../server/xiaohongshu-room.js';
+
+test('failed chat starts leave no phantom clients and closing still rejects new rooms', async () => {
+  const chat = new XiaohongshuChat({session:{cookie:()=>true}});
+  for (let i=0;i<65;i++) {
+    assert.throws(()=>chat.start('x'.repeat(129)+i, {}, {}), /直播间标识无效/);
+  }
+  assert.equal(chat.clients.size, 0);
+  assert.equal(chat.socket.clients.size, 0);
+  assert.equal(chat.socket.intake.rooms.size, 0);
+  await chat.close();
+  for (const service of [chat, chat.socket, chat.fallback]) {
+    assert.throws(()=>service.start('room', {}, {}), /暂时不可用/);
+  }
+});
 
 const uid = '1234567890abcdef12345678';
 const other = 'abcdef123456789012345678';

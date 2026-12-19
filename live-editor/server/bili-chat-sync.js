@@ -1,7 +1,9 @@
 // Per-source receipt clocks. Keep the XML byte offset as the stable message ID.
 // The XML cursor, pending messages and usable clock window commit together.
 import {reconcileBiliBridge} from './bili-chat-bridge.js';
+import {observeTimeline,lastVisibleFrame} from './bili-clock-continuity.js';
 import {hasPairedSteps,openingBuffer,openingInputClock,openingLowerBound,preOpeningFrames,projectBiliTime} from './bili-media-clock.js';
+import {prepareSenderInsert} from './senders.js';
 import {createHash} from 'node:crypto';
 import {clockedTime,chatEventPattern,chatEventsWithOffsets,chatEventTime,xmlAttributes} from './chat-xml.js';
 
@@ -164,7 +166,7 @@ function receiptTime(calibration, elapsed, stamp) {
   return elapsed;
 }
 
-export function indexBiliChat(store, source, events, {closed,duration,interrupted=false,xmlAnchor,xmlFingerprint,lookahead,pending}) {
+export function indexBiliChat(store, source, events, {closed,duration,interrupted=false,xmlAnchor,xmlFingerprint,lookahead,pending,audio}) {
   const previous=store.get('SELECT * FROM bili_chat_clock WHERE source=?',source.id);
   if (!previous && !events.length) return;
   const window=previous ? JSON.parse(previous.window) : {anchors:[],calibration:[],latest:0};
@@ -205,9 +207,11 @@ export function indexBiliChat(store, source, events, {closed,duration,interrupte
       (window.opening && window.firstPicture===null))
     window.firstPicture=openingLowerBound(anchors,window.opening);
   const {anchors:points,opening}=lookahead ?? window;
+  if (!interrupted && !window.xmlChanged && !window.outOfOrder && !lookahead?.outOfOrder)
+    observeTimeline(store,source,window,points,audio);
   const finalTime=closed || lookahead?.closed===true;
   const paired=queued.length>0 && (lookahead ? (lookahead.paired??=hasPairedSteps(points)) : hasPairedSteps(points));
-  const projectionOptions={closed:finalTime,duration,completeTail:!interrupted && !window.xmlChanged,paired,
+  const projectionOptions={closed:finalTime,duration,completeTail:!interrupted && !window.xmlChanged,paired,timing:window.timing,
     outOfOrder:lookahead?.outOfOrder || window.outOfOrder,memo:queued.length>1 ? {} : undefined};
   const fitting=!finalTime && (!points.length || (opening===undefined && points.some(p=>!p.reliable)));
   const latest=lookahead?.latest??window.latest;
@@ -230,7 +234,10 @@ export function indexBiliChat(store, source, events, {closed,duration,interrupte
     // Repeat and rate rules consume insertion order. Do not let a later
     // visible comment overtake an earlier receipt waiting on this source.
     // Sealing, age and capacity still force the same bounded release.
-    const hold=projection.state==='pending' || (!finalTime && waiting>0 && projection.state!=='gap');
+    // A handoff with a measured clock may later become visible. Inserting
+    // it ahead of pending receipts changes the repeat filter on XML splits.
+    const hold=projection.state==='pending' ||
+      (!finalTime && waiting>0 && (projection.state!=='gap' || (bridge && window.timing)));
     if (hold && latest-elapsed<MAX_AGE && waiting<MAX_WAIT) {
       if (!persisted) {
         savePending??=store.db.prepare('INSERT OR IGNORE INTO bili_chat_wait VALUES(?,?,?,?)');
@@ -240,6 +247,9 @@ export function indexBiliChat(store, source, events, {closed,duration,interrupte
       waiting++;
       continue;
     }
+    if (finalTime && !bridge && elapsed===corrected && projectionOptions.completeTail && !projectionOptions.outOfOrder &&
+        window.timing?.reference!==undefined && (projection.state==='gap' || projection.unplaced))
+      projection=lastVisibleFrame(store,source,window.timing,points,corrected,duration)??projection;
     const aligned=projection.state==='aligned';
     const time=aligned ? projection.time : elapsed;
     const gap=projection.state==='gap' || (finalTime && duration>0 && (time>=duration || projection.unplaced===true));
@@ -287,7 +297,7 @@ export function indexBiliChat(store, source, events, {closed,duration,interrupte
     else if (Math.abs(time-elapsed)>0.35) adjusted++;
   }
   if (senderCount) {
-    const saveSender=store.db.prepare('INSERT OR IGNORE INTO danmaku_senders(message,platform,uid) VALUES(?,?,?)');
+    const saveSender=prepareSenderInsert(store);
     for (let i=0;i<senderCount;i++) {
       const {id,sender}=queued[i];
       saveSender.run(id,sender.platform,sender.uid);
@@ -299,7 +309,7 @@ export function indexBiliChat(store, source, events, {closed,duration,interrupte
   }
   const ready=!window.checked && (window.opening && duration>=window.opening.high ||
     window.sealed && window.beforeOpen && duration>=window.beforeOpen.at(-1)[3] ||
-    window.sealed && window.inputClock && duration>=window.inputClock.through);
+    window.sealed && (window.inputClock && duration>=window.inputClock.through || window.timing?.previous && duration>=window.timing.through));
   if (ready) window.checked=true;
   // Do not keep an entire broadcast in RAM. XML retains the original samples.
   window.anchors=anchors.slice(-300).filter(a=>a.at>=window.latest-HORIZON);

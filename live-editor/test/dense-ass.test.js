@@ -3,6 +3,7 @@ import {execFileSync,spawn} from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import test from 'node:test';
 import {beginAssSample, parallelAssGraph, renderAss} from '../server/dense-ass.js';
 import {assText, Media} from '../server/media.js';
@@ -16,6 +17,76 @@ const spec = {
   events:Array.from({length:600},(_,i)=>({time:i/30, end:i/30+6, text:'密集弹幕保留原始样式速度和全部画面用于对照'+i}))
 };
 const count = graph => Number(graph?.join(' ').match(/select=n=(\d+)/)?.[1] || 1);
+
+const stock = fileURLToPath(new URL('../../.tools/runtime/ffmpeg/ffmpeg',import.meta.url));
+const renderer = fileURLToPath(new URL('../../.tools/ass-9.0.2-v1/ffmpeg',import.meta.url));
+const source = {codec:'h264',pixelFormat:'yuv420p',videoStreams:1,audioStreams:1,audioCodec:'aac'};
+const full = {...spec,fullSource:source};
+const recording = () => ({...machine(),ffmpeg:stock,isRecording:()=>true});
+async function installed(){
+  if(process.platform!=='darwin'||process.arch!=='arm64')return false;
+  try {
+    const tool=await fs.lstat(renderer);
+    return tool.isFile() && !!(tool.mode&0o100) && tool.mtimeMs>=(await fs.stat(stock)).mtimeMs;
+  } catch { return false; }
+}
+
+test('full ASS uses one recording slot and excludes custom tools, clips, sparse chat and unmeasured inputs',async()=>{
+  const media=recording();
+  media.idlePolicy.resources=()=>assert.fail('no extra worker may be requested');
+  const tool=(graph,permit,exe)=>{assert.equal(graph,undefined);assert.equal(permit,undefined);return exe;};
+  assert.equal(await renderAss(media,full,tool),await installed()?renderer:undefined);
+  for(const item of [spec,{...full,fps:30},{...full,events:full.events.slice(0,50)},
+    {...full,encoder:{id:'libx264'}},{...full,encoder:{id:'h264_nvenc',hardware:true}},
+    ...[{codec:'hevc'},{pixelFormat:'yuv420p10le'},{videoStreams:2},{audioStreams:2},{audioCodec:'opus'}]
+      .map(patch=>({...full,fullSource:{...source,...patch}}))]){
+    assert.equal(await renderAss(media,item,tool),undefined);
+  }
+  assert.equal(await renderAss({...media,ffmpeg:'external/ffmpeg'},full,tool),undefined);
+});
+
+test('a failed local renderer retries once with a fresh input on the stock tool and stays disabled',async t=>{
+  if(!await installed())return t.skip('local Apple silicon renderer not built');
+  for(const failure of [Object.assign(new Error('missing'),{path:renderer,code:'ENOENT'}),
+    Object.assign(new Error('unsupported local filter'),{assToolFailure:true})]){
+    const media=recording(),attempts=[];
+    const run=(graph,permit,exe)=>{
+      attempts.push(exe??stock);
+      if(exe)throw failure;
+      return attempts.length;
+    };
+    assert.equal(await renderAss(media,full,run),2);
+    assert.equal(await renderAss(media,full,run),3);
+    assert.deepEqual(attempts,[renderer,stock,stock]);
+    let count=0;
+    await assert.rejects(renderAss(recording(),full,(_g,_p,exe)=>{
+      count++;if(exe)throw failure;throw new Error('stock failed');
+    }),/stock failed/);
+    assert.equal(count,2);
+  }
+});
+
+test('cancel, missing input, write failure and disk pressure never restart a local recording export',async t=>{
+  if(!await installed())return t.skip('local Apple silicon renderer not built');
+  for(const failure of [
+    Object.assign(new Error('missing'),{path:'source.flv',code:'ENOENT'}),
+    Object.assign(new Error('No space left on device'),{assToolFailure:true}),
+    Object.assign(new Error('input'),{code:'EIO'}),
+    Object.assign(new Error('cancelled'),{name:'AbortError'}),
+    Object.assign(new Error('busy'),{code:'EBUSY',assToolFailure:true})
+  ]){
+    const media=recording();let starts=0;
+    await assert.rejects(renderAss(media,full,(_g,_p,exe)=>{starts++;assert.equal(exe,renderer);throw failure;}),err=>err===failure);
+    assert.equal(starts,1);
+    assert.equal(await renderAss(media,full,(_g,_p,exe)=>exe),renderer);
+  }
+  const controller=new AbortController();
+  let starts=0;
+  await assert.rejects(renderAss(recording(),{...full,signal:controller.signal},()=>{
+    starts++;controller.abort();throw Object.assign(new Error('closed'),{assToolFailure:true});
+  }),/closed/);
+  assert.equal(starts,1);
+});
 
 test('extra subtitle passes use spare capacity only for dense measured profiles',async()=>{
   assert.equal(await renderAss(machine(),spec,count),3);

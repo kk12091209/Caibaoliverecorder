@@ -37,8 +37,7 @@ import PlatformCredentials from './components/PlatformCredentials.vue';
 import PlatformBadge from './components/PlatformBadge.vue';
 import {platformLabel} from '../shared/platforms.js';
 import UpdatePrompt from './components/UpdatePrompt.vue';
-import CacheWarning from './components/CacheWarning.vue';
-import CookieWarning from './components/CookieWarning.vue';
+import WarningDialog from './components/WarningDialog.vue';
 import MonitoredAnchors from './components/MonitoredAnchors.vue';
 import AutoPostSettings from './components/AutoPostSettings.vue';
 import QuickPublish from './components/QuickPublish.vue';
@@ -1417,8 +1416,16 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
       <button role="menuitem" class="context-danger" :disabled="!!jobRemovalBlock(jobMenuTarget)" @click="requestJobDelete(jobMenuTarget)"><Trash2 :size="16"/>{{ ui.workbench.删除导出任务删除导出任务 }}</button>
       <p v-if="jobRemovalBlock(jobMenuTarget)" class="context-hint">{{ jobRemovalBlock(jobMenuTarget) }}</p>
     </div>
-    <CacheWarning v-if="cacheWarningVisible" :usage="formatBytes(state.preparation.cache.usedBytes,1000)" :threshold="cacheWarningDisplayGB" :busy="cacheWarningBusy" :error="cacheWarningError" @acknowledge="acknowledgeCacheWarning"/>
-    <CookieWarning v-if="cookieWarningVisible" :key="cookieWarning.generation" :platform="cookieWarning.platform" :busy="cookieWarningBusy" :error="cookieWarningError" @acknowledge="acknowledgeCookieWarning"/>
+    <WarningDialog v-if="cacheWarningVisible" prefix="cache-warning" :title="ui.cacheWarning.标题"
+      :description="ui.cacheWarning.占用提醒(formatBytes(state.preparation.cache.usedBytes,1000),cacheWarningDisplayGB)"
+      :note="ui.cacheWarning.继续处理说明" :action-text="ui.cacheWarning.去清理"
+      :dismiss-text="cacheWarningBusy?ui.common.正在保存:ui.cacheWarning.已知晓"
+      :busy="cacheWarningBusy" :error="cacheWarningError" @acknowledge="acknowledgeCacheWarning"/>
+    <WarningDialog v-if="cookieWarningVisible" :key="cookieWarning.generation" prefix="cookie-warning"
+      :title="ui.credentials.失效提醒标题(platformLabel(cookieWarning.platform))"
+      :description="ui.credentials.继续录制+ui.credentials.失效说明"
+      :action-text="ui.credentials.前往Cookie设置" :dismiss-text="ui.credentials.我已知晓"
+      :busy="cookieWarningBusy" :error="cookieWarningError" @acknowledge="acknowledgeCookieWarning"/>
     <UpdatePrompt :state="state.updates" :blocked="!!modal||!!sessionMenu||!!jobMenu||cacheWarningVisible||cookieWarningVisible" @changed="state.updates=$event" @started="tell($event,'success')" @manage="openUpdateSettings"/>
     <div v-if="modal" class="modal-backdrop" @pointerdown.capture="modalBackdropClick.pointerDown" @pointermove.capture="modalBackdropClick.pointerMove" @pointerup.capture="modalBackdropClick.pointerUp" @pointercancel.capture="modalBackdropClick.reset" @click.self="dismissModalFromBackdrop"><section class="modal" :class="{'danmaku-style-modal':modal==='danmaku-style','settings-modal':modal==='settings'}" :role="confirmation?'alertdialog':'dialog'" aria-modal="true" :aria-label="modalTitle"><button class="icon-button close-modal" :aria-label="ui.workbench.关闭窗口" :disabled="modalBusy" @click="closeModal"><X :size="20"/></button>
       <template v-if="confirmation"><h2><Trash2 :size="22"/>{{ modalTitle }}</h2>

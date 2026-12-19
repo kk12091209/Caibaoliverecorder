@@ -1,28 +1,30 @@
-import {isUtf8} from 'node:buffer';
-import {liveRangeIndex,rememberRange,liveRangeReader,sealedDraft,commitSealedDraft} from './original-index.js';
-import {cleanFinishedBiliChat} from './bili-chat-cleanup.js';
-import {biliProjectionWindow,clockPoint,indexBiliChat,isClockedChat} from './bili-chat-sync.js';
-import {sealDeferredRecordingXml} from './recording-file-receipts.js';
-import {recordIndexedXml,observeClosedRecording,truncatedRecordingTail} from './interrupted-recording-receipts.js';
-import { CHAT_BATCH_SIZE, decodeXML, chatBatches, chatEventPattern, chatEventTime, chatMessageId, xmlAttributes } from './chat-xml.js';
+import { isUtf8 } from 'node:buffer';
+import { audioGrid } from './bili-clock-continuity.js';
+import { insertChunkIndex, liveRangeIndex, rememberRange, sealedDraft, commitSealedDraft } from './original-index.js';
+import { cleanFinishedBiliChat } from './bili-chat-cleanup.js';
+import { biliProjectionWindow, indexBiliChat } from './bili-chat-sync.js';
+import { sealDeferredRecordingXml } from './recording-file-receipts.js';
+import { observeClosedRecording, truncatedRecordingTail } from './interrupted-recording-receipts.js';
+import { CHAT_BATCH_SIZE, chatBatches, chatEventPattern } from './chat-xml.js';
 import fs from 'node:fs/promises';
-import {setImmediate as yieldTurn} from 'node:timers/promises';
+import { setImmediate as yieldTurn } from 'node:timers/promises';
 import path from 'node:path';
-import {collectRecordingContent,recordingAnchor} from './recording-content.js';
-import { acquireReader, checkedFile, fingerprint, originalTags, isMedia, isCodecHeader, tags } from './storage-files.js';
-import { chatRate, isLongChat } from './chat-rules.js';
-import {mediaDigest,keyframesDigest,codecHeaderSignature,readSealedChunk,verifyDirectKeyframes,metadataOnlyChange,verifiedDirectChunks} from './source-range-identity.js';
-import {timestamp, RecordingClock} from './flv-clock.js';
-import {giftFromXml,retractSuperChat,saveGift} from './gifts.js';
-import {advanceSenderIndexes,senderFromXml,saveSender} from './senders.js';
-import {hasRecordingSpace,isRecordingSpaceError} from './recording-disk-space.js';
+import { collectRecordingContent, recordingAnchor } from './recording-content.js';
+import { fingerprint, tags } from './storage-files.js';
+import { mediaDigest, codecHeaderSignature } from './source-range-identity.js';
+import { RecordingClock } from './flv-clock.js';
+import { hasRecordingSpace, isRecordingSpaceError } from './recording-disk-space.js';
+import { keyframe } from './source-stream.js';
+import { commitChatBatch, stageChatBatch } from './chat-index.js';
+
 export {tags} from './storage-files.js';
 export {timestamp} from './flv-clock.js';
 
-export const FLV_HEADER = Buffer.from([70,76,86,1,5,0,0,0,9,0,0,0,0]);
-function writeTimestamp(tag, ms) { const value = Math.max(0, Math.round(ms)) >>> 0; tag.writeUIntBE(value & 0xffffff, 4, 3); tag[7] = value >>> 24; }
-export function retime(tag, ms) { const b = Buffer.from(tag); writeTimestamp(b, ms); return b; }
-const STREAM_BATCH_BYTES = 256 * 1024;
+export { FLV_HEADER, retime, sourceStream, seekBase } from './source-stream.js';
+
+const LIVE_READ_BYTES = 1024 * 1024;
+const deferLargeRead = Symbol('defer large live read');
+const deferLargeChat = Symbol('defer large chat read');
 const ARCHIVE_XML_BATCH = 4;
 const DRAFT_TAG_BATCH = 8192;
 const XML_READ_LIMIT = 4 * 1024 * 1024;
@@ -32,8 +34,6 @@ const MAX_OBSERVED_ENDS = 2 * XML_READ_LIMIT / XML_ROOM_QUANTUM;
 const INGEST_INTERVAL_MS = 250;
 const SPACE_RECHECK_MS = 30000;
 const VISIBLE_SOURCE = "EXISTS (SELECT 1 FROM sessions WHERE id=s.session AND deleted_at='')";
-function videoData(b) { return b[0] === 9 && b.length > 16 && b[12] === 1; }
-function keyframe(b) { return videoData(b) && b[11] >> 4 === 1; }
 
 // Preserve the observed groups of later receipts while an earlier XML read
 // yields to other rooms. Merging them can change which receipts occupy a
@@ -80,13 +80,43 @@ async function readXmlRange(file,offset,cap,backlog,turn=XML_ROOM_QUANTUM) {
 
 // A whole second often occupies a single consecutive span in the current
 // read. Do not duplicate that span merely to send it to the file writer.
-function mediaBytes(state) {
+function mediaBytes(state,scatter) {
   const first=state.parts[0],last=state.parts.at(-1);
   if (first.buffer===last.buffer && last.byteOffset+last.length-first.byteOffset===state.bytes &&
       state.parts.every((part,i,all)=>!i || (part.buffer===first.buffer &&
         part.byteOffset===all[i-1].byteOffset+all[i-1].length)))
     return Buffer.from(first.buffer,first.byteOffset,state.bytes);
+  // At a live checkpoint each physical read usually contributes many
+  // consecutive tags. Use one vector per span for both the digest and I/O.
+  if (scatter && state.bytes>=256*1024 && state.parts.length<=256) {
+    const spans=[];
+    let start=first,previous=first;
+    for (let i=1;i<=state.parts.length;i++) {
+      const next=state.parts[i],end=previous.byteOffset+previous.length;
+      if (!next || next.buffer!==start.buffer || next.byteOffset!==end) {
+        spans.push(start===previous ? start : Buffer.from(start.buffer,start.byteOffset,end-start.byteOffset));
+        start=next;
+      }
+      previous=next;
+    }
+    return spans;
+  }
   return Buffer.concat(state.parts,state.bytes);
+}
+
+// A live read may straddle a second boundary. A page belongs to the
+// last sequence retaining its slices, until that sequence is durable.
+// Bound the cache independently of video size and stop using it on stalls.
+function livePage(state,size) {
+  if (size<32*1024 || size>512*1024) return;
+  const pages=state.pages??=[];
+  let page=pages.find(item=>item.seq!==state.seq && item.data.length>=size);
+  if (!page) {
+    if (pages.length>=5) return;
+    page={data:Buffer.allocUnsafeSlow(Math.ceil(size/65536)*65536)};
+    pages.push(page);
+  }
+  return page;
 }
 
 export class Ingestor {
@@ -128,6 +158,10 @@ export class Ingestor {
     if (state.nextCheck > this.now()) this.sleepingXml.set(id, state.nextCheck);
     else this.pendingXml.add(id);
   }
+  queueHistoryXml(id,active) {
+    if (!active.has(id) && !this.xmlStates.get(id)?.complete &&
+        !this.pendingXml.has(id) && !this.sleepingXml.has(id)) this.historyXml.add(id);
+  }
   archiveXmlBatch(active) {
     const now = this.now();
     if (now >= this.nextHistoryCheck) {
@@ -136,14 +170,12 @@ export class Ingestor {
       const priority=this.store.all(`SELECT s.id FROM (SELECT DISTINCT session FROM bili_chat_cleanup) q
         JOIN sources s ON s.session=q.session WHERE s.closed=2 AND s.error='' AND ${VISIBLE_SOURCE}`);
       const history = new Set(this.store.all(`SELECT s.id FROM sources s WHERE s.closed=2 AND s.error='' AND ${VISIBLE_SOURCE}`).map(row => row.id));
-      for (const {id} of priority) if (!active.has(id) && !this.xmlStates.get(id)?.complete &&
-        !this.pendingXml.has(id) && !this.sleepingXml.has(id)) this.historyXml.add(id);
+      for (const {id} of priority) this.queueHistoryXml(id,active);
       for (const id of this.xmlStates.keys()) if (!active.has(id) && !history.has(id)) {
         this.xmlStates.delete(id); this.pendingXml.delete(id); this.sleepingXml.delete(id);
       }
       for (const id of this.historyXml) if (!history.has(id)) this.historyXml.delete(id);
-      for (const id of history) if (!active.has(id) && !this.xmlStates.get(id)?.complete &&
-        !this.pendingXml.has(id) && !this.sleepingXml.has(id)) this.historyXml.add(id);
+      for (const id of history) this.queueHistoryXml(id,active);
       this.nextHistoryCheck = now + this.xmlRetryMs;
     }
     // Every sleeper has the same backoff, so insertion order is also due order.
@@ -182,6 +214,84 @@ export class Ingestor {
     this.store.run('UPDATE sources SET error=? WHERE id=?', error.message, source.id);
     this.store.run('UPDATE sessions SET error=? WHERE id=?', error.message, source.session);
   }
+  // Only warm, independent live rooms can share a read turn. Keep recovery,
+  // session transitions and the first read of every file on the serial path.
+  liveBatch(rows, start) {
+    // Only macOS has been measured with several simultaneous file syncs.
+    if (process.platform!=='darwin' || rows[start+2]?.closed!==0 || this.waitingForSpace.size) return;
+    let buffered=0;
+    for (const state of this.states.values()) buffered+=state.bytes;
+    const group=[];
+    for (let i=start; i<rows.length && group.length<4; i++) {
+      const row=rows[i], state=this.states.get(row.id);
+      if (row.closed!==0 || !state?.checkedOwner || state.draft ||
+          state.bytes+LIVE_READ_BYTES>this.maxBufferedBytes ||
+          buffered+LIVE_READ_BYTES>this.maxTotalBufferedBytes ||
+          group.some(other=>other.session===row.session || other.path===row.path || other.xml===row.xml)) break;
+      buffered+=LIVE_READ_BYTES;
+      group.push(row);
+    }
+    return group.length>=3 ? group : undefined;
+  }
+  async ingestSource(source,backlog,hasPeers,generation,cap) {
+    this.historyXml.delete(source.id); this.pendingXml.delete(source.id); this.sleepingXml.delete(source.id);
+    const wait=this.waitingForSpace.get(source.id);
+    if (wait) {
+      if (this.now()<wait.nextCheck) return;
+      wait.nextCheck=this.now()+SPACE_RECHECK_MS;
+      if (!await hasRecordingSpace(wait.directory) || !this.store.session(source.session)) return;
+    }
+    try {
+      if (await this.readSource(source,true,cap)===deferLargeRead) return deferLargeRead;
+      if (generation!==this.generation) return;
+      const task=await this.readDanmaku(source,backlog,hasPeers,cap!==undefined);
+      if (wait) this.waitingForSpace.delete(source.id);
+      if (source.closed===1 && !this.states.has(source.id)) this.queueXml(source.id);
+      return task;
+    } catch (error) { this.sourceError(source,error); }
+  }
+  async readDeferredChat(source,backlog) {
+    try { await this.readDanmaku(source,backlog,true); }
+    catch (error) { this.sourceError(source,error); }
+  }
+  async writeActiveChats(tasks,backlog,generation) {
+    if (this.store.closed) return;
+    try {
+      this.store.transaction(() => {
+        for (const task of tasks) {
+          const {source,state,from}=task;
+          if (this.xmlStates.get(source.id)!==state || !this.store.get(
+            `SELECT 1 FROM sources s WHERE id=? AND session=? AND xmlpos=? AND closed=0 AND error='' AND ${VISIBLE_SOURCE}`,
+            source.id,source.session,from)) continue;
+          task.write();
+          task.accepted=true;
+        }
+      });
+    } catch {
+      // A failed group has no committed cursor. Reread each file independently
+      // to keep an error in one room from suppressing the others.
+      for (const {source} of tasks) {
+        if (generation!==this.generation) return;
+        await this.readDeferredChat(source,backlog);
+      }
+      return;
+    }
+    for (const task of tasks) if (task.accepted) task.publish();
+  }
+  async ingestGroup(group,backlog,generation) {
+    // Drain all readers before retrying a large input or releasing the tick.
+    const results=await Promise.allSettled(group.map(row=>
+      this.ingestSource(row,backlog,true,generation,LIVE_READ_BYTES)));
+    if (generation!==this.generation) return;
+    const tasks=results.map(result=>result.value).filter(task=>task?.write);
+    if (tasks.length) await this.writeActiveChats(tasks,backlog,generation);
+    for (const [i,result] of results.entries()) {
+      if (generation!==this.generation) return;
+      if (result.status==='rejected') throw result.reason;
+      if (result.value===deferLargeRead) await this.ingestSource(group[i],backlog,true,generation);
+      if (result.value===deferLargeChat) await this.readDeferredChat(group[i],backlog);
+    }
+  }
   async tick() {
     if (this.busy) return; this.busy = true;
     const generation=this.generation,deadline=performance.now()+INGEST_INTERVAL_MS-20;
@@ -191,22 +301,15 @@ export class Ingestor {
       const backlog=active.size ? new Set() : null;
       for(const id of this.states.keys())if(!active.has(id))this.states.delete(id);
       for(const id of this.waitingForSpace.keys())if(!active.has(id))this.waitingForSpace.delete(id);
-      for (const source of rows) {
+      for (let i=0;i<rows.length;) {
         if (generation!==this.generation) return;
-        this.historyXml.delete(source.id); this.pendingXml.delete(source.id); this.sleepingXml.delete(source.id);
-        const wait=this.waitingForSpace.get(source.id);
-        if (wait) {
-          if (this.now()<wait.nextCheck) continue;
-          wait.nextCheck=this.now()+SPACE_RECHECK_MS;
-          if (!await hasRecordingSpace(wait.directory) || !this.store.session(source.session)) continue;
+        const group=this.liveBatch(rows,i);
+        if (!group) {
+          await this.ingestSource(rows[i++],backlog,active.size>1,generation);
+          continue;
         }
-        try {
-          await this.readSource(source);
-          if (generation!==this.generation) return;
-          await this.readDanmaku(source,backlog,active.size>1);
-          if (wait) this.waitingForSpace.delete(source.id);
-          if (source.closed === 1 && !this.states.has(source.id)) this.queueXml(source.id);
-        } catch (error) { this.sourceError(source, error); }
+        await this.ingestGroup(group,backlog,generation);
+        i+=group.length;
       }
       if (generation!==this.generation) return;
       await this.store.linkmic?.tick(this.waitingForSpace.size ? rows.filter(row=>!this.waitingForSpace.has(row.id)) : rows);
@@ -254,7 +357,7 @@ export class Ingestor {
         `清理缺口弹幕索引失败（${error.code||'未知错误'}），稍后重试`,{level:'警告'});
     }
   }
-  async readSource(source,allowDirect=true) {
+  async readSource(source,allowDirect=true,cap=Infinity) {
     if (source.closed === 2) { this.states.delete(source.id); return; }
     let state = this.states.get(source.id);
     if (!state) {
@@ -265,9 +368,11 @@ export class Ingestor {
     const file = await fs.open(source.path, 'r');
     try {
       const stat = await file.stat({bigint:true}), fileSize=Number(stat.size);
+      if (fileSize-state.pos>cap) return deferLargeRead;
       if (source.closed===1) observeClosedRecording(this.store,source,source.path,stat);
       const health=this.healthState(source.id),initialPos=state.pos;
       health.observedAt=this.now();health.lastIngestAt=health.observedAt;health.unreadBytes=Math.max(0,fileSize-state.pos);
+      if (state.pages && (cap!==LIVE_READ_BYTES || fileSize<=state.pos || this.states.size>4)) state.pages=undefined;
       if (fileSize < 13) return;
       if (state.pos === 13 && !state.bytes) {
         const head = Buffer.alloc(13); await file.read(head, 0, 13, 0);
@@ -282,16 +387,19 @@ export class Ingestor {
       let scanned = 0, incompleteTail = false;
       while (state.pos < fileSize && scanned < 32 * 1024 * 1024) {
         const size = Math.min(20 * 1024 * 1024, fileSize - state.pos);
-        const buffer=state.draft ? await state.draft.read(file,state.pos) : Buffer.allocUnsafe(size);
+        const page=cap===LIVE_READ_BYTES && this.states.size<=4 &&
+          this.maxBufferedBytes>=3*LIVE_READ_BYTES && this.maxTotalBufferedBytes>=12*LIVE_READ_BYTES
+          ? livePage(state,size) : undefined;
+        const buffer=page?.data ?? (state.draft ? await state.draft.read(file,state.pos) : Buffer.allocUnsafe(size));
         const bytesRead=state.draft ? buffer.length : (await file.read(buffer,0,size,state.pos)).bytesRead;
         // A sealed original can contain many tiny tags. Bound the temporary
         // descriptors and resume from the first byte of the next complete tag.
-        const { items, consumed } = tags(buffer.subarray(0,bytesRead),state.draft ? DRAFT_TAG_BATCH : Infinity);
-        const initialSeq=state.seq,priorParts=state.parts.length;
+        const { items, consumed } = tags(buffer.subarray(0,bytesRead),state.draft ? DRAFT_TAG_BATCH : Infinity,false);
+        const initialSeq=state.seq,priorParts=state.parts.length,priorBytes=state.bytes;
         if (!consumed) { incompleteTail = true; break; }
         state.draft?.observe(state.pos,buffer.subarray(0,consumed));
         if (source.closed===0) collectRecordingContent(state,stat,state.pos,buffer.subarray(0,consumed));
-        for (const { tag } of items) {
+        for (const tag of items) {
           const type = tag[0];
           if (type === 8 || type === 9) {
             if (type === 9 && (tag[11] & 15) !== 7) throw new Error('当前剪辑预览仅支持 H.264。请将录制画质设为 AVC；原始录制不会被停止。');
@@ -309,6 +417,7 @@ export class Ingestor {
             }
             else {
               const milliseconds = state.clock.read(tag), time = (milliseconds ?? state.clock.latest) / 1000;
+              if (type===8 && !state.seq && state.audioGrid!==null) audioGrid(this,source,state,tag,milliseconds);
               if(state.mediaTime===null||state.clock.latest>state.mediaTime){state.mediaTime=state.clock.latest;state.mediaProgressAt=this.now();}
               else if(this.now()-state.mediaProgressAt>=this.stalledMediaMs)throw new Error('素材持续收到数据但时间戳长时间未推进，已暂停索引并保留原始录制。');
               if(milliseconds===null&&state.clock.negativePackets===1)this.store.diagnostics?.record('录制时间戳',`素材 ${source.id} 出现负时间戳，已保留原始数据并阻止异常时长`,{level:'警告'});
@@ -326,10 +435,17 @@ export class Ingestor {
           state.pos += tag.length;
           health.unreadBytes=Math.max(0,fileSize-state.pos);
         }
-        // A tiny live tail must never pin a multi-megabyte backing buffer
-        // across turns. Only detach new, still-uncommitted tags.
-        if (!state.draft && (source.closed===0 || state.pos<fileSize))
-          for (let i=initialSeq===state.seq?priorParts:0;i<state.parts.length;i++) state.parts[i]=Buffer.from(state.parts[i]);
+        // The tag slices already own this entire read when no bytes were
+        // skipped. Only detach a partial tail that would pin unused storage.
+        if (!state.draft && (source.closed===0 || state.pos<fileSize)) {
+          const samePart=initialSeq===state.seq;
+          const retained=state.bytes-(samePart ? priorBytes : 0);
+          if (page) {
+            if (retained) page.seq=state.seq;
+          } else if (retained!==buffer.buffer.byteLength) {
+            for (let i=samePart?priorParts:0;i<state.parts.length;i++) state.parts[i]=Buffer.from(state.parts[i]);
+          }
+        }
         scanned += consumed;
         if (state.draft && items.length===DRAFT_TAG_BATCH) {
           await yieldTurn();
@@ -381,10 +497,10 @@ export class Ingestor {
         sha,header:JSON.stringify(state.header),keys:state.keys});
       if ((state.seq+1)%16===0) await yieldTurn();
     } else {
-      const data=mediaBytes(state);
+      const data=mediaBytes(state,process.platform==='darwin' && source.closed===0 && this.states.size>=3);
       // One directory per writer. If a volume is remounted mid-recording
       // the next failed open still takes the original mkdir/retry path.
-      let out;
+      let out,sha;
       if (state.folder===folder) {
         try { out=await fs.open(target+'.tmp','w'); }
         catch(error) { if (error.code!=='ENOENT') throw error; }
@@ -394,7 +510,18 @@ export class Ingestor {
         state.folder=folder;
         out=await fs.open(target+'.tmp','w');
       }
-      try { await out.writeFile(data); await out.sync(); }
+      try {
+        if (Array.isArray(data)) {
+          const {bytesWritten}=await out.writev(data);
+          // A short vector write already advanced the file position.
+          if (bytesWritten<state.bytes) await out.writeFile(Buffer.concat(data,state.bytes).subarray(bytesWritten));
+        } else await out.writeFile(data);
+        // Hash immutable bytes while the filesystem confirms durability.
+        // Always drain the sync before closing the handle or publishing.
+        const synced=out.sync();
+        try {sha=mediaDigest(data);}
+        finally {await synced;}
+      }
       catch (error) {
         // Release a short write's bytes through its own handle. A later pass
         // rebuilds this sequence from the unchanged, committed FLV offset.
@@ -402,15 +529,15 @@ export class Ingestor {
         throw error;
       } finally { await out.close(); }
       await fs.rename(target + '.tmp', target);
+      const header=JSON.stringify(state.header);
       const sealed=fingerprint(await fs.stat(target,{bigint:true}));
       this.store.transaction(() => {
         if (!this.store.get(`SELECT 1 FROM sources s WHERE s.id=? AND s.closed<2 AND ${VISIBLE_SOURCE}`,source.id)) {
           throw Object.assign(new Error('素材已不再接收过渡片段。'),{code:'ENOENT'});
         }
-        this.store.run('INSERT INTO chunks VALUES(?,?,?,?,?,?)', source.id, state.seq, start, end, target, state.bytes);
-        this.store.run('INSERT INTO chunk_identities VALUES(?,?,?,?,?,?)',source.id,state.seq,mediaDigest(data),sealed,JSON.stringify(state.header),keyframesDigest(state.keys));
-        for (const key of state.keys) this.store.run('INSERT INTO keyframes VALUES(?,?,?,?)', source.id, key.time, state.seq, key.offset);
-        this.store.run('UPDATE sources SET pos=?,header=?,duration=MAX(duration,?) WHERE id=?', state.pos, JSON.stringify(state.header), state.end, source.id);
+        insertChunkIndex(this.store,source.id,{seq:state.seq,start,end,target,bytes:state.bytes,
+          sha,header,keys:state.keys},sealed);
+        this.store.run('UPDATE sources SET pos=?,header=?,duration=MAX(duration,?) WHERE id=?', state.pos, header, state.end, source.id);
         this.store.run('UPDATE sessions SET duration=MAX(duration,?) WHERE id=?', end, source.session);
       });
       rememberRange(state);
@@ -418,7 +545,7 @@ export class Ingestor {
     state.seq++; state.parts = []; state.keys = []; state.bytes = 0; state.start = null;
     } finally {health.writeLatencyMs=Math.max(0,this.now()-started);health.inFlightWriteSince=null;}
   }
-  async readDanmaku(source,backlog,hasPeers=false) {
+  async readDanmaku(source,backlog,hasPeers=false,grouped=false) {
     if (!source.xml) {
       this.xmlStates.set(source.id,{complete:true});
       return;
@@ -426,8 +553,9 @@ export class Ingestor {
     const previous=this.xmlStates.get(source.id);
     if (previous?.ioRetryAt>this.now()) return;
     try {
-      await this.readAvailableDanmaku(source,backlog,hasPeers);
+      const task=await this.readAvailableDanmaku(source,backlog,hasPeers,grouped);
       if (previous?.ioRetryAt) delete previous.ioRetryAt;
+      return task;
     } catch (error) {
       const state=this.xmlStates.get(source.id);
       if (!state || !isRecordingSpaceError(error) && !['EACCES','EPERM','EBUSY','EIO','ESTALE','ENODEV','ENXIO','EMFILE','ENFILE','ETIMEDOUT','EISDIR'].includes(error.code)) throw error;
@@ -436,14 +564,21 @@ export class Ingestor {
       state.nextCheck=state.ioRetryAt=this.now()+this.xmlRetryMs;
     }
   }
-  async readAvailableDanmaku(source,backlog,hasPeers) {
+  xmlState(id) {
+    let state=this.xmlStates.get(id);
+    if (!state) {
+      state={complete:false,nextCheck:0,signature:null,changedAt:this.now()};
+      this.xmlStates.set(id,state);
+    }
+    return state;
+  }
+  async readAvailableDanmaku(source,backlog,hasPeers,grouped) {
     const previous = this.xmlStates.get(source.id);
     if (source.closed === 2 && (previous?.complete || previous?.nextCheck > this.now())) return;
     const current=this.store.get(`SELECT xmlpos,closed,duration FROM sources s WHERE id=? AND session=? AND ${VISIBLE_SOURCE}`,source.id,source.session);
     if (!current) return;
-    const state = previous || { complete: false, nextCheck: 0, signature: null, changedAt: this.now() };
+    const state = this.xmlState(source.id);
     if (source.closed < 2) state.complete = false;
-    this.xmlStates.set(source.id, state);
     const observed = signature => {
       const now = this.now();
       if (state.signature !== signature) { state.signature = signature; state.changedAt = now; }
@@ -454,6 +589,9 @@ export class Ingestor {
     let file; try { file = await fs.open(source.xml, 'r'); } catch (e) { if (e.code === 'ENOENT') { observed('missing'); return; } throw e; }
     try {
       const precise = await file.stat({bigint:true});
+      // Never multiply an oversized or backlogged XML read by the group size.
+      if (grouped && (current.closed!==0 || state.lookahead || state.growth ||
+          precise.size>BigInt(current.xmlpos+XML_ROOM_QUANTUM))) return deferLargeChat;
       if (current.closed>0) observeClosedRecording(this.store,source,source.xml,precise);
       const stat={size:Number(precise.size),mtimeMs:Number(precise.mtimeMs)}; observed(`${stat.size}:${stat.mtimeMs}`);
       // A killed core may leave complete messages but no closing XML tag.
@@ -532,6 +670,14 @@ export class Ingestor {
         // deletion must not resurrect comments or rewind a committed cursor.
         if (this.store.closed || this.xmlStates.get(source.id)!==state ||
             !this.store.get(`SELECT 1 FROM sources s WHERE id=? AND xmlpos=? AND ${VISIBLE_SOURCE}`,source.id,nextPos)) return;
+        // Coalesce at most four small, complete, independent live batches.
+        // Recheck each cursor at commit. Gifts and multi-turn reads retain
+        // the full per-source path and its original error handling.
+        if (grouped && final && atEnd && nextPos===current.xmlpos &&
+            records.length>0 && records.length<=64 && bytesRead<=16*1024 &&
+            records.every(({match})=>match[1]==='d' || match[1]==='cbclock')) {
+          return stageChatBatch(this.store,source,state,current,precise,buffer,records);
+        }
         // Smaller batches expire with the current clock window. Only the
         // first turn of the next backlog needs the previous window's cost.
         const measure=current.closed===0 && lookahead?.ranges && !lookahead.smallerBatches && records.length===CHAT_BATCH_SIZE;
@@ -571,222 +717,6 @@ export class Ingestor {
     } finally { await file.close(); }
   }
   indexChatBatch(source,state,current,precise,buffer,from,records,sealed,lookahead) {
-    let nextPos = from;
-    const sync = [];
-    const messages = [], lotteryMessages = [], density = [],gifts=[],senders=[],retractions=[];
-    for (const {match,offset:byteOffset,end} of records) {
-      // Keep paid messages out of the ordinary chat quota and index.
-      nextPos = end;
-      const attributes = xmlAttributes(match[2]);
-      if (match[1] === 'cbclock') {
-        const anchor=clockPoint(attributes);
-        if (anchor) sync.push({anchor});
-        continue;
-      }
-      if(match[1]==='gift'||match[1]==='guard'||match[1]==='sc'){
-        const gift=giftFromXml(match[1],attributes,source,byteOffset,match[1]==='sc'?decodeXML(match[3]||''):'');
-        if(gift)gifts.push(gift);continue;
-      }
-      if(match[1]==='sc_retract') {retractions.push(attributes.scid);continue;}
-      if(match[1]==='density') {
-        const local=Number(attributes.ts), count=Number(attributes.count), kept=Number(attributes.kept);
-        if(Number.isSafeInteger(local)&&local>=0&&local<=366*86400&&Number.isSafeInteger(count)&&count>=0&&count<=1000000000&&Number.isSafeInteger(kept)&&kept>=0&&kept<=count&&kept<=2000) {
-          density.push([source.session,source.id,source.start+local,count-kept]);
-          if (attributes.cb==='1' && count>kept) sync.push({loss:count-kept});
-        }
-        continue;
-      }
-      // Time, colour, server stamp and sender all live in the same XML field.
-      const fields=(attributes.p||'').split(',');
-      const time = chatEventTime(attributes,source.start,fields[0]);
-      const id = chatMessageId(source,byteOffset);
-      const content = decodeXML(match[3] || '');
-      if (match[1]==='d' && isClockedChat(attributes,time,source.start)) {
-        const [, , , color, stamp] = fields;
-        const sender=senderFromXml(attributes,source,this.store,state,fields);
-        if (state.senderPlatform==='bilibili') {
-          // Reserve the correction field before calibration fills the batch.
-          sync.push({id, elapsed:time-source.start, stamp:Number(stamp), color:color||'16777215',
-            user:attributes.user || '观众', text:content.slice(0,10000), sender,
-            bridge:attributes.cb==='gap', lottery:/^(?:anchor|red-pocket):[1-9]\d{0,19}$/.test(attributes.lottery||''), corrected:undefined});
-          continue;
-        }
-      }
-      if (Number.isFinite(time) && !isLongChat(content)) {
-        messages.push([id, source.session, source.id, time, attributes.user || '观众', content.slice(0, 10000), match[1], fields[3] || '16777215']);
-        const sender=senderFromXml(attributes,source,this.store,state,fields);
-        if(sender)senders.push([id,sender]);
-        // Written only after the recorder observed an explicit lottery event,
-        // matching its exact passphrase inside the server's activity window.
-        if (/^(?:anchor|red-pocket):[1-9]\d{0,19}$/.test(attributes.lottery || '')) lotteryMessages.push(id);
-      }
-    }
-    const pending=!sealed && !lookahead && sync.length ? {
-      prior:state.clockWait?.cursor===from ? state.clockWait : undefined,cursor:nextPos
-    } : undefined;
-    let waiting;
-    if (nextPos>from || sealed) this.store.transaction(() => {
-      if (sync.length || sealed) waiting=indexBiliChat(this.store,source,sync,{
-        closed:sealed,duration:current.duration,lookahead,pending,xmlAnchor:recordingAnchor(precise),
-        xmlFingerprint:sealed?fingerprint(precise):undefined
-      });
-      if (nextPos <= from) return;
-      const inserted=new Set();
-      const counts=messages.length ? new Map() : null, rate=messages.length ? chatRate(this.store) : 0;
-      for (const values of messages) {
-        const second = Math.floor(values[3]);
-        if (!counts.has(second)) counts.set(second,this.store.get("SELECT COUNT(*) AS count FROM danmaku WHERE session=? AND type='d' AND time>=? AND time<?",source.session,second,second+1).count);
-        if (counts.get(second) >= rate) continue;
-        if(this.store.run('INSERT OR IGNORE INTO danmaku VALUES(?,?,?,?,?,?,?,?)', ...values).changes){inserted.add(values[0]);counts.set(second,counts.get(second)+1);}
-      }
-      for(const [id,sender] of senders)saveSender(this.store,id,sender);
-      for(const values of density)this.store.run('INSERT OR IGNORE INTO danmaku_density VALUES(?,?,?,?)',...values);
-      for(const gift of gifts)saveGift(this.store,gift);
-      for(const id of retractions)retractSuperChat(this.store,source.session,id);
-      let changed=false;
-      for (const id of lotteryMessages) if(this.store.run("INSERT OR IGNORE INTO danmaku_filters(message,reason) VALUES(?,'lottery')",id).changes&&!inserted.has(id))changed=true;
-      // New rows and their flags become visible atomically to the rowid
-      // cursor. Rebuild only when a previously indexed row is reclassified.
-      if(changed)this.store.density?.invalidate(source.session);
-      recordIndexedXml(this.store,source,precise,from,buffer.subarray(from-current.xmlpos,nextPos-current.xmlpos));
-      this.store.run('UPDATE sources SET xmlpos=? WHERE id=?', nextPos, source.id);
-      advanceSenderIndexes(this.store,source.id,from,nextPos);
-    });
-    // Publish the pending count only after the durable cursor commits.
-    if (lookahead && waiting!==undefined) lookahead.waiting=waiting;
-    state.clockWait=pending?.next;
-    return nextPos;
+    return commitChatBatch(this.store,source,state,current,precise,buffer,from,records,sealed,lookahead);
   }
-}
-
-export async function* sourceStream(store, sourceId, from, to, { follow = false, signal, wholeSource = false, seamEnd, appendAt, onVideoPts } = {}) {
-  let source = store.get('SELECT * FROM sources WHERE id=?', sourceId);
-  if(!source||!store.session(source.session))throw new Error('素材不存在或已经删除。');
-  const reader=acquireReader(store,sourceId);let original,recovered,live;
-  try {
-  const key = store.get('SELECT * FROM keyframes WHERE source=? AND time<=? ORDER BY time DESC LIMIT 1', sourceId, from) || store.get('SELECT * FROM keyframes WHERE source=? ORDER BY time LIMIT 1', sourceId);
-  if (!key) throw new Error('正在等待可解码的关键帧。');
-  if(wholeSource&&(source.closed!==2||Math.abs(from-source.start)>.001||key.seq!==0))throw new Error('完整来源复制需要已封口且从首片段开始的素材。');
-  const base = (wholeSource ? source.start : key.time) - (appendAt ?? 0);
-  // Each verified track has its own first repeated DTS. FLV interleaves the
-  // tracks, so a video cut cannot end the audio reader or vice versa.
-  const videoCutMs = seamEnd ? Math.round((seamEnd.videoCut-source.start)*1000) : Infinity;
-  const audioCutMs = seamEnd ? Math.round((seamEnd.audioCut-source.start)*1000) : Infinity;
-  const nearCut = seamEnd && to >= Math.min(seamEnd.videoCut,seamEnd.audioCut);
-  const readEnd = nearCut ? Math.max(seamEnd.audioCut,seamEnd.videoCut) : to;
-  const discardAtSeam = (tag,ms) => seamEnd && (tag[0]===9
-    ? ms>=videoCutMs || tag[12]===2 : ms>=audioCutMs);
-  const clock = new RecordingClock(Math.max(0, key.time - source.start) * 1000);
-  let firstVideo=wholeSource;
-  let absolute;
-  if(reader.mode==='direct') {
-    verifyDirectKeyframes(store,sourceId,key.seq);
-    absolute=store.get('SELECT raw_offset FROM direct_keyframes WHERE source=? AND seq=? AND chunk_offset=?',sourceId,key.seq,key.offset)?.raw_offset;
-    if(!Number.isSafeInteger(absolute)||absolute<13)throw new Error('完整原片的定位索引缺失，请检查素材。');
-    const stat=await checkedFile(path.join(store.root,'originals'),source.path);
-    if(fingerprint(stat)!==reader.storage.fingerprint){
-      if(!metadataOnlyChange(stat,reader.storage.fingerprint))throw new Error('完整原片在整理后发生变化，无法安全读取，请恢复原文件。');
-      const last=store.get('SELECT seq FROM chunks WHERE source=? AND start<=? ORDER BY seq DESC LIMIT 1',sourceId,readEnd+.1);
-      recovered=verifiedDirectChunks(store,source,key.seq,last?.seq??key.seq,{signal});
-    }
-    if(wholeSource)absolute=13;
-    if(!recovered){
-      original=await fs.open(source.path,'r');
-      if(fingerprint(await original.stat({bigint:true}))!==reader.storage.fingerprint)throw new Error('完整原片在打开时发生变化，请恢复原文件。');
-    }
-  }
-  if (appendAt == null) yield FLV_HEADER;
-  let header = JSON.parse(store.get('SELECT header FROM chunk_identities WHERE source=? AND seq=?',sourceId,key.seq)?.header||source.header);
-  if (appendAt == null) for (const name of ['video','audio']) if (header[name]) yield retime(Buffer.from(header[name], 'base64'), 0);
-  if(original) {
-    // originalTags owns the read buffer. Batch only contiguous complete tags,
-    // preserving order around cuts, ignored metadata and codec transitions.
-    let head=null,length=0;
-    for await(const {tag} of originalTags(original,absolute,{signal})) {
-      if (signal?.aborted) return;
-      if (head && (head.buffer!==tag.buffer || head.byteOffset+length!==tag.byteOffset ||
-          length>=STREAM_BATCH_BYTES || isCodecHeader(tag))) {
-        yield Buffer.from(head.buffer,head.byteOffset,length);
-        head=null;length=0;
-        if (signal?.aborted) return;
-      }
-      if(!isMedia(tag))continue;
-      const milliseconds = isCodecHeader(tag) ? timestamp(tag) : clock.read(tag);
-      if (milliseconds === null) continue;
-      const global=source.start+milliseconds/1000;
-      if(global>readEnd+.1)break;
-      if(isCodecHeader(tag)) {
-        const name=tag[0]===9?'video':'audio',next={...header,[name]:tag.toString('base64')};
-        if(codecHeaderSignature(next)!==codecHeaderSignature(header))yield retime(tag,(global-base)*1000);
-        header=next;continue;
-      }
-      if(discardAtSeam(tag,milliseconds)) continue;
-      if(firstVideo&&tag[0]===9){if(!keyframe(tag))throw new Error('完整来源的首帧不是关键帧，无法直接复制。');firstVideo=false;}
-      const outputMs=Math.round((global-base)*1000);
-      if(onVideoPts && videoData(tag))onVideoPts(outputMs+tag.readIntBE(13,3));
-      writeTimestamp(tag,outputMs);
-      head??=tag; length+=tag.length;
-    }
-    if (head && !signal?.aborted) yield Buffer.from(head.buffer,head.byteOffset,length);
-    return;
-  }
-  if (reader.mode==='chunks') live=liveRangeReader(store,source);
-  let seq = key.seq, first = true;
-  while (!signal?.aborted) {
-    const chunk = store.get('SELECT * FROM chunks WHERE source=? AND seq=?', sourceId, seq);
-    if (!chunk) {
-      source = store.get('SELECT * FROM sources WHERE id=?', sourceId);
-      if(!source||!store.session(source.session))return;
-      if (!follow || source.closed === 2 || source.error) return;
-      await new Promise(resolve => setTimeout(resolve, 120)); continue;
-    }
-    if(chunk.start>readEnd+.1)return;
-    const sealed=recovered?(await recovered.next()).value:await readSealedChunk(store,chunk,live);
-    if(!sealed||recovered&&sealed.chunk.seq!==chunk.seq)throw new Error('完整原片的片段验证记录不完整，无法安全读取。');
-    const data=sealed.data,part=first&&!wholeSource?data.subarray(key.offset):data;
-    if(sealed.header&&codecHeaderSignature(sealed.header)!==codecHeaderSignature(header)) {
-      for(const name of ['video','audio'])if(sealed.header[name]&&codecHeaderSignature({[name]:sealed.header[name]})!==codecHeaderSignature({[name]:header[name]})) {
-        const tag=Buffer.from(sealed.header[name],'base64');
-        yield retime(tag,(source.start+timestamp(tag)/1000-base)*1000);
-      }
-      header=sealed.header;
-    }
-    // readFile owns this buffer. Retiming it never changes the stored chunk.
-    // Keep complete FLV tags together and flush each chunk's tail immediately
-    // so a live preview never waits for a future chunk to fill a batch.
-    let batchStart = 0, batchEnd = 0;
-    for (const { tag, offset } of tags(part).items) {
-      if (signal?.aborted) return;
-      const milliseconds = clock.read(tag);
-      if (milliseconds === null || discardAtSeam(tag,milliseconds)) {
-        if (batchEnd > batchStart) yield part.subarray(batchStart, batchEnd);
-        batchStart = batchEnd = offset + tag.length;
-        continue;
-      }
-      if(firstVideo&&tag[0]===9){if(!keyframe(tag))throw new Error('完整来源的首帧不是关键帧，无法直接复制。');firstVideo=false;}
-      const global = source.start + milliseconds / 1000;
-      if (global > readEnd + 0.1) {
-        if (batchEnd > batchStart) yield part.subarray(batchStart, batchEnd);
-        return;
-      }
-      const outputMs=Math.round((global-base)*1000);
-      if(onVideoPts && videoData(tag))onVideoPts(outputMs+tag.readIntBE(13,3));
-      writeTimestamp(tag,outputMs);
-      batchEnd = offset + tag.length;
-      if (batchEnd - batchStart >= STREAM_BATCH_BYTES) {
-        yield part.subarray(batchStart, batchEnd);
-        batchStart = batchEnd;
-      }
-    }
-    if (batchEnd > batchStart && !signal?.aborted) yield part.subarray(batchStart, batchEnd);
-    first = false; seq++;
-  }
-  } finally {
-    try { await recovered?.return(); }
-    finally {try { await (original||live)?.close(); } finally { reader.release(); }}
-  }
-}
-
-export function seekBase(store, sourceId, time) {
-  return store.get('SELECT time FROM keyframes WHERE source=? AND time<=? ORDER BY time DESC LIMIT 1', sourceId, time)?.time ?? store.get('SELECT time FROM keyframes WHERE source=? ORDER BY time LIMIT 1', sourceId)?.time;
 }

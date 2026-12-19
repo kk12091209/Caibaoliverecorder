@@ -4,7 +4,8 @@ import { LoaderCircle } from 'lucide-vue-next';
 import { ui } from '../../shared/ui-copy.js';
 import { POST_DATE_TOKEN, renderAutoPostDescription, renderAutoPostTitle } from '../../shared/auto-post-template.js';
 import { api } from '../api.js';
-import { preventImplicitPublication, publicationAccountLabel, publicationModes, publicationValidation } from '../bilibili-publication.js';
+import { preventImplicitPublication, publicationModes, publicationValidation } from '../bilibili-publication.js';
+import { usePublicationFields } from '../use-publication-fields.js';
 import PublicationTags from './PublicationTags.vue';
 import PublicationCopyright from './PublicationCopyright.vue';
 import PublicationCategory from './PublicationCategory.vue';
@@ -16,17 +17,10 @@ const today = new Date();
 const route = `anchors/${encodeURIComponent(props.anchor.key)}/auto-post`;
 const enabled = ref(false);
 const titleTemplate = ref('');
-const description = ref('');
+const fields = usePublicationFields();
+const { description, tags, tagInput, categoryId, categoryValid, copyright, source, account, accountError, accountLabel } = fields;
 const homepage = ref('');
-const tags = ref([]);
-const tagInput = ref(null);
-const categoryId = ref('');
-const categoryValid = ref(false);
-const copyright = ref('');
-const source = ref('');
 const mode = ref('danmaku');
-const account = ref(null);
-const accountError = ref('');
 const titleInput = ref(null);
 const enableInput = ref(null);
 const loading = ref(true);
@@ -35,7 +29,6 @@ const saving = ref(false);
 const error = ref('');
 const request = new AbortController();
 const preview = computed(() => renderAutoPostTitle(titleTemplate.value, today));
-const accountLabel = computed(() => publicationAccountLabel(account.value));
 const validationError = computed(() => {
   const intro = renderAutoPostDescription(description.value, homepage.value);
   if (enabled.value && intro.length > 2000) return copy.简介与主页过长;
@@ -54,15 +47,11 @@ onMounted(async () => {
     if (request.signal.aborted) return;
     enabled.value = settings.enabled === true;
     titleTemplate.value = settings.titleTemplate || '';
-    description.value = settings.description || '';
+    fields.loadDraft(settings);
     homepage.value = settings.homepage || '';
-    tags.value = settings.tags ?? [];
-    categoryId.value = String(settings.categoryId ?? '');
     mode.value = publicationModes.some(option => option.id === settings.mode) ? settings.mode : 'danmaku';
     copyright.value = [1, 2].includes(Number(settings.copyright)) ? Number(settings.copyright) : '';
-    source.value = settings.source || '';
-    account.value = settings.account || null;
-    accountError.value = settings.accountError || '';
+    fields.updateAccount(settings);
     loaded.value = true;
   } catch (cause) {
     if (!request.signal.aborted) error.value = cause.message;
@@ -99,12 +88,8 @@ async function save() {
     await api(route, {
       enabled: enabled.value,
       titleTemplate: titleTemplate.value.trim(),
-      description: description.value.trim(),
+      ...fields.submission(),
       homepage: homepage.value.trim(),
-      tags: tags.value,
-      categoryId: categoryId.value,
-      copyright: copyright.value,
-      source: copyright.value === 2 ? source.value.trim() : '',
       mode: mode.value,
       accountUid: String(account.value?.uid || ''),
     }, { signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]) });

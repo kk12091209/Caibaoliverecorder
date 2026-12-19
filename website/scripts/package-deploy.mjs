@@ -33,8 +33,8 @@ execFileSync(
     'README.md',
     'docs',
     '-C',
-    '../live-editor/shared',
-    'recording-policy.js',
+    '..',
+    'shared/recording-policy.mjs',
   ],
   { cwd: root, stdio: 'inherit', env: { ...process.env, COPYFILE_DISABLE: '1' } },
 )
