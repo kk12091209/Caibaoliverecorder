@@ -3,10 +3,42 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import {execFileSync} from 'node:child_process';
 
-test('source package retains recorder Runtime/Logs source and current CI while excluding private runtime files', {skip:process.platform!=='win32'}, async t=>{
+test('desktop backend loads with only the shared recording protocol alongside live-editor', async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'recorder-components-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const repo=fileURLToPath(new URL('../../',import.meta.url));
+  const copy=async relative=>{
+    const target=path.join(root,relative);
+    await fs.mkdir(path.dirname(target),{recursive:true});
+    await fs.copyFile(path.join(repo,relative),target);
+  };
+  await copy('live-editor/package.json');
+  await copy('shared/recording-policy.mjs');
+  for(const dir of ['live-editor/server','live-editor/shared']){
+    for(const name of await fs.readdir(path.join(repo,dir))){
+      if(name.endsWith('.js')||name==='update-history-signatures.json')await copy(dir+'/'+name);
+    }
+  }
+  const backend=await import(pathToFileURL(path.join(root,'live-editor/server/index.js')).href);
+  assert.equal(typeof backend.createApp,'function');
+});
+
+test('source package retains recorder Runtime/Logs source and current CI while excluding private runtime files', {skip:process.platform!=='win32'}, t=>{
+  const home=path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0');
+  return verifySourcePackage(t,path.join(home,'powershell.exe'),{PSModulePath:path.join(home,'Modules')});
+});
+
+// Opt into the same ZIP checks with a local PowerShell installation. This
+// leaves the Windows PowerShell test above independent of the portable one.
+if(process.platform!=='win32'&&process.env.CAIBO_TEST_PWSH){
+  test('portable PowerShell verifies the source manifest and every archived file',t=>
+    verifySourcePackage(t,process.env.CAIBO_TEST_PWSH,{POWERSHELL_TELEMETRY_OPTOUT:'1',POWERSHELL_UPDATECHECK:'Off'}));
+}
+
+async function verifySourcePackage(t,powershell,environment){
   const appRoot=fileURLToPath(new URL('../',import.meta.url));
   const projectRoot=path.dirname(appRoot);
   const tempRoot=await fs.mkdtemp(path.join(os.tmpdir(),'recorder-source-package-'));
@@ -15,18 +47,30 @@ test('source package retains recorder Runtime/Logs source and current CI while e
     await fs.rm(tempRoot,{recursive:true,force:true});
   });
   const output=path.join(tempRoot,'source.zip');
-  const powershell=path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
-  execFileSync(powershell,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
+  const policy=process.platform==='win32'?['-ExecutionPolicy','Bypass']:[];
+  execFileSync(powershell,['-NoProfile','-NonInteractive',...policy,'-File',
     path.join(appRoot,'scripts','package-source.ps1'),'-ProjectRoot',projectRoot,'-AppRoot',appRoot,'-OutputFile',output],
   {windowsHide:true,encoding:'utf8',timeout:60000,
-    env:{...process.env,PSModulePath:path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','Modules')}});
+    env:{...process.env,...environment}});
   const manifest=JSON.parse(await fs.readFile(path.join(tempRoot,'source.manifest.json'),'utf8'));
   const included=new Set(manifest.files.map(file=>file.path));
   for(const required of [
+    'BililiveRecorder.Core/Api/Danmaku/DanmakuReconnectPolicy.cs',
+    'BililiveRecorder.Core/Danmaku/ClockedDanmakuWriter.cs',
+    'BililiveRecorder.Core/Recording/RecordingClockSampler.cs',
+    'test/BililiveRecorder.Core.UnitTests/Danmaku/DanmakuBurstTests.cs',
+    'test/BililiveRecorder.Core.UnitTests/Danmaku/DanmakuReconnectPolicyTests.cs',
+    'test/BililiveRecorder.Core.UnitTests/Recording/RecordingChatHandoffTests.cs',
+    'test/BililiveRecorder.Core.UnitTests/Recording/RecordingClockSamplerTests.cs',
+    'test/BililiveRecorder.Web.Tests/RoomRecoveryTests.cs',
+    'live-editor/server/bili-chat-sync.js',
+    'live-editor/server/bili-media-clock.js',
+    'live-editor/server/dense-ass.js',
     'BililiveRecorder.Core/Scripting/Runtime/JintConsole.cs',
     'BililiveRecorder.Core/Scripting/Runtime/JintFetchSync.cs',
     'BililiveRecorder.Web/Models/Rest/Logs/WebApiLogEventSink.cs',
     '.github/workflows/editor.yml',
+    'shared/recording-policy.mjs',
     'live-editor/shared/danmaku-style.js',
     'live-editor/shared/danmaku-tracks.js',
     'live-editor/server/danmaku-style-preview.js',
@@ -65,7 +109,6 @@ try {
 `;
   execFileSync(powershell,['-NoProfile','-NonInteractive','-Command',verifyArchive],{
     windowsHide:true,encoding:'utf8',timeout:60000,
-    env:{...process.env,CAIBO_SOURCE_ZIP:output,CAIBO_SOURCE_MANIFEST:path.join(tempRoot,'source.manifest.json'),
-      PSModulePath:path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','Modules')}
+    env:{...process.env,...environment,CAIBO_SOURCE_ZIP:output,CAIBO_SOURCE_MANIFEST:path.join(tempRoot,'source.manifest.json')}
   });
-});
+}

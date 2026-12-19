@@ -122,3 +122,144 @@ test('standalone layouts retain legacy ordering for numeric and omitted IDs',()=
     assert.deepEqual(layoutComments(input,options),expected);
   }
 });
+
+test('another session can clean gaps and change its filters while this layout is being built or reused',async t=>{
+  const f=await fixture(t),other=f.store.createSession();
+  f.add(messages.slice(0,80));
+  const insert=(id,type='d')=>f.store.run('INSERT INTO danmaku VALUES(?,?,?,?,?,?,?,?)',
+    id,other.id,'other',30,'other',id,type,'1');
+  insert('gap','cb-gap');insert('visible');
+  const all=f.store.all.bind(f.store);let scheduled=false;
+  f.store.all=(sql,...args)=>{
+    const batch=all(sql,...args);
+    if(!scheduled&&sql.includes('SELECT d.rowid AS rowid,d.*')){
+      scheduled=true;
+      setImmediate(()=>f.store.run("DELETE FROM danmaku WHERE id='gap'"));
+    }
+    return batch;
+  };
+  const layout=await f.layout();
+  assert.ok(scheduled);
+  assert.equal(f.store.get("SELECT id FROM danmaku WHERE id='gap'"),undefined);
+  f.store.run("INSERT INTO danmaku_filters VALUES('visible','lottery')");
+  assert.equal(await f.layout(),layout);
+  f.store.run("UPDATE danmaku_filters SET reason='length' WHERE message='visible'");
+  f.store.run("UPDATE danmaku SET text='changed' WHERE id='visible'");
+  f.store.run("DELETE FROM danmaku_filters WHERE message='visible'");
+  assert.equal(await f.layout(),layout);
+  assert.deepEqual(layout,layoutComments(f.all(),f.geometry));
+});
+
+test('moving messages, replacing keys and reassigning filters invalidate both participating sessions',async t=>{
+  const f=await fixture(t),other=f.store.createSession();
+  const both=async()=>[await f.layout(),await f.pipeline.layout(other.id,undefined,50,f.geometry)];
+  f.add(messages.slice(0,4));
+  f.store.run('INSERT INTO danmaku VALUES(?,?,?,?,?,?,?,?)','other',other.id,'s',11,'u','b','d','1');
+  let old=await both();
+  for(const change of [
+    ()=>f.store.run("UPDATE danmaku SET session=? WHERE id='00001'",other.id),
+    ()=>f.store.run("INSERT OR REPLACE INTO danmaku SELECT id,?,source,time,user,'new',type,color FROM danmaku WHERE id='00001'",f.session.id),
+    ()=>{f.store.run("INSERT INTO danmaku_filters VALUES('00002','length')");},
+    ()=>f.store.run("UPDATE danmaku_filters SET message='other' WHERE message='00002'")
+  ]){
+    change();
+    const current=await both();
+    assert.notEqual(current[0],old[0]);
+    assert.deepEqual(current[0],layoutComments(f.all(),f.geometry));
+    if(!f.store.get("SELECT 1 FROM danmaku_filters WHERE message='00002'")) assert.notEqual(current[1],old[1]);
+    old=current;
+  }
+  assert.equal(old[1].length,0);
+});
+
+test('recording before the first layout needs no change triggers, even if the first read is rolled back',async t=>{
+  const f=await fixture(t),id=f.session.id;
+  const count=()=>f.store.get("SELECT COUNT(*) AS n FROM sqlite_temp_master WHERE type='trigger' AND name LIKE 'layout_%'").n;
+  f.add(messages.slice(0,3));
+  assert.equal(count(),0);
+  f.store.db.exec('SAVEPOINT first_read');
+  const temporary=f.store.layoutVersion(id);
+  assert.ok(count()>0);
+  assert.equal(f.store.layoutVersion(id),temporary);
+  f.store.db.exec('ROLLBACK TO first_read; RELEASE first_read');
+  assert.equal(count(),0);
+  f.store.run("UPDATE danmaku SET text='回滚后的修改' WHERE id='00000'");
+  const restored=f.store.layoutVersion(id);
+  assert.notEqual(restored,temporary);
+  assert.ok(count()>0);
+  const layout=await f.layout();
+  assert.deepEqual(layout,layoutComments(f.all(),f.geometry));
+  f.store.run("UPDATE danmaku SET text='重新跟踪' WHERE id='00000'");
+  assert.notEqual(f.store.layoutVersion(id),restored);
+  assert.deepEqual(await f.layout(),layoutComments(f.all(),f.geometry));
+});
+
+test('first layout tracking survives a commit and sees previously prepared writers',async t=>{
+  const f=await fixture(t),id=f.session.id;
+  const write=f.store.db.prepare('INSERT INTO danmaku VALUES(?,?,?,?,?,?,?,?)');
+  write.run('first',id,'s',0,'u','一','d','1');
+  let version;
+  f.store.transaction(()=>{version=f.store.layoutVersion(id);});
+  assert.equal(f.store.layoutVersion(id),version);
+  const before=await f.layout();
+  write.run('second',id,'s',1,'u','二','d','1');
+  assert.equal(f.store.layoutAppends(id),1);
+  const after=await f.layout();
+  assert.notEqual(before,after);
+  assert.deepEqual(after,layoutComments(f.all(),f.geometry));
+});
+
+test('evicting a rarely used layout revision cannot turn an old snapshot into a hit',async t=>{
+  const f=await fixture(t);f.add(messages.slice(0,2));
+  const old=await f.layout();
+  for(let i=0;i<600;i++)f.store.layoutVersion('other-'+i);
+  f.store.run("UPDATE danmaku SET text='新内容' WHERE id='00000'");
+  const updated=await f.layout();
+  assert.notEqual(old,updated);
+  assert.deepEqual(updated,layoutComments(f.all(),f.geometry));
+});
+
+test('peer inserts skip the local count scan, but an explicit older rowid forces a full read',async t=>{
+  const f=await fixture(t),other=f.store.createSession();
+  const insert=f.store.db.prepare('INSERT INTO danmaku(rowid,id,session,source,time,user,text,type,color) VALUES(?,?,?,?,?,?,?,?,?)');
+  const put=(n,room)=>insert.run(n,String(n),room,'s',n,'user','text'+n,'d','1');
+  put(10,f.session.id);
+  const initial=await f.layout(),get=f.store.get.bind(f.store);
+  let scans=0;
+  f.store.get=(sql,...values)=>{
+    if(sql.includes('FROM danmaku WHERE session=?')) scans++;
+    return get(sql,...values);
+  };
+  put(20,other.id);
+  assert.equal(await f.layout(),initial);
+  assert.equal(scans,0);
+  put(5,f.session.id);
+  assert.deepEqual(await f.layout(),layoutComments(f.all(),f.geometry));
+  assert.equal(f.pipeline.lastLayoutWork.incremental,false);
+  assert.equal(f.pipeline.lastLayoutWork.readRows,2);
+});
+
+test('in-flight appends survive a yield and rollback cannot publish a phantom row',async t=>{
+  const f=await fixture(t);f.add(messages.slice(0,5));
+  const all=f.store.all.bind(f.store);
+  let scheduled=false;
+  f.store.all=(sql,...args)=>{
+    const batch=all(sql,...args);
+    if(!scheduled&&sql.includes('SELECT d.rowid AS rowid,d.*')){
+      scheduled=true;
+      setImmediate(()=>f.add([messages[5]]));
+    }
+    return batch;
+  };
+  assert.equal((await f.layout()).length,5);
+  const stable=await f.layout();
+  assert.equal(stable.length,6);
+  assert.equal(f.pipeline.lastLayoutWork.readRows,1);
+  f.store.db.exec('BEGIN');
+  try{
+    f.store.run('INSERT INTO danmaku VALUES(?,?,?,?,?,?,?,?)','rollback',f.session.id,'s',11,'u','pending','d','1');
+    assert.equal((await f.layout()).length,7);
+  }finally{f.store.db.exec('ROLLBACK');}
+  assert.equal(await f.layout(),stable);
+  assert.deepEqual(stable,layoutComments(f.all(),f.geometry));
+});

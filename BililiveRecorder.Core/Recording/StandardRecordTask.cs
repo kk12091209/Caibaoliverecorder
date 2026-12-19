@@ -25,8 +25,10 @@ using Serilog;
 
 namespace BililiveRecorder.Core.Recording
 {
-    internal class StandardRecordTask : RecordTaskBase
+    internal class StandardRecordTask : RecordTaskBase, IRecordingClockSource
     {
+        public event Action<RecordingClockSample>? ClockSample;
+        private RecordingClockSampler? clock;
         private const int PrimaryCatchUpWindowMs = 2300;
         private const int HandoffReadAheadGroups = 12;
         private const long HandoffReadAheadBytes = 4 * 1024 * 1024;
@@ -221,14 +223,23 @@ namespace BililiveRecorder.Core.Recording
                 this.overlap = new FlvOverlap(this.GetWrittenTail());
             }
 
+            // Room subscribes only when the first file opens. Its first GOP
+            // has already passed the parser by then, so start tracking now.
+            this.clock = new RecordingClockSampler((stream as FlvBackupPrefix)?.ReadTimes);
+            void Parsed(Tag tag)
+            {
+                this.clock.Parsed(tag);
+                if (trackInputProgress) this.MediaTagReceived(tag);
+            }
             this.reader = this.tagGroupReaderFactory.CreateTagGroupReader(
-                this.flvTagReaderFactory.CreateFlvTagReader(pipe.Reader, trackInputProgress ? this.MediaTagReceived : null));
+                this.flvTagReaderFactory.CreateFlvTagReader(pipe.Reader, Parsed));
 
             this.writer = this.writerFactory.CreateWriter(this.targetProvider, this.MarkOutputDiskFull);
             this.writer.BeforeScriptTagWrite = this.Writer_BeforeScriptTagWrite;
             this.writer.FileClosed += (sender, e) =>
             {
                 var openingEventArgs = (RecordFileOpeningEventArgs)e.State!;
+                this.clock?.EndFile(this.ClockSample);
                 this.targetProvider.FileClosed(openingEventArgs);
                 var fileSize = e.FileSize;
                 if (this.OutputDiskFull)
@@ -277,6 +288,7 @@ namespace BililiveRecorder.Core.Recording
                             this.sourceReachedEof = true;
                             break;
                         }
+                        this.clock?.Received(bytesRead, Stopwatch.GetTimestamp());
                         writer.Advance(bytesRead);
                         this.NetworkBytesReceived(bytesRead);
                     }
@@ -432,6 +444,7 @@ namespace BililiveRecorder.Core.Recording
                     var bytesWritten = await this.writer.WriteAsync(this.context).ConfigureAwait(false);
                     this.ioDiskStopwatch.Stop();
                     if (this.OutputDiskFull) break;
+                    this.clock?.Written(this.context.Actions, bytesWritten, this.ClockSample);
                     if (bytesWritten > 0 && inputMarks != null)
                         lock (this.seamLock) this.overlap!.RememberWritten(inputMarks, this.context.Actions);
                     var stats = this.pendingStats;

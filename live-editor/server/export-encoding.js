@@ -64,21 +64,25 @@ export function checkpointEncoderArguments(encoder) {
   return [...encoderArguments(encoder),'-pix_fmt','yuv420p','-video_track_timescale','60000','-movie_timescale','60000'];
 }
 
-export async function detectExportEncoder(run,{platform=process.platform}={}) {
+export async function detectExportEncoder(run,{platform=process.platform,signal}={}) {
   const candidates=platform==='darwin'
     ?[{id:'h264_videotoolbox',label:'Apple 硬件加速',args:['-allow_sw','0','-q:v','65']}]
     :hardwareEncoders;
   for(const candidate of candidates) {
+    signal?.throwIfAborted();
     const encoder={...candidate,hardware:true},controller=new AbortController();
     const timeout=setTimeout(()=>controller.abort(),8000);
     try {
       // A listed encoder may have no compatible GPU/driver. Encode actual frames,
       // and open two sessions because dual-file export needs both concurrently.
       const output=()=>['-map','0:v:0','-frames:v','8','-an','-pix_fmt','yuv420p',...encoderArguments(encoder),'-f','null','-'];
-      await run(['-f','lavfi','-i','color=c=black:size=640x360:rate=30',...output(),...output()],{signal:controller.signal});
-      if(!controller.signal.aborted)return encoder;
+      const attempt=signal?AbortSignal.any([signal,controller.signal]):controller.signal;
+      await run(['-f','lavfi','-i','color=c=black:size=640x360:rate=30',...output(),...output()],{signal:attempt});
+      if(!attempt.aborted)return encoder;
     } catch { /* Try the next vendor, then use the universally available CPU path. */ }
     finally { clearTimeout(timeout); }
+    // A cancelled caller says nothing about the driver's capabilities.
+    signal?.throwIfAborted();
   }
   return softwareEncoder();
 }

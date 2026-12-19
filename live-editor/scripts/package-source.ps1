@@ -105,6 +105,7 @@ function Add-Tracked([string]$root, [string]$prefix) {
     }
 }
 Add-Tracked $ProjectRoot ''
+Add-Source (Join-Path $AppRoot '../shared/recording-policy.mjs') 'shared/recording-policy.mjs' 'current-editor'
 
 # Recorder additions may not yet be tracked by Git. Keep this list exact so the
 # binary's corresponding source is complete without scanning private/build trees.
@@ -113,7 +114,15 @@ $recorderSourceAdditions = @(
     'BililiveRecorder.Core/Danmaku/StickerPlaceholder.cs',
     'test/BililiveRecorder.Core.UnitTests/Danmaku/BoundedDanmakuBufferTests.cs',
     'BililiveRecorder.Core/Danmaku/LotteryDanmakuTracker.cs',
-    'test/BililiveRecorder.Core.UnitTests/Danmaku/LotteryDanmakuTrackerTests.cs'
+    'test/BililiveRecorder.Core.UnitTests/Danmaku/LotteryDanmakuTrackerTests.cs',
+    'BililiveRecorder.Core/Api/Danmaku/DanmakuReconnectPolicy.cs',
+    'BililiveRecorder.Core/Danmaku/ClockedDanmakuWriter.cs',
+    'BililiveRecorder.Core/Recording/RecordingClockSampler.cs',
+    'test/BililiveRecorder.Core.UnitTests/Danmaku/DanmakuBurstTests.cs',
+    'test/BililiveRecorder.Core.UnitTests/Danmaku/DanmakuReconnectPolicyTests.cs',
+    'test/BililiveRecorder.Core.UnitTests/Recording/RecordingChatHandoffTests.cs',
+    'test/BililiveRecorder.Core.UnitTests/Recording/RecordingClockSamplerTests.cs',
+    'test/BililiveRecorder.Web.Tests/RoomRecoveryTests.cs'
 )
 foreach ($relative in $recorderSourceAdditions) {
     # Required files fail closed when absent; do not silently publish partial source.

@@ -12,8 +12,7 @@ import { clipFile } from '../server/output-names.js';
 import { normalizeAvatar } from '../server/linkmic-avatars.js';
 import { createHash } from 'node:crypto';
 import { LinkmicIndex } from '../server/linkmic.js';
-import { labelsAt } from '../shared/linkmic-labels.js';
-import { seiTag } from './helpers/linkmic-sei.js';
+import {seiTag, labelsAt} from './helpers/linkmic-sei.js';
 
 const ffmpeg=process.env.FFMPEG_PATH||'ffmpeg',ffprobe=process.env.FFPROBE_PATH||'ffprobe';
 test('Douyin main picture and local anchor use bottom-left names through switches, clean, danmaku and prepared dual exports',async t=>{

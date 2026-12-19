@@ -3,6 +3,7 @@ import { ui } from '../../shared/ui-copy.js';
 
 import {ref,computed,watch,onMounted,onBeforeUnmount} from 'vue';
 import {aggregateAudio,aggregateDensity,audioStateLabel,densityStateLabel,timeAtPixel,windowPercent} from '../timeline-signals.js';
+import {formatVideoTime} from '../video-time.js';
 
 const props=defineProps({kind:{type:String,default:'audio'},theme:String,audio:Object,density:Object,from:{type:Number,default:0},to:{type:Number,default:0},dataFrom:{type:Number,default:0},dataTo:{type:Number,default:0},position:{type:Number,default:0},selected:Boolean,loading:Boolean,error:String,disabled:Boolean});
 const emit=defineEmits(['seek']);
@@ -72,7 +73,7 @@ onBeforeUnmount(()=>{observer?.disconnect();if(frame)cancelAnimationFrame(frame)
 </script>
 
 <template>
-  <div ref="host" :class="['timeline-signal','signal-'+kind,{disabled}]" :role="kind==='density'?'slider':undefined" :tabindex="kind==='density'&&!disabled?0:undefined" :aria-label="kind==='density'?ui.timeline.弹幕密度定位:label" :aria-disabled="kind==='density'?disabled:undefined" :aria-valuemin="kind==='density'?from:undefined" :aria-valuemax="kind==='density'?to:undefined" :aria-valuenow="kind==='density'?currentValue:undefined" :title="kind==='density'?ui.timeline.有效弹幕越密集柱形越高点击定位画面:error||label" @click="kind==='density'&&seek($event)" @keydown="kind==='density'&&keySeek($event)">
+  <div ref="host" :class="['timeline-signal','signal-'+kind,{disabled}]" :role="kind==='density'?'slider':undefined" :tabindex="kind==='density'&&!disabled?0:undefined" :aria-label="kind==='density'?ui.timeline.弹幕密度定位:label" :aria-disabled="kind==='density'?disabled:undefined" :aria-valuemin="kind==='density'?from:undefined" :aria-valuemax="kind==='density'?to:undefined" :aria-valuenow="kind==='density'?currentValue:undefined" :aria-valuetext="kind==='density'?formatVideoTime(currentValue):undefined" :title="kind==='density'?ui.timeline.有效弹幕越密集柱形越高点击定位画面:error||label" @click="kind==='density'&&seek($event)" @keydown="kind==='density'&&keySeek($event)">
     <canvas ref="canvas" aria-hidden="true"/>
     <span class="signal-caption">{{ label }}</span><span v-if="kind==='density'&&densityHint" class="signal-hint">{{ densityHint }}</span>
     <i v-if="kind==='density'&&cursor!==null" class="signal-cursor" :style="{left:cursor+'%'}"/>

@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the recorder Mac beta feed every five minutes
+
+[Timer]
+OnActiveSec=45s
+OnUnitInactiveSec=5min
+AccuracySec=15s
+Unit=caibao-mac-beta-sync.service
+
+[Install]
+WantedBy=timers.target

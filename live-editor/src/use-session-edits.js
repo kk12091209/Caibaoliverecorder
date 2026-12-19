@@ -41,6 +41,21 @@ function mergeEdits(base, draft, latest) {
 
 export function useSessionEdits({selected,selectionReady,edit,api,tell,selectionVersion}){
   const drafts=ref(new Map()), saving=ref(false);
+  const excluded=computed(()=>new Set(edit.value.excluded));
+  // Older edits may still list messages that were individually restored.
+  const lastExcludedId=computed(()=>edit.value.undo.findLast(id=>excluded.value.has(id)));
+  function toggleExclusion(id){
+    if(!id||saving.value||!selectionReady.value)return false;
+    const draft=edit.value;
+    if(excluded.value.has(id)){
+      draft.excluded=draft.excluded.filter(item=>item!==id);
+      draft.undo=draft.undo.filter(item=>item!==id);
+    }else{
+      draft.excluded.push(id);
+      draft.undo.push(id);
+    }
+    return save();
+  }
   let base;
   const unsavedEdit=computed(()=>drafts.value.has(selected.value));
   const editConflict=computed(()=>drafts.value.get(selected.value)?.conflict);
@@ -109,5 +124,5 @@ export function useSessionEdits({selected,selectionReady,edit,api,tell,selection
     }catch(error){if(current(id,version))tell(error.message);return false;}
     finally{saving.value=false;}
   }
-  return {unsavedEdit, editConflict, saving, accept, save, resolveConflict, forget};
+  return {unsavedEdit, editConflict, saving, accept, save, resolveConflict, forget, excluded, lastExcludedId, toggleExclusion};
 }

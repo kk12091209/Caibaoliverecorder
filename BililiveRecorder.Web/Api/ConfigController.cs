@@ -1,5 +1,4 @@
 using System;
-using AutoMapper;
 using BililiveRecorder.Core;
 using BililiveRecorder.Core.Config.V3;
 using BililiveRecorder.Web.Models;
@@ -11,12 +10,10 @@ namespace BililiveRecorder.Web.Api
     [ApiController, Route("api/[controller]", Name = "[controller] [action]")]
     public sealed class ConfigController : ControllerBase
     {
-        private readonly IMapper mapper;
         private readonly IRecorder recorder;
 
-        public ConfigController(IMapper mapper, IRecorder recorder)
+        public ConfigController(IRecorder recorder)
         {
-            this.mapper = mapper ?? throw new ArgumentNullException(nameof(mapper));
             this.recorder = recorder ?? throw new ArgumentNullException(nameof(recorder));
         }
 
@@ -32,7 +29,7 @@ namespace BililiveRecorder.Web.Api
         /// </summary>
         /// <returns></returns>
         [HttpGet("global")]
-        public ActionResult<GlobalConfigDto> GetGlobalConfig() => this.mapper.Map<GlobalConfigDto>(this.recorder.Config.Global);
+        public ActionResult<GlobalConfigDto> GetGlobalConfig() => GlobalConfigDto.FromConfig(this.recorder.Config.Global);
 
         /// <summary>
         /// 设置全局设置
@@ -44,7 +41,7 @@ namespace BililiveRecorder.Web.Api
         {
             config.ApplyTo(this.recorder.Config.Global);
             this.recorder.SaveConfig();
-            return this.mapper.Map<GlobalConfigDto>(this.recorder.Config.Global);
+            return GlobalConfigDto.FromConfig(this.recorder.Config.Global);
         }
     }
 }

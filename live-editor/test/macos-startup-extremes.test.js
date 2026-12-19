@@ -46,7 +46,9 @@ test('Mac extreme startup faults remain bounded, recoverable and preserve user d
     // Keep production save-stage protection; accelerate only the invalid-clock observation.
     await fs.writeFile(path.join(root, 'Backend.swift'), backend.replace('protectedStateSince < 120', 'protectedStateSince < 0.12'));
     const env = { ...process.env, TMPDIR: '/private/tmp', TMP: '/private/tmp', TEMP: '/private/tmp' }, executable = path.join(root, 'checks');
-    await run('xcrun', ['swiftc', '-swift-version', '5', '-module-cache-path', path.join(root, 'modules'), ...['ProcessOwnership.swift', 'Repair.swift'].map(x => fileURLToPath(new URL('../desktop-macos/' + x, import.meta.url))), path.join(root, 'Backend.swift'), path.join(root, 'App.swift'), fileURLToPath(new URL('./helpers/macos-startup-extremes.swift', import.meta.url)), '-o', executable], { env, timeout: 45000 });
+    const files = ['ProcessOwnership', 'Repair', 'ClosedLidLease', 'ClosedLidPower', 'ClosedLidBetaPilot', 'ClosedLidController']
+      .map(name => fileURLToPath(new URL(`../desktop-macos/${name}.swift`, import.meta.url)));
+    await run('xcrun', ['swiftc', '-swift-version', '5', '-module-cache-path', path.join(root, 'modules'), ...files, path.join(root, 'Backend.swift'), path.join(root, 'App.swift'), fileURLToPath(new URL('./helpers/macos-startup-extremes.swift', import.meta.url)), '-o', executable], { env, timeout: 45000 });
     const { stdout } = await run(executable, [root, `http://127.0.0.1:${server.address().port}`], { env, timeout: 25000 });
     assert.equal(stdout.match(/^PASS /gm)?.length, 51, stdout);
     if (process.env.CAIBO_TEST_EVIDENCE) await fs.writeFile(process.env.CAIBO_TEST_EVIDENCE, stdout);

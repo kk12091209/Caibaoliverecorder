@@ -1,5 +1,6 @@
 <script setup>
 import { ui } from '../../shared/ui-copy.js';
+import {cycleDialogTab} from '../dialog-focus.js';
 
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { Download, LoaderCircle, X } from 'lucide-vue-next';
@@ -39,12 +40,7 @@ async function install(){
 }
 function onKey(event){
   if(event.key==='Escape'){event.preventDefault();void close();return;}
-  if(event.key!=='Tab')return;
-  const nodes=[...dialog.value.querySelectorAll('button:not(:disabled),input:not(:disabled)')];
-  if(!nodes.length){event.preventDefault();return;}
-  const first=nodes[0],last=nodes.at(-1);
-  if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}
-  else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}
+  cycleDialogTab(event,dialog.value, 'button:not(:disabled),input:not(:disabled)');
 }
 onBeforeUnmount(()=>{if(previousFocus?.isConnected)previousFocus.focus();});
 </script>

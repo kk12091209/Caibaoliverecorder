@@ -1,7 +1,7 @@
 export const WORKBENCH_THEME_SETTING = 'workbench-color-theme';
 export const DEFAULT_WORKBENCH_THEME = 'classic';
 export const WORKBENCH_THEMES = Object.freeze([
-  'classic', 'rose', 'blue', 'obsidian', 'silver', 'green', 'yellow',
+  'classic', 'rose', 'blue', 'obsidian', 'silver', 'green', 'yellow', 'midnight',
 ]);
 
 export function isWorkbenchTheme(value) {

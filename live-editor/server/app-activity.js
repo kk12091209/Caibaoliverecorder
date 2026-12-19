@@ -9,6 +9,7 @@ export function appActivity({store,media,recorder,preparation,storage,ingestor,d
   const organising=ingestor.busy||storage.busy||deletingSessions.size>0||hasIndexing(store);
   const monitoring=recorder.hasEnabledFollowTargets||recorder.rooms.some(room=>room.recordingEnabled!==false&&(room.autoRecord||room.recordingEnabled===true));
   const busy=recording||processing||preparing||organising||publishing||!!recorder.starting||recorder.pollBusy;
+  const sleepWork=recorder.rooms.some(room=>room.recording)||processing||preparing||organising||publishing||store.recovery.recovering;
   const exporting=media.processing||media.enqueues.size>0||media.saves.size>0||media.savePreparations.size>0||hasExportJobs(store);
-  return {updateBusy:store.recovery.recovering||recording||processing||organising||publishing||!!preparation.active||media.fonts.changing||!!recorder.starting, busy:busy||store.recovery.recovering,background:busy||monitoring||pendingPublication||store.recovery.recovering,requiresExitConfirmation:recording||exporting,reason:store.recovery.recovering?'任务恢复':recording?'录制':processing?'导出':preparing?'预处理':organising?'素材整理':publishing?'投稿':monitoring?'监控':'',recorderPort:recorder.port};
+  return {updateBusy:store.recovery.recovering||recording||processing||organising||publishing||!!preparation.active||media.fonts.changing||!!recorder.starting, busy:busy||store.recovery.recovering,background:busy||monitoring||pendingPublication||store.recovery.recovering,sleepWork,requiresExitConfirmation:recording||exporting,reason:store.recovery.recovering?'任务恢复':recording?'录制':processing?'导出':preparing?'预处理':organising?'素材整理':publishing?'投稿':monitoring?'监控':'',recorderPort:recorder.port};
 }

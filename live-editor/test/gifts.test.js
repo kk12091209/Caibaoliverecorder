@@ -8,7 +8,7 @@ import {Ingestor} from '../server/ingest.js';
 import {messageFeed} from '../server/message-feed.js';
 import {createApp,fetch} from './helpers/authenticated-app.js';
 import {giftFromXml,saveGift,giftMessages,giftSegments,giftAss,safeGiftIcon} from '../server/gifts.js';
-import {DEFAULT_GIFT_STYLE,validateGiftStyle,giftCards,giftPrice} from '../shared/gifts.js';
+import {DEFAULT_GIFT_STYLE,validateGiftStyle,giftPrice} from '../shared/gifts.js';
 import {prepareSuperChats} from '../server/super-chat-history.js';
 import {GiftIntake} from '../server/gift-intake.js';
 import {decodeGift,decodePushFrame} from '../server/douyin-protocol.js';
@@ -100,12 +100,8 @@ test('gift queue deduplicates combo updates and keeps in-flight bytes bounded un
 });
 test('gift cards align clipped export time, cap simultaneous cards and escape ASS control text',()=>{
  const events=Array.from({length:4},(_,i)=>({id:String(i),time:i+1,type:'gift',user:'A{\\bad}',name:'B',platform:'bilibili',count:1,totalPrice:1}));
- assert.equal(giftCards(events,4).length,3);assert.equal(giftCards(events,10).length,0);
  const superChat={...events[0],id:'sc',type:'sc'};
  const withSuperChat=[superChat,...events];
- assert.deepEqual(giftCards(withSuperChat,4).map(row=>row.id),['sc','2','3']);
- assert.deepEqual(giftCards(withSuperChat,10).map(row=>row.id),['sc']);
- assert.deepEqual(giftCards(withSuperChat,11),[]);
  assert.deepEqual(giftSegments(withSuperChat,3,6),giftSegments(events,3,6));
  for(const s of giftSegments(events,3,6))assert.ok(s.start>=3&&s.end<=6&&s.events.length<=3);
  const ass=giftAss(events,1280,720,{base:3,from:3,to:6});assert.match(ass,/0:00:00.00/);assert.ok(!ass.includes('{\\bad}'));

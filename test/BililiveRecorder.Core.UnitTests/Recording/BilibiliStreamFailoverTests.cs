@@ -32,6 +32,54 @@ namespace BililiveRecorder.Core.UnitTests.Recording
 
         public BilibiliStreamFailoverTests(ITestOutputHelper output) => this.output = output;
 
+        private static ServiceProvider CreateLocalRecordingServices(string directory, ILogger logger, IApiClient api)
+        {
+            var config = new ConfigV3 { DisableConfigSave = true };
+            config.Global.WorkDirectory = directory;
+            config.Global.RecordDanmaku = false;
+            config.Global.SaveStreamCover = false;
+            return new ServiceCollection().AddSingleton<ILogger>(logger)
+                .AddRecorderConfig(config).AddRecorder().AddFlv().AddSingleton<IApiClient>(api)
+                .AddScoped<IDanmakuClient>(_ => new IdleDanmaku()).BuildServiceProvider();
+        }
+
+        [Fact]
+        public async Task ConditionalStopOnlyAffectsTheExpectedRecordingAsync()
+        {
+            var directory = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "caibo-stop-" + Guid.NewGuid().ToString("N")));
+            await using var upstream = new LocalStream(ReadPublicFlvFixture());
+            using var api = new FixtureApi(upstream);
+            using var logger = new LoggerConfiguration().CreateLogger();
+            using var services = CreateLocalRecordingServices(directory.FullName, logger, api);
+            using var recorder = services.GetRequiredService<IRecorder>();
+            var idle = recorder.AddRoom(12301, false);
+            var live = recorder.AddRoom(12302, true);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            try
+            {
+                var stale = Guid.NewGuid();
+                idle.StopRecord(stale);
+                Assert.True(idle.AutoRecordForThisSession);
+                idle.StopRecord();
+                Assert.False(idle.AutoRecordForThisSession);
+
+                await UntilAsync(() => live.RecordingHasOutput, timeout.Token);
+                var current = Assert.IsType<Guid>(live.RecordingTaskId);
+                live.StopRecord(stale);
+                Assert.True(live.AutoRecordForThisSession);
+                Assert.Equal(current, live.RecordingTaskId);
+                live.StopRecord(current);
+                Assert.False(live.AutoRecordForThisSession);
+                await UntilAsync(() => !live.Recording, timeout.Token);
+            }
+            finally
+            {
+                recorder.RemoveRoom(idle);
+                recorder.RemoveRoom(live);
+                directory.Delete(recursive: true);
+            }
+        }
+
         [Fact]
         public async Task RemovingRoomsReleasesTheirTimersAndClosesAnActiveRecordingAsync()
         {
@@ -39,14 +87,8 @@ namespace BililiveRecorder.Core.UnitTests.Recording
             Directory.CreateDirectory(directory);
             await using var upstream = new LocalStream(ReadPublicFlvFixture());
             using var api = new FixtureApi(upstream);
-            var config = new ConfigV3 { DisableConfigSave = true };
-            config.Global.WorkDirectory = directory;
-            config.Global.RecordDanmaku = false;
-            config.Global.SaveStreamCover = false;
             using var logger = new LoggerConfiguration().CreateLogger();
-            using var services = new ServiceCollection().AddSingleton<ILogger>(logger)
-                .AddRecorderConfig(config).AddRecorder().AddFlv().AddSingleton<IApiClient>(api)
-                .AddScoped<IDanmakuClient>(_ => new IdleDanmaku()).BuildServiceProvider();
+            using var services = CreateLocalRecordingServices(directory, logger, api);
             using var recorder = services.GetRequiredService<IRecorder>();
             var early = recorder.AddRoom(12301, false);
             var live = recorder.AddRoom(12302, true);

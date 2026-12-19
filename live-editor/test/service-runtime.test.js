@@ -33,6 +33,47 @@ async function until(check){
   for(let n=0;n<200;n++){if(await check())return;await delay(10);}assert.fail('service did not settle');
 }
 
+test('Mac 验包期间保留已有合盖补查，开播或验包失败时继续原任务',{skip:process.platform!=='darwin'},async t=>{
+  const app=await application(t,{desktopManaged:true,updatesAutoCheck:false});
+  const core=app.recorder.bilibili;
+  core.online=true;
+  core.rooms=[{roomId:42,autoRecord:true,danmakuConnected:true}];
+  t.mock.method(core.roomState,'get',id=>id===42?{enabled:true}:undefined);
+  const heartbeat={action:'heartbeat',client:'a'.repeat(32),pid:process.pid,closedLidWatching:true};
+  const beat=async()=>{
+    const result=await request(app,heartbeat);
+    assert.equal(result.status,200);
+    assert.equal(result.body.closedLid.online,true);
+    assert.equal(result.body.closedLid.eligible,1);
+    assert.equal(core.standby.watching,true);
+    return result.body.closedLid;
+  };
+  try{
+    await beat();
+    const target=await fs.realpath(path.resolve(appRoot,'../../..'));
+    for(const live of [false,true]){
+      let finish;
+      app.updates.installPath=()=>new Promise((resolve,reject)=>{
+        finish=()=>live?resolve('unused'):reject(new Error('验包测试失败'));
+      });
+      const applying=request(app,{action:'applyUpdate',guiPid:process.pid,target});
+      try{
+        await until(()=>!!finish);
+        assert.equal(app.updates.applying,true);
+        core.rooms[0].streaming=core.rooms[0].recording=live;
+        assert.equal((await beat()).active,Number(live));
+        assert.notEqual((await request(app,{action:'closedLidPreflight'})).status,200);
+      }finally{finish?.();}
+      const result=await applying;
+      assert.notEqual(result.status,200);
+      assert.match(result.body.error,live?/已有任务开始/:/验包测试失败/);
+      assert.equal(app.updates.applying,false);
+      assert.equal(app.runtime.stopping,false);
+      await beat();
+    }
+  }finally{core.online=false;core.rooms=[];}
+});
+
 test('同一 data 先获取 OS 数据锁，第二个服务无法进入 Store 恢复流程',async t=>{
   const app=await application(t);
   const session=app.store.createSession({title:'still recording',status:'recording'});

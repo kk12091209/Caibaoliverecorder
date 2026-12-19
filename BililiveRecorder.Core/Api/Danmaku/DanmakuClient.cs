@@ -49,7 +49,7 @@ namespace BililiveRecorder.Core.Api.Danmaku
             internal readonly TaskCompletionSource<bool> Authentication = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             internal IDanmakuTransport? Transport;
             internal PipeReader? Reader;
-            internal bool Authenticated, Closed, FirstComment;
+            internal bool Authenticated, Closed, FirstComment, ReadTransportError;
             internal long LastHeartbeat, LastPing;
             internal string? Failure;
             internal int? AuthenticationCode;
@@ -157,6 +157,21 @@ namespace BililiveRecorder.Core.Api.Danmaku
             return error is WebSocketException ? ("websocket", null) : error is HttpRequestException ? ("network", null) : ("unknown", null);
         }
 
+        internal static bool IsTransportFailure(Exception error)
+        {
+            // WebSocketException also covers HTTP denials, invalid handshakes
+            // and TLS failures. Require evidence of a transport outage.
+#if NET8_0_OR_GREATER
+            if (error is DanmakuGatewayUnavailableException) return true;
+            if (error is WebSocketException { InnerException: HttpRequestException
+                { StatusCode: null, HttpRequestError: HttpRequestError.ResponseEnded } }) return true;
+#endif
+            var failure = DescribeConnectionFailure(error);
+            return error is TimeoutException || failure.Kind is "socket" or "dns" ||
+                (failure.Kind == "timeout" && failure.Code == (int)SocketError.TimedOut) ||
+                error is WebSocketException { WebSocketErrorCode: WebSocketError.ConnectionClosedPrematurely, InnerException: null };
+        }
+
         private void RuntimeCookie_Changed(object? sender, EventArgs e)
         {
             Interlocked.Increment(ref this.credentialVersion);
@@ -185,9 +200,13 @@ namespace BililiveRecorder.Core.Api.Danmaku
                 session.Closed = true;
                 this.current = null;
                 try { this.timer.Stop(); } catch (ObjectDisposedException) { }
+                var interrupted = !session.Token.IsCancellationRequested &&
+                    (reason is "remote-closed" or "send-failed" or "heartbeat-timeout" ||
+                     (reason == "receive-failed" && session.ReadTransportError));
                 session.StopIo();
                 this.Lifecycle(session, reason, warning, reason == "authentication-rejected" ? session.AuthenticationCode : null);
-                if (session.Authenticated) this.StatusChanged?.Invoke(this, StatusChangedEventArgs.False);
+                if (session.Authenticated)
+                    this.StatusChanged?.Invoke(this, interrupted ? StatusChangedEventArgs.Interrupted : StatusChangedEventArgs.False);
             }
         }
 
@@ -267,7 +286,12 @@ namespace BililiveRecorder.Core.Api.Danmaku
             try { await ProcessDataAsync(session.Reader!, (action, body) => this.ProcessPacket(session, action, body), session.Token).ConfigureAwait(false); }
             catch (OperationCanceledException) when (session.Token.IsCancellationRequested) { }
             catch (ObjectDisposedException) { }
-            catch (Exception) { reason = "receive-failed"; } // Parser exceptions can contain remote payloads.
+            catch (Exception error)
+            {
+                // Keep parser errors on the normal retry path and never log payloads.
+                reason = "receive-failed";
+                session.ReadTransportError = error is IOException or SocketException or WebSocketException or TimeoutException;
+            }
             finally
             {
                 await this.CloseSessionAsync(session, reason, reason == "receive-failed").ConfigureAwait(false);
@@ -441,7 +465,7 @@ namespace BililiveRecorder.Core.Api.Danmaku
                     reader.AdvanceTo(buffer.Start, buffer.End);
                     if (result.IsCompleted)
                     {
-                        if (!buffer.IsEmpty) throw new InvalidDataException("弹幕连接在数据包完成前关闭。");
+                        if (!buffer.IsEmpty) throw new EndOfStreamException("弹幕连接在数据包完成前关闭。");
                         break;
                     }
                 }

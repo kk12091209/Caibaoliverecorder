@@ -7,22 +7,23 @@ import TimestampText from './TimestampText.vue';
 import { normalizedTimestampPosition } from '../../shared/timestamp-style.js';
 import { containedVideoFrame } from '../../shared/video-geometry.js';
 
-const props=defineProps({video:Object,base:{type:Number,default:0},session:Object,sources:Array,loading:Boolean,timestampStyle:String,timestampPosition:String});
+const props=defineProps({video:Object,picture:Object,base:{type:Number,default:0},session:Object,sources:Array,loading:Boolean,timestampStyle:String,timestampPosition:String});
 const surface=ref(null),label=ref(''),epoch=ref(null),frame=ref(null);
 const clock=computed(()=>createRecordingClock(props.session,props.sources));
 let observer,width=0,height=0;
 function measure(){
-  const video=props.video;
-  if(!width||!height||!video?.videoWidth||!video?.videoHeight){frame.value=null;return;}
-  const {width:w,height:h,left,top}=containedVideoFrame(width,height,video.videoWidth,video.videoHeight),pad=Math.min(8,w*.025,h*.025);
+  const mediaWidth=props.picture?.width??props.video?.videoWidth;
+  const mediaHeight=props.picture?.height??props.video?.videoHeight;
+  if(!width||!height||!mediaWidth||!mediaHeight){frame.value=null;return;}
+  const {width:w,height:h,left,top}=containedVideoFrame(width,height,mediaWidth,mediaHeight),pad=Math.min(8,w*.025,h*.025);
   const position=normalizedTimestampPosition(props.timestampPosition),right=position.endsWith('right'),bottom=position.startsWith('bottom');
   const x=`${left+pad}px`,y=`${top+pad}px`;
   frame.value={left:right?'auto':x,right:right?x:'auto',top:bottom?'auto':y,bottom:bottom?y:'auto',maxWidth:`${Math.max(0,w-2*pad)}px`,fontSize:`${Math.max(11,Math.min(14,w/50))}px`};
 }
 function update(){
   const video=props.video;
-  if(props.loading||!video||video.seeking||video.readyState<2){label.value='';epoch.value=null;return;}
-  const wall=clock.value(props.base+video.currentTime);
+  if(!props.picture&&(props.loading||!video||video.seeking||video.readyState<2)){label.value='';epoch.value=null;return;}
+  const wall=clock.value(props.picture?.time??props.base+video.currentTime);
   const second=wall===null?null:Math.floor(wall/1000)*1000;
   if(second===epoch.value)return;
   epoch.value=second;
@@ -41,6 +42,7 @@ watch(()=>props.video,(video,_,onCleanup)=>{
   });
 },{immediate:true});
 watch([clock,()=>props.base,()=>props.loading],update);
+watch(()=>props.picture,()=>{measure();update();});
 watch(()=>props.timestampPosition,measure);
 onMounted(()=>{
   observer=new ResizeObserver(entries=>{const rect=entries[0]?.contentRect;if(rect){width=rect.width;height=rect.height;measure();}});
@@ -51,12 +53,13 @@ onBeforeUnmount(()=>observer?.disconnect());
 
 <template>
   <!-- DOM only: this component never touches video pixels or export settings. -->
-  <div ref="surface" class="recording-timestamp-layer" aria-hidden="true">
+  <div ref="surface" class="recording-timestamp-layer" :class="{'over-scrub-frame':!!picture}" aria-hidden="true">
     <TimestampText v-if="label&&frame" class="recording-timestamp" :label="label" :variant="timestampStyle" :position="timestampPosition" :style="frame" :data-epoch="epoch" :title="ui.timestamp.录制时间北京时间仅用于本地预览"/>
   </div>
 </template>
 
 <style scoped>
 .recording-timestamp-layer{position:absolute;inset:0;pointer-events:none;z-index:4;}
+.recording-timestamp-layer.over-scrub-frame{z-index:7;}
 .recording-timestamp{position:absolute;overflow:hidden;}
 </style>

@@ -36,7 +36,11 @@ async function verifyAutoPostMenu(page){
  const snapshot=()=>({...base,anchors,recorder:{...base.recorder,biliOnline:true,douyinOnline:true,xiaohongshuOnline:true},
   autoPost:{...base.autoPost,cookieConfigured},bilibiliPublisher:{...base.bilibiliPublisher,configured:cookieConfigured,cookieConfigured,accountUid:cookieConfigured?account.uid:''}});
  await page.route('**/api/state?view=summary',route=>route.fulfill({json:snapshot()}));
- await page.route('**/api/events?view=summary',route=>route.fulfill({contentType:'text/event-stream',body:`data: ${JSON.stringify(snapshot())}\n\n`}));
+ // Both transports must see the same anchors or the live first snapshot replaces the fixture.
+ const origin=new URL(page.url()).origin;
+ const summaryStream=url=>url.origin===origin&&url.pathname==='/api/events'&&
+  url.searchParams.get('view')==='summary'&&url.searchParams.get('sessions')==='rows';
+ await page.route(summaryStream,route=>route.fulfill({contentType:'text/event-stream',body:`data: ${JSON.stringify(snapshot())}\n\n`}));
  await page.route('**/api/bilibili-publication-categories',route=>route.fulfill({json:{categories:[
   {id:'1',name:'动画',children:[{id:'171',name:'综合'}]},
   {id:'4',name:'游戏',children:[{id:'17',name:'单机游戏'}]}
@@ -52,7 +56,7 @@ async function verifyAutoPostMenu(page){
  const dialog=page.getByRole('dialog',{name:'自动投稿设置',exact:true});
  for(const configured of [false,true]){
   cookieConfigured=configured;
-  await page.reload();
+  await Promise.all([page.waitForResponse(r=>summaryStream(new URL(r.url()))&&r.ok(),{timeout:10000}),page.reload()]);
   for(const {name} of anchors){
    await openMenu(name);
    await remove.waitFor({state:'visible',timeout:5000});
@@ -119,11 +123,16 @@ try{
   record('interface-ready',{url:safeUrl(page.url()),title:await page.title(),apiStatus:status.status});
   await page.screenshot({path:path.join(out,'loaded.png')});
   await page.getByRole('button',{name:'设置',exact:true}).click();
-  const styleGroup=page.getByRole('button',{name:'弹幕与录制样式',exact:true});
+  const general=page.getByRole('tab',{name:'常规',exact:true});
+  await general.waitFor({state:'visible',timeout:5000});
+  assert.equal(await general.getAttribute('aria-selected'),'true');
+  const styleGroup=page.getByRole('tab',{name:'弹幕与录制样式',exact:true});
   await styleGroup.waitFor({state:'visible',timeout:5000});
-  assert.equal(await styleGroup.getAttribute('aria-expanded'),'false');
+  assert.equal(await styleGroup.getAttribute('aria-selected'),'false');
+  await page.getByRole('tab',{name:'更新与关于',exact:true}).click();
   await page.getByRole('button',{name:'检查更新',exact:true}).waitFor({state:'visible',timeout:5000});
   await styleGroup.click();
+  assert.equal(await styleGroup.getAttribute('aria-selected'),'true');
   await page.getByRole('button',{name:'调整录制样式',exact:true}).waitFor({timeout:5000});
   record('settings-open');await page.screenshot({path:path.join(out,'settings.png')});
   await page.reload();

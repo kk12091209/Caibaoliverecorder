@@ -34,6 +34,8 @@ test('legacy Bili identities backfill without moving XML cursors; UID filters su
  const d=(time,uid,name,text)=>`<d p="${time},1,25,16777215,0,0,${uid},0" user="${name}">${text}</d>`;
  await fs.writeFile(source.xml,'<i>'+d(1,'123','同名观众','第一条')+d(2,'456','同名观众','第二条')+d(3,'123','改名后','第三条')+d(4,'0','小%星A','第四条')+d(5,'0','小%月A','第五条')+'</i>');
  await ingest.readDanmaku(source);const pos=store.get('SELECT xmlpos FROM sources WHERE id=?',source.id).xmlpos;
+ // Old recordings have neither sender identities nor a backfill cursor.
+ store.run('DELETE FROM sender_index_sources');
  store.run('DELETE FROM danmaku_senders');assert.equal(store.messages(session.id)[0].senderId,null);
  await store.senders.prepare(session.id);assert.equal(store.get('SELECT xmlpos FROM sources WHERE id=?',source.id).xmlpos,pos);assert.equal(store.messages(session.id).length,5);
  const rows=store.messages(session.id,0,10,'',500,true,undefined,{mode:'uid',platform:'bilibili',uid:'123',name:'同名观众'});

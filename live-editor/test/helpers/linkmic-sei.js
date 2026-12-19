@@ -1,3 +1,9 @@
+import {linkmicFrames,platformSei} from '../../server/linkmic-sei.js';
+import {linkmicEventAt} from '../../shared/linkmic-labels.js';
+
+export const linkmicSei=(tag,lengthSize=4)=>linkmicFrames(platformSei(tag,lengthSize));
+export const labelsAt=(events,time)=>linkmicEventAt(events,time)?.participants??[];
+
 // Construct the AVC SEI shape used by parser and real-encoder regression tests.
 export function seiTag(value,type=5,time=0,lengthSize=4,suffix='') {
   const payload=Buffer.from((type===5?'LIVE_SEI_CHANNEL':'')+JSON.stringify(value)+suffix),size=[];

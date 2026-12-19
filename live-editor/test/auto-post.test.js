@@ -8,6 +8,8 @@ import { BackgroundPreparation } from '../server/background-preparation.js';
 import { BilibiliPlatform } from '../server/bilibili-platform.js';
 import { MultiPlatformRecorder } from '../server/multi-platform-recorder.js';
 import { CompactStorage } from '../server/compact-storage.js';
+import { JobDeletion } from '../server/job-deletion.js';
+import { Media } from '../server/media.js';
 import { clipFile } from '../server/output-names.js';
 import { Store } from '../server/store.js';
 
@@ -34,6 +36,7 @@ async function setup(t) {
     history.push({ id, ...input });
     store.run('INSERT INTO jobs(id,session,created,status,data,file,mode) VALUES(?,?,?,?,?,?,?)',
       'job:' + id, id, new Date().toISOString(), 'queued', JSON.stringify(marker), '', input.mode);
+    return { id: 'job:' + id };
   } };
   const submitted = [];
   const publisher = {
@@ -471,6 +474,111 @@ test('上传工具响应丢失时保留待核对状态，重启或重试不会�
   assert.equal(description, settings.description);
 });
 
+async function scheduledExport(t) {
+  const f = await setup(t);
+  f.credentials.configured = true;
+  f.credentials.cookie = 'SESSDATA=synthetic; DedeUserID=123; bili_jct=mock-csrf';
+  const post = f.service();
+  await post.settings(key, { ...settings, mode: 'clean' });
+  function record(store, service, seconds) {
+    const created = new Date(Date.now() + seconds * 1000).toISOString();
+    const session = store.createSession({ room: 123, status: 'finished', created });
+    const source = store.addSource(session.id, path.join(f.root, session.id + '.flv'), 0, created, true);
+    store.run('UPDATE sources SET closed=2 WHERE id=?', source.id);
+    store.run('UPDATE sessions SET duration=3 WHERE id=?', session.id);
+    service.capture(session, key);
+    return session;
+  }
+  const session = record(f.store, post, 1);
+  await post.tick();
+  const jobId = post.snapshot().jobs[0].exportJob;
+  assert.ok(jobId);
+  return { ...f, post, session, jobId, record };
+}
+
+for (const action of ['取消后仅移除记录', '取消后删除任务', '放弃保存', '旧版已取消']) {
+  test(`${action}只终止本场自动投稿，重启及重复开录不补投，下一场仍只交一次稿`, async t => {
+    const f = await scheduledExport(t);
+    const media = new Media(f.store);
+    const deletion = new JobDeletion(f.store, media);
+    if (action === '放弃保存') {
+      f.store.run("UPDATE jobs SET status='save_failed' WHERE id=?", f.jobId);
+      await deletion.delete(f.jobId, { confirmed: true, recordOnly: true, abandonSave: true });
+    } else {
+      if (action === '旧版已取消') {
+        f.store.run("UPDATE jobs SET status='cancelled' WHERE id=?", f.jobId);
+        await f.post.tick();
+      } else {
+        // A crash can interrupt saving the export ID after the job was created.
+        if (action === '取消后删除任务') f.store.run('UPDATE auto_post_jobs SET export_job=NULL WHERE session=?', f.session.id);
+        await media.cancelExport(f.jobId);
+      }
+      assert.equal(f.post.snapshot().jobs[0].status, 'cancelled');
+      if (action === '取消后删除任务') {
+        const preview = await deletion.preview(f.jobId);
+        await deletion.delete(f.jobId, { confirmed: true, token: preview.token });
+      } else {
+        await deletion.delete(f.jobId, { confirmed: true, recordOnly: true });
+      }
+    }
+    assert.equal(f.post.snapshot().jobs[0].status, 'cancelled');
+    await f.post.close();
+    media.close();
+    const store = f.reopen(), restored = f.service();
+    restored.capture(f.session, key);
+    await restored.tick();
+    assert.equal(restored.snapshot().jobs[0].status, 'cancelled');
+    assert.equal(f.history.length, 1);
+    assert.deepEqual(f.submitted, []);
+    const next = f.record(store, restored, 2);
+    restored.capture(next, key);
+    await restored.tick();
+    const file = path.join(f.root, 'next.mp4');
+    await fs.writeFile(file, 'fixture');
+    store.run("UPDATE jobs SET status='done',file=? WHERE session=?", file, next.id);
+    await restored.tick();
+    await restored.tick();
+    assert.deepEqual(f.history.map(job => job.id), [f.session.id, next.id]);
+    assert.deepEqual(f.submitted.map(job => job.owner.id), [next.id]);
+  });
+}
+
+test('原自动导出记录丢失后暂停，不重新排队或借用同一场的其他成片', async t => {
+  const f = await scheduledExport(t);
+  f.store.run('DELETE FROM jobs WHERE id=?', f.jobId);
+  const store = f.reopen(), restored = f.service();
+  await restored.tick();
+  assert.equal(restored.snapshot().jobs[0].status, 'blocked');
+  assert.match(restored.snapshot().jobs[0].error, /找不到原自动导出任务/);
+  store.run("INSERT INTO jobs(id,session,status,data,mode) VALUES('other',?,'queued',?,'clean')",
+    f.session.id, JSON.stringify({ autoPost: f.session.id }));
+  restored.capture(f.session, key);
+  await restored.tick();
+  assert.equal(restored.snapshot().jobs[0].status, 'blocked');
+  assert.equal(restored.snapshot().jobs[0].exportJob, f.jobId);
+  assert.equal(f.history.length, 1);
+  assert.deepEqual(f.submitted, []);
+});
+
+test('取消同场手动导出不影响自动任务，移除尚未回填编号的失败记录只能暂停', async t => {
+  const f = await scheduledExport(t);
+  const media = new Media(f.store);
+  t.after(() => media.close());
+  f.store.run('UPDATE auto_post_jobs SET export_job=NULL WHERE session=?', f.session.id);
+  f.store.run("INSERT INTO jobs(id,session,status,data,mode) VALUES('manual',?,'queued','{}','clean')", f.session.id);
+  await media.cancelExport('manual');
+  const deletion = new JobDeletion(f.store, media);
+  await deletion.delete('manual', { confirmed: true, recordOnly: true });
+  assert.equal(f.post.snapshot().jobs[0].status, 'exporting');
+  f.store.run("UPDATE jobs SET status='failed' WHERE id=?", f.jobId);
+  await deletion.delete(f.jobId, { confirmed: true, recordOnly: true });
+  await f.post.tick();
+  assert.equal(f.post.snapshot().jobs[0].status, 'blocked');
+  assert.equal(f.post.snapshot().jobs[0].exportJob, f.jobId);
+  assert.equal(f.history.length, 1);
+  assert.deepEqual(f.submitted, []);
+});
+
 test('关闭再开启不会补投已取消的成片，显式重开可登记正在录的场次', async t => {
   const { root, store, credentials, service, history } = await setup(t);
   credentials.configured = true;
@@ -487,6 +595,7 @@ test('关闭再开启不会补投已取消的成片，显式重开可登记正�
   await autoPost.settings(key, { ...settings, enabled: false });
   assert(autoPost.snapshot().jobs.every(job => job.status === 'cancelled'));
   await autoPost.settings(key, { ...settings, titleTemplate: '重新开启后的标题' });
+  autoPost.capture(previous, key);
   await autoPost.tick();
   assert.deepEqual(autoPost.snapshot().jobs.map(job => [job.status, job.title]), [
     ['queued', '重新开启后的标题'], ['cancelled', previousTitle],

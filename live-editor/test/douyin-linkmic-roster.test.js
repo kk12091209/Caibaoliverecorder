@@ -37,6 +37,32 @@ test('video-linkmic SEI uses the v3 roster for the recording room',async()=>{
   assert.equal(calls.length,1);
 });
 
+test('the confirmed ten-seat video layout uses the matching v2 roster and ignores inactive users',async()=>{
+  const rosterArgs={...args,version:29,scene:12,layoutId:43};
+  const member={linkmic_id_str:'right_video',link_status:2,user_position:1,silence_status:1,
+    user:{id_str:uid,nickname:'连线嘉宾',avatar_thumb:{url_list:['https://p3.douyinpic.com/avatar.jpeg']}}};
+  const data={room_id:roomId,linker_base_info:{scene:12,ui_layout:43},user:[
+    member,{...member,link_status:1,linkmic_id_str:'waiting'},null,
+  ]};
+  const {resolver,calls}=fixture({status_code:0,data});
+  assert.deepEqual(await resolver.linkmic(rosterArgs),[
+    {linkId:'right_video',id:uid,name:'连线嘉宾',avatarUrl:'https://p3.douyinpic.com/avatar.jpeg'},
+  ]);
+  assert.deepEqual(calls.map(({url})=>url.pathname),['/webcast/linkmic_audience/list/v2/']);
+  assert.equal(calls[0].url.searchParams.get('room_id'),roomId);
+  for(const wrong of [
+    {status_code:0,data:{...data,room_id:'999'}},
+    {status_code:0,data:{...data,linker_base_info:{...data.linker_base_info,ui_layout:44}}},
+    {status_code:31001,data:{message:'linkmic has closed'}},
+  ]){
+    const f=fixture(wrong);
+    await assert.rejects(f.resolver.linkmic(rosterArgs),/名单暂时不可用/);
+    assert.equal(f.calls.length,1);
+  }
+  await assert.rejects(resolver.linkmic({...rosterArgs,channel:'999'}),/编号无效/);
+  assert.equal(calls.length,1);
+});
+
 test('v3 numeric uint64 identities stay exact; empty seats, inactive guests and other rooms never confirm membership',async()=>{
   const raw=JSON.stringify(roster([position(),position(uid,{status:0}),position('88',{user:{...position().user,linker_room_id:'999'}}),{status:0}]))
     .replace('"user_id":"'+uid+'"','"user_id":'+uid);

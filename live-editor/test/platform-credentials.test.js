@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
 import {PlatformCredentials,NativeCookieProtection,normalizePlatformCookie} from '../server/platform-credentials.js';
@@ -86,6 +88,25 @@ test('native helper receives secrets through stdin only and errors never echo ch
  const failing=new NativeCookieProtection({platform:'win32',launch(){const child=new EventEmitter();child.stdin=new PassThrough();child.stdout=new PassThrough();child.stderr=new PassThrough();child.kill=()=>{};child.stdin.on('finish',()=>{child.stderr.write(biliFixture);child.emit('close',1);});return child;}});
  await assert.rejects(failing.run('seal','f'.repeat(64),'bilibili',Buffer.from(biliFixture)),error=>!error.message.includes('synthetic')&&/系统安全存储/.test(error.message));
 });
+if(process.platform!=='win32'&&process.env.CAIBO_TEST_PWSH){
+ test('the Windows cookie script fails closed without DPAPI and never echoes a request',()=>{
+  const script=fileURLToPath(new URL('../server/cookie-protection.ps1',import.meta.url));
+  const namespace='a'.repeat(64);
+  const request={namespace,context:`caibao.cookies.v1:${namespace}:bilibili`,operation:'seal',
+    data:Buffer.from('local-test-payload').toString('base64')};
+  for(const patch of [{},{operation:'open'},{context:'foreign'},{data:'x'.repeat(131073)}]){
+   const child=spawnSync(process.env.CAIBO_TEST_PWSH,['-NoProfile','-NonInteractive','-File',script],{
+    input:JSON.stringify({...request,...patch}),encoding:'utf8',timeout:15000,
+    env:{...process.env,POWERSHELL_TELEMETRY_OPTOUT:'1',POWERSHELL_UPDATECHECK:'Off'}
+   });
+   assert.ifError(child.error);
+   assert.equal(child.status,1);
+   assert.equal(child.stdout,'');
+   assert.equal(child.stderr.trim(),'Secure storage unavailable');
+  }
+ });
+}
+
 test('Windows CurrentUser DPAPI really restores Bilibili and rejects scope changes or tampering',{skip:process.platform!=='win32',timeout:90000},async t=>{
  // Hosted Windows runners may cold-start PowerShell and DPAPI under antivirus scanning.
  const root=await fs.mkdtemp(path.join(os.tmpdir(),'cookie-dpapi-')),protection=new NativeCookieProtection({timeoutMs:45000});

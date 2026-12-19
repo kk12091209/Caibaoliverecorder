@@ -7,6 +7,8 @@ import {Store} from '../server/store.js';
 import {Media} from '../server/media.js';
 import {saveRetryFixture,collideSave} from './helpers/save-retry-fixture.js';
 import {minimalMp4} from './helpers/mp4-fixture.js';
+import {hardCrash} from './helpers/hard-crash.js';
+import {assertDeletable} from '../server/deletion.js';
 
 async function fixture(t){
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'bili-fault-recovery-')),store=new Store(path.join(root,'data'));
@@ -58,6 +60,97 @@ test('permanent storage failure does not retry encoders and explicit task deleti
   f.media.process=()=>{count++;throw Object.assign(Error('full disk'),{code:'ENOSPC'});};
   await f.run();assert.equal(count,1);assert.equal(f.row().status,'failed');const job=f.data(),directory=job.processingRecovery.directory;
   await f.media.checkpoints.discard(job);await assert.rejects(fs.access(directory),{code:'ENOENT'});await fs.access(f.original);
+});
+
+for(const automatic of [false,true])test(`missing checkpoint directory: ${automatic?'startup':'manual retry'} rebuilds from original material`,async t=>{
+  const f=await fixture(t),render=f.media.process;
+  f.media.process=()=>{throw Object.assign(Error('disk full'),{code:'ENOSPC'});};
+  await f.run();assert.equal(f.row().status,'failed');
+  const before=f.data(),directory=before.processingRecovery.directory,moved=path.join(f.root,'moved');
+  await fs.rename(directory,moved);
+  const saved=await fs.readFile(path.join(moved,'.bili-temp-owner.json'));
+  f.media.process=render;
+  if(automatic){
+    f.store.run("UPDATE jobs SET status='interrupted',data=? WHERE id=?",JSON.stringify({...before,resumeOnLaunch:true}),before.id);
+    await f.media.recoverPendingSaves();await f.media.recoverInterruptedExports();
+  }else{
+    await fs.rename(f.original,f.original+'.offline');
+    await assert.rejects(f.media.retryExport(before.id),/原素材不可用/);
+    assert.deepEqual(f.data().processingRecovery,before.processingRecovery);
+    await fs.rename(f.original+'.offline',f.original);
+    assert.equal((await f.media.retryExport(before.id)).checkpointMissing,true);
+  }
+  assert.equal(f.row().status,'queued');assert.equal(f.data().processingRecovery,undefined);
+  await f.run();assert.equal(f.row().status,'done',f.row().error);
+  assert.deepEqual(f.data().ranges,before.ranges);assert.equal(f.data().mode,before.mode);
+  for(const file of f.data().publishedFiles)assert.deepEqual(await fs.readFile(file.path),minimalMp4);
+  assert.deepEqual(await fs.readFile(path.join(moved,'.bili-temp-owner.json')),saved);
+  await assert.rejects(fs.access(directory),{code:'ENOENT'});
+});
+
+test('a missing owner marker alone cannot authorize replacing the checkpoint directory',async t=>{
+  const f=await fixture(t),cp=await f.media.checkpoints.open(f.job,'original');
+  await cp.finish();
+  const note=path.join(cp.directory,'note.txt');
+  await fs.writeFile(note,'keep');
+  await fs.rename(path.join(cp.directory,'.bili-temp-owner.json'),path.join(f.root,'old-marker'));
+  await assert.rejects(f.media.checkpoints.open(f.job,'original'));
+  assert.equal(f.job.processingRecovery.directory,cp.directory);
+  assert.equal(await fs.readFile(note,'utf8'),'keep');
+});
+
+for(const status of ['finalizing','saving'])test(`unverified legacy ${status} becomes actionable without adopting same-name output`,async t=>{
+  const f=await fixture(t),occupied=f.job.output.file;
+  await fs.writeFile(occupied,'keep');
+  f.store.run('UPDATE jobs SET status=?,progress=? WHERE id=?',status,status==='saving'?.98:.95,f.job.id);
+  for(let round=0;round<2;round++){
+    await f.media.recoverPendingSaves();await f.media.recoverInterruptedExports();
+    assert.equal(f.row().status,status==='saving'?'save_failed':'failed');
+    assert.ok(f.row().error);assert.equal(f.data().resumeOnLaunch,undefined);
+    if(status==='saving')assert.equal(f.data().canRetrySave,false);
+    else assertDeletable(f.store,f.session.id);
+    assert.equal(await fs.readFile(occupied,'utf8'),'keep');
+  }
+});
+
+for(const point of ['finalizing','saving','changed'])test(`process crash before publication intent: ${point}`,async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'bili-finalize-crash-')),data=path.join(root,'data');
+  let store,media;
+  t.after(async()=>{media?.close();await media?.waitForSaves();store?.close();await fs.rm(root,{recursive:true,force:true});});
+  await hardCrash(`
+    import {Store} from ${JSON.stringify(new URL('../server/store.js',import.meta.url).href)};
+    import {saveRetryFixture} from ${JSON.stringify(new URL('./helpers/save-retry-fixture.js',import.meta.url).href)};
+    const store=new Store(${JSON.stringify(data)}),f=await saveRetryFixture(store);
+    const crash=async()=>{process.send({testEvent:'crash-now'});await new Promise(()=>{});};
+    ${point==='finalizing'?'f.media.publishFiles=crash;':'f.media.publication.stage=crash;'}
+    await f.run();throw Error('crash point not reached');
+  `);
+  const reopen=()=>{
+    media?.close();store?.close();
+    store=new Store(data);media=new Media(store,{exportAcceleration:'software'});
+    media.probeSource=async()=>({width:640,height:360,fps:30});
+    media.process=()=>assert.fail('sealed work must not be encoded again');
+  };
+  const row=()=>store.get('SELECT * FROM jobs');
+  reopen();
+  assert.equal(row().status,point==='finalizing'?'finalizing':'saving');
+  const old=JSON.parse(row().data),file=path.join(old.processingRecovery.directory,'final.mp4');
+  if(point==='changed')await fs.appendFile(file,'modified');
+  for(let round=0;round<2;round++){
+    if(round)reopen();
+    await media.recoverPendingSaves();await media.recoverInterruptedExports();await media.work();await media.waitForSaves();
+    const saved=JSON.parse(row().data);
+    if(point==='changed'){
+      assert.equal(row().status,'save_failed');assert.equal(saved.resumeOnLaunch,undefined);
+      assert.equal(saved.canRetrySave,false);assert.throws(()=>assertDeletable(store,old.session),/尚未保存/);
+      assert.deepEqual(await fs.readFile(file),Buffer.concat([minimalMp4,Buffer.from('modified')]));
+      await assert.rejects(fs.access(old.output.file),{code:'ENOENT'});
+    }else{
+      assert.equal(row().status,'done',row().error);assertDeletable(store,old.session);
+      assert.equal(saved.publishedFiles.length,2);
+      for(const receipt of saved.publishedFiles)assert.deepEqual(await fs.readFile(receipt.path),minimalMp4);
+    }
+  }
 });
 for(const code of ['ENOSPC','EBUSY'])test(`${code} from an exhausted original-copy stage never triggers an expensive full encode fallback`,async t=>{
   const f=await fixture(t);let calls=0;

@@ -1,0 +1,13 @@
+[Unit]
+Description=Sync the recorder Mac beta feed to the Caibao website
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/caibao/current/deploy
+RuntimeDirectory=caibao-mac-beta-sync
+ExecStart=/usr/bin/flock -n /run/caibao-mac-beta-sync/sync.lock /usr/bin/docker compose run --rm --no-deps --name caibao-mac-beta-sync-run --volume /opt/caibao-mac-beta/current/scripts:/app/scripts:ro sync node scripts/sync-releases.mjs --recorder-mac-beta
+ExecStopPost=-/usr/bin/docker rm -f caibao-mac-beta-sync-run
+TimeoutStartSec=25min

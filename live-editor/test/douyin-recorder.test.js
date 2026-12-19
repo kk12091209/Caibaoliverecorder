@@ -256,6 +256,55 @@ test('automatic recovery timer re-queries room address and starts a new source; 
  await delay(1150);await until(()=>f.state.streams===2&&room.recording);assert.ok(Date.now()-start<3000);assert.equal(f.store.sources(room.session).length,2);
  f.controls[1].enqueue(flvTag(9,0,60,{key:true}));await until(()=>!room.active);assert.equal(room.recoveryFailures,2);assert.ok(room.retryAt-Date.now()>1500);
 });
+test('a clean EOF retries on its own deadline even when a 15 s live check ran just before it',async t=>{
+  let now=Date.now();
+  const f=await fixture(t,{now:()=>now});
+  f.recorder.start();
+  await f.recorder.add({webRid:'123'});
+  const room=f.recorder.room('123');
+  await until(()=>room.progress?.mediaMs===2000);
+  const id=room.session;
+  t.mock.timers.enable({apis:['setTimeout']});
+  f.controls[0].close();
+  await room.active;
+  assert.equal(f.store.session(id).status,'waiting');
+  now+=2000;t.mock.timers.tick(2000);
+  await f.recorder.poll(true);
+  assert.equal(f.state.streams,1);
+  assert.equal(room.nextPoll,now+1000);
+  f.state.metadata.stream={url:'https://pull-test.douyincdn.com/refreshed.flv'};
+  now+=1000;t.mock.timers.tick(1000);
+  await f.recorder.polling;
+  t.mock.timers.reset();
+  await until(()=>f.state.streams===2&&room.recording);
+  assert.equal(room.session,id);
+  assert.equal(f.store.sources(id).length,2);
+  assert.equal(room.recoveryTimer,null);
+});
+
+test('stopped rooms skip network lookups but local finalization and attached followers remain active',async t=>{
+  const f=await fixture(t);
+  f.recorder.start();
+  await f.recorder.add({webRid:'123'},false);
+  let checks=0;
+  f.recorder.resolver.room=async()=>{checks++;return {...f.state.metadata};};
+  const room=f.recorder.room('123');
+  room.nextPoll=0;
+  const session=f.store.createSession({status:'waiting'});
+  room.pendingSourceClose={session:session.id};
+  await f.recorder.poll();
+  assert.equal(checks,0);
+  assert.equal(f.store.session(session.id).status,'finishing');
+  await f.recorder.acquireFollow('42',f.state.metadata);
+  await until(()=>room.recording);
+  await f.recorder.poll(true);
+  assert.equal(checks,1);
+  await f.recorder.releaseFollow('42','123');
+  await f.recorder.poll(true);
+  assert.equal(checks,1);
+  assert.equal(room.recording,false);
+});
+
 test('stable written video clears same-broadcast route penalties without switching a running recording',async t=>{
   let now=Date.now();
   const inputs=[], attempted=[];

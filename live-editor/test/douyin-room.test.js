@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {resolveDouyinLink,isDouyinLink,selectDouyinFlv,douyinStreamCandidates,safeDouyinHlsResource,safeStreamUrl,safeStreamRedirect,DouyinResolver} from '../server/douyin-room.js';
+import {resolveDouyinLink,isDouyinLink,douyinStreamCandidates,safeDouyinHlsResource,safeStreamUrl,safeStreamRedirect,DouyinResolver} from '../server/douyin-room.js';
 const cdn=name=>'https://pull-test.douyincdn.com/'+name+'.flv';
+
+const firstFlv=stream=>douyinStreamCandidates(stream).find(candidate=>candidate.protocol==='flv')??null;
 
 test('platform CDN redirects can reach public IPv4/IPv6 without accepting direct IP stream inputs',()=>{
  const origin=cdn('origin');
@@ -42,7 +44,7 @@ test('highest compatible origin is preferred, audio-only and explicitly HEVC URL
  const data={data:{md:{main:{flv:cdn('low'),sdk_params:'{"VCodec":"h264","vbitrate":800000}'}},origin:{main:{flv:'http://pull-test.douyincdn.com/origin.flv',sdk_params:'{"VCodec":"h264","vbitrate":20000000}'}},ao:{main:{flv:cdn('audio')}}}};
  data.data.uhd={main:{flv:cdn('hevc'),sdk_params:'{"VCodec":"h265"}'}};
  const stream={flv_pull_url:{FULL_HD1:cdn('hevc')},live_core_sdk_data:{pull_data:{stream_data:JSON.stringify(data)}}};
- assert.equal(selectDouyinFlv(stream).quality,'origin');assert.equal(selectDouyinFlv({flv_pull_url:{SD1:cdn('low'),FULL_HD1:cdn('high')}}).url,cdn('high'));
+ assert.equal(firstFlv(stream).quality,'origin');assert.equal(firstFlv({flv_pull_url:{SD1:cdn('low'),FULL_HD1:cdn('high')}}).url,cdn('high'));
  assert.equal(safeStreamUrl('https://localhost/private'),'');assert.equal(safeStreamUrl('https://pull-test.douyincdn.com:999/private'),'');
 });
 test('search and category live links accept one explicit room ID without loading recommendations',async()=>{
@@ -76,24 +78,24 @@ test('Douyin living CDN origin is accepted without allowing lookalikes or local 
  const url='https://pull-x3-f5.douyinliving.com/origin.flv';
  assert.equal(safeStreamUrl(url),url);
  const stream={live_core_sdk_data:{pull_data:{stream_data:{data:{origin:{main:{flv:url,sdk_params:{VCodec:'h264',vbitrate:21134336}},backup:{flv:cdn('backup'),sdk_params:{VCodec:'h264',vbitrate:21134336}}}}}}}};
- assert.equal(selectDouyinFlv(stream).url,url);
+ assert.equal(firstFlv(stream).url,url);
  for(const rejected of ['https://douyinliving.com.evil.test/a.flv','https://evildouyinliving.com/a.flv','https://pull.douyinliving.com:9000/a.flv','https://user@pull.douyinliving.com/a.flv','http://127.0.0.1/a.flv'])assert.equal(safeStreamUrl(rejected),'');
 });
 
 test('a compatible origin backup is preferred over lower quality main streams',()=>{
  const data={data:{origin:{main:{flv:cdn('hevc'),sdk_params:{VCodec:'h265'}},backup:{flv:cdn('origin'),sdk_params:{VCodec:'h264',vbitrate:20000000}}},uhd:{main:{flv:cdn('uhd'),sdk_params:{VCodec:'h264',vbitrate:8000000}}},ao:{backup:{flv:cdn('audio')}}}};
  const stream={flv_pull_url:{FULL_HD1:cdn('hevc')},live_core_sdk_data:{pull_data:{stream_data:data}}};
- assert.equal(selectDouyinFlv(stream).url,cdn('origin'));
- data.data.origin.main.flv='https://untrusted.test/origin.flv';assert.equal(selectDouyinFlv(stream).url,cdn('origin'));
- data.data.origin.backup.sdk_params={VCodec:'av1'};assert.equal(selectDouyinFlv(stream).url,cdn('uhd'));
- data.data.origin.main.flv=cdn('hevc');delete data.data.uhd;assert.equal(selectDouyinFlv(stream),null);
+ assert.equal(firstFlv(stream).url,cdn('origin'));
+ data.data.origin.main.flv='https://untrusted.test/origin.flv';assert.equal(firstFlv(stream).url,cdn('origin'));
+ data.data.origin.backup.sdk_params={VCodec:'av1'};assert.equal(firstFlv(stream).url,cdn('uhd'));
+ data.data.origin.main.flv=cdn('hevc');delete data.data.uhd;assert.equal(firstFlv(stream),null);
 });
 
 test('malformed SDK parameters do not hide compatible backup or subsequent quality entries',()=>{
  const data={data:{origin:{main:{flv:cdn('invalid'),sdk_params:'{'},backup:{flv:cdn('backup'),sdk_params:{VCodec:'h264'}}},uhd:{main:{flv:cdn('uhd'),sdk_params:{VCodec:'h264'}}}}};
  const stream={live_core_sdk_data:{pull_data:{stream_data:data}}};
- assert.equal(selectDouyinFlv(stream).url,cdn('backup'));
- delete data.data.origin.backup;assert.equal(selectDouyinFlv(stream).url,cdn('uhd'));
+ assert.equal(firstFlv(stream).url,cdn('backup'));
+ delete data.data.origin.backup;assert.equal(firstFlv(stream).url,cdn('uhd'));
 });
 
 test('saved Douyin login reaches only official API requests; replacement/removal take effect without a stale visitor cache',async()=>{

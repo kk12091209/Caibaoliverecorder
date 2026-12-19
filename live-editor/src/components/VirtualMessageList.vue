@@ -2,7 +2,7 @@
 import { ui } from '../../shared/ui-copy.js';
 
 import {ref,computed,watch,nextTick,onMounted,onBeforeUnmount} from 'vue';
-const props=defineProps({rows:{type:Array,default:()=>[]},busy:Boolean,hasBefore:Boolean,hasAfter:Boolean,automatic:Boolean,bounded:Boolean});
+const props=defineProps({rows:{type:Array,default:()=>[]},busy:Boolean,hasBefore:Boolean,hasAfter:Boolean,automatic:Boolean});
 const emit=defineEmits(['page','manual','time']);
 const box=ref(null),top=ref(0),height=ref(600),revision=ref(0),sizes=new Map(),nodes=new Map();
 const key=row=>`${row.type}:${row.id}`;
@@ -10,7 +10,7 @@ const offsets=computed(()=>{revision.value;const out=[0];for(const row of props.
 function indexAt(y){const a=offsets.value;let l=0,r=props.rows.length;while(l<r){const m=(l+r)>>1;if(a[m+1]<=y)l=m+1;else r=m;}return Math.min(l,Math.max(0,props.rows.length-1));}
 const first=computed(()=>Math.max(0,indexAt(Math.max(0,top.value-32))-6));
 const last=computed(()=>Math.min(props.rows.length,indexAt(top.value+height.value)+8));
-const shown=computed(()=>props.rows.slice(first.value,last.value).map((row,n)=>({row,index:first.value+n,key:key(row)})));
+const shown=computed(()=>props.rows.slice(first.value,last.value).map(row=>({row,key:key(row)})));
 let observer,raf=0,programmatic=false,programmaticTop=null,navigationVersion=0;
 function capture(){const i=indexAt((box.value?.scrollTop||0)-32);return props.rows[i]?{key:key(props.rows[i]),offset:(box.value?.scrollTop||0)-32-offsets.value[i]}:null;}
 async function restore(anchor){const version=navigationVersion,rows=props.rows;await nextTick();if(!anchor||!box.value||version!==navigationVersion||rows!==props.rows)return;const i=props.rows.findIndex(row=>key(row)===anchor.key);if(i>=0)setTop(32+offsets.value[i]+anchor.offset);}

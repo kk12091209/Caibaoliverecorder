@@ -12,7 +12,6 @@ struct Endpoint: Decodable {
     let dataPath: String
     let build: String
 }
-func problem(_ message: String) -> NSError { NSError(domain: "Caibo", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
 struct MissingComponent: LocalizedError {
     let name: String
     var errorDescription: String? { "运行组件缺失或损坏：\(name)。正在准备自动修复。" }
@@ -249,8 +248,11 @@ struct StartupPaused: LocalizedError {
         }
         return false
     }
-    func heartbeat(timeout: TimeInterval = 5) async -> [String: Any]? {
-        await call(["action": "heartbeat", "clientKind": "desktop", "client": client, "pid": ProcessInfo.processInfo.processIdentifier], timeout: timeout)
+    func heartbeat(timeout: TimeInterval = 5, closedLidWatching: Bool? = nil, bilibiliRescan: UUID? = nil) async -> [String: Any]? {
+        var action: [String: Any] = ["action": "heartbeat", "clientKind": "desktop", "client": client, "pid": ProcessInfo.processInfo.processIdentifier]
+        if let closedLidWatching { action["closedLidWatching"] = closedLidWatching }
+        if let bilibiliRescan { action["bilibiliRescan"] = bilibiliRescan.uuidString }
+        return await call(action, timeout: timeout)
     }
     func waitForExit(timeout: TimeInterval = 60) async throws {
         guard let expected = endpoint else { throw problem("无法确认正在退出的后台，请重试。") }

@@ -45,6 +45,9 @@ namespace BililiveRecorder.Core.Recording
         private readonly object backupLock = new();
         private BilibiliRecordingSource? activeSource;
         private BilibiliBackupProbe? backupProbe;
+        private static readonly bool measureOpening = Environment.GetEnvironmentVariable("CAIBO_MEASURE_BILIBILI_OPENING") == "1";
+        private int reportedFirstMedia;
+        private int reportedFirstVideo;
 
         private int partIndex = 0;
 
@@ -254,6 +257,13 @@ namespace BililiveRecorder.Core.Recording
         {
             var now = this.progressClock.ElapsedMilliseconds;
             if (!this.progressWatchdog.Written(now, bytes, videoTimestamp, audioTimestamp) || this.ct.IsCancellationRequested) return;
+            if (measureOpening)
+            {
+                if (Interlocked.Exchange(ref this.reportedFirstMedia, 1) == 0)
+                    this.logger.Information("首次有效媒体写入；录制任务 {RecordingTaskId}", this.SessionId);
+                if (videoTimestamp >= 0 && Interlocked.Exchange(ref this.reportedFirstVideo, 1) == 0)
+                    this.logger.Information("首次视频写入；录制任务 {RecordingTaskId}；媒体时间戳 {VideoTimestamp}", this.SessionId, videoTimestamp);
+            }
             if (Volatile.Read(ref this.activeRouteState) == 0 && this.SupportsBilibiliPrewarm)
             {
                 if (this.lastEffectiveOutputMs < 0 || now - this.lastEffectiveOutputMs > 8000) this.stableSinceMs = now;
@@ -404,6 +414,10 @@ namespace BililiveRecorder.Core.Recording
             RecordingProgressWatchdog.MediaPosition origin = default;
             string? stalled;
             long observedAt;
+            // StopRecord holds the room gate before cancelling a backup.
+            // Never acquire the room gate in the opposite order here. An
+            // intervening stop is checked by the cancellation guard below.
+            var mayReconnect = this.room is Room && this.room.Streaming && this.room.AutoRecordForThisSession;
             lock (this.backupLock)
             {
                 if (this.ct.IsCancellationRequested || Volatile.Read(ref this.timersStopped) != 0 ||
@@ -426,7 +440,7 @@ namespace BililiveRecorder.Core.Recording
                 {
                     var startAfter = defaultWarmup ? warmupMs : Math.Max(warmupMs, (double)timeout - 3000);
                     if (canWarm && (silence >= startAfter || mediaStalled) &&
-                        this.HasRecordedOutput && this.room.Streaming && this.room.AutoRecordForThisSession)
+                        this.HasRecordedOutput && mayReconnect)
                         this.backupProbe ??= new BilibiliBackupProbe((ct, cutoff) => this.PrepareBackupAsync(active!, ct, cutoff));
                     return;
                 }
@@ -439,7 +453,7 @@ namespace BililiveRecorder.Core.Recording
                     promote = this.backupProbe;
                     this.backupProbe = null;
                     checkHandoff = promote != null || (defaultWarmup && this.HasRecordedOutput &&
-                        this.room.Streaming && this.room.AutoRecordForThisSession &&
+                        mayReconnect &&
                         (silence >= timeout || this.progressWatchdog.BothInputTracksStalled(now, timeout)));
                     if (checkHandoff) origin = this.CaptureInputProgress();
                 }

@@ -46,9 +46,34 @@ export class DanmakuFonts{
   snapshot(){const font=this.store.setting('danmaku-font');return font&&validHash(font.id)?{id:font.id,family:font.family,bold:!!font.bold,italic:!!font.italic,advanceRatio:font.advanceRatio||1.25,url:`/api/danmaku-font/${font.id}`} : null;}
   selected(){return this.snapshot();}
   async directory(){await fs.mkdir(this.root,{recursive:true,mode:0o700});const stat=await fs.lstat(this.root);if(!stat.isDirectory()||stat.isSymbolicLink())throw new Error('字体目录异常。');}
-  async file(font){if(!font||!validHash(font.id))throw new Error('字体记录无效。');await this.directory();for(const extension of ['.ttf','.otf']){const directory=path.join(this.root,font.id);const folder=await fs.lstat(directory);if(!folder.isDirectory()||folder.isSymbolicLink())throw new Error('字体目录异常。');const file=path.join(directory,'danmaku'+extension);try{const stat=await fs.lstat(file);if(!stat.isFile()||stat.isSymbolicLink())throw new Error('字体文件类型异常。');const bytes=await fs.readFile(file);if(fontMetadata(bytes).id!==font.id)throw new Error('字体文件校验失败，请重新导入。');return file;}catch(error){if(error.code!=='ENOENT')throw error;}}throw new Error('字体文件不存在，请重新导入。');}
+  async #verified(font){
+    if(!font||!validHash(font.id))throw new Error('字体记录无效。');
+    await this.directory();
+    const directory=path.join(this.root,font.id);
+    for(const extension of ['.ttf','.otf']){
+      const folder=await fs.lstat(directory);
+      if(!folder.isDirectory()||folder.isSymbolicLink())throw new Error('字体目录异常。');
+      const file=path.join(directory,'danmaku'+extension);
+      try {
+        const stat=await fs.lstat(file);
+        if(!stat.isFile()||stat.isSymbolicLink())throw new Error('字体文件类型异常。');
+        const metadata=fontMetadata(await fs.readFile(file));
+        if(metadata.id!==font.id)throw new Error('字体文件校验失败，请重新导入。');
+        return {file,metadata};
+      } catch(error){if(error.code!=='ENOENT')throw error;}
+    }
+    throw new Error('字体文件不存在，请重新导入。');
+  }
+  async file(font){return (await this.#verified(font)).file;}
   async import(bytes,{select=true}={}){const font=fontMetadata(bytes);await this.directory();const directory=path.join(this.root,font.id);await fs.mkdir(directory,{recursive:true,mode:0o700});const stat=await fs.lstat(directory);if(!stat.isDirectory()||stat.isSymbolicLink())throw new Error('字体目录异常。');const file=path.join(directory,'danmaku'+font.extension);try{await fs.writeFile(file,bytes,{flag:'wx',mode:0o600});}catch(error){if(error.code!=='EEXIST')throw error;await this.file(font);}const selection={id:font.id,family:font.family,bold:font.bold,italic:font.italic,advanceRatio:font.advanceRatio};if(select)this.store.setting('danmaku-font',selection);return {...selection,url:`/api/danmaku-font/${font.id}`};}
-  async selection(id){if(id===null)return null;if(!validHash(id))throw new Error('字体选择无效。');const font=fontMetadata(await fs.readFile(await this.file({id})));return {id:font.id,family:font.family,bold:font.bold,italic:font.italic,advanceRatio:font.advanceRatio,assScale:font.assScale};}
+  async selection(id){
+    if(id===null)return null;
+    if(!validHash(id))throw new Error('字体选择无效。');
+    // Use the exact bytes whose digest matched. Staging still verifies the
+    // on-disk file independently immediately before the renderer uses it.
+    const {metadata:font}=await this.#verified({id});
+    return {id:font.id,family:font.family,bold:font.bold,italic:font.italic,advanceRatio:font.advanceRatio,assScale:font.assScale};
+  }
   reset(){this.store.setting('danmaku-font',null);return null;}
   async stage(font,workDir){if(!font)return '';const file=await this.file(font);return path.relative(workDir,path.dirname(file)).split(path.sep).join('/');}
 

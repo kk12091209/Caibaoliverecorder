@@ -15,6 +15,22 @@ import { temporaryCleanupOptions, reviewStorageCleanup, reconcileTemporaryReceip
 const markerName = '.bili-temp-owner.json';
 const missing = file => assert.rejects(fs.access(file), { code: 'ENOENT' });
 
+test('旧素材保留记录损坏时，启动扫描和设置页都不移除该素材的暂存文件',async t=>{
+  const f=await fixture(t), previous=f.manager(), id='invalid-receipt';
+  const directory=await previous.create('bili-export-',id), file=path.join(directory,'final.mp4');
+  await fs.writeFile(file,'unfinished');
+  f.store.run('INSERT INTO cleanup_retained VALUES(?,?,?)',id,'旧素材','[');
+  const current=f.restart();
+  await current.cleanupStale();
+  await reconcileTemporaryReceipts(f.store,current);
+  const snapshot=await reviewStorageCleanup(f.store,current);
+  const reviewed=snapshot.workspaces.find(row=>row.path===directory);
+  assert.ok(reviewed);
+  assert.equal(reviewed.files[0].confirmation,undefined);
+  assert.equal(await fs.readFile(file,'utf8'),'unfinished');
+  assert.equal(f.store.get('SELECT paths FROM cleanup_retained WHERE session=?',id).paths,'[');
+});
+
 test('启动扫描不抢先清理持有卷或数据库凭据的未决素材，交给核对后的删除流程',async t=>{
   const f=await fixture(t), previous=f.manager(), expected=[];
   for(const proof of [{storageDatabase:['9','7']},{storageVolume:'darwin:'+'e'.repeat(64)}]){
@@ -366,6 +382,36 @@ test('临时文件按项重试，重启后保留同路径的替换文件和新�
   await fs.appendFile(locked,' changed after review');
   await assert.rejects(after.removeReviewed({directory:path.basename(directory),file:entry.name,confirmation:entry.confirmation,confirmed:true}), /已变化/);
   await fs.access(path.join(directory,markerName));
+});
+
+test('Mac 单个临时文件禁止删除时仍清理下一项，恢复后重启可重试', {skip:process.platform!=='darwin'},async t=>{
+  const f=await fixture(t),before=f.manager();
+  const directory=await before.create('bili-export-','mac-retry');
+  const locked=path.join(directory,'part-0.mp4'),free=path.join(directory,'part-1.mp4');
+  await fs.writeFile(locked,'held');await fs.writeFile(free,'free');before.active.clear();
+  // An open handle doesn't block unlink on macOS. Restrict the parent
+  // for one real unlink only. Changing the file would invalidate its receipt.
+  const mode=(await fs.stat(directory)).mode&0o777, unlink=fs.unlink.bind(fs);
+  let denied;
+  const attempt=t.mock.method(fs,'unlink',async file=>{
+    if(file!==locked)return unlink(file);
+    await fs.chmod(directory,0o500);
+    try { return await unlink(file); }
+    catch(error){denied=error.code;throw error;}
+    finally {await fs.chmod(directory,mode);}
+  });
+  try {
+    await before.cleanupStale();
+    assert.ok(['EACCES','EPERM'].includes(denied));
+    await missing(free);
+    assert.equal(await fs.readFile(locked,'utf8'),'held');
+    const review=await before.review();
+    assert.equal(review[0].files.find(file=>file.name==='part-0.mp4').status,'waiting');
+  } finally {
+    attempt.mock.restore();
+  }
+  await f.restart().cleanupStale();
+  await missing(directory);
 });
 
 test('在 Windows 上确实持有 NTFS 删除共享锁时，下一文件仍可释放且解锁后可重试', { skip: process.platform !== 'win32' }, async t => {

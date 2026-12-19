@@ -21,6 +21,8 @@ const pruneOldBundles={
   },
 };
 export default defineConfig({
-  plugins: [vue(),pruneOldBundles],
+  // The workbench uses script setup and functional icons exclusively.
+  // Omit Vue's unused Options API implementation from the desktop bundle.
+  plugins: [vue({features:{optionsAPI:false}}),pruneOldBundles],
   build: { emptyOutDir: true, manifest: 'asset-manifest.json' },
 });

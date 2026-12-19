@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
-import { platformSei, linkmicFrames, cameraFrames } from './linkmic-sei.js';
+import { platformSei, linkmicFrames, cameraFrames, DOUYIN_NUMBERED_VIDEO_LAYOUT, DOUYIN_NUMBERED_VIDEO_SCENE, DOUYIN_NUMBERED_VIDEO_VERSION, DOUYIN_VIDEO_LINKMIC_SCENE } from './linkmic-sei.js';
 import { cameraLayout } from '../shared/recording-style.js';
 import { LinkmicAvatars } from './linkmic-avatars.js';
 
@@ -9,10 +9,15 @@ import {RadioRosterCapture,radioParticipants,mergeRadioTimeline} from './radio-r
 import {RADIO_MOTION_SECONDS,withRadioMotion} from './radio-motion.js';
 import {installLinkmicStaging,recordTimeline,renewLiveTimeline,publishLinkmicTimeline} from './linkmic-timeline.js';
 
-export const LINKMIC_INDEX_VERSION=15;
+export const LINKMIC_INDEX_VERSION=17;
 const batchBytes=20*1024*1024;
 const stamp=tag=>tag.readUIntBE(4,3)+tag[7]*16777216;
 const freshProgress=staging=>({version:LINKMIC_INDEX_VERSION,pos:13,seq:0,lengthSize:4,mode:'original',staging});
+const numberedVideo=frame=>frame.scene===DOUYIN_NUMBERED_VIDEO_SCENE&&
+  frame.layoutId===DOUYIN_NUMBERED_VIDEO_LAYOUT&&frame.version===DOUYIN_NUMBERED_VIDEO_VERSION;
+const videoSeats=frame=>numberedVideo(frame)||frame.scene===DOUYIN_VIDEO_LINKMIC_SCENE;
+const seatKey=(source,channel,linkId)=>`${source}:${channel}:${linkId}`;
+const avatarBatchLimit=12;
 
 async function readOriginal(source,progress) {
   let file;
@@ -94,6 +99,7 @@ export class LinkmicIndex {
     this.store=store;this.resolver=resolver;this.requested=new Map();this.pending=new Map();this.refreshes=new Map();this.retry=new Map();this.historyCursor=0;this.closed=false;this.abort=new AbortController();
     this.avatars=avatars||new LinkmicAvatars(store,{ffmpeg});
     this.radioCaptures=new Map();
+    this.peopleContexts=new Map();
   }
   watchRadio(source,metadata,options){
     if(this.closed || !metadata.roomId || !metadata.ownerId)return null;
@@ -124,7 +130,8 @@ export class LinkmicIndex {
   }
   async tick(sources) {
     const active=new Set(sources.filter(s=>s.closed===0).map(s=>s.id));
-    for(const key of this.retry.keys())if(!active.has(key.split(':')[0]))this.retry.delete(key);
+    for(const id of this.retry.keys())if(!active.has(id))this.retry.delete(id);
+    for(const id of this.peopleContexts.keys())if(!active.has(id))this.clearPeopleContext(id);
     // Keep current recordings prompt and rotate one old source per tick so
     // selecting a long archive cannot monopolize the ingestion loop.
     const history=this.nextHistoricalSource();
@@ -201,8 +208,8 @@ export class LinkmicIndex {
     if(source.closed===0){
       const frames=samples.filter(sample=>sample.frame?.platform==='douyin').sort((a,b)=>a.time-b.time);
       for(const sample of frames)this.radioCaptures.get(source.id)?.confirmSei(sample.frame,sample.time);
-      const frame=frames.at(-1)?.frame;
-      if(frame&&frame.layout!=='douyin-radio'&&frame.channel)this.refreshPeople(source,frame);
+      const newest=frames.at(-1);
+      if(newest)this.refreshPeople(source,newest.frame,newest.time);
     }
     return {more:advancing&&more||!!progress.sorting||complete&&!!progress.rebuild,failedMode};
   }
@@ -222,44 +229,109 @@ export class LinkmicIndex {
     });
     return rows.length===256;
   }
-  refreshPeople(source,frame) {
-    const key=source.id+':'+frame.channel;
-    if(this.closed||!this.resolver?.linkmic||this.refreshes.has(key)||(this.retry.get(key)||0)>Date.now())return;
+  clearPeopleContext(id) {
+    this.peopleContexts.get(id)?.controller.abort();
+    this.peopleContexts.delete(id);
+  }
+  refreshPeople(source,frame,time) {
+    if(this.closed||source.closed!==0||!this.resolver?.linkmic)return;
+    const id=source.id,owner=this.store.setting('linkmic-owner:'+id);
+    if(!owner?.roomId||!owner.id||!frame.channel||frame.layout==='douyin-radio'||!frame.participants.length){
+      this.clearPeopleContext(id);
+      return;
+    }
+    const key=JSON.stringify([owner.roomId,owner.id,frame.channel,frame.scene,frame.layoutId,frame.version]);
+    let context=this.peopleContexts.get(id);
+    if(context?.key!==key){
+      this.clearPeopleContext(id);
+      context={key,owner,controller:new AbortController(),offset:0};
+      this.peopleContexts.set(id,context);
+    }
+    // This snapshot must advance even while a roster request is in flight.
+    context.seats=new Map(frame.participants.filter(seat=>seat.linkId).map(seat=>[seat.linkId,seat]));
+    context.time=time;
+    if(this.refreshes.has(id)||(this.retry.get(id)||0)>Date.now())return;
+    this.retry.set(id,Date.now()+15000);
+    const signal=AbortSignal.any([this.abort.signal,context.controller.signal]);
+    const operation=this.collectPeople(source,frame,context,signal)
+      .catch(()=>{/* A roster or image outage must not stop video. */})
+      .finally(()=>this.refreshes.delete(id));
+    this.refreshes.set(id,operation);
+  }
+  async collectPeople(source,frame,context,signal) {
+    const {channel,version,scene,layoutId}=frame;
+    const {roomId,id:anchorId}=context.owner;
+    const people=await this.resolver.linkmic({roomId,anchorId,channel,version,scene,layoutId,signal});
+    if(signal.aborted||!this.store.session(source.session))return;
     const owner=this.store.setting('linkmic-owner:'+source.id);
-    if(!owner?.roomId||!owner?.id)return;
-    this.retry.set(key,Date.now()+15000);
-    const operation=this.resolver.linkmic({roomId:owner.roomId,anchorId:owner.id,channel:frame.channel,version:frame.version,
-      ...(frame.scene===undefined?{}:{scene:frame.scene}),signal:this.abort.signal})
-      .then(async people=>{
-        if(this.closed||!this.store.session(source.session))return;
-        this.store.transaction(()=>{for(const person of people)this.store.run(
-          `INSERT INTO linkmic_people(source,channel,link_id,id,name) VALUES(?,?,?,?,?) ON CONFLICT(source,channel,link_id) DO UPDATE SET
-          avatar=CASE WHEN id=excluded.id THEN avatar ELSE '' END,avatar_key=CASE WHEN id=excluded.id THEN avatar_key ELSE '' END,id=excluded.id,name=excluded.name`,
-          source.id,frame.channel,person.linkId,person.id,person.name);});
-        for(const person of people.filter(p=>frame.participants.some(seat=>seat.audioOnly&&seat.linkId===p.linkId))) {
-          if(this.closed)break;
-          await this.avatars.capture(source,frame.channel,person,this.abort.signal).catch(()=>{});
+    if(owner?.roomId!==roomId||owner.id!==anchorId||this.store.get('SELECT closed FROM sources WHERE id=?',source.id)?.closed!==0)return;
+
+    const prefetch=videoSeats(frame),seats=context.seats;
+    const roster=people.filter(person=>seats.has(person.linkId));
+    const byLink=Map.groupBy(roster,person=>person.linkId);
+    const accepted=[];
+    this.store.transaction(()=>{
+      for(const [linkId,entries] of byLink){
+        const args=[source.id,channel,linkId];
+        if(this.store.get('SELECT 1 FROM linkmic_identity_conflicts WHERE source=? AND channel=? AND link_id=?',...args))continue;
+        const previous=this.store.get('SELECT id FROM linkmic_people WHERE source=? AND channel=? AND link_id=?',...args);
+        const person=entries[0];
+        if(entries.some(entry=>entry.id!==person.id)||previous&&previous.id!==person.id) {
+          // A link ID is the only identity in the video. Preserve confirmed
+          // history and fall back to the seat label from the ambiguous point.
+          this.store.run('INSERT OR IGNORE INTO linkmic_identity_conflicts VALUES(?,?,?,?)',...args,context.time);
+          continue;
         }
-      }).catch(()=>{/* Retry independently; a roster outage must not stop video. */})
-      .finally(()=>this.refreshes.delete(key));
-    this.refreshes.set(key,operation);
+        this.store.run(`INSERT INTO linkmic_people(source,channel,link_id,id,name) VALUES(?,?,?,?,?)
+          ON CONFLICT(source,channel,link_id) DO UPDATE SET name=excluded.name`,...args,person.id,person.name);
+        if(person.avatarUrl&&(prefetch||seats.get(linkId).audioOnly))accepted.push(person);
+      }
+    });
+    const voice=accepted.filter(person=>seats.get(person.linkId).audioOnly);
+    const cameras=accepted.filter(person=>!seats.get(person.linkId).audioOnly);
+    const rotate=entries=>{
+      if(!entries.length)return entries;
+      const offset=context.offset%entries.length;
+      return entries.slice(offset).concat(entries.slice(0,offset));
+    };
+    const candidates=rotate(voice).concat(rotate(cameras)).slice(0,avatarBatchLimit);
+    // Prioritize voice seats, and allow a later refresh to cover more cameras.
+    context.offset+=Math.max(1,avatarBatchLimit-Math.min(voice.length,avatarBatchLimit-1));
+    const budget=AbortSignal.any([signal,AbortSignal.timeout(12000)]);
+    const concurrency=prefetch?2:1;
+    for(let start=0;start<candidates.length&&!budget.aborted;start+=concurrency) {
+      await Promise.all(candidates.slice(start,start+concurrency).map(person=>
+        this.avatars.capture(source,channel,person,budget).catch(()=>{})));
+    }
   }
   events(id,from=0,to=Infinity) {
     const scanFrom=Math.max(0,from-RADIO_MOTION_SECONDS-.04);
     const sources=new Map(this.store.sources(id).map(source=>[source.id,source]));
-    const people=new Map(this.store.all('SELECT p.* FROM linkmic_people p JOIN sources s ON s.id=p.source WHERE s.session=?',id).map(p=>[p.source+':'+p.channel+':'+p.link_id,p]));
-    const sei=this.store.all('SELECT f.* FROM linkmic_frames f JOIN sources s ON s.id=f.source WHERE s.session=? AND f.time<? AND f.end>? ORDER BY f.time',id,to,scanFrom).map(row=>{
+    const people=new Map(this.store.all('SELECT p.* FROM linkmic_people p JOIN sources s ON s.id=p.source WHERE s.session=?',id).map(p=>[seatKey(p.source,p.channel,p.link_id),p]));
+    const conflicts=new Map(this.store.all('SELECT c.* FROM linkmic_identity_conflicts c JOIN sources s ON s.id=c.source WHERE s.session=? AND c.time<?',id,to)
+      .map(c=>[seatKey(c.source,c.channel,c.link_id),c.time]));
+    const sei=this.store.all('SELECT f.* FROM linkmic_frames f JOIN sources s ON s.id=f.source WHERE s.session=? AND f.time<? AND f.end>? ORDER BY f.time',id,to,scanFrom).flatMap(row=>{
       const source=sources.get(row.source),frame=JSON.parse(row.data),owner=this.store.setting('linkmic-owner:'+row.source);
       const end=Math.min(row.end,source.start+source.duration);
       if(frame.layout==='douyin-radio')return {source:row.source,time:row.time,end,layout:frame.layout,layoutId:frame.layoutId,scene:frame.scene,
         channel:frame.channel,seatCount:frame.seatCount,participants:frame.participants};
-      const participants=frame.participants.map(person=>{
-        const found=people.get(row.source+':'+frame.channel+':'+person.linkId);
-        const identity=person.owner&&owner?{id:owner.id,name:owner.name}:found?{id:found.id,name:found.name,...(found.avatar?{avatar:found.avatar,avatarUrl:`/api/sessions/${id}/linkmic-avatars/${row.source}/${found.avatar}.png`}:{})}:{};
-        const isOwner=frame.platform==='douyin'&&owner?.id&&identity.id===owner.id;
-        return {...person,...identity,...(isOwner?{owner:true,name:owner.name||identity.name}:{}),...(frame.platform==='douyin'&&(person.main||person.owner||isOwner)?{labelAlign:'left'}:{})};
-      });
-      return {source:row.source,time:row.time,end,participants};
+      const keyFor=person=>seatKey(row.source,frame.channel,person.linkId);
+      const eventAt=(time,end)=>{
+        const participants=frame.participants.map(person=>{
+          const key=keyFor(person),found=time<(conflicts.get(key)??Infinity)?people.get(key):undefined;
+          const identity=person.owner&&owner?{id:owner.id,name:owner.name}:found?{id:found.id,name:found.name,...(found.avatar?{avatar:found.avatar,avatarUrl:`/api/sessions/${id}/linkmic-avatars/${row.source}/${found.avatar}.png`}:{})}:{};
+          const isOwner=frame.platform==='douyin'&&owner?.id&&identity.id===owner.id;
+          const numberedSeat=videoSeats(frame)&&Number.isInteger(person.position)&&person.position>=0&&!!person.linkId;
+          const leftAligned=frame.platform==='douyin'&&(numberedSeat||person.main||person.owner||isOwner);
+          return {...person,...identity,...(isOwner?{owner:true,name:owner.name||identity.name}:{}),
+            ...(numberedSeat&&isOwner&&person.audioOnly?{videoSeat:true}:{}),...(leftAligned?{labelAlign:'left'}:{})};
+        });
+        return {source:row.source,time,end,participants};
+      };
+      if(!conflicts.size)return eventAt(row.time,end);
+      const boundaries=[...new Set(frame.participants.map(person=>conflicts.get(keyFor(person))).filter(time=>time>row.time&&time<end))]
+        .sort((a,b)=>a-b);
+      return [row.time,...boundaries].map((time,index)=>eventAt(time,boundaries[index]??end));
     }).filter(event=>event.end>event.time);
     const rosters=this.store.all('SELECT r.* FROM radio_rosters r JOIN sources s ON s.id=r.source WHERE s.session=? AND r.time<? AND r.end>? ORDER BY r.time',id,to,scanFrom);
     if(!rosters.length && !sei.some(e=>e.layout==='douyin-radio'))return sei.filter(event=>event.end>from);

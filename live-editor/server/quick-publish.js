@@ -34,7 +34,7 @@ function publicJob(row, publisher) {
     id: row.export_job, exportJobId: row.export_job, session: row.session,
     status: row.status, title: row.title, error: row.error,
     progress: transfer?.progress ?? row.progress, transfer, aid: row.aid || undefined, bvid: row.bvid || undefined,
-    canRetry: row.status === 'failed' && !row.remote_task,
+    canRetry: row.status === 'failed' && !row.remote_task && row.export_available !== 0,
   };
 }
 
@@ -63,7 +63,11 @@ export class QuickPublish {
   }
 
   snapshot() {
-    return this.store.all('SELECT * FROM quick_publish_jobs ORDER BY updated DESC LIMIT 200').map(row=>publicJob(row,this.publisher));
+    // Older builds allowed removing export history while an upload was in
+    // flight. Keep the receipt, but never offer a retry against a missing job.
+    return this.store.all(`SELECT q.*, CASE WHEN q.status='failed' THEN EXISTS(
+      SELECT 1 FROM jobs WHERE id=q.export_job AND session=q.session AND status='done'
+    ) END AS export_available FROM quick_publish_jobs q ORDER BY updated DESC LIMIT 200`).map(row=>publicJob(row,this.publisher));
   }
 
   isBusy(id) {

@@ -25,7 +25,7 @@ using Timer = System.Timers.Timer;
 
 namespace BililiveRecorder.Core
 {
-    internal class Room : IRoom
+    internal class Room : IRoom, IRecordingRecoveryRoom
     {
         private readonly string? diskPermitRoot = Environment.GetEnvironmentVariable("CAIBO_RECORDING_LATCH_DIR");
         private RecordingDiskPermit diskPermit;
@@ -36,6 +36,9 @@ namespace BililiveRecorder.Core
         private readonly object recordStartLock = new object();
         private readonly SemaphoreSlim recordRetryDelaySemaphoreSlim = new SemaphoreSlim(1, 1);
         private readonly Timer timer;
+        private Task<bool>? pendingRoomInfo;
+        private long liveSignalVersion;
+        private static readonly bool measureOpening = Environment.GetEnvironmentVariable("CAIBO_MEASURE_BILIBILI_OPENING") == "1";
 
         private readonly IServiceScope scope;
         private readonly ILogger loggerWithoutContext;
@@ -62,6 +65,14 @@ namespace BililiveRecorder.Core
         private bool nextRecordShouldUseRawMode = false;
 
         private IRecordTask? recordTask;
+        // All file transitions are serialized with the video-task owner. A bridged
+        // file remains open for chat but has no active media clock subscription.
+        private RecordFileOpeningEventArgs? danmakuFile;
+        private IRecordingClockSource? clockSource;
+        private Action<RecordingClockSample>? clockObserver;
+        private Guid? recoveryStopTask;
+        private Guid? retiredChatTask;
+        private bool bridgingChat;
         private string? liveTime;
         private string? recordingLiveTime;
         private string? lastRecordedLiveTime;
@@ -78,12 +89,10 @@ namespace BililiveRecorder.Core
                 return true;
             }
         }
-        private DateTimeOffset danmakuClientConnectTime;
-        private int danmakuFailures;
-        private DateTimeOffset danmakuRetryAfter;
+        private readonly Api.Danmaku.DanmakuReconnectPolicy danmakuRetry = new();
+        private readonly System.Diagnostics.Stopwatch danmakuClock = System.Diagnostics.Stopwatch.StartNew();
         private readonly ManualResetEventSlim danmakuConnectHoldOff = new();
 
-        private static readonly TimeSpan danmakuClientReconnectNoDelay = TimeSpan.FromMinutes(1);
         private static readonly HttpClient coverDownloadHttpClient = new HttpClient();
 
         static Room()
@@ -158,6 +167,7 @@ namespace BililiveRecorder.Core
         public JObject? RawBilibiliApiJsonData { get; private set; }
 
         public bool Streaming { get => this.streaming; private set => this.SetField(ref this.streaming, value); }
+        public Guid? RecordingTaskId => this.recordTask?.SessionId;
 
         public bool AutoRecordForThisSession { get => this.DiskFullSessionId is null && this.autoRecordForThisSession; private set => this.SetField(ref this.autoRecordForThisSession, value); }
 
@@ -169,6 +179,7 @@ namespace BililiveRecorder.Core
         private void SetDiskFullSession(Guid? id)
         {
             if (this.diskFullSessionId == id) return;
+            if (id.HasValue) this.EndDanmaku(retireTask: true);
             this.diskFullSessionId = id;
             this.OnPropertyChanged(nameof(this.DiskFullSessionId));
             this.OnPropertyChanged(nameof(this.RecordingStopReason));
@@ -263,21 +274,32 @@ namespace BililiveRecorder.Core
             }
         }
 
-        public void StopRecord()
+        public void StopRecord() => this.StopRecord(null);
+
+        public void StopRecord(Guid? expectedTaskId) => this.StopRecord(expectedTaskId, recovery: false);
+
+        public void StopForRecordingRecovery(Guid expectedTaskId) => this.StopRecord(expectedTaskId, recovery: true);
+
+        private void StopRecord(Guid? expectedTaskId, bool recovery)
         {
             if (this.disposedValue)
                 return;
 
             lock (this.recordStartLock)
             {
+                // A delayed recovery request must not stop a replacement task or disarm an idle room.
+                var task = this.recordTask;
+                if (expectedTaskId.HasValue && task?.SessionId != expectedTaskId)
+                    return;
+
+                if (recovery && (this.AutoRecordForThisSession || this.recoveryStopTask == expectedTaskId))
+                    this.recoveryStopTask = expectedTaskId;
+                else
+                    this.EndDanmaku(retireTask: true);
                 this.AutoRecordForThisSession = false;
                 this.lastRecordedLiveTime = null;
                 this.RouteRecovery.Reset();
-
-                if (this.recordTask == null)
-                    return;
-
-                this.recordTask.RequestStop();
+                task?.RequestStop();
             }
         }
 
@@ -288,10 +310,9 @@ namespace BililiveRecorder.Core
 
             try
             {
-                // 如果直播状态从 false 改成 true，Room_PropertyChanged 会触发录制
                 await this.FetchRoomInfoAsync().ConfigureAwait(false);
 
-                this.StartDamakuConnection(delay: false);
+                this.StartDamakuConnection();
             }
             catch (Exception ex)
             {
@@ -299,16 +320,50 @@ namespace BililiveRecorder.Core
             }
         }
 
+        public async Task<bool> ProbeAutomaticRecordingAsync()
+        {
+            if (this.disposedValue || !this.RoomConfig.AutoRecord || this.RecordingHasOutput)
+                return true;
+            try
+            {
+                if (!await this.FetchRoomInfoAsync().ConfigureAwait(false))
+                    return false;
+                this.StartDamakuConnection();
+                lock (this.recordStartLock)
+                {
+                    if (this.RoomConfig.AutoRecord && this.AutoRecordForThisSession)
+                        this.CreateAndStartNewRecordTask(skipFetchRoomInfo: true);
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                this.logger.Debug(ex, "自动录制补查暂未完成");
+                return false;
+            }
+        }
+
         #region Recording
 
-        /// <exception cref="Exception"/>
-        private async Task FetchRoomInfoAsync()
+        private Task<bool> FetchRoomInfoAsync()
         {
-            if (this.disposedValue)
-                return;
-            var room = (await this.apiClient.GetRoomInfoAsync(this.RoomConfig.RoomId).ConfigureAwait(false)).Data;
-            if (room != null && !this.disposedValue)
+            lock (this.recordStartLock)
             {
+                if (this.disposedValue) return Task.FromResult(false);
+                if (this.pendingRoomInfo is { IsCompleted: false }) return this.pendingRoomInfo;
+                return this.pendingRoomInfo = this.FetchRoomInfoCoreAsync(this.liveSignalVersion);
+            }
+        }
+
+        private async Task<bool> FetchRoomInfoCoreAsync(long signalAtRequest)
+        {
+            var room = (await this.apiClient.GetRoomInfoAsync(this.RoomConfig.RoomId).ConfigureAwait(false)).Data;
+            if (room == null) return false;
+            lock (this.recordStartLock)
+            {
+                // A room-info response in flight must not undo a newer LIVE or
+                // PREPARING push. The next probe can obtain a fresh snapshot.
+                if (this.disposedValue || signalAtRequest != this.liveSignalVersion && (room.Room.LiveStatus == 1) != this.Streaming) return false;
                 this.logger.Debug("拉取房间信息成功: {@room}", room);
 
                 this.BindDiskPermit(room.Room.RoomId, room.Room.ShortId);
@@ -323,18 +378,36 @@ namespace BililiveRecorder.Core
                 this.liveTime = room.Room.LiveStatus == 1 && !string.IsNullOrEmpty(liveStart) && liveStart != "0"
                     ? liveStart : null;
                 if (room.Room.LiveStatus != 1 || previousLiveTime != null && this.liveTime != null && previousLiveTime != this.liveTime)
+                {
                     this.RouteRecovery.Reset();
+                    this.EndDanmaku(retireTask: true);
+                }
                 if (this.lastRecordedLiveTime != this.liveTime)
                     this.lastRecordedLiveTime = null;
-                this.Streaming = room.Room.LiveStatus == 1;
-
                 this.Name = room.User.BaseInfo.Name;
-
                 this.RawBilibiliApiJsonData = room.RawBilibiliApiJsonData;
-
-                // allow danmaku client to connect
                 this.danmakuConnectHoldOff.Set();
+                this.SetStreaming(room.Room.LiveStatus == 1, fromRoomInfo: true);
+                return true;
             }
+        }
+
+        // Called under recordStartLock from the push and room-info paths.
+        private void SetStreaming(bool streaming, bool fromRoomInfo)
+        {
+            if (this.Streaming == streaming) return;
+            this.Streaming = streaming;
+            if (!streaming)
+            {
+                this.EndDanmaku(retireTask: true);
+                this.AutoRecordForThisSession = true;
+                return;
+            }
+            if (!this.RoomConfig.AutoRecord || !this.AutoRecordForThisSession) return;
+            if (measureOpening)
+                this.logger.Information("检测到开播；来源 {Source}；平台开播时间 {LiveTime}",
+                    fromRoomInfo ? "查房" : "LIVE", this.liveTime ?? "未知");
+            this.CreateAndStartNewRecordTask(skipFetchRoomInfo: fromRoomInfo);
         }
 
         // Bilibili can resolve a short room number to its permanent id. Only the
@@ -406,6 +479,7 @@ namespace BililiveRecorder.Core
                 {
                     if (!this.DoesTitleAllowRecord())
                     {
+                        this.EndDanmaku();
                         this.logger.Information("标题匹配到跳过录制设置中的规则，不录制");
                         return;
                     }
@@ -432,11 +506,19 @@ namespace BililiveRecorder.Core
                     try
                     {
                         if (!skipFetchRoomInfo || this.verifiedPermitRoomId == null || RecordingPolicy.FilePath != null && this.Uid <= 0)
-                            await this.FetchRoomInfoAsync();
+                        {
+                            if (!await this.FetchRoomInfoAsync() && !await this.FetchRoomInfoAsync())
+                                throw new IOException("尚未获得最新直播间状态。");
+                        }
 
                         if (!RecordingPolicy.Allows(this.Uid, this.RecordingPolicyContinuation))
                         {
-                            this.recordTask = null;
+                            lock (this.recordStartLock)
+                            {
+                                if (!ReferenceEquals(this.recordTask, task)) return;
+                                this.EndDanmaku();
+                                this.recordTask = null;
+                            }
                             this.OnPropertyChanged(nameof(this.Recording));
                             return;
                         }
@@ -453,6 +535,7 @@ namespace BililiveRecorder.Core
                             }
                             this.recordingLiveTime = this.liveTime;
                         }
+                        if (measureOpening) this.logger.Information("开始请求直播流；录制任务 {RecordingTaskId}", task.SessionId);
                         await task.StartAsync();
                     }
                     catch (RecordingRoutesDeferredException deferred)
@@ -570,53 +653,55 @@ namespace BililiveRecorder.Core
             }
         }
 
-        private int DanmakuRetryDelay() => (int)Math.Min(60000, Math.Max(1000, this.RoomConfig.TimingDanmakuRetry) * Math.Pow(2, Math.Max(0, this.danmakuFailures - 1)));
+        private int? OnDanmakuDisconnected(bool transportInterrupted)
+        {
+            // During video recovery only the still-open, unexpired journal
+            // qualifies. Explicit stops close it under the same room lock.
+            lock (this.recordStartLock)
+            {
+                var recording = !this.disposedValue && this.Streaming && this.RoomConfig.RecordDanmaku &&
+                    ((this.Recording && this.AutoRecordForThisSession) ||
+                     this.basicDanmakuWriter is IClockedDanmakuWriter { Bridging: true });
+                return this.danmakuRetry.Disconnected(this.danmakuClock.Elapsed, this.RoomConfig.TimingDanmakuRetry,
+                    recording, transportInterrupted);
+            }
+        }
 
-        ///
-        private void StartDamakuConnection(bool delay = true) =>
+        private void StartDamakuConnection(Api.Danmaku.StatusChangedEventArgs? disconnected = null)
+        {
+            if (this.disposedValue) return;
+            var delay = disconnected is null
+                ? this.danmakuRetry.Poll()
+                : this.OnDanmakuDisconnected(disconnected.TransportInterrupted);
+            if (!delay.HasValue) return;
             _ = Task.Run(async () =>
             {
-                if (this.disposedValue || (!delay && DateTimeOffset.UtcNow < this.danmakuRetryAfter))
-                    return;
-                try
+                while (delay.HasValue && !this.disposedValue && !this.ct.IsCancellationRequested)
                 {
-                    if (delay)
+                    var failed = false;
+                    var transportFailure = false;
+                    try
                     {
-                        try
-                        {
-                            await Task.Delay(this.DanmakuRetryDelay(), this.ct).ConfigureAwait(false);
-                        }
-                        catch (TaskCanceledException)
-                        {
-                            // 房间已被删除
-                            return;
-                        }
+                        if (delay.Value > 0 && await this.danmakuRetry.WaitForRetryAsync(delay.Value, this.ct).ConfigureAwait(false))
+                            this.logger.Information("[DanmakuLifecycle] room={RoomId} event=video-recovered-retry", this.RoomConfig.RoomId);
+                        // Wait for the first room-info response so the handshake has the streamer UID.
+                        if (this.danmakuConnectHoldOff.Wait(TimeSpan.FromSeconds(2), this.ct))
+                            await this.danmakuClient.ConnectAsync(this.RoomConfig.RoomId, this.RoomConfig.DanmakuTransport, this.RoomConfig.NetworkTransportBindAddress, this.RoomConfig.NetworkTransportAllowedAddressFamily, this.ct).ConfigureAwait(false);
+                        else
+                            this.logger.Debug("暂无房间信息，不连接弹幕服务器");
                     }
-
-                    // 至少要等到获取到一次房间信息后才能连接弹幕服务器。
-                    // 理论上不专门写这么个逻辑也应该没有问题的，但为了保证连接时肯定有主播 uid 信息还是加上吧。
-                    // 这里同步堵塞等待了，因为 ManualResetEventSlim 没有 Async Wait
-                    // 并且这里运行在一个新的 Task 里，同步等待的影响也不是很大。
-                    if (!this.danmakuConnectHoldOff.Wait(TimeSpan.FromSeconds(2)))
+                    catch (OperationCanceledException) when (this.ct.IsCancellationRequested) { return; }
+                    catch (Exception ex)
                     {
-                        // 如果 2 秒后还没有获取到房间信息直接返回
-                        // 房间信息获取成功后会自动再次尝试连接弹幕服务器所以不用担心会导致不连接弹幕服务器
-                        this.logger.Debug("暂无房间信息，不连接弹幕服务器");
-                        return;
+                        if (this.disposedValue || this.ct.IsCancellationRequested) return;
+                        failed = true;
+                        transportFailure = Api.Danmaku.DanmakuClient.IsTransportFailure(ex);
+                        this.logger.Write(ex is ExecutionRejectedException ? LogEventLevel.Verbose : LogEventLevel.Warning, ex, "连接弹幕服务器时出错");
                     }
-
-                    await this.danmakuClient.ConnectAsync(this.RoomConfig.RoomId, this.RoomConfig.DanmakuTransport, this.RoomConfig.NetworkTransportBindAddress, this.RoomConfig.NetworkTransportAllowedAddressFamily, this.ct).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    this.danmakuFailures = Math.Min(4, this.danmakuFailures + 1);
-                    this.danmakuRetryAfter = DateTimeOffset.UtcNow.AddMilliseconds(this.DanmakuRetryDelay());
-                    this.logger.Write(ex is ExecutionRejectedException ? LogEventLevel.Verbose : LogEventLevel.Warning, ex, "连接弹幕服务器时出错");
-
-                    if (!this.ct.IsCancellationRequested)
-                        this.StartDamakuConnection(delay: true);
+                    delay = this.danmakuRetry.FinishAttempt(failed, this.RoomConfig.TimingDanmakuRetry, transportFailure);
                 }
             });
+        }
 
         #endregion
 
@@ -674,10 +759,53 @@ namespace BililiveRecorder.Core
             RecordingStats?.Invoke(this, e);
         }
 
-        ///
+        private void DetachMediaClock()
+        {
+            if (this.clockSource != null) this.clockSource.ClockSample -= this.clockObserver;
+            this.clockObserver = null;
+            this.clockSource = null;
+        }
+
+        // Called with recordStartLock held. Explicit stops and broadcast changes
+        // must also close a writer left alive between two recording tasks.
+        private void EndDanmaku(bool retireTask = false)
+        {
+            this.danmakuRetry.EndRecording();
+            this.recoveryStopTask = null;
+            if (this.danmakuFile == null) return;
+            if (retireTask) this.retiredChatTask = this.danmakuFile.SessionId;
+            this.bridgingChat = false;
+            this.DetachMediaClock();
+            this.danmakuFile = null;
+            this.basicDanmakuWriter.Disable();
+        }
+
+        private void FinishDanmakuFile(IRecordTask task)
+        {
+            if (this.danmakuFile?.SessionId != task.SessionId) return;
+            if (this.basicDanmakuWriter is IClockedDanmakuWriter writer && task is IRecordingClockSource &&
+                !this.disposedValue && this.Streaming && this.RoomConfig.RecordDanmaku &&
+                !task.OutputDiskFull && this.diskFullSessionId == null &&
+                (this.AutoRecordForThisSession || this.recoveryStopTask == task.SessionId))
+            {
+                // FileClosed normally precedes SessionEnded. Do not renew the
+                // bridge deadline on the second callback.
+                if (this.bridgingChat) return;
+                this.DetachMediaClock();
+                this.bridgingChat = true;
+                writer.Bridge();
+            }
+            else this.EndDanmaku();
+        }
+
         private void RecordTask_RecordFileClosed(object? sender, RecordFileClosedEventArgs e)
         {
-            this.basicDanmakuWriter.Disable();
+            lock (this.recordStartLock)
+            {
+                if (sender is IRecordTask task && ReferenceEquals(this.recordTask, task) &&
+                    this.danmakuFile?.FullPath == e.FullPath)
+                    this.FinishDanmakuFile(task);
+            }
 
             RecordFileClosed?.Invoke(this, e);
         }
@@ -685,10 +813,53 @@ namespace BililiveRecorder.Core
         ///
         private void RecordTask_RecordFileOpening(object? sender, RecordFileOpeningEventArgs e)
         {
-            if (this.RoomConfig.RecordDanmaku)
-                (e.DanmakuFileCreated, e.DanmakuCreatedUnixMs) = this.basicDanmakuWriter.EnableWithPath(Path.ChangeExtension(e.FullPath, "xml"), this);
-            else
-                this.basicDanmakuWriter.Disable();
+            lock (this.recordStartLock)
+            {
+                if (sender is not IRecordTask task || !ReferenceEquals(this.recordTask, task)) return;
+                if (!this.disposedValue && this.RoomConfig.RecordDanmaku && this.Streaming && this.AutoRecordForThisSession &&
+                    this.retiredChatTask != task.SessionId)
+                {
+                    this.DetachMediaClock();
+                    var clock = task as IRecordingClockSource;
+                    var writer = this.basicDanmakuWriter as IClockedDanmakuWriter;
+                    // A new file on the same task is a split, not proof of
+                    // network recovery. Never use a retired or expired bridge.
+                    var resumingVideo = this.bridgingChat && this.danmakuFile?.SessionId != task.SessionId &&
+                        writer?.Bridging == true;
+                    this.bridgingChat = false;
+                    var xmlPath = Path.ChangeExtension(e.FullPath, "xml");
+                    if (clock != null) writer?.StartClock();
+                    (e.DanmakuFileCreated, e.DanmakuCreatedUnixMs) = this.basicDanmakuWriter.EnableWithPath(xmlPath, this);
+                    this.danmakuFile = e.DanmakuFileCreated ? e : null;
+                    if (e.DanmakuFileCreated && clock != null && writer != null)
+                    {
+                        this.clockSource = clock;
+                        this.clockObserver = sample =>
+                        {
+                            // A slow room transition may cost a sample but
+                            // must not block an otherwise healthy video writer.
+                            if (!Monitor.TryEnter(this.recordStartLock)) return;
+                            try
+                            {
+                                if (!ReferenceEquals(this.danmakuFile, e) || !ReferenceEquals(this.clockSource, clock) ||
+                                    !ReferenceEquals(this.recordTask, task)) return;
+                                writer.Observe(sample);
+                                // Clock samples are published only after the
+                                // writer commits video. Skip buffered prefixes.
+                                if (!resumingVideo || !sample.Reliable) return;
+                                resumingVideo = false;
+                                if (!this.disposedValue && this.Streaming && this.AutoRecordForThisSession &&
+                                    this.RoomConfig.RecordDanmaku && this.recordingLiveTime == this.liveTime &&
+                                    !task.OutputDiskFull && this.diskFullSessionId == null)
+                                    this.danmakuRetry.VideoRecovered(this.danmakuClock.Elapsed);
+                            }
+                            finally { Monitor.Exit(this.recordStartLock); }
+                        };
+                        clock.ClockSample += this.clockObserver;
+                    }
+                }
+                else this.EndDanmaku();
+            }
 
             if (this.RoomConfig.SaveStreamCover)
             {
@@ -769,6 +940,7 @@ namespace BililiveRecorder.Core
                 if (this.AutoRecordForThisSession && this.Streaming && this.recordTask?.HasRecordedOutput == true &&
                     this.recordingLiveTime != null && this.recordingLiveTime == this.liveTime)
                     this.lastRecordedLiveTime = this.recordingLiveTime;
+                this.FinishDanmakuFile(task);
                 this.recordTask = null;
                 if (!task.OutputDiskFull) _ = Task.Run(async () =>
                 {
@@ -794,8 +966,6 @@ namespace BililiveRecorder.Core
                     }
                 });
             }
-
-            this.basicDanmakuWriter.Disable();
 
             this.OnPropertyChanged(nameof(this.Recording));
             this.Stats.Reset();
@@ -837,14 +1007,24 @@ namespace BililiveRecorder.Core
             {
                 case Api.Danmaku.DanmakuMsgType.LiveStart:
                     this.logger.Debug("推送直播开始");
-                    this.Streaming = true;
+                    lock (this.recordStartLock)
+                    {
+                        if (this.disposedValue) break;
+                        this.liveSignalVersion++;
+                        this.SetStreaming(true, fromRoomInfo: false);
+                    }
                     break;
                 case Api.Danmaku.DanmakuMsgType.LiveEnd:
                     this.logger.Debug("推送直播结束");
-                    this.liveTime = null;
-                    this.lastRecordedLiveTime = null;
-                    this.RouteRecovery.Reset();
-                    this.Streaming = false;
+                    lock (this.recordStartLock)
+                    {
+                        if (this.disposedValue) break;
+                        this.liveSignalVersion++;
+                        this.liveTime = null;
+                        this.lastRecordedLiveTime = null;
+                        this.RouteRecovery.Reset();
+                        this.SetStreaming(false, fromRoomInfo: false);
+                    }
                     break;
                 case Api.Danmaku.DanmakuMsgType.RoomChange:
                     this.logger.Debug("推送房间信息变更, {Title}, {AreaNameParent}, {AreaNameChild}", d.Title, d.ParentAreaName, d.AreaName);
@@ -870,25 +1050,21 @@ namespace BililiveRecorder.Core
             this.DanmakuConnected = e.Connected;
             if (e.Connected)
             {
-                this.danmakuFailures = 0; this.danmakuRetryAfter = DateTimeOffset.MinValue;
-                this.danmakuClientConnectTime = DateTimeOffset.UtcNow;
+                this.danmakuRetry.Authenticated(this.danmakuClock.Elapsed);
                 this.logger.Information("弹幕服务器已连接");
             }
             else
             {
                 this.logger.Information("与弹幕服务器的连接被断开");
 
-                // 如果连接弹幕服务器的时间在至少 1 分钟之前，重连时不需要等待
-                // 针对偶尔的网络波动的优化，如果偶尔断开了尽快重连，减少漏录的弹幕量
-                this.StartDamakuConnection(delay: !((DateTimeOffset.UtcNow - this.danmakuClientConnectTime) > danmakuClientReconnectNoDelay));
-                this.danmakuClientConnectTime = DateTimeOffset.MaxValue;
+                this.StartDamakuConnection(e);
             }
         }
 
         private void Timer_Elapsed(object? sender, System.Timers.ElapsedEventArgs e)
         {
             if (this.disposedValue) return;
-            this.StartDamakuConnection(delay: false);
+            this.StartDamakuConnection();
 
             // 如果开启了自动录制 或者 还没有获取过第一次房间信息
             if (this.RoomConfig.AutoRecord || !this.danmakuConnectHoldOff.IsSet)
@@ -898,7 +1074,7 @@ namespace BililiveRecorder.Core
                     try
                     {
                         // 定时主动检查不需要错误重试
-                        await this.FetchRoomInfoAsync().ConfigureAwait(false);
+                        if (!await this.FetchRoomInfoAsync().ConfigureAwait(false)) return;
 
                         // 刚更新了房间信息不需要再获取一次
                         if (this.Streaming && this.AutoRecordForThisSession && this.RoomConfig.AutoRecord)
@@ -914,18 +1090,6 @@ namespace BililiveRecorder.Core
         {
             switch (e.PropertyName)
             {
-                case nameof(this.Streaming):
-                    if (this.Streaming)
-                    {
-                        // 如果开播状态是通过广播消息获取的，本地的直播间信息就不是最新的，需要重新获取。
-                        if (this.AutoRecordForThisSession && this.RoomConfig.AutoRecord)
-                            this.CreateAndStartNewRecordTask(skipFetchRoomInfo: false);
-                    }
-                    else
-                    {
-                        this.AutoRecordForThisSession = true;
-                    }
-                    break;
                 case nameof(this.Title):
                     if (this.RoomConfig.CuttingByTitle)
                     {
@@ -942,7 +1106,13 @@ namespace BililiveRecorder.Core
             switch (e.PropertyName)
             {
                 case nameof(this.RoomConfig.RoomId):
+                    lock (this.recordStartLock)
+                        if (this.danmakuFile?.RoomId != this.RoomConfig.RoomId) this.EndDanmaku(retireTask: true);
                     this.logger = this.loggerWithoutContext.ForContext(LoggingContext.RoomId, this.RoomConfig.RoomId);
+                    break;
+                case nameof(this.RoomConfig.RecordDanmaku):
+                    if (!this.RoomConfig.RecordDanmaku)
+                        lock (this.recordStartLock) this.EndDanmaku();
                     break;
                 case nameof(this.RoomConfig.TimingCheckInterval):
                     lock (this.recordStartLock)
@@ -951,7 +1121,15 @@ namespace BililiveRecorder.Core
                     }
                     break;
                 case nameof(this.RoomConfig.AutoRecord):
-                    if (this.RoomConfig.AutoRecord)
+                    if (!this.RoomConfig.AutoRecord)
+                    {
+                        lock (this.recordStartLock)
+                        {
+                            this.danmakuRetry.EndRecording();
+                            if (this.bridgingChat) this.EndDanmaku();
+                        }
+                    }
+                    else
                     {
                         this.AutoRecordForThisSession = true;
 
@@ -993,6 +1171,7 @@ namespace BililiveRecorder.Core
             {
                 if (this.disposedValue) return;
                 this.disposedValue = true;
+                if (disposing) this.EndDanmaku();
             }
             if (!disposing) return;
             this.PropertyChanged -= this.Room_PropertyChanged;
@@ -1003,7 +1182,6 @@ namespace BililiveRecorder.Core
             this.cts.Dispose();
             this.recordTask?.RequestStop();
             this.RouteRecovery.Reset();
-            this.basicDanmakuWriter.Disable();
             this.scope.Dispose();
         }
 

@@ -11,8 +11,9 @@ import {cachedVideoIndex,splitCachedVideo} from './cached-video-slice.js';
 import {sequenceEligible,renderRendezvous} from './render-sequence.js';
 import {mediaFailure} from './media-retry.js';
 import {foregroundRenderConcurrency} from './foreground-render-policy.js';
+import {renderAss} from './dense-ass.js';
 export {exportSegments} from './export-plan.js';
-import { preparedEncoderArguments, checkpointEncoderArguments, videoGeometryFilter, detectExportEncoder, softwareEncoder, canCopyFullSource } from './export-encoding.js';
+import { preparedEncoderArguments, checkpointEncoderArguments, videoGeometryFilter, canCopyFullSource } from './export-encoding.js';
 import { clipFile } from './output-names.js';
 import {danmakuAssSize} from './danmaku-font.js';
 import { savedDanmakuStyle, normalizedDanmakuStyle, danmakuGeometry, danmakuDuration } from '../shared/danmaku-style.js';
@@ -29,24 +30,38 @@ import {savedHighlightStyle,normalizedHighlightStyle} from '../shared/highlight-
 import {applyMessageEdit,messageEditsKey} from '../shared/message-edits.js';
 
 export const RENDER_VERSION = 11;
+export const DANMAKU_MOTION_VERSION = 2;
 export const CPU_EXPORT_ROUTE = 'cpu-chunks-v1';
 export const CPU_CHECKPOINT_SECONDS = 60;
 export const hashRender = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-function eligibleComments(messages, rate, state = {}) {
-  let second = state.second ?? -Infinity, count = state.count ?? 0;
-  return messages.filter(m => m.type === 'd' && Number.isFinite(m.time) && !m.policyFiltered && !isStickerPlaceholder(m.text))
-    .sort((a, b) => a.time - b.time || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    .filter(message => {
-      const current = Math.floor(message.time); if (current !== second) { second = current; count = 0; }
-      const admitted = count++ < rate;
-      Object.assign(state, { second, count, lastInput: { time: message.time, id: String(message.id) } });
-      return admitted;
-    });
+function eligibleComments(messages, rate, highlighted, edits, state) {
+  let second = state?.second ?? -Infinity, count = state?.count ?? 0;
+  const marked = highlighted ? new Set(highlighted) : null;
+  const feed = messages.filter(m => m.type === 'd' && Number.isFinite(m.time) && !m.policyFiltered && !isStickerPlaceholder(m.text))
+    .sort((a, b) => a.time - b.time || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  // The resume cursor also covers messages beyond the per-second limit.
+  // Save it once. Only admitted messages need a copy for highlighting/edits.
+  const last = feed.at(-1);
+  let admitted = 0;
+  for (let message of feed) {
+    const current = Math.floor(message.time);
+    if (current !== second) { second = current; count = 0; }
+    if (!(count++ < rate)) continue;
+    if (marked) message = { ...message, highlighted: marked.has(message.id) };
+    feed[admitted++] = edits ? applyMessageEdit(message, edits) : message;
+  }
+  if (state && last) {
+    state.second = second;
+    state.count = count;
+    state.lastInput = { time: last.time, id: String(last.id) };
+  }
+  feed.length = admitted;
+  return feed;
 }
 
 export function layoutComments(messages, { rate = 50, width = 1280, height = 720, style, font,highlightStyle,highlighted,messageEdits } = {}) {
-  const marked=highlighted?new Set(highlighted):null,eligible=eligibleComments(marked?messages.map(m=>({...m,highlighted:marked.has(m.id)})):messages,rate).map(m=>applyMessageEdit(m,messageEdits));
+  const eligible = eligibleComments(messages, rate, highlighted, messageEdits);
   return scrollingTracks(eligible, { width, height, ...danmakuGeometry(height, style), duration: danmakuDuration(style), font,highlightStyle, ordered: eligible.every(m=>typeof m.id==='string') });
 }
 
@@ -54,7 +69,7 @@ export function layoutComments(messages, { rate = 50, width = 1280, height = 720
 // bounded batches so dense layout cannot block recording, cleanup or cancellation.
 export async function layoutCommentsAsync(messages, { rate = 50, width = 1280, height = 720, style, font,highlightStyle,highlighted,messageEdits, signal, state = {} } = {}) {
   canceled(signal);
-  const marked=highlighted?new Set(highlighted):null,eligible=eligibleComments(marked?messages.map(m=>({...m,highlighted:marked.has(m.id)})):messages,rate,state).map(m=>applyMessageEdit(m,messageEdits));
+  const eligible = eligibleComments(messages, rate, highlighted, messageEdits, state);
   const result = [], events = scrollingTrackEvents(eligible, { width, height, ...danmakuGeometry(height, style), duration: danmakuDuration(style), font,highlightStyle, ordered: eligible.every(m=>typeof m.id==='string'), state });
   for (const event of events) {
     result.push(event);
@@ -249,19 +264,30 @@ export class RenderPipeline {
   async layout(id,signal,rate=chatRate(this.store),geometry={}) {
     validateChatRate(rate);
     await this.store.chatRules?.prepare(id);
-    const stamp=this.store.get(`SELECT COALESCE(MAX(rowid),0) AS last,COUNT(*) AS count FROM danmaku WHERE session=?`,id);
-    const revision=this.store.layoutRevision, external=this.store.get('PRAGMA data_version').data_version;
+    const revision=this.store.layoutVersion?.(id), external=this.store.get('PRAGMA data_version').data_version;
     const aliases=recordingSeamAliases(this.store.seamSessions?.has(id)?this.store.sources(id):[]);
     const signature=JSON.stringify([revision,external,rate,geometry,...aliases]),cached=this.layouts.get(id);
-    const append=revision!==undefined&&cached?.signature===signature&&stamp.last>=cached.stamp.last&&stamp.count>=cached.stamp.count;
-    if(append&&stamp.last===cached.stamp.last&&stamp.count===cached.stamp.count)return cached.messages;
+    const inTransaction=this.store.db?.isTransaction;
+    const same=!inTransaction && revision!==undefined && cached?.signature===signature;
+    // Capture before yielding. An append while we are laying out an older
+    // range must be seen on the next call. Writes in other rooms are irrelevant.
+    const appends=this.store.layoutAppends?.(id);
+    if(same && appends!==undefined && appends===cached.appends) return cached.messages;
+    // Recheck the count even for an insertion below the old high-water mark.
+    const stamp=this.store.get('SELECT COALESCE(MAX(rowid),0) AS last FROM danmaku WHERE session=?',id);
+    if(same) stamp.count=this.store.get('SELECT COUNT(*) AS count FROM danmaku WHERE session=?',id).count;
+    const append=same&&stamp.last>=cached.stamp.last&&stamp.count>=cached.stamp.count;
+    if(append&&stamp.last===cached.stamp.last&&stamp.count===cached.stamp.count){
+      cached.appends=appends;
+      return cached.messages;
+    }
     const readRows=async(from)=>{
     const rows=[];let cursor=from;
     while(cursor<stamp.last) {
       canceled(signal);
-      const batch=this.store.all(`SELECT d.rowid AS rowid,d.*,EXISTS(SELECT 1 FROM danmaku_filters f WHERE f.message=d.id AND f.reason='lottery') AS lottery,
-        EXISTS(SELECT 1 FROM danmaku_filters f WHERE f.message=d.id AND f.reason IN ('length','repeat')) AS policyFiltered
-        FROM danmaku d WHERE d.session=? AND d.rowid>? AND d.rowid<=? ORDER BY d.rowid LIMIT 2048`,id,cursor,stamp.last);
+      const batch=this.store.all(`SELECT d.rowid AS rowid,d.*,COALESCE(f.reason='lottery',0) AS lottery,
+        COALESCE(f.reason IN ('length','repeat'),0) AS policyFiltered
+        FROM danmaku d LEFT JOIN danmaku_filters f ON f.message=d.id WHERE d.session=? AND d.rowid>? AND d.rowid<=? ORDER BY d.rowid LIMIT 2048`,id,cursor,stamp.last);
       if(!batch.length)break;
       if(aliases.size)for(const row of batch)row.time=projectedEventTime(aliases,row.source,row.time);
       rows.push(...batch);cursor=batch.at(-1).rowid;await yieldTurn();
@@ -275,22 +301,23 @@ export class RenderPipeline {
     if(incremental&&(rows.length!==stamp.count-cached.stamp.count||rows.some(m=>m.type==='d'&&Number.isFinite(m.time)&&!m.policyFiltered&&!isStickerPlaceholder(m.text)&&last&&(m.time<last.time||(m.time===last.time&&String(m.id)<=last.id))))){
       rows=await readRows(0);incremental=false;
     }
+    if(!incremental) stamp.count=rows.length;
     const state=incremental?{...cached.state,active:cached.state.active.slice(),rowUses:cached.state.rowUses.slice()}:{};
     const added=await layoutCommentsAsync(rows,{rate,...geometry,signal,state});
     canceled(signal);
-    if(revision!==this.store.layoutRevision||external!==this.store.get('PRAGMA data_version').data_version)throw Object.assign(new Error('弹幕规则已更新，请重试。'),{code:'PREP_STALE'});
+    if(revision!==this.store.layoutVersion?.(id)||external!==this.store.get('PRAGMA data_version').data_version)throw Object.assign(new Error('弹幕规则已更新，请重试。'),{code:'PREP_STALE'});
     const messages=incremental?cached.messages.concat(added):added;
     this.lastLayoutWork={incremental,readRows:rows.length,laidOut:added.length,total:messages.length};
-    this.layouts.delete(id);this.layouts.set(id,{signature,messages,stamp,state});
+    // SQLite triggers run before a potential rollback. Never make a
+    // checkpoint out of the contents of an open local transaction.
+    if(inTransaction || this.store.db?.isTransaction) return messages;
+    this.layouts.delete(id);this.layouts.set(id,{signature,messages,stamp,state,appends});
     while(this.layouts.size>2)this.layouts.delete(this.layouts.keys().next().value);
     return messages;
   }
   async encoder(options={}) {
-    const m=this.media;
-    if(!m.exportEncoder)m.exportEncoder=m.exportAcceleration==='software'?Promise.resolve(softwareEncoder()):detectExportEncoder((args,extra)=>m.process(args,{...extra,background:options.background,signal:options.signal?AbortSignal.any([options.signal,extra.signal]):extra.signal}));
-    const encoder=await m.exportEncoder;
-    if(options.signal?.aborted){m.exportEncoder=null;canceled(options.signal);}
-    return encoder;
+    try{return await this.media.selectExportEncoder(options);}
+    finally{canceled(options.signal);}
   }
   async describe(id,snapshot,encoder,options={}) {
     await this.store.indexRecordingSeams?.(id);
@@ -338,6 +365,7 @@ export class RenderPipeline {
     const recordingStyle=Object.hasOwn(snapshot,'mode')?normalizedRecordingStyle(snapshot.recordingStyle??originalRecordingStyle()):savedRecordingStyle(this.store);
     const cameraEvents=recordingStyle.cameraPosition==='original'?[]:structuredClone(snapshot.cameraEvents??(Object.hasOwn(snapshot,'mode')?[]:this.store.linkmic?.cameraEvents?.(id)??[]));
     const profile={font:font?.id||null,assFontScale:danmakuAssSize(1,font),danmakuStyle,highlightStyle,danmakuPerSecond,version:RENDER_VERSION,width,height,fps:danmakuStyle.fps,encoder:selected,arguments:options.cpuCheckpoints?checkpointEncoderArguments(selected):preparedEncoderArguments(selected,this.media.idlePolicy?.threads||2),...(options.cpuCheckpoints?{checkpointSeconds:CPU_CHECKPOINT_SECONDS,cleanClock:'output-v1'}:{})};
+    if(snapshot.mode!=='clean')profile.danmakuMotion=DANMAKU_MOTION_VERSION;
     if(cameraEvents.length)profile.recordingStyle=recordingStyle;
     return {id,session,sources,info,font,profile,profileHash:hashRender(profile),linkmicEvents,recordingStyle,cameraEvents,automatic:!!snapshot.autoPost,cpuCheckpoints:!!options.cpuCheckpoints,layout:snapshot.mode==='clean'?[]:await this.layout(id,options.signal,danmakuPerSecond,{width,height,style:danmakuStyle,font,highlightStyle,highlighted,messageEdits}),snapshot:{excluded:new Set(snapshot.excluded||[]),filterLottery:snapshot.filterLottery!==false},blocks:live?liveSelection.blocks:allBlocks,...(live?{live,allBlocks,waiting:liveSelection.waiting,nextEligibleAt:liveSelection.nextEligibleAt,retryAfterMs:liveSelection.retryAfterMs}:{})};
   }
@@ -405,7 +433,7 @@ export class RenderPipeline {
     try {
       canceled(options.signal);
       const events=plan.cleanVideo?[]:visibleComments(plan.layout,plan.snapshot,span.from,span.to);
-      if(!plan.cleanVideo)await fs.writeFile(path.join(workDir,'part-0.ass'),this.assText(events,plan.profile.width,plan.profile.height,plan.font,plan.profile.danmakuStyle));
+      if(events.length)await fs.writeFile(path.join(workDir,'part-0.ass'),this.assText(events,plan.profile.width,plan.profile.height,plan.font,plan.profile.danmakuStyle));
       const fontDirectory=plan.cleanVideo?null:await m.fonts.stage(plan.font,workDir);
       const geometry=recordingLayoutFilter(blockCameraEvents(plan.cameraEvents,source.id,span.from,span.to),plan.recordingStyle??originalRecordingStyle(),plan.profile.width,plan.profile.height,
         {sourceWidth:sourceInfo.width,sourceHeight:sourceInfo.height,from:span.from,to:span.to,fallback:videoGeometryFilter(sourceInfo,plan.profile.width,plan.profile.height)||'null'});
@@ -415,7 +443,10 @@ export class RenderPipeline {
       const cards=await avatarFilter(this.store,labels,plan.profile.width,plan.profile.height,workDir,{from:span.from,to:span.to,sourceWidth:sourceInfo.width,sourceHeight:sourceInfo.height});
       const phase=seamFramePhase(plan.sources,source,fps);
       const phasing=Math.abs(phase)>.000001?[`settb=AVTB`,`setpts=PTS+(${phase})/TB`]:[];
-      const chain=[`setpts=PTS+${base}/TB`,geometry,backdrop,...phasing,'format=yuv420p',`tpad=stop_mode=clone:stop_duration=${plan.cleanVideo?Math.max(.1,2/fps):.1}`,`fps=fps=${plan.profile.fps}:start_time=${span.from}:round=near`,plan.cleanVideo?'':`ass=part-0.ass${fontDirectory?':fontsdir='+fontDirectory:''}`,cards,labels.length?'ass=names.ass':'',`trim=start=${span.from}:end=${span.to}`,'setpts=PTS-STARTPTS'].filter(Boolean).join(',');
+      const before=[`setpts=PTS+${base}/TB`,geometry,backdrop,...phasing,'format=yuv420p',`tpad=stop_mode=clone:stop_duration=${plan.cleanVideo?Math.max(.1,2/fps):.1}`,`fps=fps=${fps}:start_time=${span.from}:round=near`].filter(Boolean).join(',');
+      const ass=events.length?`ass=part-0.ass${fontDirectory?':fontsdir='+fontDirectory:''}`:'';
+      const after=[cards,labels.length?'ass=names.ass':'',`trim=start=${span.from}:end=${span.to}`,'setpts=PTS-STARTPTS'].filter(Boolean).join(',');
+      const chain=[before,ass,after].filter(Boolean).join(',');
       const threads=String(m.idlePolicy?.threads||2);
       let frames=0;const cuts=spans.slice(0,-1).map(s=>(frames+=s.frames));
       // These are local intermediate blocks, read by seeking. Faststart only
@@ -423,9 +454,18 @@ export class RenderPipeline {
       const output=parts.length===1?['-y',parts[0].file]:
         ['-force_key_frames',cuts.map(n=>String(n/fps)).join(','),'-f','segment','-segment_frames',cuts.join(','),'-reset_timestamps','1',
           '-segment_format','mp4','-segment_format_options','video_track_timescale=60000:movie_timescale=60000','-y','sequence-%d.mp4'];
-      await m.processExportVideo(['-copyts','-fflags','+genpts','-threads',threads,'-f','flv','-i','pipe:0','-map','0:v:0','-an','-filter_threads',threads,'-vf',chain,
-        ...plan.profile.arguments,'-frames:v',String(span.frames),'-r',String(fps),...output],
-      {cwd:workDir,input:input.open(options.signal),signal:options.signal,background:options.background,stage:'render'});
+      const parallel=ass && plan.profile.encoder?.hardware && !plan.live && !plan.automatic && source.closed===2 &&
+        !labels.length && geometry==='null' && sourceInfo.pixelFormat==='yuv420p' && !phasing.length;
+      const spec=parallel ? {before,ass,after,events,from:span.from,to:span.to,fps,signal:options.signal,
+        encoder:plan.profile.encoder,width:plan.profile.width,height:plan.profile.height,
+        size:danmakuGeometry(plan.profile.height,plan.profile.danmakuStyle).size} : null;
+      await renderAss(m,spec,(graph,parallelAss)=>{
+        canceled(options.signal);
+        const filters=graph ? [...graph,'-map','[danmaku]','-an'] : ['-map','0:v:0','-an','-filter_threads',threads,'-vf',chain];
+        return m.processExportVideo(['-copyts','-fflags','+genpts','-threads',threads,'-f','flv','-i','pipe:0',...filters,
+          ...plan.profile.arguments,'-frames:v',String(span.frames),'-r',String(fps),...output],
+        {cwd:workDir,parallelAss,input:input.open(options.signal),signal:options.signal,background:options.background,stage:'render'});
+      });
       canceled(options.signal);
       const infos=[];let signature;
       for(let i=0;i<parts.length;i++){
@@ -476,7 +516,7 @@ export class RenderPipeline {
     const stamp=this.store.get('SELECT COUNT(*) AS count,COALESCE(MAX(rowid),0) AS last FROM danmaku WHERE session=? AND time<?',id,to);
     const flags=this.store.all('SELECT f.message,f.reason FROM danmaku_filters f JOIN danmaku d ON d.id=f.message WHERE d.session=? AND d.time<? ORDER BY f.message',id,to);
     const edit=this.store.edit(id);
-    return hashRender([stamp,this.store.layoutContentRevision,this.store.get('PRAGMA data_version').data_version,flags,[...(edit.excluded||[])].sort(),edit.filterLottery!==false,messageEditsKey(edit.messageEdits),savedDanmakuStyle(this.store),chatRate(this.store),this.media.fonts.selected()?.id||null,
+    return hashRender([stamp,this.store.layoutVersion?.(id,true),this.store.get('PRAGMA data_version').data_version,flags,[...(edit.excluded||[])].sort(),edit.filterLottery!==false,messageEditsKey(edit.messageEdits),savedDanmakuStyle(this.store),chatRate(this.store),this.media.fonts.selected()?.id||null,
       blockLinkmicEvents(this.store.linkmic?.events(id)||[],block.source.id,block.startMs/1000,to),savedRecordingStyle(this.store),
       blockCameraEvents(this.store.linkmic?.cameraEvents?.(id)||[],block.source.id,block.startMs/1000,to)]);
   }

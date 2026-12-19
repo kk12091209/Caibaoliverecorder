@@ -51,6 +51,118 @@ test('recording reduces foreground load and queued background work wakes safely 
   recording=false;scheduler.drain();await background;scheduler.close();
 });
 
+function probeFixture(t) {
+  const media=new Media({root:'/private/tmp/caibao-encoder-probe-test'},{exportAcceleration:'auto'});
+  t.after(()=>media.close());
+  return media;
+}
+
+test('queued hardware detection gets its full timeout after admission, not while blocked by recording',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const media=probeFixture(t);
+  media.isRecording=()=>true;
+  const calls=t.mock.method(media,'processInternal',async()=>{});
+  const pending=media.renderer.encoder({background:true});
+  await tick();t.mock.timers.tick(30000);await tick();
+  assert.equal(calls.mock.callCount(),0);
+  media.isRecording=()=>false;media.scheduler.drain();
+  const result=await pending;
+  assert.equal(result.hardware,true);
+  assert.equal(await media.selectExportEncoder(),result);
+  assert.equal(calls.mock.callCount(),1);
+});
+
+test('a foreground export takes over a queued background probe without duplicating it',async t=>{
+  const media=probeFixture(t),lanes=[];
+  media.isRecording=()=>true;
+  media.processInternal=async()=>lanes.push([...media.scheduler.active][0].kind);
+  const background=media.renderer.encoder({background:true});
+  assert.equal(media.scheduler.queue[0].kind,'background');
+  const [selected,shared]=await Promise.all([media.selectExportEncoder(),background]);
+  assert.equal(selected.hardware,true);
+  assert.equal(selected,shared);
+  assert.deepEqual(lanes,['foreground']);
+  assert.equal(media.scheduler.queue.length,0);
+});
+
+test('cancelling the first export while detection is queued leaves the next export free to probe',async t=>{
+  const media=probeFixture(t),block=gate(),controller=new AbortController();
+  const busy=[0,1].map(()=>media.scheduled('foreground',null,()=>block.promise));
+  const calls=t.mock.method(media,'processInternal',async()=>{});
+  const first=media.exportContext.run({controller,job:{},stages:{}},()=>media.selectExportEncoder());
+  assert.equal(media.scheduler.queue.length,1);
+  controller.abort();
+  await assert.rejects(first,{code:'EXPORT_CANCELLED'});
+  block.resolve();await Promise.all(busy);
+  assert.equal(calls.mock.callCount(),0);
+  assert.equal((await media.selectExportEncoder()).hardware,true);
+  assert.equal(calls.mock.callCount(),1);
+});
+
+test('interrupted active probe settles before the remaining caller retries on its own lane',async t=>{
+  const media=probeFixture(t),controller=new AbortController(),started=gate(),stop=gate(),order=[];
+  media.processInternal=async(_args,{background,signal})=>{
+    order.push(background?'background':'foreground');
+    if(background){
+      started.resolve();
+      await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
+      await stop.promise;
+      order.push('stopped');
+    }
+  };
+  const first=media.renderer.encoder({background:true,signal:controller.signal});
+  await started.promise;
+  const second=media.selectExportEncoder();
+  controller.abort();await tick();
+  assert.deepEqual(order,['background']);
+  stop.resolve();
+  await assert.rejects(first,{code:'PREP_CANCELLED'});
+  assert.equal((await second).hardware,true);
+  assert.deepEqual(order,['background','stopped','foreground']);
+});
+
+test('cancelling one background waiter preserves the shared foreground detection and cached result',async t=>{
+  const media=probeFixture(t),controller=new AbortController(),block=gate();
+  const calls=t.mock.method(media,'processInternal',async()=>block.promise);
+  const first=media.selectExportEncoder();await tick();
+  const waiter=media.renderer.encoder({background:true,signal:controller.signal});
+  controller.abort();await assert.rejects(waiter,{code:'PREP_CANCELLED'});
+  block.resolve();
+  const result=await first;
+  assert.equal(result.hardware,true);
+  assert.equal(await media.renderer.encoder({background:true}),result);
+  assert.equal(calls.mock.callCount(),1);
+});
+
+test('genuine driver rejection still caches the CPU fallback across exports and preparation',async t=>{
+  const media=probeFixture(t);
+  const calls=t.mock.method(media,'processInternal',async()=>{throw new Error('No compatible GPU');});
+  const result=await media.selectExportEncoder(),attempts=calls.mock.callCount();
+  assert.equal(result.id,'libx264');
+  assert.ok(attempts>0);
+  assert.equal(await media.renderer.encoder({background:true}),result);
+  assert.equal(calls.mock.callCount(),attempts);
+});
+
+test('the eight-second timeout still stops each admitted but unresponsive device probe',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const media=probeFixture(t),signals=[];
+  media.processInternal=async(_args,{signal})=>{
+    signals.push(signal);
+    await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}));
+  };
+  const selected=media.selectExportEncoder();
+  await tick();
+  for(let i=0;i<signals.length;i++){
+    assert.equal(signals[i].aborted,false);
+    t.mock.timers.tick(8000);await tick();
+    assert.equal(signals[i].aborted,true);
+  }
+  assert.ok(signals.length>0);
+  assert.equal((await selected).id,'libx264');
+  assert.equal(media.scheduler.active.size,0);
+});
+
 test('indexed comment windows exactly match full filtering including long tails, ties, exclusions and shuffled inputs',()=>{
   const layout=Array.from({length:180000},(_,i)=>({id:String(i),time:i/50,end:i/50+(i%997===0?80:6),lottery:i%13===0}));
   const snapshot={excluded:new Set(['1','50','60001']),filterLottery:true};

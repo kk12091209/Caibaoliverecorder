@@ -10,8 +10,8 @@ export class RecordingRecovery {
     const id=raw.roomId,now=this.now();
     if(!enabled){this.forget(id);return null;}
     let state=this.rooms.get(id);
-    // Finish an acknowledged stop before considering live status or progress.
-    if(state?.phase==='stopping')return this.updateHealth(state,now);
+    // A GET confirming the writer has exited is the only reason to restart it.
+    if(state?.phase==='stopping'&&!raw.recording)return this.updateHealth(state,now);
     // No task can also mean a core policy (title filter, encrypted room, full
     // disk). Do not override it. Only resume a stop that this guard owns.
     if(!raw.recording&&state?.phase!=='verifying'){this.forget(id);return null;}
@@ -19,8 +19,20 @@ export class RecordingRecovery {
     const stats=raw.recordingStats,io=raw.ioStats;
     const sample={bytes:Number(stats?.totalOutputBytes)||0,time:Number(stats?.sessionMaxTimestamp)||0,
       disk:Number(io?.diskBytesWritten)||0,network:Number(io?.networkBytesDownloaded)||0,ioEnd:io?.endTime};
-    if(!state){state={id,last:now,attempt:-Infinity,phase:'watching',sample,health:null};this.rooms.set(id,state);}
+    const taskId=raw.recordingTaskId||null;
+    if(!state){state={id,taskId,last:now,attempt:-Infinity,phase:'watching',sample,health:null};this.rooms.set(id,state);}
+    else if(taskId&&state.taskId&&taskId!==state.taskId){
+      // The core can reconnect between polls. Never apply the old writer's
+      // deadline to its replacement. Keep the incident until output advances.
+      state.taskId=taskId;state.sample=sample;state.last=now;
+      state.phase=state.incident===undefined?'watching':'verifying';
+    }
+    else if(state.phase==='stopping'&&raw.autoRecordForThisSession===false){
+      // An accepted stop may still flush bytes before the writer disappears.
+      return this.updateHealth(state,now);
+    }
     else {
+      state.taskId??=taskId;
       const previous=state.sample;
       // Counter resets (new recording task) alone do not prove recovery.
       const progressed=raw.recording&&(sample.bytes>previous.bytes&&sample.time>previous.time ||
@@ -33,7 +45,7 @@ export class RecordingRecovery {
       }
     }
     // Older cores/mocks without counters cannot provide a reliable progress signal.
-    if(raw.recording&&!stats&&!io){this.forget(id);return null;}
+    if(raw.recording&&!stats&&!io&&state.phase!=='stopping'){this.forget(id);return null;}
     return this.updateHealth(state,now);
   }
   updateHealth(state,now) {
@@ -48,6 +60,7 @@ export class RecordingRecovery {
   action(id,raw) {
     const state=this.rooms.get(id),now=this.now();if(!state)return null;
     if(state.phase==='stopping'&&!raw.recording){if(!raw.streaming){this.forget(id);return null;}return 'start';}
+    if(raw.recording&&state.taskId&&state.taskId!==raw.recordingTaskId)return null;
     if(now-state.last<30000||now-state.attempt<30000)return null;
     return raw.recording?'stop':raw.streaming?'start':null;
   }
@@ -55,7 +68,7 @@ export class RecordingRecovery {
     const state=this.rooms.get(id);if(!state)return;
     const now=this.now();state.incident??=state.last;state.attempt=now;
     state.phase=action==='stop'?'stopping':'verifying';
-    if(action==='start'){state.last=now;state.sample={bytes:0,time:0,disk:0};}
+    if(action==='start'){state.last=now;state.taskId=null;state.sample={bytes:0,time:0,disk:0};}
     this.report(id,action==='stop'?'有效录制持续未推进，停止当前任务后重连；保留已录文件':'旧任务已停止，重新请求录制；等待有效内容确认恢复','警告');
     this.updateHealth(state,now);
   }

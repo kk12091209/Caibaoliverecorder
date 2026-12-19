@@ -49,12 +49,19 @@ export class DanmakuClock {
 // Bound both bitmap memory and measured-text entries; long broadcasts must not
 // retain every comment ever seen. Costs are pixels*4 for RGBA raster sprites.
 export class DanmakuCache {
-  constructor(maxCost) { this.maxCost = maxCost; this.cost = 0; this.entries = new Map(); }
+  constructor(maxCost, release) { this.release=release; this.maxCost = maxCost; this.cost = 0; this.entries = new Map(); }
   get(key) {
     const entry = this.entries.get(key);
     if (!entry) return undefined;
     this.entries.delete(key); this.entries.set(key, entry);
     return entry.value;
+  }
+  remove(key, replacement) {
+    const entry=this.entries.get(key);
+    if (!entry) return;
+    this.entries.delete(key);
+    this.cost-=entry.cost;
+    if (entry.value!==replacement) this.release?.(entry.value);
   }
   set(key, value, cost = 1, protectedKeys) {
     // A visible working set can exceed the budget. Keep its resident subset
@@ -67,21 +74,22 @@ export class DanmakuCache {
         if (candidate !== key && !protectedKeys.has(candidate)) { victims.push(candidate); needed -= entry.cost; }
       }
       if (needed > 0) {
-        const old = this.entries.get(key);
-        if (old) { this.cost -= old.cost; this.entries.delete(key); }
+        this.remove(key,value);
         return value;
       }
-      for (const victim of victims) { this.cost -= this.entries.get(victim).cost; this.entries.delete(victim); }
+      for (const victim of victims) this.remove(victim);
     }
-    const old = this.entries.get(key);
-    if (old) { this.cost -= old.cost; this.entries.delete(key); }
+    this.remove(key,value);
     if (cost > this.maxCost) return value;
     this.entries.set(key, { value, cost }); this.cost += cost;
     while (this.cost > this.maxCost) {
       const oldest = this.entries.keys().next().value;
-      this.cost -= this.entries.get(oldest).cost; this.entries.delete(oldest);
+      this.remove(oldest);
     }
     return value;
   }
-  clear() { this.entries.clear(); this.cost = 0; }
+  clear() {
+    if (this.release) for (const entry of this.entries.values()) this.release(entry.value);
+    this.entries.clear(); this.cost = 0;
+  }
 }

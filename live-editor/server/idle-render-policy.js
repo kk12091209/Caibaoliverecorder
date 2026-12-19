@@ -5,11 +5,13 @@ import { promisify } from 'node:util';
 const execute=promisify(execFile),GiB=1024**3;
 
 // macOS freemem excludes reclaimable caches. Query its own pressure estimate
-// at most once per thirty seconds; an unavailable sample stays conservative.
+// once per thirty seconds by default. Expensive subtitle passes can ask for
+// a fresher sample. Concurrent requests share the same query.
 export function idleResourceSampler({platform=process.platform,now=Date.now,query=()=>execute('/usr/bin/memory_pressure',['-Q'],{timeout:1500,maxBuffer:4096})}={}) {
   let cached,pending,checked=-Infinity;
-  return async()=>{
-    if(cached&&now()-checked<30000)return cached;
+  return async({maxAgeMs=30000}={})=>{
+    const age=now()-checked;
+    if(cached&&age>=0&&age<maxAgeMs)return cached;
     if(pending)return pending;
     pending=(async()=>{
       const total=os.totalmem();let available=os.freemem(),source='free-memory';

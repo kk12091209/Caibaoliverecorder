@@ -102,6 +102,7 @@ Add-ComponentFile (Join-Path $ProjectRoot 'LICENSE') 'LICENSE'
 Add-ComponentFile (Join-Path $ProjectRoot 'THIRD_PARTY_NOTICES.md') 'licenses/THIRD_PARTY_NOTICES.md'
 foreach ($file in Get-ChildItem -LiteralPath (Join-Path $AppRoot 'docs\licenses') -File -Filter '*.txt') { Add-ComponentFile $file.FullName ('licenses/douyin/' + $file.Name) }
 Add-ComponentFile (Join-Path $AppRoot 'package.json') 'live-editor/package.json'
+Add-ComponentFile (Join-Path $AppRoot '../shared/recording-policy.mjs') 'shared/recording-policy.mjs'
 foreach ($file in Get-ChildItem -LiteralPath (Join-Path $AppRoot 'server') -File -Filter '*.js') { Add-ComponentFile $file.FullName ('live-editor/server/' + $file.Name) }
 Add-ComponentFile (Join-Path $AppRoot 'server\update-history-signatures.json') 'live-editor/server/update-history-signatures.json'
 node (Join-Path $PSScriptRoot 'build-bilibili-upload-sdk.mjs') (Join-Path $componentRoot 'live-editor/server/bilibili-upload-sdk.cjs') (Join-Path $componentRoot 'licenses/bilibili-upload-sdk-NOTICES.txt')

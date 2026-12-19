@@ -62,8 +62,25 @@ export class XiaohongshuPlatform {
     }
     this.core.diskTargets = room => [...this.targets.values()].filter(target=>target.roomId===room.webRid);
     this.core.validateMetadata = (room, metadata) => {
+      room.endCandidate = null;
       const target = [...this.targets.values()].find(target => target.roomId === room.webRid);
       if (target && target.uid !== metadata.ownerId) throw Error('小红书直播间的主播身份已变化，等待重新核验。');
+    };
+    this.core.onRoomLookupError = (room,error) => {
+      if (error.code !== 'XHS_ROOM_ENDED') {room.endCandidate=null;return false;}
+      // Do not interrupt a working stream on a sparse H5 response. Only a
+      // disconnected, previously verified recording may be closed by profile.
+      const target = this.targets.get(room.metadata?.ownerId);
+      if (!target?.enabled || target.roomId !== room.webRid || room.active) return false;
+      if (room.session && room.actualRoom === room.webRid && room.endCandidate?.session !== room.session) {
+        // A reconnected source can reuse its session ID. Its old in-flight
+        // profile check must not confirm an end reported after reconnection.
+        room.endCandidate = {session:room.session};
+        this.nextCheck.delete(target.uid);
+      }
+      if (!room.blocked && !room.storageFullStopped) room.error = room.session ? error.message : '';
+      room.nextPoll = this.core.now() + 30000;
+      return true;
     };
     this.core.anchorKeyForRecording = (room, metadata) => {
       const target = this.targets.get(metadata.ownerId);
@@ -93,7 +110,7 @@ export class XiaohongshuPlatform {
     });
   }
 
-  save() { this.store.setting('xiaohongshu-anchors', [...this.targets.values()].map(({uid,name,roomId,enabled})=>({uid,name,roomId,enabled}))); }
+  save(targets=this.targets) { this.store.setting('xiaohongshu-anchors', [...targets.values()].map(({uid,name,roomId,enabled})=>({uid,name,roomId,enabled}))); }
   matchesLink(input) { return isXiaohongshuLink(input); }
   ownsAnchor(key) { return key.startsWith(roomPrefix) || key.startsWith(userPrefix); }
 
@@ -183,13 +200,16 @@ export class XiaohongshuPlatform {
 
   async attach(target, metadata, previousRoom = target.roomId) {
     this.core.assertOpen();
-    if (metadata.ownerId !== target.uid) throw Error('小红书主页与直播间的主播身份不一致。');
+    const id = metadata.roomId;
+    if (metadata.ownerId !== target.uid || metadata.webRid !== id || !/^[1-9]\d{0,19}$/.test(id))
+      throw Error('小红书主页与直播间的主播身份不一致。');
     this.core.policy?.assertAllowed(this.id,target.uid);
-    target.roomId = metadata.roomId;
-    this.targets.set(target.uid, target);
-    this.save();
-    await this.core.add({webRid: target.roomId, metadata}, true);
-    const room = this.core.entries.get(target.roomId);
+    this.core.validateMetadata({webRid:id},metadata);
+    if (this.targets.get(target.uid) !== target || previousRoom !== id || !this.core.entries.has(id)) {
+      await this.bindRoom(target,metadata,previousRoom);
+    }
+    const room = this.core.entries.get(id);
+    room.endCandidate = null;
     if (!room.active) {
       room.metadata = metadata;
       room.streaming = metadata.streaming;
@@ -198,8 +218,40 @@ export class XiaohongshuPlatform {
     }
     if (!room.enabled) await this.core.startRoom(target.roomId,{manual:false});
     else this.core.maybeRecord(room);
-    if (previousRoom && previousRoom !== target.roomId && this.core.entries.has(previousRoom)) {
-      await this.core.removeRoom(previousRoom, true);
+  }
+
+  async bindRoom(target,metadata,previousRoom) {
+    const id = metadata.roomId;
+    const previous = previousRoom && previousRoom !== id && this.core.entries.get(previousRoom);
+    const enabled = previous?.enabled;
+    try {
+      if (previous) {
+        previous.enabled = false;
+        await this.core.finish(previous);
+        this.core.assertOpen();
+        this.core.policy?.assertAllowed(this.id,target.uid);
+        this.core.validateMetadata({webRid:id},metadata);
+      }
+      // The new broadcast reuses the previous room's single slot. Commit the
+      // two snapshots together before publishing either to pollers or writers.
+      const entries = new Map(this.core.entries);
+      if (previous) entries.delete(previousRoom);
+      if (!entries.has(id)) entries.set(id,this.core.resolvedEntry(metadata,true));
+      const targets = new Map(this.targets);
+      targets.set(target.uid,{...target,roomId:id});
+      if (entries.size > 64 || targets.size > 64) throw Error('最多同时监控 64 个小红书主播。');
+      const rooms = this.core.roomSettings(entries);
+      this.store.transaction(()=>{
+        this.save(targets);
+        this.store.setting('xiaohongshu-rooms',rooms);
+      });
+      this.core.savedRoomsJson = JSON.stringify(rooms);
+      this.core.entries = entries;
+      target.roomId = id;
+      this.targets.set(target.uid,target);
+    } catch (error) {
+      if (previous) previous.enabled = enabled;
+      throw error;
     }
   }
 
@@ -241,6 +293,8 @@ export class XiaohongshuPlatform {
     if (!target) return Promise.resolve();
     this.nextCheck.set(target.uid, Date.now() + 120000);
     const version = this.changedIntent.get(target.uid);
+    const room = this.core.entries.get(target.roomId);
+    const endCandidate = room?.endCandidate;
     this.checkTarget = target.uid;
     this.checkAbort = new AbortController();
     const signal = AbortSignal.any([this.profileShutdown.signal, this.checkAbort.signal, AbortSignal.timeout(25000)]);
@@ -255,6 +309,16 @@ export class XiaohongshuPlatform {
           this.profileErrors.delete(target.uid);
           if (typeof status.name === 'string' && status.name && target.name !== status.name.slice(0,100)) {target.name=status.name.slice(0,100);this.save();}
           if (metadata) await this.attach(target, metadata);
+          else if (endCandidate && status.streaming === false && status.uid === target.uid &&
+              this.core.entries.get(target.roomId) === room && room.endCandidate === endCandidate &&
+              room.session === endCandidate.session && room.actualRoom === target.roomId && room.metadata?.ownerId === target.uid &&
+              !room.active && !room.pendingSourceClose && this.store.session(room.session)?.status === 'waiting') {
+            room.streaming = false;
+            room.metadata = {...room.metadata,streaming:false,stream:null,streams:[]};
+            await this.core.finish(room);
+            room.endCandidate = null;
+            if (!room.blocked && !room.storageFullStopped) room.error = '';
+          }
         });
       } catch (error) {
         if (!this.core.closed && !this.paused && target.enabled && this.targets.get(target.uid) === target && this.changedIntent.get(target.uid) === version) {

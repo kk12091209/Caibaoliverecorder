@@ -1,4 +1,4 @@
-import {cursorFilter} from './feed-cursor.js';
+import {cursorFilter,literalSearchPattern} from './feed-cursor.js';
 import {createHash} from 'node:crypto';
 import {normalizedGiftStyle,giftDescription,giftGeometry,GIFT_SECONDS} from '../shared/gifts.js';
 import {isGiftEvent} from '../shared/lottery-records.js';
@@ -79,10 +79,16 @@ export function saveGift(store,g){
   if (Number.isFinite(g.updateTime)) store.run('INSERT OR IGNORE INTO gift_updates VALUES(?,?,?)',g.id,g.updateTime,g.count);
   return result.changes;
 }
+export function giftDisplayFields(gift,comment,icon){
+  return {
+    text:gift.type==='sc'?comment:giftDescription(gift),
+    iconUrl:icon?`/api/gift-icons/${createHash('sha256').update(icon).digest('hex')}.png`:''
+  };
+}
 export function giftMessages(store,id,{from=0,to=Number.MAX_SAFE_INTEGER,search='',limit=500,style,at,page,includeSuperChat=false,overlay=false,includeGifts=true,maxUpdateTime=to}={}){
   style=normalizedGiftStyle(style);
-  const pattern=`%${search}%`,args=[id,from,to,pattern,pattern];
-  const commentMatch=includeSuperChat?" OR (type='sc' AND comment LIKE ?)":"";
+  const pattern=literalSearchPattern(search),args=[id,from,to,pattern,pattern];
+  const commentMatch=includeSuperChat?" OR (type='sc' AND comment LIKE ? ESCAPE '!')":"";
   if(commentMatch)args.push(pattern);
   const uidMatch=includeSuperChat&&/^[1-9]\d{0,30}$/.test(search)?' OR sender_uid=?':'';
   if(uidMatch)args.push(search);
@@ -91,7 +97,7 @@ export function giftMessages(store,id,{from=0,to=Number.MAX_SAFE_INTEGER,search=
   if (overlay) args.unshift(maxUpdateTime);
   const query=`SELECT id,session,source,time,platform,type,user,name,gift_id AS giftId,count,total_price AS totalPrice,currency,icon,comment${overlay?`,presentation,(SELECT json_group_array(json_object('time',time,'count',count)) FROM
       (SELECT time,count FROM gift_updates WHERE event=gift_events.id AND time<=? ORDER BY time,count)) AS updates`:''}
-    FROM gift_events WHERE session=? AND time>=? AND time<=? AND (name LIKE ? OR user LIKE ?${commentMatch}${uidMatch})
+    FROM gift_events WHERE session=? AND time>=? AND time<=? AND (name LIKE ? ESCAPE '!' OR user LIKE ? ESCAPE '!'${commentMatch}${uidMatch})
     ${includeSuperChat?"":"AND type<>'sc'"}${includeGifts?"":" AND type='sc'"}
     ${overlay?`AND (type<>'sc' OR NOT EXISTS(SELECT 1 FROM super_chat_retractions r
       WHERE r.session=gift_events.session AND r.platform_id=json_extract(NULLIF(gift_events.presentation,''),'$.platformId')))`:''}
@@ -109,8 +115,7 @@ export function giftMessages(store,id,{from=0,to=Number.MAX_SAFE_INTEGER,search=
       if (point.time>=g.time && point.count>count) {count=point.count;increments.push(point);}
     }
     return {...g,count:overlay&&sequence[0]?.time===g.time?sequence[0].count:g.count,...metadata,
-      ...(increments.length?{updates:increments}:{}),text:g.type==='sc'?comment:giftDescription(g),color:'16766069',
-      iconUrl:g.icon?`/api/gift-icons/${createHash('sha256').update(g.icon).digest('hex')}.png`:''};
+      ...(increments.length?{updates:increments}:{}),...giftDisplayFields(g,comment,g.icon),color:'16766069'};
   });
 }
 export function retractSuperChat(store,session,value) {

@@ -2,13 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ref } from 'vue';
 import { useClipMarkers } from '../src/use-clip-markers.js';
-import { formatFrameTime } from '../src/video-time.js';
 
-function fixture(){
+function fixture(length=480){
   const position=ref(0),canPreview=ref(true),messages=[];
-  const source={start:0,duration:480,wall:'2026-11-08T15:58:00Z',metadata:{fps:25}};
+  const source={start:0,duration:length,wall:'2026-11-08T15:58:00Z',metadata:{fps:25}};
   const detail=ref({sources:[source]});
-  const markers=useClipMarkers({selected:ref('fixture'),detail,activeSession:ref({room:1,status:'finished',created:source.wall}),selectionReady:ref(true),duration:ref(480),canPreview,position,frameRateAt:()=>25,formatPosition:t=>formatFrameTime(t,25),playFrom:()=>{},tell:message=>messages.push(message)});
+  const markers=useClipMarkers({selected:ref('fixture'),detail,activeSession:ref({room:1,status:'finished',created:source.wall}),selectionReady:ref(true),duration:ref(length),canPreview,position,frameRateAt:()=>25,playFrom:()=>{},tell:message=>messages.push(message)});
   const place=time=>{position.value=time;markers.placeMarker();};
   return {markers,position,place,detail,messages,canPreview};
 }
@@ -32,10 +31,15 @@ test('clearing either endpoint keeps the other ready to pair, and clearing all r
   }
 });
 
-test('repeating the same displayed frame never creates a zero-frame range',()=>{
+test('different frames can share a displayed second without forming a zero-frame range',()=>{
   const {markers:m,place,messages}=fixture();place(3.04);place(3.040001);
   assert.equal(m.endMarked.value,false);assert.equal(messages.length,1);
   place(3.08);assert.ok(Math.abs(m.draftDuration.value-.04)<1e-9);
+  assert.equal(m.startText.value,'00:00:03');
+  assert.equal(m.endText.value,'00:00:03');
+  m.commitMark('start');m.commitMark('end');
+  assert.equal(m.readMark('start'),3.04);
+  assert.equal(m.readMark('end'),3.08);
 });
 
 test('recording picker and mode changes retain exact frames even though its clock shows seconds',()=>{
@@ -59,4 +63,54 @@ test('invalid manual input is preserved for correction when pairing, and unavail
   const {markers:m,place,canPreview,messages}=fixture();
   m.inputMark('start','invalid');place(10);assert.equal(m.startText.value,'invalid');assert.equal(m.endMarked.value,false);assert.equal(messages.length,1);
   m.clearDraftMarks();canPreview.value=false;place(0);assert.equal(m.startMarked.value,false);
+});
+
+test('precise manual inputs normalize to seconds while retaining their original positions',()=>{
+  const {markers:m}=fixture();
+  m.inputMark('start','00:00:03:02');m.commitMark('start');
+  m.inputMark('end','3.24');m.commitMark('end');
+  assert.equal(m.startText.value,'00:00:03');
+  assert.equal(m.endText.value,'00:00:03');
+  assert.equal(m.readMark('start'),3.08);
+  assert.equal(m.readMark('end'),3.24);
+});
+
+test('restoring rounded input text before committing restores the original exact frame',()=>{
+  const {markers:m,place}=fixture();
+  place(2.08);place(2.4);
+  m.inputMark('end','00:00:03');
+  assert.equal(m.readMark('end'),3);
+  m.inputMark('end','');
+  assert.equal(m.draftDuration.value,null);
+  m.inputMark('end','00:00:02');
+  assert.equal(m.readMark('end'),2.4);
+  assert.ok(Math.abs(m.draftDuration.value-.32)<1e-9);
+  m.commitMark('end');
+  m.setPositionMode('recording');
+  m.setPositionMode('video');
+  assert.equal(m.readMark('end'),2.4);
+  m.inputMark('end','');
+  m.commitMark('end');
+  m.inputMark('end','00:00:02');
+  assert.equal(m.readMark('end'),2);
+});
+
+test('only the upward-rounded whole-second end label can resolve to the precise tail',()=>{
+  const {markers:m}=fixture(11.6);
+  m.inputMark('end','00:00:12');
+  assert.equal(m.readMark('end'),11.6);
+  for(const invalid of ['13','11.7','12.0','00:00:12:00']){
+    m.inputMark('end',invalid);
+    assert.throws(()=>m.readMark('end'),/超出已录制范围/);
+  }
+  m.inputMark('start','00:00:12');
+  assert.throws(()=>m.readMark('start'),/超出已录制范围/);
+});
+
+test('marking adjacent frames in a different-rate source uses its local frames',()=>{
+  const {markers:m,place,detail}=fixture(20);
+  detail.value.sources=[{start:0,duration:10,metadata:{fps:25}},{start:10,duration:10,metadata:{fps:60}}];
+  place(10+2/60);place(10+3/60);
+  assert.equal(m.readMark('start'),10+2/60);
+  assert.equal(m.readMark('end'),10+3/60);
 });

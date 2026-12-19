@@ -22,29 +22,45 @@ export async function checkedFile(root,file,{directory=false,missing=false}={}) 
 // Sequential bounded reads preserve exact original tag bytes and absolute
 // offsets. No process is spawned and no original recording is modified.
 export async function* originalTags(handle,start=13,{signal,checkpoint,end=Infinity}={}) {
-  let position=start,buffer=Buffer.alloc(0),bufferOffset=start;
+  let position=start,buffer=Buffer.alloc(0),used=0,bufferOffset=start;
   while(!signal?.aborted) {
     const length=Math.min(1024*1024,end-position);
-    if(length<=0){if(buffer.length)throw new Error('已索引区间未结束于完整数据包。');return;}
-    const next=Buffer.allocUnsafe(length),{bytesRead}=await handle.read(next,0,next.length,position);
-    if(!bytesRead){if(buffer.length)throw new Error('完整原片末尾存在截断数据，已保留过渡片段。');return;}
-    position+=bytesRead;buffer=buffer.length?Buffer.concat([buffer,next.subarray(0,bytesRead)]):next.subarray(0,bytesRead);
+    if(length<=0){if(used)throw new Error('已索引区间未结束于完整数据包。');return;}
+    // Keep only the unfinished tag. Append the next read directly to that
+    // prefix instead of copying the whole new block a second time. For a
+    // large tag the header was checked on the previous pass, so we can
+    // reserve its full length, still yielding after each 1 MiB read.
+    if(buffer.length-used<length) {
+      const packet=used>=15?buffer.readUIntBE(1,3)+15:0;
+      const next=Buffer.allocUnsafe(Math.max(used+length,Math.min(end-bufferOffset,packet)));
+      if(used)buffer.copy(next,0,0,used);
+      buffer=next;
+    }
+    const {bytesRead}=await handle.read(buffer,used,length,position);
+    if(!bytesRead){if(used)throw new Error('完整原片末尾存在截断数据，已保留过渡片段。');return;}
+    position+=bytesRead;used+=bytesRead;
     let consumed=0;
-    while(consumed+15<=buffer.length) {
+    while(consumed+15<=used) {
       const length=buffer.readUIntBE(consumed+1,3)+15;
       if(length>16*1024*1024)throw new Error('原片 FLV 数据包大小异常。');
-      if(consumed+length>buffer.length)break;
+      if(consumed+length>used)break;
       if(buffer.readUInt32BE(consumed+length-4)!==length-4)throw new Error('原片 FLV 数据包边界校验失败。');
       if(signal?.aborted)return;
       yield {tag:buffer.subarray(consumed,consumed+length),offset:bufferOffset+consumed};consumed+=length;
     }
-    buffer=Buffer.from(buffer.subarray(consumed));bufferOffset+=consumed;
+    // A reader may still be streaming any previously yielded Buffer.
+    // Never refill, shift or overwrite the part of a window it has seen.
+    if(consumed) {
+      buffer=buffer.subarray(consumed,used);
+      used-=consumed;bufferOffset+=consumed;
+    }
     await checkpoint?.(bytesRead);
   }
 }
-export function tags(buffer) {
+
+export function tags(buffer, limit = Infinity) {
   const result = []; let offset = 0;
-  while (offset + 15 <= buffer.length) {
+  while (offset + 15 <= buffer.length && result.length < limit) {
     const length = buffer.readUIntBE(offset + 1, 3) + 15;
     if (length > 16 * 1024 * 1024) throw new Error('FLV 数据包大小异常。');
     if (offset + length > buffer.length) break;

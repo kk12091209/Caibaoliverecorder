@@ -5,6 +5,9 @@ import { biliCameraLayout, douyinCameraLayout } from './recording-layout.js';
 
 const MAX_SEI=128*1024;
 export const DOUYIN_VIDEO_LINKMIC_SCENE=20;
+export const DOUYIN_NUMBERED_VIDEO_SCENE=12;
+export const DOUYIN_NUMBERED_VIDEO_LAYOUT=43;
+export const DOUYIN_NUMBERED_VIDEO_VERSION=29;
 const identifier=value=>typeof value==='string'&&/^[\w-]{1,100}$/.test(value)?value:
   Number.isSafeInteger(value)&&value>0?String(value):'';
 export function parsePlatformJson(text) {
@@ -110,7 +113,7 @@ function douyinGridParticipants(app,crop,{numberedSeats=false}={}) {
     const linkId=identifier(grid.uid_str)||identifier(grid.uid);
     if(!linkId||linkId==='mock_game_uid'||grid.alpha===0)continue;
     const position=positions[index];
-    if(numberedSeats&&(!Number.isInteger(position)||position<0||position>=64||grid.visible===0||
+    if(numberedSeats&&(!Number.isInteger(position)||position<0||position>=64||grid.visible===0||grid.visible===false||
       positions.indexOf(position)!==positions.lastIndexOf(position)))continue;
     let rect={x:grid.x,y:grid.y,w:grid.w,h:grid.h};
     if(double&&crop) {
@@ -118,14 +121,48 @@ function douyinGridParticipants(app,crop,{numberedSeats=false}={}) {
       rect={...rect,y:crop.crop_y/crop.stride_h,h:crop.crop_h/crop.stride_h};
     }
     if(validRect(rect)&&grids.filter(other=>(identifier(other.uid_str)||identifier(other.uid))===linkId).length===1)
-      participants.push({...rect,linkId,...(focus===linkId||rect.x===0&&rect.y===0&&rect.w===1&&rect.h===1?{main:true}:{})});
+      participants.push({...rect,linkId,...(focus===linkId||rect.x===0&&rect.y===0&&rect.w===1&&rect.h===1?{main:true}:{}),
+        ...(numberedSeats&&grid.type===2?{audioOnly:true}:{}),...(numberedSeats?{position}:{})});
   }
   return participants;
 }
+function numberedVideoFrame(app,crop) {
+  const channel=identifier(app.channel_id);
+  const empty={platform:'douyin',channel,participants:[]};
+  const {width,height}=app.canvas||{};
+  if(!/^[1-9]\d{0,19}$/.test(channel)||!Number.isSafeInteger(width)||width<=0||height*9!==width*16||
+    app.game_clip||app.camera_clip||app.hide_micseat===1||app.hide_micseat===true||
+    !Array.isArray(app.grids)||app.grids.length>16)return empty;
+  // The ten numbered seats are on the full portrait stream. A cropped
+  // composition needs a separate verified mapping.
+  if(crop&&(crop.crop_x!==0||crop.crop_y!==0||crop.crop_w!==width||crop.crop_h!==height||
+    crop.stride_w!==width||crop.stride_h!==height))return empty;
+  const grids=app.grids.filter(grid=>grid&&typeof grid==='object');
+  const links=grids.map(grid=>identifier(grid.uid_str)||identifier(grid.uid));
+  const participants=[];
+  for(const [i,grid] of grids.entries()){
+    const p=grid.p,linkId=links[i];
+    if(!Number.isInteger(p)||p<0||p>=10||!linkId||linkId==='mock_game_uid'||
+      ![1,2].includes(grid.type)||grid.visible===0||grid.visible===false||grid.alpha===0||
+      grids.some((other,j)=>j!==i&&(other.p===p||links[j]===linkId)))continue;
+    // Observed in the 720x1280 recording stream: two 360x480 tiles at
+    // y=258, followed by two rows of four 180x160 tiles. p is the seat
+    // number. The array can describe those seats in any order.
+    const rect=p<2
+      ?{x:p/2,y:258/1280,w:1/2,h:480/1280}
+      :{x:((p-2)%4)/4,y:(738+160*Math.floor((p-2)/4))/1280,w:1/4,h:160/1280};
+    participants.push({...rect,linkId,position:p,...(grid.type===2?{audioOnly:true}:{})});
+  }
+  participants.sort((a,b)=>a.position-b.position);
+  return {platform:'douyin',channel,scene:app.interactive_scene,layoutId:app.ui_layout,version:app.ver,participants};
+}
+
 function douyinFrame(value) {
   if(!Object.hasOwn(value||{},'app_data'))return null;
   let app;try{app=typeof value.app_data==='string'?parsePlatformJson(value.app_data):value.app_data;}catch{return null;}
   if(!app)return {platform:'douyin',participants:[]};
+  if(app.interactive_scene===DOUYIN_NUMBERED_VIDEO_SCENE&&app.ui_layout===DOUYIN_NUMBERED_VIDEO_LAYOUT&&
+    app.ver===DOUYIN_NUMBERED_VIDEO_VERSION)return numberedVideoFrame(app,value.live_crop);
   const radio=app.interactive_scene===RADIO_SCENE ||
     app.interactive_scene===CHORUS_SCENE&&app.event_params?.func_type==='chorus';
   if(radio&&app.ver===3&&app.interactive_scene===app.sub_scene&&validRadioLayoutId(app.ui_layout))return radioFrame(app);
@@ -136,13 +173,13 @@ function douyinFrame(value) {
   const channel=identifier(app.channel_id);
   if(!channel)return null;
   // Game camera composites have a different coordinate transform.
-  if(app.game_clip||app.camera_clip||videoLinkmic&&app.hide_micseat===1)return {platform:'douyin',channel,participants:[]};
+  if(app.game_clip||app.camera_clip||videoLinkmic&&(app.hide_micseat===1||app.hide_micseat===true))return {platform:'douyin',channel,participants:[]};
   // Scene 20 provides normalized video rectangles independently of its SEI
   // version and UI layout. The older editor only recognized PK (2, 6) and
   // the audience floating-seat layout (15).
   const participants=douyinGridParticipants(app,value.live_crop,{numberedSeats:videoLinkmic});
   if(!participants)return null;
-  if(videoLinkmic)return {platform:'douyin',channel,scene:DOUYIN_VIDEO_LINKMIC_SCENE,participants};
+  if(videoLinkmic)return {platform:'douyin',channel,scene:DOUYIN_VIDEO_LINKMIC_SCENE,layoutId:app.ui_layout,version:app.ver,participants};
   // The double-link protocol sends the remote tile only. Its own player adds
   // the local anchor on the left. Do so only for the exact half-width layout.
   if(app.ver===2&&participants.length===1&&Math.abs(participants[0].x-.5)<.001&&Math.abs(participants[0].w-.5)<.001)
@@ -204,4 +241,3 @@ export function cameraFrames(payloads) {
   }
   return frames;
 }
-export const linkmicSei=(tag,lengthSize=4)=>linkmicFrames(platformSei(tag,lengthSize));

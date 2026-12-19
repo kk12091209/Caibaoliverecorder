@@ -119,3 +119,37 @@ test('API retains timeout and cancellation across the request and response body'
   t.mock.method(globalThis,'fetch',async()=>{throw new TypeError('offline');});
   await assert.rejects(api('state'),/本地服务/);
 });
+
+test('撤销跳过已单独恢复的记录，保存后再打开仍按最近排除顺序恢复',async t=>{
+  const app=await service(t);
+  const {id}=app.store.createSession({status:'finished'});
+  const first=await editorWindow(id);
+  assert.equal(first.lastExcludedId.value,undefined);
+  await first.toggleExclusion('chat');
+  await first.toggleExclusion('gift');
+  assert.equal(first.lastExcludedId.value,'gift');
+  await first.toggleExclusion('gift');
+  assert.deepEqual(app.store.edit(id).undo,['chat']);
+  const reopened=await editorWindow(id);
+  assert.equal(reopened.lastExcludedId.value,'chat');
+  await reopened.toggleExclusion(reopened.lastExcludedId.value);
+  assert.equal(reopened.lastExcludedId.value,undefined);
+  assert.deepEqual(app.store.edit(id).excluded,[]);
+  assert.deepEqual(app.store.edit(id).undo,[]);
+});
+
+test('旧记录的无效撤销项不妨碍恢复，保存中连续操作不会再次排除',async t=>{
+  const app=await service(t);
+  const {id}=app.store.createSession({status:'finished'});
+  app.store.saveEdit(id,{revision:0,ranges:[],excluded:['a','b'],undo:['a','b','restored']});
+  const draft=await editorWindow(id);
+  assert.equal(draft.lastExcludedId.value,'b');
+  const saved=draft.toggleExclusion('b');
+  assert.equal(draft.saving.value,true);
+  assert.equal(await draft.toggleExclusion('b'),false);
+  await saved;
+  assert.equal(draft.lastExcludedId.value,'a');
+  await draft.toggleExclusion('a');
+  assert.equal(draft.lastExcludedId.value,undefined);
+  assert.deepEqual(app.store.edit(id).excluded,[]);
+});

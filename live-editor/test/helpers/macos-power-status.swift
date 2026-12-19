@@ -1,13 +1,19 @@
 import Foundation
 import IOKit.pwr_mgt
 
-func problem(_ message: String) -> NSError { NSError(domain: "PowerStatusChecks", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
-
 @main struct PowerStatusChecks {
     static func main() throws {
         func expect(_ actual: String, _ expected: String) {
             precondition(actual == expected, "Expected \(expected), got \(actual)")
         }
+        var reads = 0
+        func unsafePower() -> Bool { reads += 1; return false }
+        precondition(!RecordingPowerStatus.shouldReleaseIdleAssertion(age: .seconds(6), permitsWork: unsafePower()))
+        precondition(reads == 0)
+        precondition(RecordingPowerStatus.shouldReleaseIdleAssertion(age: .seconds(8), permitsWork: unsafePower()))
+        precondition(!RecordingPowerStatus.shouldReleaseIdleAssertion(age: .seconds(44), permitsWork: true))
+        precondition(RecordingPowerStatus.shouldReleaseIdleAssertion(age: .seconds(45), permitsWork: unsafePower()))
+        precondition(reads == 1)
         // The AC switch must follow its own saved setting, regardless of battery,
         // display, wake-on-network, lid policy, or active application assertions.
         expect(RecordingPowerStatus.systemSleepAC(from: "Battery Power:\n sleep 1\nAC Power:\n displaysleep 30\n womp 1\n sleep 0\n"), "enabled")

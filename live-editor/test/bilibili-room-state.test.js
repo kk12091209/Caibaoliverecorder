@@ -9,6 +9,8 @@ import {Store} from '../server/store.js';
 import {Recorder} from '../server/recorder.js';
 import {MultiPlatformRecorder} from '../server/multi-platform-recorder.js';
 import {BilibiliRooms} from '../server/bilibili-rooms.js';
+import {monitoredAnchorStatus,anchorRecordingControl} from '../src/room-status.js';
+import {roomAnchor} from '../server/recorder-platform.js';
 
 async function fixture(t,{automatic=true,streaming=true,available=true}={}){
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'bilibili-room-state-'));
@@ -107,6 +109,88 @@ test('停止配置请求失败仍保存意图，下次启动核心前关闭自�
   f.state.failConfig=false;await f.reopen();await f.recorder.start();
   const guarded=f.state.spawnSnapshots[0];assert.equal(guarded.rooms[0].AutoRecord.Value,false);assert.equal(guarded.rooms[0].custom,'preserved');assert.deepEqual(guarded.global,{keep:'untouched'});
   assert.equal(f.state.rooms[0].recording,false);assert.equal((await fs.readdir(path.dirname(f.configFile))).some(name=>name.startsWith('.config-start-')),false);
+});
+
+test('开始监控失败须等核心确认，配置按房间退避重试，开播后能继续录制',async t=>{
+  const f=await fixture(t,{streaming:false});
+  let now=0;f.recorder.lifecycle.now=()=>now;
+  await f.recorder.start();await f.recorder.stopRoom(42);
+  const enabledWrites=()=>f.calls.filter(call=>call.body?.autoRecord===true).length;
+  const anchor=()=>roomAnchor(f.recorder.rooms[0],'bilibili:42');
+  f.state.failConfig=true;
+  await assert.rejects(f.recorder.startRoom(42,{enableAuto:true}),/500/);
+  await f.recorder.poll();
+  assert.equal(f.recorder.online,true);
+  assert.equal(anchorRecordingControl(anchor()).action,'stop');
+  assert.equal(monitoredAnchorStatus(anchor()).label,'监控待确认');
+  assert.equal(f.recorder.rooms[0].autoRecordForThisSession,false);
+  assert.equal(enabledWrites(),2);
+  now=1999;await f.recorder.poll();assert.equal(enabledWrites(),2);
+  now=2000;await f.recorder.poll();assert.equal(enabledWrites(),3);
+  f.state.rooms[0].streaming=true;f.state.failConfig=false;
+  now=5999;await f.recorder.poll();assert.equal(enabledWrites(),3);
+  assert.equal(monitoredAnchorStatus(anchor()).label,'监控待确认');
+  now=6000;await f.recorder.poll();assert.equal(enabledWrites(),4);
+  assert.equal(f.state.rooms[0].recording,true);assert.equal(f.recorder.rooms[0].recordingHealth,null);
+  now=60000;await f.recorder.poll();assert.equal(enabledWrites(),4);
+});
+
+test('重启时单个房间未确认不会阻断其他房间，开启意图仍可恢复',async t=>{
+  const f=await fixture(t,{streaming:false});
+  f.state.rooms.push({...f.state.rooms[0],roomId:43});
+  await f.recorder.start();await f.recorder.stopRoom(42);
+  f.state.failConfig=true;await assert.rejects(f.recorder.startRoom(42),/500/);
+  await f.reopen({coreRestart:false});
+  let now=0;f.recorder.lifecycle.now=()=>now;
+  assert.equal(await f.recorder.start(),true);
+  assert.equal(f.recorder.rooms[0].recordingHealth.state,'confirming');
+  assert.equal(f.recorder.rooms[1].recordingEnabled,true);
+  assert.equal(f.recorder.rooms[1].recordingHealth,undefined);
+  f.state.failConfig=false;now=2000;await f.recorder.poll();
+  assert.equal(f.state.rooms[0].autoRecord,true);
+  assert.equal(f.recorder.rooms[0].recordingHealth,null);
+});
+
+test('收到 HTTP 成功但配置或本场许可未落地时不能显示已监控，补查后只修复未生效的开关',async t=>{
+  const f=await fixture(t,{streaming:false});await f.recorder.start();await f.recorder.stopRoom(42);
+  let now=0;f.recorder.lifecycle.now=()=>now;
+  f.state.intercept=async(route,body)=>{
+    if(route.endsWith('/start')||body?.autoRecord===true)return Response.json(f.state.rooms[0]);
+  };
+  await f.recorder.setAuto(42,true);await f.recorder.poll();
+  assert.equal(f.recorder.rooms[0].recordingHealth.state,'confirming');
+  const before=f.calls.length;
+  f.state.rooms[0].autoRecord=true;f.state.intercept=null;
+  now=2000;await f.recorder.poll();
+  assert.equal(f.state.rooms[0].autoRecordForThisSession,true);
+  assert.equal(f.recorder.rooms[0].recordingHealth,null);
+  assert.deepEqual(f.calls.slice(before).filter(call=>call.method==='POST').map(c=>c.route),['/api/room/42/start']);
+});
+
+test('未确认的监控请求在用户停止后取消，短号更新不能令旧操作复活',async t=>{
+  const f=await fixture(t,{streaming:false});await f.recorder.start();await f.recorder.stopRoom(42);
+  f.state.failConfig=true;await assert.rejects(f.recorder.startRoom(42),/500/);
+  Object.assign(f.state.rooms[0],{roomId:420000,shortId:42});
+  await f.recorder.poll();assert.equal(f.recorder.rooms[0].recordingHealth.state,'confirming');
+  f.state.failConfig=false;await f.recorder.stopRoom(42);
+  const before=f.calls.length;f.state.rooms[0].streaming=true;
+  f.recorder.lifecycle.now=()=>Date.now()+100000;await f.recorder.poll();
+  assert.equal(f.recorder.rooms[0].recordingEnabled,false);assert.equal(f.recorder.rooms[0].recordingHealth,null);
+  assert.equal(f.calls.slice(before).some(call=>call.body?.autoRecord||call.route.endsWith('/start')),false);
+});
+
+test('未确认的自动监控不越过策略切换、身份限制或磁盘停录',async t=>{
+  const f=await fixture(t,{streaming:false});await f.recorder.start();await f.recorder.stopRoom(42);
+  f.state.failConfig=true;await assert.rejects(f.recorder.startRoom(42),/500/);
+  f.state.failConfig=false;const before=f.calls.length;
+  const policy={switching:true,hasRules:()=>false,blocked:()=>false,assertAllowed(){throw Error('未确认身份');}};
+  f.recorder.policy=policy;
+  await f.recorder.poll();policy.switching=false;await f.recorder.poll();
+  assert.equal(f.recorder.rooms[0].recordingHealth.state,'confirming');
+  f.recorder.policy=null;f.state.rooms[0].recordingStopReason='disk_full';
+  f.recorder.lifecycle.now=()=>Date.now()+100000;await f.recorder.poll();
+  assert.equal(f.recorder.rooms[0].storageFullStopped,true);assert.equal(f.recorder.rooms[0].recordingHealth,null);
+  assert.equal(f.calls.slice(before).some(call=>call.body?.autoRecord||call.route.endsWith('/start')),false);
 });
 
 test('同一房间开始与停止串行，后发的停止不会被较早的异步开始覆盖',async t=>{

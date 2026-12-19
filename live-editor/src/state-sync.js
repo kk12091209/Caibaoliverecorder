@@ -1,7 +1,7 @@
 // One state transport per window. Explicit actions can refresh immediately;
 // routine REST polling is only a fallback for absent/stale event messages.
 export function stateSync({read, apply, connected, detail = () => {},
-  events = () => new EventSource('/api/events?view=summary'), now = Date.now,
+  events = () => new EventSource('/api/events?view=summary&sessions=rows'), now = Date.now,
   every = setInterval, cancel = clearInterval, pollMs = 2500, staleMs = 6000}) {
   let source, timer, pending, controller, disposed = false, started = false;
   let revision = 0, lastMessage = -Infinity, openedAt = 0, failed = true;
@@ -23,8 +23,19 @@ export function stateSync({read, apply, connected, detail = () => {},
         } else {
           if (value.workbench === 'patch') {
             if (!baseline) throw new Error('Missing initial workbench state');
-            baseline = {...baseline, ...value.fields};
-            for (const key of value.removed) delete baseline[key];
+            const next = {...baseline, ...value.fields};
+            for (const key of value.removed) delete next[key];
+            if (value.sessionRows) {
+              const {length,runs}=value.sessionRows;
+              if (!Array.isArray(next.sessions) || next.sessions.length!==length) throw new Error('Session list out of sync');
+              next.sessions=next.sessions.slice();
+              for (const [start,items] of runs) {
+                if (!Number.isInteger(start) || start<0 || !Array.isArray(items) || start+items.length>length)
+                  throw new Error('Invalid session range');
+                for (let i=0;i<items.length;i++) next.sessions[start+i]=items[i];
+              }
+            }
+            baseline=next;
           } else {
             baseline = value;
           }
@@ -33,7 +44,7 @@ export function stateSync({read, apply, connected, detail = () => {},
         }
         reconcileAfterRead = false;
         lastMessage = now(); failed = false; connected(true);
-      } catch { failed = true; connected(false); }
+      } catch { baseline=undefined; failed = true; connected(false); }
     };
     current.onerror = () => { if (!disposed && source === current) { failed = true; connected(false); } };
   }

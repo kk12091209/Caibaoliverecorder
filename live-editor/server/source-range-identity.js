@@ -79,15 +79,26 @@ export async function stableSourceFingerprint(store,source,from,to) {
       }
     }
     const rows=[];
-    for(const chunk of chunks) {
-      const keys=store.all('SELECT time,offset FROM keyframes WHERE source=? AND seq=? ORDER BY offset',current.id,chunk.seq);
+    // Each key traversal still uses the original (source,seq,offset) order.
+    // Reuse one query for this read lease instead of reparsing it per second.
+    const query=store.db.prepare('SELECT time,offset FROM keyframes WHERE source=? AND seq=? ORDER BY offset');
+    const folder=path.join(store.root,'chunks',current.id);
+    const batch=4;
+    let stats;
+    for (const [i,chunk] of chunks.entries()) {
+      const keys=query.all(current.id,chunk.seq);
       if(keyframesDigest(keys)!==chunk.keys_hash)throw staleSource('素材关键帧索引发生变化，无法复用预处理结果。');
       if(reader.mode==='direct') {
         const manifest=store.get('SELECT sha256,fingerprint FROM compact_chunks WHERE source=? AND seq=?',current.id,chunk.seq);
         if(!manifest||manifest.sha256!==chunk.sha256||manifest.fingerprint!==chunk.fingerprint)throw staleSource('已整理素材的片段验证记录不一致。');
         verifyDirectKeyframes(store,current.id,chunk.seq);
       } else {
-        const stat=await checkedFile(path.join(store.root,'chunks',current.id),chunk.path);
+        // Limit filesystem work in flight. Do not cache stat results across
+        // calls or bypass the per-file parent and symlink checks.
+        if (i%batch===0) stats=await Promise.allSettled(chunks.slice(i,i+batch).map(c=>checkedFile(folder,c.path)));
+        const entry=stats[i%batch];
+        if (entry.status==='rejected') throw entry.reason;
+        const stat=entry.value;
         if(Number(stat.size)!==chunk.bytes)throw staleSource('内部片段在封口后发生变化，无法复用预处理结果。');
         if(fingerprint(stat)!==chunk.fingerprint){
           if(!metadataOnlyChange(stat,chunk.fingerprint))throw staleSource('内部片段在封口后发生变化，无法复用预处理结果。');
@@ -106,9 +117,13 @@ export async function stableSourceFingerprint(store,source,from,to) {
 
 // Validate bytes already being read for playback/render, without another disk
 // scan. Legacy chunks keep their existing read behavior until re-ingested.
-export async function readSealedChunk(store,chunk) {
+export async function readSealedChunk(store,chunk,live) {
   const identity=store.get('SELECT * FROM chunk_identities WHERE source=? AND seq=?',chunk.source,chunk.seq);
   if(!identity)return {data:await fs.readFile(chunk.path),header:null};
+  if (live) {
+    const data=await live.read(chunk,identity);
+    if (data) return {data,header:JSON.parse(identity.header)};
+  }
   const stat=await checkedFile(path.join(store.root,'chunks',chunk.source),chunk.path);
   const observed=fingerprint(stat);
   if(observed!==identity.fingerprint&&!metadataOnlyChange(stat,identity.fingerprint))throw staleSource('内部片段在封口后发生变化。');

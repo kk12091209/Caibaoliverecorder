@@ -57,6 +57,19 @@ import Darwin
         delayed.web.stopLoading()
         print("PASS late backend automatically loads interface")
 
+        for mode in [AppDelegate.Interaction.filePanel, .preparingUpdate] {
+            delayed.interaction = mode
+            delayed.lastStatus = [:]
+            await delayed.poll()
+            guard delayed.lastStatus["protocol"] as? Int == 1 else { throw problem("Panel or update preparation blocked heartbeat") }
+        }
+        delayed.interaction = .exclusive
+        delayed.lastStatus = [:]
+        await delayed.poll()
+        guard delayed.lastStatus.isEmpty else { throw problem("Exclusive shutdown must block polling") }
+        delayed.interaction = .idle
+        print("PASS file panels and update verification preserve backend heartbeats")
+
         try available(false)
         let retry = try controller()
         retry.backend.connectionDetail = "后台回复 HTTP 503"

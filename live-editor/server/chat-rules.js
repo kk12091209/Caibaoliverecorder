@@ -30,10 +30,12 @@ export class RepeatWindow {
     }
     let group = this.groups.get(text);
     if (!group || time < group.last || time - group.last > 10) group = { last: time, recent: [], candidates: [], collapsed: false };
-    group.recent = group.recent.filter(entry => entry.time >= time - 10);
+    if (group.recent.length && group.recent[0].time < time-10)
+      group.recent = group.recent.filter(entry => entry.time >= time - 10);
     group.recent.push({ id, time });
     if (group.recent.length > 5) group.recent.shift();
-    group.candidates = group.candidates.filter(entry => entry.time >= time - 10);
+    if (group.candidates.length && group.candidates[0].time < time-10)
+      group.candidates = group.candidates.filter(entry => entry.time >= time - 10);
     group.last = time;
     this.groups.delete(text); this.groups.set(text, group);
     while (this.groups.size > 2000) this.groups.delete(this.groups.keys().next().value);
@@ -52,23 +54,31 @@ export class RepeatWindow {
 // Policy flags use the existing filter table. Originals, XML, manual exclusions
 // and lottery flags remain intact. API/render callers await bounded batches, so
 // opening a long existing recording does not block the editor's event loop.
+const RULE_BATCH_SIZE=2048;
 export class ChatRuleIndex {
+  #batchQuery;
   constructor(store) { this.store = store; this.sessions = new Map(); this.closed = false; }
   state(id) {
     const rate = chatRate(this.store);
     let state = this.sessions.get(id);
     if (!state || state.rate !== rate) {
-      const removed = this.store.run("DELETE FROM danmaku_filters WHERE reason IN ('length','repeat','rate') AND message IN (SELECT id FROM danmaku WHERE session=?)", id).changes;
+      const removed = this.store.get('SELECT 1 FROM danmaku_filters LIMIT 1') &&
+        this.store.run("DELETE FROM danmaku_filters WHERE reason IN ('length','repeat','rate') AND message IN (SELECT id FROM danmaku WHERE session=?)", id).changes;
       state = { rate, cursor: 0, repeat: new RepeatWindow(), seconds: new Map(), pending: null };
       this.sessions.set(id, state); if (removed) this.store.density?.invalidate(id);
     }
     return state;
   }
   batch(id, state) {
-    if (this.closed || this.sessions.get(id) !== state || !this.store.session(id)) return false;
-    const rows = this.store.all(`SELECT d.rowid AS rowid,d.id,d.time,d.text,d.type,
-      EXISTS(SELECT 1 FROM danmaku_filters f WHERE f.message=d.id AND f.reason='lottery') AS lottery
-      FROM danmaku d WHERE d.session=? AND d.rowid>? ORDER BY d.rowid LIMIT 2048`, id, state.cursor);
+    if (this.closed || this.sessions.get(id) !== state) return false;
+    // Reuse only the statement. Visibility and flags are read again after
+    // each yield, including when a different session used this handle last.
+    this.#batchQuery ??= this.store.db.prepare(`SELECT d.rowid AS rowid,d.id,d.time,d.text,d.type,
+      f.reason='lottery' AS lottery
+      FROM danmaku d LEFT JOIN danmaku_filters f ON f.message=d.id
+      WHERE d.session=? AND d.rowid>? AND EXISTS(SELECT 1 FROM sessions WHERE id=? AND deleted_at='')
+      ORDER BY d.rowid LIMIT ${RULE_BATCH_SIZE}`);
+    const rows=this.#batchQuery.all(id,state.cursor,id);
     if (!rows.length) return false;
     let reclassified = false;
     this.store.transaction(() => {
@@ -85,11 +95,17 @@ export class ChatRuleIndex {
         const second = Math.floor(row.time), count = state.seconds.get(second) || 0;
         if (count >= state.rate) flag(row.id, 'rate');
         else state.seconds.set(second, count + 1);
-        for (const key of state.seconds.keys()) if (key < second - 20) state.seconds.delete(key);
+        if (state.lastSecond!==second) {
+          for (const key of state.seconds.keys()) if (key < second - 20) state.seconds.delete(key);
+          state.lastSecond=second;
+        }
       }
     });
     if (reclassified) this.store.density?.invalidate(id);
-    return true;
+    // Only a full page can have more rows. A partial page finishes in the
+    // same turn, so readers can surface their own errors without waiting
+    // for an unnecessary empty query. Later appends resume at the cursor.
+    return rows.length===RULE_BATCH_SIZE;
   }
   sync(id) { const state = this.state(id); while (this.batch(id, state)) {} }
   async prepare(id) {

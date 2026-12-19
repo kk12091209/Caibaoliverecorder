@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {renameSync} from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {POLICY_FILES, POLICY_LIMIT, policyUid, readRecordingPolicy} from '../shared/recording-policy.js';
+import {POLICY_FILES, POLICY_LIMIT, policyUid, readRecordingPolicy} from '../../shared/recording-policy.mjs';
 
 const FOUR_HOURS = 4 * 60 * 60 * 1000;
 const localDay = ms => new Date(ms).toDateString();

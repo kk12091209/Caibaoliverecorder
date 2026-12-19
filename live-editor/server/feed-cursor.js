@@ -14,3 +14,6 @@ export function cursorFilter(kind,page,args,table='') {
   const p=table?table+'.':'';
   return ` AND ${p}time ${op}= ? AND (${p}time ${op} ? OR (${p}time = ? AND ('${kind}:' || ${p}id) ${op} ?))`;
 }
+
+// Treat search text literally, including the escape character itself. Backslashes stay literal.
+export const literalSearchPattern = text => '%' + String(text).replace(/[!%_]/g,'!$&') + '%';

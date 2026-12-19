@@ -50,6 +50,27 @@ async function fixture(t,{available=false,healthMs=10,retryMs=15,maxRetryMs=60,s
   return {recorder,state,calls,children,root,settings,store,executable};
 }
 
+test('连续守播只在待播时降低检查频率，录制后可再次待播', async t=>{
+  const {recorder}=await fixture(t);
+  recorder.online=true;
+  recorder.rooms=[{roomId:42,streaming:false,recording:false}];
+  assert.equal(recorder.lowPowerWaiting,false);
+  recorder.standby.heartbeat(true);
+  assert.equal(recorder.lowPowerWaiting,true);
+  recorder.rooms[0].streaming=true;
+  assert.equal(recorder.lowPowerWaiting,false);
+  recorder.rooms[0].recordingEnabled=false;
+  assert.equal(recorder.lowPowerWaiting,true);
+  recorder.rooms[0].recordingEnabled=true;
+  recorder.rooms[0].streaming=false;
+  recorder.rooms[0].recording=true;
+  assert.equal(recorder.lowPowerWaiting,false);
+  recorder.rooms[0].recording=false;
+  assert.equal(recorder.lowPowerWaiting,true);
+  recorder.standby.heartbeat(false);
+  assert.equal(recorder.lowPowerWaiting,false);
+});
+
 test('核心退出后自动恢复，保留房间并重新应用采集配置，清除旧错误',async t=>{
   const {recorder,state,children}=await fixture(t);
   assert.equal(await recorder.start(),true);assert.equal(state.spawnCount,1);assert.equal(recorder.rooms[0].roomId,42);

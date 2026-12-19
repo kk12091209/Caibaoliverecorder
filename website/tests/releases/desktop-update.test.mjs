@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { compareBetaVersions, planRecorderBeta, planRelease, publishProduct, validateConfig } from '../../scripts/release-core.mjs';
+import { compareBetaVersions, latestRecorderMacBeta, planRecorderBeta, planRelease, publishProduct, validateConfig } from '../../scripts/release-core.mjs';
 import { verifyDesktopUpdate } from '../../scripts/desktop-update.mjs';
 import { UPDATE_KEY_ID } from '../../scripts/update-trust.mjs';
 
@@ -56,4 +56,50 @@ test('explicit beta mirror verifies both installers and is excluded from the for
   const envelope={schema:1,keyId:UPDATE_KEY_ID,data:data.toString('base64'),signature:sign(null,data,keys.privateKey).toString('base64')};
   assert.equal(verifyDesktopUpdate(envelope,beta,keys.publicKey).version,version);
   assert.throws(()=>verifyDesktopUpdate(envelope,plan(release()),keys.publicKey),/版本/);
+});
+
+test('Mac Beta sync selects the latest complete public Mac-only release and verifies its signed installer', () => {
+  const configured = { ...product, files: product.files.map(file =>
+    file.id === 'win-setup' ? { ...file, name: 'win-{version}-win-x64-setup.exe' } : file) };
+  const preview = (base, revision) => {
+    const value = release(base);
+    return {...value, tag_name:`v${base}-beta.${revision}`, prerelease:true, assets:value.assets.slice(1)};
+  };
+  const older = preview('0.4.13', 2), current = preview('0.4.13', 4);
+  const newerDraft = {...preview('0.4.14', 1), draft:true};
+  const unsigned = {...preview('0.4.13', 6), assets:current.assets.slice(0,1)};
+  const windows = {...preview('0.4.13', 7), assets:[...current.assets,{name:'win-0.4.13-win-x64-setup.exe',state:'uploaded'}]};
+  const chosen = latestRecorderMacBeta([newerDraft, older, unsigned, windows, current], configured);
+  assert.equal(chosen, current);
+  const mac = planRecorderBeta(configured, chosen, 'https://download.caibao.media', chosen.tag_name, { macOnly:true });
+  assert.deepEqual(mac.assets.map(asset=>asset.id), ['mac-dmg','desktop-update']);
+  assert.ok(mac.assets.every(asset=>asset.key.startsWith('caibo-recorder/beta/0.4.13-beta.4/')));
+  const {name,size,sha256} = mac.assets[0];
+  const manifest = {schema:1,version:'0.4.13',revision:4,buildId:'0.4.13-r4',channel:'beta',
+    sourceRevision:current.target_commitish, notes:[], platforms:{'darwin-arm64':{name,size,sha256}}};
+  const keys=generateKeyPairSync('ed25519');
+  const envelopeFor=value=>{
+    const bytes=Buffer.from(JSON.stringify(value));
+    return {schema:1,keyId:UPDATE_KEY_ID,data:bytes.toString('base64'),signature:sign(null,bytes,keys.privateKey).toString('base64')};
+  };
+  assert.deepEqual(verifyDesktopUpdate(envelopeFor(manifest),mac,keys.publicKey),manifest);
+  assert.throws(()=>verifyDesktopUpdate(envelopeFor({...manifest,platforms:{...manifest.platforms,'win32-x64':{}}}),mac,keys.publicKey),/只允许/);
+  assert.throws(()=>latestRecorderMacBeta([newerDraft,unsigned,windows],configured),/尚未找到/);
+});
+
+test('官网双端测试版使用同一个标签，Mac 镜像选择旧客户端兼容的签名附件', () => {
+  const configured={...product,files:product.files.map(file=>
+    file.id==='win-setup'?{...file,name:'win-{version}-win-x64-setup.exe'}:file)};
+  const value=release('0.4.13'), tag='v0.4.13-beta.5';
+  const joint={...value,tag_name:tag,prerelease:true,assets:[
+    {...value.assets[0],name:'win-0.4.13-win-x64-setup.exe'},...value.assets.slice(1),
+    {id:4,name:'caibao-mac-beta-update.json',state:'uploaded',size:103,digest:'sha256:'+'3'.repeat(64)},
+  ]};
+  const incomplete={...joint,tag_name:'v0.4.13-beta.6',assets:joint.assets.slice(0,3)};
+  assert.equal(latestRecorderMacBeta([incomplete,joint],configured),joint);
+  const shared=planRecorderBeta(configured,joint,'https://download.caibao.media',tag);
+  const mac=planRecorderBeta(configured,joint,'https://download.caibao.media',tag,{macOnly:true});
+  assert.equal(shared.assets.find(asset=>asset.id==='desktop-update').name,'caibao-update.json');
+  assert.equal(mac.assets.find(asset=>asset.id==='desktop-update').name,'caibao-mac-beta-update.json');
+  assert.deepEqual(mac.assets.find(asset=>asset.id==='mac-dmg'),shared.assets.find(asset=>asset.id==='mac-dmg'));
 });

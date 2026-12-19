@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import {exportSegments,availableSegments} from '../server/export-plan.js';
+import {presentationClock} from '../server/media.js';
 import {renderBlocks,RenderPipeline,presentationSegments,seamFramePhase} from '../server/render-plan.js';
 import {readSeamOverlay} from '../server/overlay-seams.js';
 import {previewSeamPosition} from '../shared/recording-seams.js';
@@ -87,4 +89,22 @@ test('presentation holds B-frame pictures before the common IDR and reuses the o
   const inside=presentationSegments(exportSegments(all,[{start:457.02,end:457.38}],'clips'));
   assert.equal(inside.length,1);
   assert.equal(inside[0].source.id,next.id);
+});
+
+test('joined danmaku keeps the sub-frame keyframe offset at the ASS input while clean video starts at zero',()=>{
+  const base=right.start+.001,start=right.start+1/30,end=start+.1;
+  const frames=filter=>execFileSync(process.env.FFPROBE_PATH||'ffprobe',[
+    '-v','error','-f','lavfi','-i',`color=s=16x16:r=30:d=0.25,${filter}`,
+    '-show_entries','frame=pts_time','-of','csv=p=0'
+  ],{encoding:'utf8',windowsHide:true}).trim().split(/\r?\n/).map(Number);
+  // ASS events are relative to the preceding keyframe. Subtracting base
+  // on a 1/60 time base loses almost a frame when it is 1 ms off-grid.
+  const overlay=frames(presentationClock(sources,right,start,end,base,60,{danmaku:true}));
+  assert.equal(overlay.length,6);
+  for(const [i,pts] of overlay.entries()){
+    assert.ok(Math.abs(base+pts-(start+i/60))<.000002,`ASS frame ${i} at ${pts}s`);
+  }
+  const clean=frames(presentationClock(sources,right,start,end,base,30)+',setpts=PTS-STARTPTS');
+  assert.equal(clean.length,3);
+  for(const [i,pts] of clean.entries())assert.ok(Math.abs(pts-i/30)<.000002,`clean frame ${i} at ${pts}s`);
 });

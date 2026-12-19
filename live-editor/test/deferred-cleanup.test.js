@@ -43,6 +43,23 @@ function ticketFor(store,session,entry,extras={}) {
 }
 const reasons=store=>store.all('SELECT reason FROM deferred_cleanup ORDER BY path').map(row=>row.reason);
 
+test('历史保留记录损坏时不补清、不覆盖，恢复后可按原凭据继续',async t=>{
+  const {store,session,root}=await fixture(t);
+  const entry=await original(root,'keep.flv');
+  saveDeferredCleanup(store,session.id,[ticketFor(store,session,entry)]);
+  store.run('DELETE FROM sessions WHERE id=?',session.id);
+  store.run('INSERT INTO cleanup_relocated(session) VALUES (?)',session.id);
+  store.run('INSERT INTO cleanup_retained VALUES(?,?,?)',session.id,session.title,'{}');
+  assert.equal((await retryDeferredCleanup(store)).deletedFiles,0);
+  await assert.rejects(store.finishCleanupWithoutFiles(session.id),{code:'INVALID_CLEANUP_RECEIPT'});
+  assert.equal(await fs.readFile(entry.file,'utf8'),'keep.flv');
+  assert.equal(store.get('SELECT paths FROM cleanup_retained WHERE session=?',session.id).paths,'{}');
+  assert.equal(reasons(store).length,1);
+  store.run("UPDATE cleanup_retained SET paths='[]' WHERE session=?",session.id);
+  assert.equal((await retryDeferredCleanup(store)).deletedFiles,1);
+  assert.deepEqual(reasons(store),[]);
+});
+
 test('只读、暂时 I/O 和占用可跨重启重试，恢复可写后才移除凭据',async t=>{
   const {store,session,root}=await fixture(t);
   const entry=await original(root,'readonly.flv');

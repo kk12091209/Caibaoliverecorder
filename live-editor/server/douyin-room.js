@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import {isPublicMediaIp} from './public-media-ip.js';
 import { signRoomQuery } from './douyin-signing.js';
-import { DOUYIN_VIDEO_LINKMIC_SCENE, parsePlatformJson } from './linkmic-sei.js';
+import { DOUYIN_NUMBERED_VIDEO_LAYOUT, DOUYIN_NUMBERED_VIDEO_SCENE, DOUYIN_NUMBERED_VIDEO_VERSION, DOUYIN_VIDEO_LINKMIC_SCENE, parsePlatformJson } from './linkmic-sei.js';
 import { labelText } from '../shared/linkmic-labels.js';
 import { archivedRadioCapacity, RADIO_SCENE, validRadioLayoutId } from '../shared/radio-layout.js';
 import { avatarUrl } from './linkmic-avatars.js';
@@ -226,14 +226,6 @@ export function douyinStreamCandidates(stream,{radio=false}={}) {
   });
 }
 
-export function selectDouyinFlv(stream) {
-  return douyinStreamCandidates({...stream, pull_datas:undefined}).find(candidate => candidate.protocol === 'flv') ?? null;
-}
-
-export function selectDouyinIndependentFlv(stream) {
-  return douyinStreamCandidates(stream).find(candidate => candidate.protocol === 'flv' && candidate.cameraLayout) ?? null;
-}
-
 export class DouyinResolver {
   constructor({ request = fetch, now = Date.now, credentials } = {}) { this.request = request; this.now = now; this.credentials=credentials;this.visitor = null; this.refreshing = null;this.endedRadioShares=new Map(); }
   async verifyCookie({cookie=this.credentials?.get('douyin'),signal=AbortSignal.timeout(8000)}={}){
@@ -368,13 +360,14 @@ export class DouyinResolver {
       return null;
     }
   }
-  async linkmic({roomId,anchorId,channel,version,scene,signal}) {
+  async linkmic({roomId,anchorId,channel,version,scene,layoutId,signal}) {
     if(![roomId,anchorId,channel].every(value=>/^\d{1,20}$/.test(value)))throw new Error('连麦房间编号无效。');
     const videoLinkmic=scene===DOUYIN_VIDEO_LINKMIC_SCENE;
-    if(videoLinkmic&&channel!==roomId)throw new Error('连麦房间编号无效。');
+    const numberedVideo=scene===DOUYIN_NUMBERED_VIDEO_SCENE&&layoutId===DOUYIN_NUMBERED_VIDEO_LAYOUT&&version===DOUYIN_NUMBERED_VIDEO_VERSION;
+    if((videoLinkmic||numberedVideo)&&channel!==roomId)throw new Error('连麦房间编号无效。');
     signal=signal?AbortSignal.any([signal,AbortSignal.timeout(12000)]):AbortSignal.timeout(12000);
     const visitor=await this.cookie(signal);
-    const audience=version===15||videoLinkmic;
+    const audience=version===15||videoLinkmic||numberedVideo;
     const query=new URLSearchParams({aid:'6383',app_name:'douyin_web',live_id:'1',device_platform:'web',
       room_id:roomId,anchor_id:anchorId,...(audience?{}:{channel_id:channel,offset:'0',count:'50',link_status:'4',
         scene:version===2?'1':'7',request_source:version===2?'audience_enter_room':'receive_multi_linker_sei'})});
@@ -383,7 +376,7 @@ export class DouyinResolver {
     // New video-link rooms report "linkmic has closed" on v2 even while the
     // guest is on screen. Their web player uses v3's occupied positions. Do
     // not retry network/auth/rate-limit failures or infer membership from names.
-    if(videoLinkmic||audience&&result?.status_code===31001){
+    if(videoLinkmic||audience&&!numberedVideo&&result?.status_code===31001){
       const current=await requestRoster('/webcast/linkmic_audience/list/v3/'),basic=current?.data?.basic;
       if(current?.status_code!==0||String(basic?.owner_user_id||'')!==anchorId||!Array.isArray(basic?.positions))throw new Error('连麦名单暂时不可用。');
       result={status_code:0,data:{user:basic.positions.slice(0,64)
@@ -392,7 +385,16 @@ export class DouyinResolver {
           avatar_medium:{url_list:[user.avatar_medium_url,user.avatar_thumb_url]}}}))}};
     }
     if(result?.status_code!==0||!Array.isArray(result.data?.user))throw new Error('连麦名单暂时不可用。');
-    return result.data.user.slice(0,64).map(entry=>({linkId:String(entry.linkmic_id_str||''),id:String(entry.user?.id_str||''),name:labelText(entry.user?.nickname),avatarUrl:avatarUrl(entry.user),...(/^[1-9]\d{0,19}$/.test(entry.user?.web_rid||'')?{webRid:entry.user.web_rid}:{})}))
+    let users=result.data.user.slice(0,64);
+    if(numberedVideo){
+      // This numbered layout exposes its roster on v2. It carries the
+      // room ID and layout so an unrelated or transitioning roster can be rejected.
+      const layout=result.data.linker_base_info;
+      if(String(result.data.room_id||'')!==roomId||layout?.scene!==scene||layout?.ui_layout!==layoutId)
+        throw new Error('连麦名单暂时不可用。');
+      users=users.filter(entry=>entry?.link_status===2);
+    }
+    return users.map(entry=>({linkId:String(entry.linkmic_id_str||''),id:String(entry.user?.id_str||''),name:labelText(entry.user?.nickname),avatarUrl:avatarUrl(entry.user),...(/^[1-9]\d{0,19}$/.test(entry.user?.web_rid||'')?{webRid:entry.user.web_rid}:{})}))
       .filter(person=>/^[\w-]{1,100}$/.test(person.linkId)&&/^\d{1,20}$/.test(person.id));
   }
 }

@@ -7,6 +7,12 @@ using Newtonsoft.Json.Linq;
 
 namespace BililiveRecorder.Core
 {
+    // Optional local watchdog capability. A normal conditional stop still ends chat.
+    public interface IRecordingRecoveryRoom
+    {
+        void StopForRecordingRecovery(Guid expectedTaskId);
+    }
+
     public interface IRoom : INotifyPropertyChanged, IDisposable
     {
         Guid ObjectId { get; }
@@ -24,6 +30,7 @@ namespace BililiveRecorder.Core
 
         bool Recording { get; }
         bool RecordingHasOutput { get; }
+        Guid? RecordingTaskId { get; }
         Guid? DiskFullSessionId { get; }
         string? RecordingStopReason { get; }
         bool RecordingPolicyContinuation { get; }
@@ -42,8 +49,10 @@ namespace BililiveRecorder.Core
         void StartRecord();
         void ResumeAfterDiskFull(Guid sessionId);
         void StopRecord();
+        void StopRecord(Guid? expectedTaskId);
         void SplitOutput();
         Task RefreshRoomInfoAsync();
+        Task<bool> ProbeAutomaticRecordingAsync();
 
         void MarkNextRecordShouldUseRawMode();
     }

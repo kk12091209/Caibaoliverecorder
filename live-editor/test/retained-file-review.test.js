@@ -7,6 +7,12 @@ import {Store} from '../server/store.js';
 import {TemporaryWorkspaces} from '../server/temp-workspaces.js';
 import {recordRetainedLocations, reconcileTemporaryReceipts} from '../server/storage-cleanup.js';
 import {retainedFileIsGone} from '../server/retained-files.js';
+import {openRecoveredStore} from '../server/data-recovery.js';
+import {workbenchLibrary} from '../server/workbench-snapshot.js';
+import {DeletionMaintenance} from '../server/deletion-maintenance.js';
+import {SessionDeletion} from '../server/session-deletion.js';
+import {cleanPendingMaterials} from '../server/material-cleanup-batch.js';
+import {writeRecordedSource} from './helpers/recorded-source.js';
 
 async function fixture(t) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'caibo-retained-files-')));
@@ -19,6 +25,75 @@ async function fixture(t) {
   await fs.writeFile(file, 'different recording');
   return {root, store, temp, dir, file};
 }
+
+test('异常清理记录按整行保留，重启、工作台刷新和磁盘复查不影响正常素材',async t=>{
+  const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'caibo-cleanup-recovery-')));
+  let store=new Store(root);
+  t.after(async()=>{store.close();await fs.rm(root,{recursive:true,force:true});});
+  const normal=store.createSession({status:'finished'});
+  const temp=new TemporaryWorkspaces(path.join(root,'temp'));
+  const gone={path:path.join(temp.root,'no-longer-here.mp4'),reason:'待核实'};
+  const bad=['[','{}','null','[null]','[{"path":1}]','[{"path":" "}]','[{"path":"private","reason":[]}]',
+    JSON.stringify([gone,{path:'private',reviewLocation:{}}]),JSON.stringify([gone,'private'])];
+  for (const [index,raw] of bad.entries()) {
+    const id='bad-'+index;
+    store.run('INSERT INTO cleanup_retained VALUES(?,?,?)',id,'记录',raw);
+    store.createSession({id:'pending-'+index,status:'finished'});
+    store.confirmDeletion('pending-'+index);
+    store.run('UPDATE sessions SET purge_retained=? WHERE id=?',raw,'pending-'+index);
+  }
+  store.run('INSERT INTO cleanup_retained VALUES(?,?,?)','good','正常记录',JSON.stringify([gone]));
+  store.close();
+  const logs=[];
+  store=await openRecoveredStore(root,{record:(...args)=>logs.push(args)});
+  assert.equal(store.recovery.safeMode,false);
+  const library=workbenchLibrary(store,{bilibili:{rooms:[]},materialOrigins:rows=>rows});
+  assert.equal(library().retainedCleanup.length,bad.length+1);
+  await reconcileTemporaryReceipts(store,temp);
+  const snapshot=library();
+  assert.deepEqual(snapshot.sessions.map(row=>row.id),[normal.id]);
+  assert.equal(snapshot.pendingCleanup.length,bad.length);
+  assert.equal(snapshot.retainedCleanup.length,bad.length);
+  for (const row of [...snapshot.retainedCleanup,...snapshot.pendingCleanup]) {
+    assert.equal(row.invalidReceipt,true);
+    assert.match(row.purge_error,/记录异常/);
+    assert.deepEqual(row.retained,[]);
+  }
+  assert.doesNotMatch(JSON.stringify([logs,snapshot]),/"private"/);
+  assert.deepEqual(store.all('SELECT paths FROM cleanup_retained ORDER BY rowid').map(row=>row.paths),bad);
+  assert.deepEqual(store.all("SELECT purge_retained FROM sessions WHERE purge_started_at<>'' ORDER BY rowid").map(row=>row.purge_retained),bad);
+});
+
+test('损坏的待清理回执阻止自动清理、手动重试、仅结束和批处理，其他任务可继续',async t=>{
+  const {store,dir}=await fixture(t);
+  const file=path.join(dir,'preserve.flv'), raw='[{"path":"private"},null]';
+  const session=store.createSession({status:'finished'});
+  await writeRecordedSource(store,session,file);
+  store.confirmDeletion(session.id);
+  store.run('UPDATE sessions SET purge_retained=?,purge_error=? WHERE id=?',raw,'无法核实原存储位置，等待原磁盘连接',session.id);
+  const deletion=new SessionDeletion({store,density:{drop(){}}});
+  const maintenance=new DeletionMaintenance(store,{remove:()=>assert.fail('不可提交损坏的任务')});
+  t.after(async()=>{await maintenance.close();await deletion.close();});
+  await maintenance.tick();
+  assert.equal(maintenance.lastError,'');
+  const [pending]=store.pendingCleanup();
+  assert.equal(pending.canFinishWithoutFiles,false);
+  assert.equal(pending.canKeep,false);
+  const blocked={code:'INVALID_CLEANUP_RECEIPT',status:409};
+  await assert.rejects(store.deleteSession(session.id,true,{keepRetained:true}),blocked);
+  await assert.rejects(store.finishCleanupWithoutFiles(session.id),blocked);
+  assert.throws(()=>deletion.start(session.id,{retry:true,keepRetained:true}),blocked);
+  const other=store.createSession({status:'finished'});
+  store.confirmDeletion(other.id);
+  const batch=await cleanPendingMaterials(store,deletion,{confirmed:true,ids:[session.id,other.id]});
+  assert.equal(batch.completed,1);
+  assert.equal(batch.failed,1);
+  assert.equal(batch.results[0].pending,true);
+  assert.equal(batch.results[0].freedBytes,0);
+  assert.equal(store.get('SELECT session FROM cleanup_batch_requests WHERE session=?',session.id),undefined);
+  assert.equal(store.get('SELECT purge_retained FROM sessions WHERE id=?',session.id).purge_retained,raw);
+  assert.equal(await fs.readFile(file,'utf8'),'fixture');
+});
 
 test('settings retires a missing retained file only under the observed media directory', async t => {
   const {root, store, temp, dir, file} = await fixture(t);

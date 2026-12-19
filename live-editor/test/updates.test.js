@@ -311,6 +311,23 @@ test('发布清单要求两端版本、修订、源码和真实验证结果一�
   }
 });
 
+test('Mac 单平台测试版绑定原生验证和 Mac 安装包，正式版仍需双端',async()=>{
+  const {createUpdateManifest}=await import('../scripts/create-update-manifest.mjs');
+  const version='0.4.13',sourceRevision='a'.repeat(40),name=packageName(version,'darwin-arm64');
+  const {mac,assets}=nativeReleaseEvidence(version,1,sourceRevision);
+  mac.buildId='0.4.13-r1';
+  mac.localChecks.betaPowerTestBundle='passed';
+  const release={tag_name:'v0.4.13-beta.1',target_commitish:sourceRevision,prerelease:true,
+    assets:[assets.find(asset=>asset.name===name),assets.find(asset=>asset.name==='macos-build.json')]};
+  const manifest=createUpdateManifest(release,null,mac,['Mac 合盖试验']);
+  assert.deepEqual(Object.keys(manifest.platforms),['darwin-arm64']);
+  assert.deepEqual(Object.keys(manifest.reports),['macos-build.json']);
+  assert.throws(()=>createUpdateManifest({...release,prerelease:false},null,mac,['正式版']),/only for a Mac preview/);
+  assert.throws(()=>createUpdateManifest({...release,assets},null,mac,['Mac 合盖试验']),/contains a Windows build/);
+  delete mac.localChecks.betaPowerTestBundle;
+  assert.throws(()=>createUpdateManifest(release,null,mac,['Mac 合盖试验']),/betaPowerTestBundle/);
+});
+
 async function prereleaseFixture(t,platform){
   const f=await fixture(t);
   let stable=publication(platform,1,'0.4.1'), now=200000;
@@ -447,6 +464,22 @@ test('签名前重新生成并比较待签清单，拒绝在两步之间更换�
   }
   windows.nativeDesktopUI='failed';
   assert.throws(()=>verifyManifestForSigning(good,evidence,notes),/nativeDesktopUI/);
+});
+
+test('双端测试版的 Mac 清单沿用经校验的版本、源码和 Mac 安装包', async()=>{
+  const {createUpdateManifest}=await import('../scripts/create-update-manifest.mjs');
+  const {macBetaUpdateView,verifyManifestForSigning}=await import('../scripts/create-caibao-update.mjs');
+  const sourceRevision='a'.repeat(40),{windows,mac,assets}=nativeReleaseEvidence('0.4.13',5,sourceRevision);
+  windows.buildId=mac.buildId='0.4.13-r5';
+  const release={target_commitish:sourceRevision,tag_name:'v0.4.13-beta.5',prerelease:true,assets};
+  const notes=['双端测试'],manifest=createUpdateManifest(release,windows,mac,notes);
+  verifyManifestForSigning(manifest,{release,windows,mac},notes);
+  const view=macBetaUpdateView(manifest);
+  assert.equal(view.buildId,manifest.buildId);
+  assert.equal(view.sourceRevision,sourceRevision);
+  assert.deepEqual(view.platforms,{'darwin-arm64':manifest.platforms['darwin-arm64']});
+  assert.deepEqual(view.reports,{'macos-build.json':manifest.reports['macos-build.json']});
+  assert.throws(()=>macBetaUpdateView({...manifest,channel:'stable'}),/joint beta/);
 });
 
 test('发布入口使用已上传两份原生报告的原始字节，拒绝另一份抽样报告', async t=>{

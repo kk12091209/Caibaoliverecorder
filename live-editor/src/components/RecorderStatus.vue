@@ -1,38 +1,89 @@
 <script setup>
-import {computed,onBeforeUnmount,onMounted,ref} from 'vue';
-import {ui} from '../../shared/ui-copy.js';
-import {recorderStatusDetails} from '../recorder-status.js';
+import { computed, ref, watch } from 'vue';
+import { ui } from '../../shared/ui-copy.js';
+import { recorderStatusDetails } from '../recorder-status.js';
 import PlatformBadge from './PlatformBadge.vue';
-const props=defineProps({recorder:{type:Object,required:true},rooms:{type:Array,default:()=>[]},anchors:{type:Array,default:()=>[]},connected:Boolean,label:String});
-const opened=ref(false),root=ref(null),trigger=ref(null);
-const details=computed(()=>recorderStatusDetails(props.recorder,props.rooms,props.connected,props.anchors));
-const roomPlatforms=computed(()=>details.value.filter(platform=>platform.rooms.length));
-function outside(event){if(!root.value?.contains(event.target))opened.value=false;}
-function escape(event){if(event.key==='Escape'&&opened.value){opened.value=false;event.stopPropagation();event.preventDefault();trigger.value?.focus();}}
-onMounted(()=>{document.addEventListener('pointerdown',outside);document.addEventListener('keydown',escape);});
-onBeforeUnmount(()=>{document.removeEventListener('pointerdown',outside);document.removeEventListener('keydown',escape);});
+
+const props = defineProps({
+  recorder: { type: Object, required: true },
+  rooms: { type: Array, default: () => [] },
+  anchors: { type: Array, default: () => [] },
+  connected: Boolean,
+  label: String,
+});
+const opened = ref(false);
+const root = ref(null);
+const trigger = ref(null);
+const details = computed(() => recorderStatusDetails(props.recorder, props.rooms, props.connected, props.anchors));
+const roomPlatforms = computed(() => details.value.filter(platform => platform.rooms.length));
+
+function outside(event) {
+  if (!root.value?.contains(event.target)) opened.value = false;
+}
+
+function escape(event) {
+  if (event.key !== 'Escape') return;
+  event.stopPropagation();
+  event.preventDefault();
+  opened.value = false;
+  trigger.value?.focus();
+}
+
+watch(opened, (open, _, onCleanup) => {
+  if (!open) return;
+  // Let the same outside click reach the workbench, even if its target stops bubbling.
+  const controller = new AbortController();
+  const options = { capture: true, signal: controller.signal };
+  document.addEventListener('pointerdown', outside, options);
+  document.addEventListener('focusin', outside, options);
+  document.addEventListener('keydown', escape, options);
+  onCleanup(() => controller.abort());
+});
 </script>
+
 <template>
-  <span ref="root" class="core-status-wrap">
-    <button ref="trigger" type="button" class="core-status" :aria-expanded="opened" aria-controls="recorder-status-details" @keydown.stop @keydown.esc.prevent="opened=false" @click="opened=!opened"><i :class="{online:recorder.online}"/>{{ label }}</button>
-    <span v-show="opened" class="recorder-status-backdrop" aria-hidden="true" @click="opened=false"/>
-    <span v-show="opened" id="recorder-status-details" class="recorder-status-details">
-      <span class="recorder-status-content">
-      <span class="recorder-status-services">
-        <span v-for="platform in details" :key="platform.platform" class="recorder-status-pill recorder-service-row" :title="platform.error">
-          <PlatformBadge :platform="platform.platform" decorative/>
-          <span class="recorder-status-text"><strong class="recorder-status-title">{{ platform.label }}</strong><span class="recorder-status-subtitle" :class="{'recorder-status-error':platform.failed}">{{ platform.status }}<template v-if="platform.idle"> · {{ platform.idle }}</template></span></span>
+  <div ref="root" class="core-status-wrap" @keydown.stop>
+    <button ref="trigger" type="button" class="core-status" :aria-expanded="opened"
+      :aria-controls="opened ? 'recorder-status-details' : undefined" @click="opened = !opened">
+      <i :class="{ online: recorder.online }"/>{{ label }}
+    </button>
+    <section v-if="opened" id="recorder-status-details" class="recorder-status-details" :aria-label="label">
+      <h2>{{ ui.recorderStatus.平台服务 }}</h2>
+      <div v-for="platform in details" :key="platform.platform" class="recorder-service-row" :title="platform.error">
+        <PlatformBadge :platform="platform.platform" decorative compact/>
+        <strong>{{ platform.label }}</strong>
+        <span v-if="platform.idle" class="recorder-service-idle">{{ platform.idle }}</span>
+        <span class="recorder-service-state" :class="{ 'recorder-status-error': platform.failed }">
+          {{ platform.status }}
         </span>
-      </span>
-      <span v-if="roomPlatforms.length" class="recorder-status-rooms">
-      <span v-for="platform in roomPlatforms" :key="platform.platform" class="recorder-platform-status" role="group" :aria-label="platform.label">
-        <span v-for="room in platform.rooms" :key="room.id" class="recorder-status-pill recorder-room-row" :class="{'is-recording':room.video===ui.common.录制中}">
-          <PlatformBadge :platform="platform.platform" decorative/>
-          <span class="recorder-status-text"><strong class="recorder-status-title" :title="room.name">{{ room.name }}</strong><span class="recorder-status-subtitle"><span :class="{'recorder-status-error':room.videoFailed}" :title="room.videoHint">{{ ui.recorderStatus.视频录制 }}{{ room.video }}</span><span aria-hidden="true">·</span><span :class="{'recorder-status-error':room.chatFailed}" :title="room.chatHint">{{ ui.recorderStatus.弹幕采集 }}{{ room.chat }}</span></span></span>
-        </span>
-      </span>
-      </span>
-      </span>
-    </span>
-  </span>
+      </div>
+      <div v-if="roomPlatforms.length" class="recorder-status-rooms" tabindex="0" role="group" :aria-label="ui.recorderStatus.直播间">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">{{ ui.recorderStatus.直播间 }}</th>
+              <th scope="col">{{ ui.recorderStatus.视频录制 }}</th>
+              <th scope="col">{{ ui.recorderStatus.弹幕采集 }}</th>
+            </tr>
+          </thead>
+          <tbody v-for="platform in roomPlatforms" :key="platform.platform" :aria-label="platform.label">
+            <tr v-for="room in platform.rooms" :key="room.id">
+              <th scope="row">
+                <div class="recorder-room-name">
+                  <PlatformBadge :platform="platform.platform" compact/>
+                  <span :title="room.name">{{ room.name }}</span>
+                </div>
+              </th>
+              <td :title="room.videoHint" :class="{ 'recorder-status-error': room.videoFailed, 'is-recording': room.video === ui.common.录制中 }">
+                {{ room.video }}
+              </td>
+              <td :title="room.chatHint" :class="{ 'recorder-status-error': room.chatFailed, 'is-connected': room.chat === ui.recorderStatus.已连接 }">
+                {{ room.chat }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
 </template>

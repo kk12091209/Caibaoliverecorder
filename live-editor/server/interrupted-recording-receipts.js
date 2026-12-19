@@ -89,7 +89,7 @@ function onlyChatEvents(text) {
   return !text.slice(offset).trim();
 }
 
-async function matchesChat(store,source,handle,stat,session,control) {
+export async function matchesIndexedChat(store,source,handle,stat,session,control,{requireClock=false}={}) {
   if (source.xml!==source.path.replace(/\.flv$/i,'.xml') || stat.size<=0n || source.xmlpos>stat.size) return false;
   const head=Buffer.alloc(Number(stat.size<16384n?stat.size:16384n));
   const {bytesRead}=await handle.read(head,0,head.length,0);
@@ -97,6 +97,11 @@ async function matchesChat(store,source,handle,stat,session,control) {
   const record=text.match(/<(BililiveRecorderRecordInfo|CaibaoRecordInfo)\s+([^>]+)\/>/);
   if (!record || !/<i>/.test(text.slice(0,record.index))) return false;
   const attrs=xmlAttributes(record[2]);
+  // The FLV may have closed while the original XML handle still accepts
+  // comments. An interrupted-file snapshot must not authorize its removal.
+  const clocked=record[1]==='BililiveRecorderRecordInfo' && attrs.cbclock==='1';
+  if (requireClock && !clocked) return false;
+  const validEnd=tail=>clocked ? tail.trim()==='</i>' : /^(?:<\/i>)?$/.test(tail.trim());
   let sameOpening;
   if (record[1]==='CaibaoRecordInfo') {
     if (!['douyin','xiaohongshu'].includes(attrs.platform) || session.room!==0) return false;
@@ -111,7 +116,10 @@ async function matchesChat(store,source,handle,stat,session,control) {
   if (initial && (initial.end>bytesRead || createHash('sha256').update(head.subarray(0,initial.end)).digest('hex')!==initial.sha256)) return false;
   if (!source.xmlpos) {
     if (!initial || Number(stat.size)>bytesRead || Number(stat.size)-initial.end>256) return false;
-    return /^(?:<\/i>)?$/.test(head.subarray(initial.end,bytesRead).toString('utf8').trim());
+    // A very short source may already have closed before its opening webhook
+    // was handled. Its original header digest then covers the end tag too.
+    if (clocked && initial.end===bytesRead) return /<\/i>\s*$/.test(text);
+    return validEnd(head.subarray(initial.end,bytesRead).toString('utf8'));
   }
   if (Number(stat.size)-source.xmlpos>256) return false;
   let offset=0;
@@ -137,7 +145,7 @@ async function matchesChat(store,source,handle,stat,session,control) {
   if (offset!==source.xmlpos) return false;
   const tail=Buffer.alloc(Number(stat.size)-offset);
   if ((await handle.read(tail,0,tail.length,offset)).bytesRead!==tail.length) return false;
-  return /^(?:<\/i>)?$/.test(tail.toString('utf8').trim());
+  return validEnd(tail.toString('utf8'));
 }
 
 // Run on the local first inventory only. Closing a task in a relocated library
@@ -164,7 +172,7 @@ export async function recoverInterruptedFiles(store,session,plan,control) {
       if (!stat.isFile() || stat.nlink!==1n || source.closedFingerprint!==identity || identity!==fingerprint(entry) ||
           [stat.dev,stat.ino,stat.birthtimeNs].join('/')!==source.anchor) continue;
       const matched=source.file===source.path ? await matchesVideo(store,source,handle,stat,control) :
-        source.file===source.xml && await matchesChat(store,source,handle,stat,session,control);
+        source.file===source.xml && await matchesIndexedChat(store,source,handle,stat,session,control);
       if (matched && fingerprint(await handle.stat({bigint:true}))===identity &&
           fingerprint(await checkedFile(originals,source.file))===identity) {
         entry.interruptedRecording=true;proofs.set(key,{fingerprint:identity});

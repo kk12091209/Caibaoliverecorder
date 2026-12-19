@@ -1,10 +1,11 @@
 import { stopChild } from './child-stop.js';
+import {beginAssSample,renderAss} from './dense-ass.js';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { DanmakuFonts, danmakuAssSize } from './danmaku-font.js';
 import path from 'node:path';
 import os from 'node:os';
-import { Readable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -19,15 +20,17 @@ import { detectExportEncoder, encoderArguments, softwareEncoder, videoMetadata, 
 import { TemporaryWorkspaces } from './temp-workspaces.js';
 import { deferOrphanCleanup, temporaryCleanupOptions } from './storage-cleanup.js';
 import { ExportPublication } from './export-publication.js';
+import { stopAutoPostExport } from './publication-cleanup.js';
 import { RenderCache } from './render-cache.js';
-import { RenderPipeline, visibleComments, presentationSegments, seamFramePhase, frameSpan, CPU_EXPORT_ROUTE, CPU_CHECKPOINT_SECONDS } from './render-plan.js';
+import { RenderPipeline, visibleComments, presentationSegments, seamFramePhase, frameSpan, CPU_EXPORT_ROUTE, CPU_CHECKPOINT_SECONDS, DANMAKU_MOTION_VERSION } from './render-plan.js';
 import { danmakuGeometry, assOpacity, savedDanmakuStyle, normalizedDanmakuStyle, danmakuDuration } from '../shared/danmaku-style.js';
 import { savedRecordingStyle, originalRecordingStyle, blockCameraEvents } from '../shared/recording-style.js';
 import { recordingLayoutFilter } from './recording-layout.js';
 import { chatRate } from './chat-rules.js';
 import { scrollingTracks, danmakuText } from '../shared/danmaku-tracks.js';
 import { PreviewRequests, previewCancelled } from './preview-requests.js';
-import {PREVIEW_WINDOW_SECONDS,previewSourceAt} from '../shared/preview-position.js';
+import {PREVIEW_WINDOW_SECONDS,previewFrameAt,previewSourceAt} from '../shared/preview-position.js';
+import {sourcePlaybackEnd} from '../shared/recording-seams.js';
 import { linkmicAss } from './linkmic.js';
 import {freezeLinkmicEvents,restoreLinkmicEvents} from './export-linkmic-snapshot.js';
 import { avatarBudgetExceeded, avatarFilter, radioBackdropFilter } from './linkmic-avatars.js';
@@ -46,7 +49,20 @@ import {giftIconFilter} from './gift-icons.js';
 import {GIFT_LAYOUT_VERSION,savedGiftStyle} from '../shared/gifts.js';
 import {savedHighlightStyle} from '../shared/highlight-style.js';
 
-function assTime(t) { t = Math.max(0, t); const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60; return `${h}:${String(m).padStart(2,'0')}:${(t%60).toFixed(2).padStart(5,'0')}`; }
+export function presentationClock(sources,source,start,end,base,rate,{danmaku=false}={}) {
+  const span=frameSpan(start,end,rate),phase=seamFramePhase(sources,source,rate);
+  // fps sets TB to 1/rate. Subtracting a non-frame-aligned keyframe there
+  // would shift the entire subtitle clock by up to one frame at a seam.
+  return `settb=AVTB,setpts=PTS+(${base+phase})/TB,tpad=stop_mode=clone:stop_duration=0.2,fps=fps=${rate}:start_time=${span.from}:round=near,trim=start=${span.from}:end=${span.to},${danmaku?'settb=AVTB,':''}setpts=PTS-${base}/TB`;
+}
+
+const assDigits = Array.from({length: 100}, (_, n) => String(n).padStart(2, '0'));
+const pad = value => assDigits[value] ?? String(value).padStart(2, '0');
+const assHex = Array.from({length: 256}, (_, n) => n.toString(16).toUpperCase().padStart(2, '0'));
+function assTime(centiseconds) {
+  const seconds=Math.floor(centiseconds/100);
+  return `${Math.floor(seconds/3600)}:${pad(Math.floor(seconds/60)%60)}:${pad(seconds%60)}.${pad(centiseconds%100)}`;
+}
 export function assText(messages, width = 1280, height = 720, font = null, style,highlightStyle) {
   const geometry=danmakuGeometry(height,style),{size,lineHeight,top,lanes:laneCount}=geometry,alpha=assOpacity(style),shadowAlpha=assOpacity(style,128);
   const clip=geometry.clipTop>0||geometry.clipBottom<height?`\\clip(0,${Math.ceil(geometry.clipTop)},${width},${Math.floor(geometry.clipBottom)})`:'';
@@ -54,15 +70,20 @@ export function assText(messages, width = 1280, height = 720, font = null, style
   const planned=messages.every(m=>Number.isInteger(m.lane)&&m.lane>=0&&m.lane<laneCount&&Number.isFinite(m.textWidth)&&m.textWidth>0)?messages:scrollingTracks(messages,{width,height,...geometry,duration:danmakuDuration(style),font,highlightStyle});
   return head + planned.map(m => {
     const seconds=Number.isFinite(m.end)?m.end-m.time:danmakuDuration(style);
-    if(m.time+seconds<=0)return '';
+    // Dialogue times have centisecond precision, but move offsets are in ms.
+    // Enclose the complete motion without rounding its endpoints to 10 ms.
+    const startMs=Math.max(0,Math.round(m.time*1000)),endMs=Math.round((m.time+seconds)*1000);
+    if(endMs<=startMs)return '';
+    const startCs=Math.floor(startMs/10),endCs=Math.ceil(endMs/10);
     const lane=m.lane,content=danmakuText(m.text),xEnd=-m.textWidth,y=Number.isFinite(m.y)?m.y:top+lane*lineHeight;
     const delay=m.entryDelay||0,elapsed=Math.max(0,-m.time),speed=(width+m.textWidth)/(seconds-delay);
     const startX=width-Math.max(0,elapsed-delay)*speed;
-    const movement=delay?`,${Math.round(Math.max(0,delay-elapsed)*1000)},${Math.round((seconds-elapsed)*1000)}`:'';
+    const t1=Math.max(0,Math.round((m.time+delay)*1000)-startCs*10),t2=endMs-startCs*10;
+    const movement=delay||t1||t2%10?`,${t1},${t2}`:'';
     const highlighted=m.highlighted===true,color=Number.isFinite(m.renderColor)?m.renderColor:16777215;
-    const bgr=[color&255,color>>8&255,color>>16&255].map(v=>v.toString(16).padStart(2,'0')).join('').toUpperCase();
+    const bgr=highlighted ? assHex[color&255]+assHex[color>>8&255]+assHex[color>>16&255] : '';
     const decoration=`${Number.isFinite(m.fontSize)?'\\fs'+danmakuAssSize(m.fontSize,font):''}${highlighted?'\\1c&H'+bgr+'&':''}`;
-    return `Dialogue: 0,${assTime(m.time)},${assTime(m.time+seconds)},Default,,0,0,0,,{\\move(${startX},${y},${xEnd},${y}${movement})${clip}${decoration}}${content}\n`;
+    return `Dialogue: 0,${assTime(startCs)},${assTime(endCs)},Default,,0,0,0,,{\\move(${startX},${y},${xEnd},${y}${movement})${clip}${decoration}}${content}\n`;
   }).join('');
 }
 
@@ -132,17 +153,25 @@ export class Media {
   async cancelExport(id) {
     const row=this.store.get('SELECT * FROM jobs WHERE id=?',id);
     if(!row)throw new Error('导出任务不存在。');
-    if(['cancelled','canceled'].includes(row.status))return {ok:true,status:'cancelled'};
+    if(['cancelled','canceled'].includes(row.status)){
+      stopAutoPostExport(this.store,row,{cancelled:true});
+      return {ok:true,status:'cancelled'};
+    }
+    const operation=this.exportOperations.get(id);
+    if(row.status!=='queued'&&(!['running','finalizing','cancelling'].includes(row.status)||!operation)){
+      throw new Error(row.status==='saving'?'成片正在保存，完成后可删除。':'该导出任务当前无法取消。');
+    }
+    this.store.transaction(()=>{
+      const status=row.status==='queued'?'cancelled':'cancelling';
+      if(!this.store.run("UPDATE jobs SET status=?,error='' WHERE id=? AND status=?",status,id,row.status).changes)throw new Error('导出状态已变化，请重新确认。');
+      stopAutoPostExport(this.store,row,{cancelled:true});
+    });
     if(row.status==='queued') {
-      this.store.run("UPDATE jobs SET status='cancelled',error='' WHERE id=? AND status='queued'",id);
       const handoff=this.preparationHandoffs?.get(id);this.preparationHandoffs?.delete(id);await handoff?.release(id);
       const job=JSON.parse(row.data);await this.checkpoints?.discard(job);this.persistExportJob(job);
       await this.releaseReservation(job);
       return {ok:true,status:'cancelled'};
     }
-    const operation=this.exportOperations.get(id);
-    if(!['running','finalizing','cancelling'].includes(row.status)||!operation)throw new Error(row.status==='saving'?'成片正在保存，完成后可删除。':'该导出任务当前无法取消。');
-    this.store.run("UPDATE jobs SET status='cancelling',error='' WHERE id=?",id);
     operation.controller.abort();
     await operation.done.catch(()=>{});
     this.store.run("UPDATE jobs SET status='cancelled',error='' WHERE id=? AND status='cancelling'",id);
@@ -229,15 +258,18 @@ export class Media {
     child.once('close',()=>this.temporaryWorkspaces.childExited(ticket,child.pid));
     return child;
   }
+  schedulingLane(kind) {
+    const operation=this.exportContext?.getStore()||this.preparationContext?.getStore();
+    if(kind!=='interactive'&&(operation?.automatic||operation?.job?.autoPost))return 'automatic';
+    return kind==='background'&&operation?.live?'live-background':kind;
+  }
   scheduled(kind,signal,work,stage=kind) {
     if(this.closed)return Promise.reject(new Error('视频服务已关闭。'));
     this.scheduler??=new MediaScheduler({recording:()=>this.isRecording?.()===true,automaticAllowed:()=>this.canStartAutomaticMedia(),
       backgroundLimit:()=>Math.max(1,...[...(this.backgroundBatches||[])].map(batch=>batch.capacity)),
       foregroundLimit:()=>Math.max(2,...[...(this.foregroundBatches||[])].map(batch=>batch.capacity))});
     const operation=this.exportContext?.getStore()||this.preparationContext?.getStore();
-    if(kind!=='interactive'&&(operation?.automatic||operation?.job?.autoPost))kind='automatic';
-    if(kind==='background'&&operation?.live)kind='live-background';
-    return this.scheduler.run(kind,signal,work,({waitMs,workMs})=>{
+    return this.scheduler.run(this.schedulingLane(kind),signal,work,({waitMs,workMs})=>{
       if(!operation)return;
       const timings=operation.stages[stage]??={count:0,waitMs:0,workMs:0};
       timings.count++;timings.waitMs+=Math.round(waitMs);timings.workMs+=Math.round(workMs);
@@ -246,7 +278,10 @@ export class Media {
   process(args, options={}) {
     const signal=Media.prototype.exportSignal.call(this,options.signal),{background,interactive}=options;
     return this.scheduled(interactive?'interactive':background?'background':'foreground',signal,
-      ()=>this.processInternal(args,{...options,signal}),options.stage||'media');
+      ()=>{
+        options.parallelAss?.checkStart();
+        return this.processInternal(args,{...options,signal});
+      },options.stage||'media');
   }
   async processExportVideo(args, options) {
     const index=args.findIndex(arg=>arg==='-vf'||arg==='-filter_complex');
@@ -261,7 +296,7 @@ export class Media {
       await fs.unlink(location).catch(()=>{});
     }
   }
-  processInternal(args, { input, output, signal, progress, cwd, background=false, interactive=false, idleMs=120000 } = {}) {
+  processInternal(args, { input, output, signal, progress, cwd, background=false, interactive=false, idleMs=120000, parallelAss } = {}) {
     signal=Media.prototype.exportSignal.call(this,signal);
     const exportSignal=this.exportContext?.getStore()?.controller.signal;
     if(this.closed)return Promise.reject(new Error('视频服务已关闭。'));
@@ -307,6 +342,21 @@ export class Media {
     signal?.addEventListener('abort', abort, { once: true });
     const touch=()=>{if(ioController.signal.aborted)return;clearTimeout(idleTimer);idleTimer=setTimeout(()=>{stalled=true;abort();},idleMs);idleTimer.unref?.();};
     const progressPipe=args.some((value,index)=>value==='-progress'&&args[index+1]==='pipe:2')?child.stderr:child.stdio[3];
+    // An in-flight filter graph cannot change width without restarting its
+    // encoder. Yield CPU on genuine progress notifications instead. No new
+    // polling timer, no lost output and no effect on the recorder process.
+    if (parallelAss && progressPipe) {
+      const yieldOnPressure=()=>{
+        if (child.killed || child.exitCode!=null || child.signalCode!=null || !child.pid) return;
+        try {
+          if (!parallelAss.shouldYield()) return;
+          progressPipe.off('data',yieldOnPressure);
+          os.setPriority(child.pid,os.constants.priority.PRIORITY_LOW);
+        } catch { /* Scheduling is best effort and must never fail an export. */ }
+      };
+      progressPipe.on('data',yieldOnPressure);
+      child.once('close',()=>progressPipe.off('data',yieldOnPressure));
+    }
     progressPipe?.on('data',bytes=>{tail+=bytes;const lines=tail.split('\n');tail=lines.pop().slice(-1000);for(const line of lines){const match=/^(frame|out_time_us|total_size)=(\d+)$/.exec(line);if(match&&counters.get(match[1])!==match[2]){counters.set(match[1],match[2]);touch();}}});
     touch();
     const inputDone = inputStream ? pipeline(inputStream, child.stdin).catch(e => { if (!['EPIPE','ERR_STREAM_DESTROYED','ERR_STREAM_PREMATURE_CLOSE'].includes(e.code) && !signal?.aborted) { stopChild(child); throw e; } }) : (child.stdin.end(), Promise.resolve());
@@ -398,9 +448,9 @@ export class Media {
     }catch(e){if(e.code==='ENOENT')throw new Error('内部素材片段缺失，无法读取视频信息。请恢复该素材的内部文件后再导出。');throw e;}
     finally{await this.temporaryWorkspaces.finish(dir);}
   }
-  async preview(sessionId, start, response, signal, {client,sequence}={}) {
-    if(client)return this.previewRequests.run(client,sequence,sessionId,signal,activeSignal=>this.previewInternal(sessionId,start,response,activeSignal));
-    return this.previewInternal(sessionId,start,response,signal);
+  async preview(sessionId, start, response, signal, {client,sequence,frame=false}={}) {
+    if(client)return this.previewRequests.run(client,sequence,sessionId,signal,activeSignal=>this.previewInternal(sessionId,start,response,activeSignal,frame));
+    return this.previewInternal(sessionId,start,response,signal,frame);
   }
   async previewVideoGeometry(source,start,end,signal) {
     const normal="scale=w='min(1280,iw)':h=-2";
@@ -414,7 +464,56 @@ export class Media {
     const {width,height}=exportPictureSize(info,[source],events,[{start,end}]);
     return width===720&&height===1280?videoGeometryFilter(info,width,height)||normal:normal;
   }
-  async previewInternal(sessionId, start, response, signal) {
+  async previewPicture(source,start,signal) {
+    const end=sourcePlaybackEnd(source);
+    const fps=source.metadata?.fps;
+    const window=fps>0?Math.max(.5,Math.min(4,2/fps)):1.25;
+    const seamEnd=source.seamToNext;
+    const hasSeamHead=this.store.sources(source.session).some(previous=>previous.seamToNext?.next===source.id);
+    const geometry=await this.previewVideoGeometry(source,start,Math.min(start+window,end),signal);
+    let precedingFrame;
+    const decode=async target=>{
+      const fromHead=hasSeamHead&&target<=source.start+.0001;
+      const base=fromHead?source.start:seekBase(this.store,source.id,target);
+      if(base===undefined)return null;
+      const to=Math.min(end,start+window);
+      const input=ioSignal=>sourceStream(this.store,source.id,target,to,{
+        signal:ioSignal,wholeSource:fromHead,seamEnd,
+        onVideoPts(ms) {
+          const time=base+ms/1000;
+          if(time<target&&time<end)precedingFrame=Math.max(precedingFrame??source.start,time);
+        }
+      });
+      const chunks=[];
+      let length=0,frameTime;
+      const output=new Writable({write(chunk,_,callback){
+        length+=chunk.length;
+        if(length>2*1024*1024){callback(new Error('预览图片过大。'));return;}
+        chunks.push(chunk);
+        callback();
+      }});
+      const from=Math.max(0,target-base-.0001).toFixed(4);
+      await this.process(['-loglevel','info','-copyts','-fflags','+genpts','-probesize','1000000','-analyzeduration','1000000',
+        '-threads','2','-f','flv','-i','pipe:0','-map','0:v:0',
+        '-vf',`select='gte(t,${from})',showinfo,${geometry},scale=w='min(480,iw)':h=-2`,
+        '-frames:v','1','-c:v','mjpeg','-pix_fmt','yuvj420p','-q:v','4','-threads','1','-f','image2pipe','pipe:1'],{
+        input,output,signal,interactive:true,
+        progress(log){
+          const pts=/showinfo[^\n]*\bn:\s*0\s+pts:\s*-?\d+\s+pts_time:\s*([-+\d.eE]+)/.exec(log)?.[1];
+          if(pts!==undefined&&Number.isFinite(Number(pts)))frameTime=base+Number(pts);
+        }
+      });
+      if(signal.aborted)throw previewCancelled();
+      const jpeg=Buffer.concat(chunks,length);
+      if(!Number.isFinite(frameTime)||frameTime>=end||length<4||jpeg.readUInt16BE(0)!==0xffd8||jpeg.readUInt16BE(length-2)!==0xffd9)return null;
+      return {jpeg,time:frameTime};
+    };
+    const picture=await decode(start);
+    if(picture)return picture;
+    const previous=precedingFrame??Math.max(source.start,start-window);
+    return previous<start?decode(previous):null;
+  }
+  async previewInternal(sessionId, start, response, signal, frame=false) {
     if(signal?.aborted)throw previewCancelled();
     this.assertSessionAvailable(sessionId);
     while(this.previews.size>=3){
@@ -440,7 +539,19 @@ export class Media {
         this.assertSessionAvailable(sessionId);
         sources=this.store.sources(sessionId);
       }
-      const {source,time}=previewSourceAt(sources,start,.05);
+      const {source,time}=frame?previewFrameAt(sources,start):previewSourceAt(sources,start,.05);
+      if(frame) {
+        const picture=source?await this.previewPicture(source,time,signal):null;
+        if(signal.aborted)throw previewCancelled();
+        this.assertSessionAvailable(sessionId);
+        if(!picture){response.writeHead(204,{'Cache-Control':'no-store'});response.end();return;}
+        response.writeHead(200,{
+          'Content-Type':'image/jpeg','Content-Length':picture.jpeg.length,'Cache-Control':'no-store',
+          'X-Content-Type-Options':'nosniff','X-Caibo-Frame-Time':picture.time.toFixed(4)
+        });
+        response.end(picture.jpeg);
+        return;
+      }
       start=time;
       if (!source) throw new Error('所选位置暂未录到画面，或处于直播断流区间。');
       const hasSeamHead=sources.some(previous=>previous.seamToNext?.next===source.id);
@@ -453,15 +564,16 @@ export class Media {
       const previewGeometry=await this.previewVideoGeometry(source,start,end,signal);
       if(signal.aborted)throw previewCancelled();
       this.assertSessionAvailable(sessionId);
+      const input=ioSignal=>sourceStream(this.store,source.id,readFromHead?source.start:start,to,{follow:true,signal:ioSignal,wholeSource:readFromHead,seamEnd});
+      const args=['-fflags','+genpts','-probesize','1000000','-analyzeduration','1000000','-f','flv','-i','pipe:0','-ss',String(Math.max(0,start-base))];
       // Let the first video bytes send the headers. Cancellation can still
       // happen while waiting for the scheduler's interactive encoder slot.
       response.setHeader('Content-Type','video/mp4');
       response.setHeader('Cache-Control','no-store');
       response.setHeader('X-Content-Type-Options','nosniff');
-      await this.process(['-fflags','+genpts','-probesize','1000000','-analyzeduration','1000000','-f','flv','-i','pipe:0','-ss',String(Math.max(0,start-base)),
-        '-t',String(PREVIEW_WINDOW_SECONDS),'-map','0:v:0','-map','0:a:0?','-vf',previewGeometry,'-c:v','libx264','-preset','ultrafast','-crf','24','-threads','2','-pix_fmt','yuv420p','-g','30','-bf','0',
-        '-c:a','aac','-b:a','128k','-movflags','frag_keyframe+empty_moov+default_base_moof','-flush_packets','1','-f','mp4','pipe:1'],
-      {input:ioSignal=>sourceStream(this.store,source.id,readFromHead?source.start:start,to,{follow:true,signal:ioSignal,wholeSource:readFromHead,seamEnd}),output:response,signal,interactive:true});
+      const output=['-t',String(PREVIEW_WINDOW_SECONDS),'-map','0:v:0','-map','0:a:0?','-vf',previewGeometry,'-c:v','libx264','-preset','ultrafast','-crf','24','-threads','2','-pix_fmt','yuv420p','-g','30','-bf','0',
+          '-c:a','aac','-b:a','128k','-movflags','frag_keyframe+empty_moov+default_base_moof','-flush_packets','1','-f','mp4','pipe:1'];
+      await this.process([...args,...output],{input,output:response,signal,interactive:true});
     } catch(error) {
       if(signal.aborted && error?.code!=='PREVIEW_CANCELLED' &&
         (error?.name==='AbortError'||error?.code==='ABORT_ERR'))throw previewCancelled();
@@ -601,6 +713,9 @@ export class Media {
       }
     } finally {this.processing=false;}
   }
+  async recoverExportStage(job) {
+    return await this.publication.recoverStage(job) ?? this.checkpoints.recoverStaging(job);
+  }
   async recoverPendingSaves() {
     for(const row of this.store.all("SELECT id,status,data FROM jobs WHERE status IN ('failed','saving','save_failed','finalizing','running','interrupted') OR (status='done' AND data LIKE '%replacedStages%')")) {
       if(this.closed)break;
@@ -609,21 +724,38 @@ export class Media {
         if(job.replacedStages?.length&&await this.publication.verifyPublished(job))await this.cleanReplacedStages(job);
         continue;
       }
+      const saving=row.status==='saving'||row.status==='save_failed'||!!job.pendingPublication||!!job.publishedFiles?.length;
       try {
-      const pending=await this.publication.recoverStage(job);
+      const pending=await this.recoverExportStage(job);
       if(this.closed)break;
       if(!pending) {
-        if(await this.publication.verifyPublished(job)&&!this.closed)await this.completeSave(job);
+        if(await this.publication.verifyPublished(job)){
+          if(!this.closed)await this.completeSave(job);
+        }else if(saving){
+          // No verified receipt: retain any surviving output and stop reporting a live writer.
+          delete job.resumeOnLaunch;
+          job.canRetrySave=false;
+          this.store.run("UPDATE jobs SET status='save_failed',data=?,error=? WHERE id=?",JSON.stringify(job),
+            '保存中断，无法核实成片。请检查暂存文件和导出目录。',row.id);
+        }else if(row.status==='finalizing'){
+          // The muxer was interrupted before publication. Resume only the
+          // original checkpointed job, otherwise leave a manual retry.
+          const resume=job.resumeOnLaunch===true&&job.processingRecovery?.version===1;
+          this.store.run('UPDATE jobs SET status=?,error=? WHERE id=?',resume?'interrupted':'failed',
+            '上次导出在合并时中断，可继续导出。',row.id);
+        }
         continue;
       }
       const stage=await this.publication.stagedFiles(job,pending);
       job.pendingPublication=pending;job.canRetrySave=stage==='complete'||stage==='publishing';
+      if(!job.canRetrySave)delete job.resumeOnLaunch;
       const message=stage==='changed'?'暂存成片已被更改，请先检查文件。':job.canRetrySave?'视频已处理完成，请重试保存。':'暂存成片不完整，请从原素材重新导出。';
       this.store.run("UPDATE jobs SET status='save_failed',progress=.98,data=?,error=? WHERE id=?",JSON.stringify(job),message,row.id);
       }catch(error){if(!this.closed){
         let retry=false;try{retry=(await this.publication.recoveryIntent(job.pendingPublication?.directory||job.processingRecovery?.directory,row.id))?.phase==='staging';}catch{}
         job.canRetrySave=retry;
-        this.store.run('UPDATE jobs SET status=?,data=?,error=? WHERE id=?',retry?'save_failed':'failed',JSON.stringify(job),'恢复未完成，暂存文件已保留：'+error.message,row.id);
+        if(!retry)delete job.resumeOnLaunch;
+        this.store.run('UPDATE jobs SET status=?,data=?,error=? WHERE id=?',retry||saving?'save_failed':'failed',JSON.stringify(job),'恢复未完成，暂存文件已保留：'+error.message,row.id);
         this.store.diagnostics?.record('任务恢复',error,{level:'警告'});
       }}
     }
@@ -649,15 +781,17 @@ export class Media {
       const job=this.store.jobDetails(row);
       if(job.recoveryInvalid)continue;
       if(job.resumeOnLaunch!==true)continue;
-      if((job.recoveryAttempts||0)>=3){delete job.resumeOnLaunch;this.store.run("UPDATE jobs SET status='failed',error='导出已多次异常中断，请检查设备与磁盘后点击继续导出。',data=? WHERE id=?",JSON.stringify(job),row.id);continue;}
+      const stalled=row.status==='save_failed'?'save_failed':'failed';
+      if((job.recoveryAttempts||0)>=3){delete job.resumeOnLaunch;this.store.run("UPDATE jobs SET status=?,error='导出已多次异常中断，请检查设备与磁盘后点击继续导出。',data=? WHERE id=?",stalled,JSON.stringify(job),row.id);continue;}
       if(!this.store.session(job.session)){
         delete job.resumeOnLaunch;
-        this.store.run("UPDATE jobs SET status='failed',error='素材不存在，无法恢复导出。',data=? WHERE id=?",JSON.stringify(job),row.id);continue;
+        this.store.run("UPDATE jobs SET status=?,error='素材不存在，无法恢复导出。',data=? WHERE id=?",stalled,JSON.stringify(job),row.id);continue;
       }
       if(row.status==='save_failed'){
         try{await this.retrySave(row.id);}catch(error){delete job.resumeOnLaunch;this.store.run("UPDATE jobs SET data=?,error=? WHERE id=?",JSON.stringify(job),error.message,row.id);}continue;
       }
       try{
+        await this.checkpoints.forgetMissing(job);
         job.recoveryAttempts=(job.recoveryAttempts||0)+1;
         const occupied=async file=>{try{await fs.access(file);return true;}catch(error){if(error.code==='ENOENT')return false;throw error;}};
         if(job.scope==='full'||!job.output||await occupied(job.output.file)||job.output.danmakuFile&&await occupied(job.output.danmakuFile)){
@@ -698,10 +832,12 @@ export class Media {
     if(!row||!['failed','interrupted','save_failed'].includes(row.status)||this.exportOperations.has(id)||this.retrying.has(id)||this.saves.has(id))throw new Error('该任务当前不能重试导出。');
     const job=this.store.jobDetails(row);if(job.recoveryInvalid)throw new Error('任务记录损坏，请重新创建导出。');
     this.assertSessionAvailable(job.session);
-    const pending=await this.publication.recoverStage(job);
+    const pending=await this.recoverExportStage(job);
     const stageState=pending&&await this.publication.stagedFiles(job,pending);
     if(stageState==='changed')throw new Error('暂存成片已被更改，已保留文件，请检查后重试。');
     const replaceStage=stageState==='partial'||stageState==='missing';
+    const saving=row.status==='save_failed'||!!job.pendingPublication||!!job.publishedFiles?.length;
+    const rebuild=!pending&&!saving&&await this.checkpoints.forgetMissing(job);
     // Recheck after async filesystem validation: a second request may already
     // have claimed this job, or a deletion may have removed the material.
     this.assertSessionAvailable(job.session);
@@ -709,7 +845,7 @@ export class Media {
     if(!['failed','interrupted','save_failed'].includes(this.store.get('SELECT status FROM jobs WHERE id=?',id)?.status))throw new Error('任务已开始恢复，请等待完成。');
     if (this.retrying.has(id)||this.saves.has(id)||this.store.get('SELECT data FROM jobs WHERE id=?',id)?.data!==row.data) throw new Error('任务已开始恢复，请等待完成。');
     if(pending&&!replaceStage){job.pendingPublication=pending;job.canRetrySave=true;this.store.run("UPDATE jobs SET status='save_failed',data=?,error='成片已完成，请重试保存。' WHERE id=?",JSON.stringify(job),id);return {ok:true,status:'save_failed'};}
-    if (row.status==='save_failed'||replaceStage) {
+    if (saving||replaceStage) {
       if (await this.publication.verifyPublished(job)) {
         if (this.store.get('SELECT data FROM jobs WHERE id=?',id)?.data!==row.data || this.retrying.has(id)||this.saves.has(id)) throw new Error('任务已开始恢复，请等待完成。');
         await this.completeSave(job);
@@ -744,7 +880,7 @@ export class Media {
     }
     job.recoveryAttempts=0;job.automaticRetries=0;job.resumeOnLaunch=true;job.resumedExportSteps=0;
     this.store.run("UPDATE jobs SET status='queued',error='',progress=0,data=?,file=? WHERE id=?",JSON.stringify(job),job.mode==='danmaku'?job.output?.danmakuFile||row.file:job.output?.file||row.file,id);
-    void this.work();return {ok:true,status:'queued'};
+    void this.work();return {ok:true,status:'queued',...(rebuild?{checkpointMissing:true}:{})};
   }
   async retrySaveInternal(id,input={}) {
     if(this.closed)throw new Error('视频服务已关闭。');
@@ -855,9 +991,50 @@ export class Media {
       return await this.publishEncoded(job,workDir);
     }catch(error){error.savePending=true;error.directory=workDir;throw error;}
   }
-  async selectExportEncoder() {
-    this.exportEncoder??=this.exportAcceleration==='software'?Promise.resolve(softwareEncoder()):detectExportEncoder((args,options)=>this.process(args,options));
-    return this.exportEncoder;
+  startEncoderProbe(priority,background,ownerSignal) {
+    const controller=new AbortController();
+    const signal=ownerSignal?AbortSignal.any([ownerSignal,controller.signal]):controller.signal;
+    const probe=this.encoderProbe={priority,controller,started:false};
+    // Start the per-device timeout only after admission. A queue drain may run
+    // in another export's async context, so keep the probe owner's cancellation.
+    const run=AsyncLocalStorage.bind(()=>{
+      probe.started=true;
+      return detectExportEncoder((args,options)=>this.processInternal(args,{...options,background}),{signal});
+    });
+    probe.done=this.scheduled(background?'background':'foreground',signal,run,'media').then(encoder=>{
+      if(!signal.aborted&&!this.closed&&this.encoderProbe===probe)this.exportEncoder??=Promise.resolve(encoder);
+    }).catch(error=>{
+      if(!signal.aborted)throw error;
+    }).finally(()=>{
+      if(this.encoderProbe===probe)this.encoderProbe=null;
+    });
+    return probe.done;
+  }
+  async selectExportEncoder({background=false,signal}={}) {
+    signal=this.exportSignal(signal);
+    const lane=this.schedulingLane(background?'background':'foreground');
+    const priority=['background','live-background','automatic','foreground'].indexOf(lane);
+    for(;;){
+      this.assertExportActive();
+      signal?.throwIfAborted();
+      if(this.closed)throw new Error('视频服务已关闭。');
+      if(this.exportAcceleration==='software')this.exportEncoder??=Promise.resolve(softwareEncoder());
+      if(this.exportEncoder)return this.exportEncoder;
+      const probe=this.encoderProbe;
+      if(!probe||(!probe.started&&priority>probe.priority)){
+        // A recording can hold the ordinary background lane indefinitely.
+        // Move queued detection to the caller's lane, but share a running probe.
+        probe?.controller.abort();
+        await this.startEncoderProbe(priority,background,signal);
+      }else if(signal){
+        // A waiter may leave without stopping somebody else's FFmpeg process.
+        const cancelled=Promise.withResolvers();
+        signal.addEventListener('abort',cancelled.resolve,{once:true});
+        try{await Promise.race([probe.done,cancelled.promise]);}
+        finally{signal.removeEventListener('abort',cancelled.resolve);}
+      }else await probe.done;
+      // If the owner was interrupted, the next live caller retries the probe.
+    }
   }
   selectedExportPreparation(job) {
     const preparation = this.preparation;
@@ -904,6 +1081,9 @@ export class Media {
     if(job.scope==='full')job.recordingSeamKey=recordingSeamKey(sources);
     const firstSegment=exportSegments(sources,job.ranges,job.scope)[0];
     if(!firstSegment)throw new Error('选段中没有已录制的画面。');
+    const cpuStart=process.platform==='darwin' && this.exportAcceleration!=='software' &&
+      job.mode!=='clean' && !job.autoPost && !job.gifts?.length && firstSegment.source.closed===2 &&
+      firstSegment.to-firstSegment.from>=10 && job.danmakuStyle?.fps!==30 ? beginAssSample() : undefined;
     const first=firstSegment.source,info=await this.probeSource(first,firstSegment.from);
     const sourcePlan=await sourceExportPlan(this,job,sources,info);
     const copyClean=sourcePlan.canCopyOriginal;
@@ -970,7 +1150,7 @@ export class Media {
       }
     }
     if(cpuCheckpointed()&&!(copyClean&&cleanOnly))return await exportCpu();
-    try { file=await this.encodeJob(job,encoder,{first,info,copyClean,sourcePlan}); }
+    try { file=await this.encodeJob(job,encoder,{first,info,copyClean,sourcePlan,cpuStart}); }
     catch(e) {
       this.assertExportActive();
       if(['action','temporary'].includes(mediaFailure(e)))throw e;
@@ -1057,6 +1237,7 @@ export class Media {
     const joined=segments.some((part,i)=>part.seamEnd&&part.seamEnd.next===segments[i+1]?.source.id);
     const trimMixedClip=job.scope==='clips'&&!joined&&sourcePlan.entries.some(entry=>entry.info.fps!==cleanFps);
     const profile=[width,height,!!prepared.disableStreamCopy,...(connectedDual?['connected-dual']:[]),...(bakedOnly||dual?[danmakuAssSize(1,layoutFont)]:[])];
+    if(bakedOnly||dual)profile.push({danmakuMotion:DANMAKU_MOTION_VERSION});
     if(trimMixedClip||(!bakedOnly&&cleanFps!==info.fps))profile.push({cleanFps,trimMixedClip});
     const checkpoint=await this.exportWorkspace(job,{route:'regular-v1',encoder,profile,comments:commentSignature(chatLayout||[]),segments});
     const workDir=checkpoint.directory;
@@ -1106,13 +1287,18 @@ export class Media {
           return {...event,time:event.time<=start?Math.min(event.time,start-labelPadding):event.time,
             end:event.end>=end?Math.max(event.end,end+labelPadding):event.end};
         });
+        let messages, ass='';
         if(writeDanmaku) {
-          const messages=visibleComments(chatLayout,{excluded,filterLottery:job.filterLottery!==false},start,end);
+          messages=visibleComments(chatLayout,{excluded,filterLottery:job.filterLottery!==false},start,end);
           // ASS uses the input clock, which starts at the preceding keyframe.
           const window={base,from:start,to:end};
           const gifts=giftTrack ? giftSubtitles(giftTrack,width,height,job.giftStyle,window)
             : giftAss(job.gifts||[],width,height,window);
-          await fs.writeFile(path.join(workDir,subFile),assText(messages.map(m=>({...m,time:m.time-base,end:m.end-base})),width,height,layoutFont,job.danmakuStyle)+gifts);
+          if(messages.length || gifts || sourceInfo.pixelFormat!=='yuv420p' || shownLabels.length || job.gifts?.length) {
+            const timed=base===0 ? messages : messages.map(m=>({...m,time:m.time-base,end:m.end-base}));
+            await fs.writeFile(path.join(workDir,subFile),assText(timed,width,height,layoutFont,job.danmakuStyle)+gifts);
+            ass=`ass=${subFile}${fontDirectory?':fontsdir='+fontDirectory:''}`;
+          }
         }
         const cameraEvents=blockCameraEvents(job.cameraEvents,source.id,start,end);
         const geometry=recordingLayoutFilter(cameraEvents,job.recordingStyle??originalRecordingStyle(),width,height,
@@ -1132,14 +1318,10 @@ export class Media {
         const padding=videoOnly&&!joined?',tpad=stop_mode=clone:stop_duration=0.2':'';
         const exactClean=clipInput&&singlePart&&!videoOnly&&!bakedOnly;
         const cleanTrim=exactClean?`trim=start=${start-base}:end=${end-base}`:'';
-        const presentationClock=rate=>{
-          const span=frameSpan(start,end,rate);
-          const phase=seamFramePhase(sources,source,rate);
-          return `settb=AVTB,setpts=PTS+(${base+phase})/TB,tpad=stop_mode=clone:stop_duration=0.2,fps=fps=${rate}:start_time=${span.from}:round=near,trim=start=${span.from}:end=${span.to},setpts=PTS-${base}/TB`;
-        };
-        const bakedClock=joined?presentationClock(fps):`fps=${fps}`;
+        const cleanClock=joined&&writeClean?presentationClock(sources,source,start,end,base,cleanFps):'';
+        const bakedClock=joined?presentationClock(sources,source,start,end,base,fps,{danmaku:true}):`fps=${fps}`;
         const finish=joined?',setpts=PTS-STARTPTS':padding;
-        const overlayFilter=`${bakedClock},ass=${subFile}${fontDirectory?':fontsdir='+fontDirectory:''}`+(giftFilter?','+giftFilter:'');
+        const overlayFilter=[bakedClock,ass,giftFilter].filter(Boolean).join(',');
         const mux=singlePart&&!videoOnly?['-movflags','+faststart']:[];
         const audio=videoOnly?['-an']:['-map','0:a:0?',...(copyAudio?['-c:a','copy']:['-c:a','aac','-b:a','192k'])];
         const encode=(map,file,baked=false)=>{
@@ -1153,7 +1335,7 @@ export class Media {
         let filters=[],outputs;
         if(both) {
           const bakedFilter=[overlayFilter,danmakuLabelFilter].filter(Boolean).join(',')+finish;
-          const cleanFilter=[cleanTrim,labelFilter,joined?presentationClock(cleanFps):''].filter(Boolean).join(',')||'null';
+          const cleanFilter=[cleanTrim,labelFilter,cleanClock].filter(Boolean).join(',')||'null';
           const split=cleanTrim||labelFilter||videoOnly
             ?`split=2[plain][overlay];[plain]${cleanFilter}${finish}[clean];[overlay]${bakedFilter}[danmaku]`
             :`split=2[clean][overlay];[overlay]${bakedFilter}[danmaku]`;
@@ -1162,13 +1344,23 @@ export class Media {
           outputs=[...(copyClean?copied(out):encode('[clean]',out)),...encode('[danmaku]',bakedOut,true)];
         } else if(copyClean)outputs=copied(out);
         else {
-          const chain=[cleanTrim,filter,...(writeDanmaku?[overlayFilter]:[]),labelFilter,joined&&writeClean?presentationClock(cleanFps):''].filter(Boolean).join(',');
+          const chain=[cleanTrim,filter,...(writeDanmaku?[overlayFilter]:[]),labelFilter,cleanClock].filter(Boolean).join(',');
           if(chain||videoOnly)filters=['-filter_threads','2','-vf',(chain||'null')+finish];
           outputs=encode('0:v:0',dual&&writeDanmaku?bakedOut:out,writeDanmaku);
         }
+        const parallel=ass && encoder.hardware && !job.autoPost && source.closed===2 && singlePart && !videoOnly &&
+          (bakedOnly || both) && !cleanTrim && !trimMixedClip && !job.gifts?.length && !shownLabels.length &&
+          filter==='null' && sourceInfo.pixelFormat==='yuv420p';
+        // When a clean encode is needed, retain the original split upstream of
+        // the subtitle clock. Only the overlay branch is eligible for fan-out.
+        const before=both && !copyClean ? `null,split=2[clean][overlay];[overlay]${bakedClock}` : bakedClock;
+        const spec=parallel ? {before,ass,events:messages,from:start,to:end,width,height,fps,encoder,cpuStart:prepared.cpuStart,
+          size:danmakuGeometry(height,job.danmakuStyle).size} : null;
         try{
-          await this.processExportVideo(['-stats_period','1','-progress','pipe:2','-nostats',...(joined||clipInput||trimMixedClip?['-copyts']:[]),'-fflags','+genpts','-threads','2','-f','flv','-i','pipe:0',...filters,...outputs],
-            {cwd:workDir,input:clipInput?clipInput.open():sourceStream(this.store,source.id,start,end),stage:copyClean&&job.mode==='clean'?'copy':'render',progress:log=>{
+          await renderAss(this,spec,(graph,parallelAss)=>{
+            const rendered=graph && !both ? encode('[danmaku]',out,true) : outputs;
+            return this.processExportVideo(['-stats_period','1','-progress','pipe:2','-nostats',...(joined||clipInput||trimMixedClip?['-copyts']:[]),'-fflags','+genpts','-threads','2','-f','flv','-i','pipe:0',...(graph||filters),...rendered],
+            {cwd:workDir,parallelAss,input:clipInput?clipInput.open():sourceStream(this.store,source.id,start,end),stage:copyClean&&job.mode==='clean'?'copy':'render',progress:log=>{
               if(this.closed)return;
               const matches=[...log.matchAll(/(?:^|\n)out_time_us=(\d+)/g)],seconds=Number(matches.at(-1)?.[1])/1000000;
               if(!Number.isFinite(seconds)||Date.now()-lastProgress<750)return;
@@ -1176,6 +1368,7 @@ export class Media {
               const progress=outputOffset+(start-from)+Math.max(0,Math.min(end-start,seconds));
               this.store.run('UPDATE jobs SET progress=MAX(progress,?) WHERE id=?',Math.min(.94,.01+.93*progress/totalDuration),job.id);
             }});
+          });
         }catch(error){
           if(error.code==='EXPORT_OVERLAY_EXPRESSION'){
             const layers=error.filter==='drawbox'?['连麦头像']:[

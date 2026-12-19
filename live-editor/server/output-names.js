@@ -3,9 +3,12 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 
 // Recording clocks, rather than export time or the computer's timezone, name outputs.
-const clock = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+let clock;
 function stamp(milliseconds) {
   if (!Number.isFinite(milliseconds)) throw new Error('录像开始时间无效，无法按日期命名。');
+  // Initialize the time zone data when we first name a file. Recording
+  // and indexing alone do not need a locale formatter.
+  clock ??= new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   const p = Object.fromEntries(clock.formatToParts(new Date(milliseconds)).map(p => [p.type, p.value]));
   return `${p.year}${p.month}${p.day}${p.hour}${p.minute}`;
 }

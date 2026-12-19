@@ -4,14 +4,13 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {execFileSync} from 'node:child_process';
-import {linkmicCards,linkmicEventAt,isRadioStage} from '../shared/linkmic-labels.js';
+import {linkmicCards, linkmicEventAt, isRadioStage} from '../shared/linkmic-labels.js';
 import {linkmicAss} from '../server/linkmic.js';
-import {linkmicSei} from '../server/linkmic-sei.js';
 import {avatarBudgetExceeded,avatarFilter,radioBackdropFilter} from '../server/linkmic-avatars.js';
 import {exportPictureSize} from '../server/export-plan.js';
 import {mergeRadioTimeline} from '../server/radio-roster.js';
 import {RADIO_MOTION_SECONDS,withRadioMotion} from '../server/radio-motion.js';
-import {seiTag} from './helpers/linkmic-sei.js';
+import {seiTag, linkmicSei} from './helpers/linkmic-sei.js';
 
 const participants=[
   {position:0,host:true,owner:true,name:'HOST',linkId:'owner'},

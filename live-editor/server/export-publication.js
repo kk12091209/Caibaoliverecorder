@@ -115,7 +115,7 @@ export class ExportPublication {
     if (this.busy.has(name)) throw pending(failure('SAVE_BUSY', '这个视频正在保存，请等待完成。'), workDir);
     this.busy.add(name); try { return await operation(); } finally { this.busy.delete(name); }
   }
-  async stage(job, workDir, results, {recover=false}={}) {
+  async stage(job, workDir, results, {recover=false,checkpointFiles=[]}={}) {
     return this.exclusive(workDir, async () => {
       await this.checkDirectory(workDir);
       try {
@@ -126,7 +126,7 @@ export class ExportPublication {
       if (!ID.test(job.id || '') || !['clean', 'danmaku', 'dual', undefined].includes(job.mode) || !Array.isArray(results) || !results.length || results.length > 2) throw failure('INVALID_MANIFEST', '待保存任务或成片列表无效。');
       const previous=await this.recoveryIntent(workDir,job.id);
       if(previous?.phase==='publishing')throw failure('RECOVERY_REVIEW','保存记录不完整且可能已有成片，已保留文件，请检查暂存和目标目录。');
-      const intent=previous||{version:1,phase:'staging',mode:job.mode,scope:job.scope||'clips',session:job.session,outputRoot:job.outputRoot,output:job.output,results,files:[]};
+      const intent=previous||{version:1,phase:'staging',mode:job.mode,scope:job.scope||'clips',session:job.session,outputRoot:job.outputRoot,output:job.output,results,files:checkpointFiles};
       // Retain before validation/fsync: even a full temp disk or failed intent
       // write must not cause the caller's finally to delete finished videos.
       await this.temporary.retain(workDir,job.id,{publicationIntent:intent});
@@ -137,7 +137,7 @@ export class ExportPublication {
         try { stat = await plainFile(source); } catch (error) { if (error.code === 'ENOENT') throw failure('SOURCE_MISSING', `已编码的临时视频不存在：${source}`, error); throw error; }
         if (stat.nlink !== 1n || stat.size <= 0n || stat.size > BigInt(Number.MAX_SAFE_INTEGER)) throw failure('SOURCE_INVALID', '已编码视频为空、长度异常或被共享，未开始保存。');
         const expected=intent.files.find(file=>file.temporary===result.temporary);
-        if(expected&&!matches(stat,expected))throw failure('SOURCE_CHANGED','恢复保存前成片已发生变化，已保留文件，请检查。');
+        if(expected&&(!matches(stat,expected)||expected.ctimeNs!==undefined&&String(stat.ctimeNs)!==expected.ctimeNs))throw failure('SOURCE_CHANGED','恢复保存前成片已发生变化，已保留文件，请检查。');
         await mp4Complete(source, Number(stat.size));
         const item={temporary:result.temporary,kind:job.mode==='danmaku'||result.temporary==='final-danmaku.mp4'?'danmaku':'video',...identity(stat)};
         intent.files=[...intent.files.filter(file=>file.temporary!==result.temporary),item];

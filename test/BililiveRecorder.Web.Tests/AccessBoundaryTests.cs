@@ -1,12 +1,13 @@
 using System;
 using System.IO;
 using System.Threading.Tasks;
-using AutoMapper;
 using BililiveRecorder.Core.Config.V3;
 using BililiveRecorder.Web;
+using BililiveRecorder.Web.Api;
 using BililiveRecorder.Web.Models;
 using BililiveRecorder.Web.Models.Rest;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
 using Newtonsoft.Json;
@@ -49,11 +50,56 @@ public class AccessBoundaryTests
         var config = new GlobalConfig();
         JsonConvert.DeserializeObject<SetGlobalConfig>("{\"optionalCookie\":{\"hasValue\":true,\"value\":\"SECRET_COOKIE\"}}")?.ApplyTo(config);
         config.Cookie = "SECRET_COOKIE"; config.WebHookUrls = "https://example.com/?token=SECRET_HOOK";
-        var mapper = new MapperConfiguration(c => c.AddProfile<DataMappingProfile>()).CreateMapper();
-        var output = JsonConvert.SerializeObject(mapper.Map<GlobalConfigDto>(config));
+        var output = JsonConvert.SerializeObject(GlobalConfigDto.FromConfig(config));
         Assert.DoesNotContain("SECRET", output); Assert.DoesNotContain("OptionalCookie", output); Assert.DoesNotContain("OptionalWebHook", output);
         new SetGlobalConfig().ApplyTo(config); Assert.Equal("SECRET_COOKIE", config.Cookie);
         Assert.NotNull(typeof(SetGlobalConfig).GetProperty("OptionalCookie"));
+    }
+
+    [Fact]
+    public void FileNameTemplateKeepsExplicitContextAndAllowsAnOmittedContext()
+    {
+        var controller = new MiscController();
+        var output = controller.GenerateFileName(new GenerateFileNameInput
+        {
+            Template = "{{ roomId }}-{{ json.label }}.flv",
+            Context = new FileNameTemplateContextDto { RoomId = 123, Json = "{\"label\":\"test\"}" },
+        }).Value;
+        Assert.Contains("123-test", output.RelativePath);
+        var defaultOutput = controller.GenerateFileName(new GenerateFileNameInput { Template = "fixture.flv" }).Value;
+        Assert.Contains("fixture", defaultOutput.RelativePath);
+    }
+
+    [Fact]
+    public async Task TheInternalWebUiStillRewritesScriptsAndKeepsTheRouteAsync()
+    {
+        var root = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString());
+        Directory.CreateDirectory(Path.Combine(root, "ui"));
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "ui", "index.html"),
+                "<!doctype html><html><head><script type=\"module\" src=\"/ui/app.js\"></script><link rel=\"stylesheet\" href=\"/ui/app.css\"></head><body><main></main></body></html>");
+            File.WriteAllText(Path.Combine(root, ".webui_injection.js"), "window.fixtureLoaded = true;");
+            using var provider = new PhysicalFileProvider(root,
+                Microsoft.Extensions.FileProviders.Physical.ExclusionFilters.None);
+            using var responseBody = new MemoryStream();
+            var http = new DefaultHttpContext();
+            http.Request.Path = "/ui/room";
+            http.Response.Body = responseBody;
+            var controller = new DynamicHtmlController(new CompositeFileProvider(provider))
+            {
+                ControllerContext = new ControllerContext { HttpContext = http },
+            };
+            await controller.GetWebUIAsync();
+            Assert.Equal(200, http.Response.StatusCode);
+            var html = System.Text.Encoding.UTF8.GetString(responseBody.ToArray());
+            Assert.Contains("<template id=\"delayed-init\">", html);
+            Assert.Contains("src=\"/ui/app.js\"", html);
+            Assert.Contains("href=\"/ui/app.css\"", html);
+            Assert.Contains("data-href=\"/room\"", html);
+            Assert.Contains("fixtureLoaded", html);
+        }
+        finally { Directory.Delete(root, true); }
     }
     [Fact]
     public void FileBrowserHidesConfigurationBackupsLogsAndLinksButKeepsMedia()

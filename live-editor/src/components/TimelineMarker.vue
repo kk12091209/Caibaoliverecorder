@@ -3,7 +3,7 @@ import { ui } from '../../shared/ui-copy.js';
 
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue';
 import { windowPercent,edgeVelocity,panWindow } from '../timeline-signals.js';
-import { formatFrameTime } from '../video-time.js';
+import { formatVideoTime } from '../video-time.js';
 
 const props=defineProps({kind:String,time:Number,from:Number,to:Number,min:{type:Number,default:0},max:Number,duration:Number,fps:{type:Number,default:30},disabled:Boolean,pending:Boolean});
 const emit=defineEmits(['change','commit','start','end','pan']);
@@ -16,7 +16,7 @@ function change(time){const {min,max}=bounds();const value=Math.max(min,Math.min
 function down(event){
   if(props.disabled||event.button!==0)return;
   const rect=handle.value.parentElement.getBoundingClientRect();if(!(rect.width>0&&props.to>props.from))return;
-  drag={pointer:event.pointerId,x:event.clientX,time:props.time,original:props.time,scale:(props.to-props.from)/rect.width,from:props.from,to:props.to,clientX:event.clientX,last:performance.now()};
+  drag={pointer:event.pointerId,x:event.clientX,time:props.time,original:props.time,scale:(props.to-props.from)/rect.width,clientX:event.clientX,last:performance.now()};
   dragging.value=true;handle.value.setPointerCapture(event.pointerId);handle.value.focus({preventScroll:true});emit('start');frame=requestAnimationFrame(tick);
 }
 function move(event){
@@ -53,7 +53,7 @@ onBeforeUnmount(()=>{window.removeEventListener('blur',blur);blur();cancelAnimat
 </script>
 
 <template>
-  <div ref="handle" class="timeline-marker" :class="['marker-'+kind,{nearend:percent>80,dragging}]" :style="{left:percent+'%'}" role="slider" :tabindex="disabled?-1:0" :aria-label="label+ui.timeline.标记" aria-orientation="horizontal" :aria-valuemin="min" :aria-valuemax="max" :aria-valuenow="time" :aria-valuetext="formatFrameTime(time,fps)" :aria-disabled="disabled" :title="label+' '+formatFrameTime(time,fps)+ui.timeline.标记拖动提示" @pointerdown.stop.prevent="down" @pointermove.stop="move" @pointerup.stop="finish($event)" @pointercancel.stop="finish($event,true)" @lostpointercapture="finish($event,true)" @keydown.stop="key">
+  <div ref="handle" class="timeline-marker" :class="['marker-'+kind,{nearend:percent>80,dragging}]" :style="{left:percent+'%'}" role="slider" :tabindex="disabled?-1:0" :aria-label="label+ui.timeline.标记" aria-orientation="horizontal" :aria-valuemin="min" :aria-valuemax="max" :aria-valuenow="time" :aria-valuetext="formatVideoTime(time)" :aria-disabled="disabled" :title="label+' '+formatVideoTime(time)+ui.timeline.标记拖动提示" @pointerdown.stop.prevent="down" @pointermove.stop="move" @pointerup.stop="finish($event)" @pointercancel.stop="finish($event,true)" @lostpointercapture="finish($event,true)" @keydown.stop="key">
     <span>{{ label }}</span>
   </div>
 </template>

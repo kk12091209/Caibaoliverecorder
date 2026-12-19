@@ -110,6 +110,11 @@ export function xiaohongshuMetadata(state,expectedRoom){
     title:String(room.roomTitle||host?.nickName||'小红书直播').slice(0,300),streaming,stream:streams[0]||null,streams};
 }
 
+function endedWithoutIdentity(state) {
+  const live=state?.liveStream,room=live?.roomData?.roomInfo;
+  return live?.liveStatus==='end'&&room?.status===3&&!room.roomId&&!room.deeplink;
+}
+
 export class XiaohongshuResolver{
   constructor({request=fetch,session}={}){this.request=request;this.session=session;}
   async page(input,{signal=AbortSignal.timeout(12000)}={}){
@@ -153,8 +158,7 @@ export class XiaohongshuResolver{
     const path=page.url.pathname.match(/^\/(?:hina\/)?livestream\/(?:[A-Za-z_][A-Za-z0-9_-]{0,79}\/)?([1-9]\d{0,19})(?:\/\d{1,10})?\/?$/);
     if(!path)throw Error('请使用小红书直播或用户主页链接。');
     const hint=page.url.searchParams.get('host_id');
-    const live=page.state?.liveStream,room=live?.roomData?.roomInfo;
-    if(live?.liveStatus==='end'&&room?.status===3&&!room.roomId&&!room.deeplink){
+    if(endedWithoutIdentity(page.state)){
       // Ended shares can omit all current-room identity. Treat the host hint
       // like a pasted profile URL: a future lookup must verify the current room.
       if(userId(hint))return {kind:'profile',uid:hint,name:'小红书主播（待确认）'};
@@ -169,6 +173,12 @@ export class XiaohongshuResolver{
   async room(id,options){
     if(!decimal(id))throw Error('小红书直播间编号无效。');
     const page=await this.page('https://www.xiaohongshu.com/livestream/'+id,options);
+    // An empty ended page cannot identify a broadcaster or authorize a capture.
+    // Only the exact requested room can provide supporting evidence of an end.
+    if(page.url.hostname==='www.xiaohongshu.com' && page.url.pathname.replace(/\/$/,'')==='/livestream/'+id &&
+        endedWithoutIdentity(page.state)){
+      throw Object.assign(Error('小红书直播间已显示结束，等待核验主播状态。'),{code:'XHS_ROOM_ENDED'});
+    }
     return xiaohongshuMetadata(page.state,id);
   }
 }
