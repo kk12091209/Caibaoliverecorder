@@ -2,6 +2,7 @@
 import { ui } from '../../shared/ui-copy.js';
 
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue';
+import { bindVideoEvents } from '../video-events.js';
 import { isRadioStage, linkmicCards, linkmicEventAt, radioColors } from '../../shared/linkmic-labels.js';
 import { containedVideoFrame } from '../../shared/video-geometry.js';
 import { RADIO_HEIGHT, RADIO_WIDTH, radioIdentity } from '../../shared/radio-layout.js';
@@ -10,7 +11,6 @@ const props=defineProps({session:String,video:Object,base:{type:Number,default:0
 const emit=defineEmits(['cameras']);
 const surface=ref(null),events=ref([]),time=ref(0),size=ref({width:0,height:0});
 let player,observer,timer,request,disposed=false,frame=0,generation=0;
-const playbackEvents=['timeupdate','seeking','seeked','loadedmetadata','loadeddata','resize','play','pause','ended','emptied'];
 const current=computed(()=>linkmicEventAt(events.value,time.value));
 const radioStage=computed(()=>isRadioStage(current.value));
 const frameBox=computed(()=>{
@@ -35,9 +35,7 @@ function update(){
 function resize(){if(surface.value){const box=surface.value.getBoundingClientRect();size.value={width:box.width,height:box.height};}update();}
 function bind(video){
   if(frame&&player?.cancelVideoFrameCallback)player.cancelVideoFrameCallback(frame);frame=0;
-  if(player)for(const event of playbackEvents)player.removeEventListener(event,resize);
-  player=video;
-  if(player)for(const event of playbackEvents)player.addEventListener(event,resize);
+  player=bindVideoEvents(player,video,resize);
   resize();
 }
 async function load(){

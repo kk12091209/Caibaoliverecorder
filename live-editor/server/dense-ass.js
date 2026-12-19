@@ -1,9 +1,16 @@
 import { mediaFailure } from './media-retry.js';
 import { cpuTotals } from './live-system-resources.js';
 import { setTimeout as delay } from 'node:timers/promises';
+import { lstatSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 const GiB = 1024 ** 3;
 const incompatible = new WeakSet();
+const unavailable = new WeakSet();
+const upstream = fileURLToPath(new URL('../../.tools/runtime/ffmpeg/ffmpeg', import.meta.url));
+const localRenderer = fileURLToPath(new URL('../../.tools/ass-9.0.2-v1/ffmpeg', import.meta.url));
+const bundled = fileURLToPath(new URL('../../runtime/ffmpeg/ffmpeg', import.meta.url));
+const bundledRenderer = fileURLToPath(new URL('../../runtime/ffmpeg/ass/ffmpeg', import.meta.url));
 
 function busy(media) {
   return media.closed || media.isRecording?.() || media.previews?.size || media.interactiveChildren?.size ||
@@ -60,16 +67,10 @@ async function idleCores(sample,first) {
   return Number.isFinite(usage) && usage>=0 && usage<=1 ? (1-usage)*sample.cores : 0;
 }
 
-// Extra libass instances pay for themselves only when text composition is
-// the bottleneck. The caller excludes other overlays, live and automatic work.
-// Limit this path to the measured Apple hardware profile. It must not compete
-// with recording, or multiply an already wide foreground batch.
-async function lanesFor(media, { encoder, events, from, to, width, height, fps, size, cpuStart }, workers) {
-  if (incompatible.has(media) || !encoder?.hardware || encoder.id !== 'h264_videotoolbox' ||
+function overlayDensity({encoder, events, from, to, width, height, fps, size}) {
+  if (!encoder?.hardware || encoder.id !== 'h264_videotoolbox' ||
       width !== 1920 || height !== 1080 || fps !== 60 || !(size >= 28 && size <= 40) ||
-      !(to-from >= 10) || events.length < (to-from)*12 || busy(media)) return 1;
-  if (![1,2].includes(workers) || ['single','legacy'].includes(media.idlePolicy?.mode) ||
-      media.preparationContext?.getStore()?.automatic) return 1;
+      !(to-from >= 10) || events.length < (to-from)*12) return 0;
   // Estimate simultaneous visible characters. A few very long lines, or a
   // short burst at the very end of a block, should not trigger parallel work.
   let glyphSeconds = 0;
@@ -77,8 +78,31 @@ async function lanesFor(media, { encoder, events, from, to, width, height, fps, 
     const seconds = Math.max(0, Math.min(to, event.end) - Math.max(from, event.time + (event.entryDelay || 0)));
     glyphSeconds += seconds * Math.min(30, event.text.length);
   }
-  const density = glyphSeconds / (to-from);
-  if (!(density >= 1200)) return 1;
+  return glyphSeconds / (to-from);
+}
+
+// Each helper belongs to exactly one stock runtime. Never derive an
+// executable from a user-supplied FFmpeg path or a recording directory.
+function assTool(media, source) {
+  if (process.platform !== 'darwin' || process.arch !== 'arm64' ||
+      unavailable.has(media) ||
+      source?.codec !== 'h264' || source.pixelFormat !== 'yuv420p' || source.videoStreams !== 1 ||
+      !(source.audioStreams === 0 || (source.audioStreams === 1 && source.audioCodec === 'aac'))) return;
+  const renderer=media.ffmpeg===bundled ? bundledRenderer : media.ffmpeg===upstream ? localRenderer : null;
+  if (!renderer) return;
+  try {
+    const tool=lstatSync(renderer,{throwIfNoEntry:false});
+    if (tool?.isFile() && (tool.mode & 0o100) &&
+        (renderer===bundledRenderer || tool.mtimeMs>=lstatSync(upstream).mtimeMs)) return renderer;
+  } catch { /* The stock renderer remains available. */ }
+}
+
+// Reducing the cost of a single subtitle pass does not grant another
+// worker. Recordings and previews retain their existing admission limits.
+async function lanesFor(media, {cpuStart}, workers, density) {
+  if (!(density >= 1200) || incompatible.has(media) || busy(media) ||
+      ![1,2].includes(workers) || ['single','legacy'].includes(media.idlePolicy?.mode) ||
+      media.preparationContext?.getStore()?.automatic) return 1;
   try {
     const sample = await media.idlePolicy?.resources?.({maxAgeMs:5000});
     if (!sample || ![sample.cores,sample.total,sample.available].every(Number.isFinite) ||
@@ -112,10 +136,24 @@ export function parallelAssGraph(lanes, before, ass, after, fps) {
 
 // run must open a fresh stream for each attempt. Unsupported external FFmpeg
 // builds fall back once. Never retry cancellation, storage or source failures.
-export async function renderAss(media, spec, run) {
-  if (!spec) return run();
+export async function renderAss(media, spec, render) {
+  if (!spec) return render();
   const workers=batchCapacity(media);
-  const lanes=await lanesFor(media,spec,workers);
+  const density=overlayDensity(spec);
+  const lanes=await lanesFor(media,spec,workers,density);
+  const tool=density>=1200 && assTool(media,spec.fullSource);
+  const run=!tool ? render : async (graph,permit)=>{
+    if (unavailable.has(media)) return render(graph,permit);
+    try { return await render(graph,permit,tool); }
+    catch (error) {
+      const cannotStart=error?.path===tool && ['ENOENT','EACCES','ENOEXEC','EPERM'].includes(error.code);
+      if (media.closed || spec.signal?.aborted || error?.name==='AbortError' ||
+          !(cannotStart || (error?.assToolFailure && mediaFailure(error)==='stop'))) throw error;
+      media.assertExportActive?.();
+      unavailable.add(media);
+      return render(graph,permit);
+    }
+  };
   if (lanes === 1) return run();
   try {
     return await run(parallelAssGraph(lanes, spec.before, spec.ass, spec.after, spec.fps),

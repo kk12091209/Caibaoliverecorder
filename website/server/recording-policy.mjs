@@ -1,14 +1,14 @@
 import { createPrivateKey, randomUUID, sign } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import { createServer } from 'node:http'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-// The standalone website archive ships the same protocol implementation at its root.
+
+// The deployment archive keeps shared/ beside server/. A checkout keeps it at the repo root.
+const bundledPolicy = new URL('../shared/recording-policy.mjs', import.meta.url)
 const { POLICY_CHANNELS, POLICY_FILES, POLICY_PLATFORMS, policyUid, readRecordingPolicy } =
-  await import('../../live-editor/shared/recording-policy.js').catch((error) => {
-    if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error
-    return import('../recording-policy.js')
-  })
+  await import(existsSync(bundledPolicy) ? bundledPolicy : '../../shared/recording-policy.mjs')
 
 const adminPath = '/admin/recorder-policy'
 const labels = { bilibili: 'B 站', douyin: '抖音', xiaohongshu: '小红书' }

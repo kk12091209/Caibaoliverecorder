@@ -1,6 +1,7 @@
 <script setup>
 import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue';
 import { layoutDanmaku, commentX, DanmakuTimeline } from '../danmaku-layout.js';
+import { bindVideoEvents } from '../video-events.js';
 import { DanmakuClock, DanmakuCache } from '../danmaku-clock.js';
 import { danmakuGeometry, danmakuDuration, normalizedDanmakuStyle } from '../../shared/danmaku-style.js';
 import { containedVideoFrame } from '../../shared/video-geometry.js';
@@ -197,13 +198,11 @@ function syncVisibleDanmaku(ids = []) {
 // Before the first decoded frame keep the original paint loop and its
 // document canvases. Do not initialize an extra surface during startup.
 // Both renderers share the same layout, clock, sprite keys and memory budget.
-function initialSprite(comment, protectedKeys) {
-  const key = spriteKey(comment), color = key.slice(0,7);
+function initialSprite({comment,key,color,w,h}, protectedKeys) {
   const cached = sprites.get(key);
   if (cached) return cached;
   const bitmap = spareBitmap || document.createElement('canvas'); spareBitmap = undefined;
-  const cssWidth = Math.ceil(comment.paintWidth??comment.textWidth) + 8, cssHeight = Math.ceil((comment.fontSize??geometry.size)*1.8)+8;
-  bitmap.width = Math.ceil(cssWidth * scale); bitmap.height = Math.ceil(cssHeight * scale);
+  bitmap.width = w; bitmap.height = h;
   const brush = bitmap.getContext('2d');
   brush.setTransform(scale, 0, 0, scale, 0, 0);
   paintText(brush, comment, color, 4, 4);
@@ -213,43 +212,44 @@ function initialSprite(comment, protectedKeys) {
   return sprite;
 }
 
-function paintInitialFrame(time,visibleIds) {
-  const visible = [], protectedKeys = new Set();
+// Choose visible comments once. Both drawing paths use exactly the same
+// rounded device-pixel bounds, reduced-motion rules and paint order.
+function paintComments(time,visibleIds,presented) {
+  const reduced=motionPreference?.matches, excluded=props.excluded;
+  const visible=[];
+  let cost=0;
   for (const comment of timeline.at(time)) {
-    if (props.excluded?.has(comment.id) || (motionPreference?.matches && time - comment.time > 4)) continue;
-    const x = motionPreference?.matches ? 20 : commentX(comment, time, width);
-    const paintedWidth = Math.ceil((Math.ceil(comment.paintWidth??comment.textWidth)+8)*scale)/scale;
-    if (x - 4 >= width || x - 4 + paintedWidth <= 0) continue;
-    visible.push({comment,x}); protectedKeys.add(spriteKey(comment));
-    if (geometry.opacity > 0) visibleIds.push(comment.id);
+    if (excluded?.has(comment.id) || (reduced && time-comment.time>4)) continue;
+    const x=reduced ? 20 : commentX(comment,time,width);
+    if (x-4>=width) continue;
+    const info=drawInfo(comment);
+    if (x-4+info.w/scale<=0) continue;
+    info.x=x;
+    visible.push(info);
+    cost+=info.w*info.h*4;
+    if (geometry.opacity>0) visibleIds.push(comment.id);
   }
-  for (const {comment,x} of visible) {
-    const size=comment.fontSize??geometry.size,pixelWidth=(Math.ceil(comment.paintWidth??comment.textWidth)+8)*scale,pixelHeight=(Math.ceil(size*1.8)+8)*scale;
-    // Large base fonts combined with 3x highlights can exceed canvas limits.
-    // Paint those few comments directly instead of allocating a huge sprite.
-    if(pixelWidth*pixelHeight*4>sprites.maxCost||pixelWidth>32760||pixelHeight>32760){
-      paintText(context, comment, spriteKey(comment).slice(0, 7), x, comment.y);
-      continue;
-    }
-    const sprite = initialSprite(comment, protectedKeys);
-    context.drawImage(sprite.bitmap, x - 4, comment.y - 4, sprite.width, sprite.height);
-  }
+  if (presented) paintPresentedFrame(visible,cost);
+  else paintInitialFrame(visible);
   return visible.length;
 }
 
-function paintPresentedFrame(time,visibleIds) {
-  let visibleCost=0, protectedKeys;
-  const visible=[];
-  for (const comment of timeline.at(time)) {
-    if (props.excluded?.has(comment.id) || (motionPreference?.matches && time - comment.time > 4)) continue;
-    const x=motionPreference?.matches ? 20 : commentX(comment,time,width);
-    const info=drawInfo(comment);
-    if(x-4>=width || x-4+info.w/scale<=0)continue;
-    info.x=x;
-    visible.push(info);
-    visibleCost+=info.w*info.h*4;
-    if (geometry.opacity>0) visibleIds.push(comment.id);
+function paintInitialFrame(visible) {
+  const protectedKeys=new Set();
+  for (const info of visible) protectedKeys.add(info.key);
+  for (const info of visible) {
+    const {comment,x}=info;
+    if (info.oversize) {
+      paintText(context,comment,info.color,x,comment.y);
+      continue;
+    }
+    const sprite=initialSprite(info,protectedKeys);
+    context.drawImage(sprite.bitmap,x-4,comment.y-4,sprite.width,sprite.height);
   }
+}
+
+function paintPresentedFrame(visible,visibleCost) {
+  let protectedKeys;
   // Limit texture uploads on a seek. All remaining glyphs are still
   // composited in this frame, using the same document canvas path.
   let uploads=canTransfer && !customFace && !props.font?.id &&
@@ -274,7 +274,6 @@ function paintPresentedFrame(time,visibleIds) {
       finally { if (sprite.transient) sprite.bitmap.close?.(); }
     }
   }
-  return visible.length;
 }
 
 function paint(now) {
@@ -309,9 +308,7 @@ function paint(now) {
   const time = props.base + (moving ? clock.at(now) : player.currentTime);
   context.save();context.beginPath();context.rect(0,geometry.clipTop,width,geometry.clipBottom-geometry.clipTop);context.clip();context.globalAlpha=geometry.opacity;
   const visibleIds=[];
-  const active=framePresented && !awaitingPresentation
-    ? paintPresentedFrame(time,visibleIds)
-    : paintInitialFrame(time,visibleIds);
+  const active=paintComments(time,visibleIds,framePresented && !awaitingPresentation);
   context.restore();
   syncVisibleDanmaku(visibleIds);
   reportMetrics(now, started, time, active);
@@ -340,9 +337,8 @@ function playbackEvent(event) {
 function visibilityChanged() { cancelVideoFrame(); resetClock(); requestPaint(); queueVideoFrame(); }
 function bind(player) {
   cancelVideoFrame();
-  if (boundVideo) for (const event of events) boundVideo.removeEventListener(event, playbackEvent);
-  framePresented=false; boundVideo = player; buffering = false;
-  if (player) for (const event of events) player.addEventListener(event, playbackEvent);
+  boundVideo = bindVideoEvents(boundVideo, player, playbackEvent, events);
+  framePresented=false; buffering = false;
   resize();resetClock(); requestPaint(); queueVideoFrame();
 }
 function resize() {

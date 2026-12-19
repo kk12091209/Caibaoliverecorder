@@ -144,7 +144,7 @@ export async function sourceExportPlan(media,job,sources,firstInfo) {
     // sealed header history and matching decoder configuration across sources.
     let signature;
     for(const entry of entries){
-      const rows=media.store.all('SELECT header FROM chunk_identities WHERE source=? ORDER BY seq',entry.source.id);
+      const rows=media.store.all('SELECT DISTINCT header FROM chunk_identities WHERE source=?',entry.source.id);
       const headers=new Set(rows.map(row=>codecHeaderSignature(row.header)));
       const current=JSON.stringify([entry.info.encodingSignature,entry.info.fps,...headers]);
       if(headers.size>1||(entries.length>1||entry.wholeFromSource)&&(!entry.info.encodingSignature||!rows.length||headers.size!==1||signature&&current!==signature)){reason='来源的编码参数或编码头不一致，沿用完整编码。';break;}

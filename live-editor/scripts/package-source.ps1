@@ -66,7 +66,8 @@ function Add-Source([string]$source, [string]$relative, [string]$origin) {
          $relative.StartsWith('BililiveRecorder.Web/Models/Rest/Logs/'))) {
         $policyPath = $relative.Replace('/Runtime/', '/SourceRuntime/').Replace('/Logs/', '/LogModels/')
     }
-    if ((!$syntheticFixture -and $policyPath -match $forbidden) -or (!$allowedAsset -and $extension -notin $textExtensions -and $name -notin $textNames -and $name -notlike 'Dockerfile.*')) {
+    $rendererPatch = $relative -ceq 'live-editor/scripts/ass-mask.patch'
+    if ((!$syntheticFixture -and $policyPath -match $forbidden) -or (!$allowedAsset -and !$rendererPatch -and $extension -notin $textExtensions -and $name -notin $textNames -and $name -notlike 'Dockerfile.*')) {
         $excluded.Add([ordered]@{path=$relative;reason='Private/runtime/build/binary path excluded by source allowlist'})
         return
     }
@@ -110,6 +111,8 @@ Add-Source (Join-Path $AppRoot '../shared/recording-policy.mjs') 'shared/recordi
 # Recorder additions may not yet be tracked by Git. Keep this list exact so the
 # binary's corresponding source is complete without scanning private/build trees.
 $recorderSourceAdditions = @(
+    'shared/RecyclableMemoryStreamProvider.cs',
+    'BililiveRecorder.ToolBox/ProcessingRules/FileProcessing.cs',
     'BililiveRecorder.Core/Danmaku/BoundedDanmakuBuffer.cs',
     'BililiveRecorder.Core/Danmaku/StickerPlaceholder.cs',
     'test/BililiveRecorder.Core.UnitTests/Danmaku/BoundedDanmakuBufferTests.cs',
@@ -118,7 +121,9 @@ $recorderSourceAdditions = @(
     'BililiveRecorder.Core/Api/Danmaku/DanmakuReconnectPolicy.cs',
     'BililiveRecorder.Core/Danmaku/ClockedDanmakuWriter.cs',
     'BililiveRecorder.Core/Recording/RecordingClockSampler.cs',
+    'BililiveRecorder.Core/Room.Danmaku.cs',
     'test/BililiveRecorder.Core.UnitTests/Danmaku/DanmakuBurstTests.cs',
+    'test/BililiveRecorder.Core.UnitTests/Danmaku/DanmakuConnectionTests.Handoff.cs',
     'test/BililiveRecorder.Core.UnitTests/Danmaku/DanmakuReconnectPolicyTests.cs',
     'test/BililiveRecorder.Core.UnitTests/Recording/RecordingChatHandoffTests.cs',
     'test/BililiveRecorder.Core.UnitTests/Recording/RecordingClockSamplerTests.cs',

@@ -35,6 +35,51 @@ function trackOrder(count) {
   return order;
 }
 
+// Only newly indexed recordings opt in. Old projects keep their original
+// layout, even when a later source is appended to the same session.
+function receiptOrder(m) {
+  return typeof m.source==='string' && m.source.length===36 && m.source.startsWith('-8cb8-',13) && Number.isSafeInteger(m.rowid);
+}
+
+export function compareTimeAndReceipt(a,b) {
+  const elapsed=a.time-b.time;
+  if (elapsed) return elapsed;
+  const x=receiptOrder(a),y=receiptOrder(b);
+  if (x!==y) return x ? 1 : -1;
+  return x ? a.rowid-b.rowid : 0;
+}
+
+function byTime(a,b) {
+  return compareTimeAndReceipt(a,b) || (String(a.id)<String(b.id) ? -1 : String(a.id)>String(b.id) ? 1 : 0);
+}
+
+// Workbench pages are usually in presentation order. Preserve the original
+// array positions for generated IDs and never sort the caller's array.
+function orderedMessages(messages) {
+  for(let i=0;i<messages.length;i++){
+    if(messages[i].id==null || !Number.isFinite(messages[i].time) || (i && byTime(messages[i-1],messages[i])>0))
+      return messages.map((message,index)=>({...message,id:message.id??String(index)})).sort(byTime);
+  }
+  return messages;
+}
+
+// A prefix can be discarded only if even its slowest, widest, latest
+// possible member has cleared the entrance and cannot be caught. Bounds
+// deliberately use the same subtraction order as horizontalConflict.
+function collisionStart(active, entry, speed, width, gap, slowest, widest, delay) {
+  if(active.length<24 || !(slowest>0))return 0;
+  const closing=Math.max(0,speed-slowest);
+  let lo=0,hi=active.length;
+  while(lo<hi){
+    const mid=(lo+hi)>>>1, last=active[mid];
+    const age=entry-last.time-delay;
+    const distance=width-(width-age*slowest);
+    if(age>=0 && distance-closing*Math.max(0,last.end-entry)>=widest+gap)lo=mid+1;
+    else hi=mid;
+  }
+  return lo;
+}
+
 export function* scrollingTrackEvents(messages, { width, height, clipTop = 0, clipBottom = height, lanes, top, lineHeight, size, font, measure, highlightStyle, duration = DANMAKU_SECONDS, previous = new Map(), ordered = false, state = {} }) {
   const active = state.active ??= [], gap = danmakuGap(size), rowOrder = trackOrder(lanes);
   const rowUses = state.rowUses ??= Array(lanes).fill(0), glyphHeight = size * 1.4 + 4;
@@ -56,8 +101,20 @@ export function* scrollingTrackEvents(messages, { width, height, clipTop = 0, cl
   const overlaps = slots <= 129 && normalStep > 0 && normalStep * 6 <= glyphHeight ? new Map() : null;
   // The server already orders its admitted messages. Browser callers retain
   // the public unsorted-input behavior; a checkpoint is private to one layout.
-  const feed = ordered ? messages : messages.map((message, index) => ({ ...message, id: message.id ?? String(index) }))
-    .sort((a, b) => a.time - b.time || (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0));
+  const feed = ordered ? messages : orderedMessages(messages);
+  // Conservative bounds can outlive a single message. Reset at empty
+  // windows and rebuild from the small active set on incremental calls.
+  let slowest=Infinity,widest=0,longestDelay=0,chronological=true;
+  function include(c,last){
+    slowest=Math.min(slowest,c.speed);widest=Math.max(widest,c.textWidth);
+    longestDelay=Math.max(longestDelay,c.entryDelay||0);
+    if(last && !(last.time<=c.time && last.end<=c.end)) chronological=false;
+  }
+  for(let i=0;i<active.length;i++)include(active[i],active[i-1]);
+  function remember(comment) {
+    include(comment,active.at(-1));
+    active.push(comment);
+  }
   let previousEntry = state.previousEntry ?? -Infinity;
   const maxDelay = .5 * duration / DANMAKU_SECONDS, entryStep = .01 * duration / DANMAKU_SECONDS;
   let index=0;
@@ -92,14 +149,24 @@ export function* scrollingTrackEvents(messages, { width, height, clipTop = 0, cl
     if (fixedY !== null) {
       const comment = { ...message, text, textWidth, paintWidth: painted ?? textWidth,
         ...(message.highlighted?{glyphHeight:currentHeight}:{}),lane: Math.max(0, Math.min(lanes - 1, Math.round((fixedY - top) / lineHeight))), y: fixedY, entryDelay, speed, end: message.time + duration };
-      rowUses[comment.lane]++; active.push(comment); yield comment; continue;
+      rowUses[comment.lane]++; remember(comment); yield comment; continue;
     }
-    let remaining = 0;
+    if(chronological) {
+      let expired=0;
+      while(expired<active.length && active[expired].end<=message.time)expired++;
+      if(expired===1)active.shift();
+      else if(expired)active.splice(0,expired);
+    } else {
+      let remaining=0;
+      for(const c of active)if(!(c.end<=message.time))active[remaining++]=c;
+      active.length=remaining;
+    }
+    if(!active.length){slowest=Infinity;widest=0;longestDelay=0;chronological=true;}
+    const start=chronological ? collisionStart(active,previousEntry,speed,width,gap,slowest,widest,longestDelay) : 0;
     scores.fill(0); peaks.fill(0);
     const regular = overlaps && currentHeight === glyphHeight && currentFirst === firstY && step === normalStep;
-    for (const before of active) {
-      if (before.end <= message.time) continue;
-      active[remaining++] = before;
+    for(let i=start;i<active.length;i++){
+      const before=active[i];
       const weight = horizontalConflict(before, previousEntry, textWidth, speed, width, gap, message.time + duration, collisionScratch);
       if (!weight) continue;
       const y = before.y;
@@ -131,7 +198,6 @@ export function* scrollingTrackEvents(messages, { width, height, clipTop = 0, cl
         scores[slot] += cost; peaks[slot] = Math.max(peaks[slot], cost);
       }
     }
-    active.length = remaining;
     let lane = -1, slot = -1;
     for (const candidate of rowOrder) {
       if (scores[rowSlot(candidate)] < 1e-9 && (lane < 0 || rowUses[candidate] < rowUses[lane])) lane = candidate;
@@ -148,7 +214,7 @@ export function* scrollingTrackEvents(messages, { width, height, clipTop = 0, cl
     }
     const comment = { ...message, text, textWidth, paintWidth: painted ?? textWidth, ...(message.highlighted?{glyphHeight:currentHeight}:{}),lane,
       y: Number(slotY(slot).toFixed(3)), entryDelay, speed, end: message.time + duration };
-    rowUses[comment.lane]++; active.push(comment); yield comment;
+    rowUses[comment.lane]++; remember(comment); yield comment;
   }
 }
 

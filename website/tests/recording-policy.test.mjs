@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {createPolicyServer} from '../server/recording-policy.mjs';
-import {POLICY_FILES,readRecordingPolicy} from '../../live-editor/shared/recording-policy.js';
+import {POLICY_FILES,readRecordingPolicy} from '../../shared/recording-policy.mjs';
 
 test('测试名单通过网页发布和解除，正式名单保留为空，过期表单与异站写入被拒绝', async t=>{
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'policy-site-test-'));

@@ -26,6 +26,21 @@ async function fixture(t) {
 }
 const options = data => ({ data, port: 0, noRecorder: true, desktopManaged: true, compact: false, preparation: false, updatesAutoCheck: false, ffmpeg: 'not-launched', ffprobe: 'not-launched' });
 
+test('更新恢复、端口监听或就绪通知失败后可在同一目录重新启动',async t=>{
+  const data=await fixture(t);
+  for (const phase of ['检查上次更新状态','连接本地界面服务','本地界面服务已就绪']) {
+    const error=Error('中断启动 '+phase);
+    await assert.rejects(application({...options(data),onStartup(value){
+      if (value===phase) throw error;
+    }}),e=>e===error);
+    const app=await application(options(data));
+    await app.startupRecovery;
+    assert.ok(app.server.listening);
+    await app.close();
+    assert.ok(!app.server.listening);
+  }
+});
+
 test('启动阶段写入当天日志和实例状态，后台令牌不会进入状态文件', async t => {
   const data = await fixture(t), phases = [];
   const app = await application({ ...options(data), onStartup: phase => phases.push(phase) });

@@ -466,3 +466,18 @@ test('a slow beat at a stall edge must defer to the steady clocks across a compl
     aligned(points,.139,3.78,{paired},.002);
   }
 });
+
+test('a shared read window keeps exact frame boundaries when corrected receipts move backwards',()=>{
+  const anchors=[sample(0),sample(1),sample(2),sample(2,2.04),sample(3,3.04),
+    sample(7,3.12,5007),sample(8,4.12,5008),sample(9,5.12,5009)];
+  const times=[.01,.02,.03,1,1.9,2,2.001,2,1.999,3,4,6,7,7.5,9,10,7.9,1.5,0];
+  for (const options of [{},seal(5.2),{...seal(5.2),completeTail:false}]) {
+    const memo={};
+    for (const t of times) {
+      const expected=projectBiliTime(anchors,t,options);
+      assert.deepEqual(projectBiliTime(anchors,t,{...options,memo}),expected,'receipt '+t);
+    }
+  }
+  assert.equal(projectBiliTime(anchors,2,seal(5.2)).time,2);
+  assert.equal(projectBiliTime(anchors,4,seal(5.2)).state,'gap');
+});

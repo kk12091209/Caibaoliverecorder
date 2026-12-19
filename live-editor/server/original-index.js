@@ -162,6 +162,14 @@ export function sealedDraft(store,source,stat,head) {
   } catch { return; }
 }
 
+// Both physical chunks and verified source ranges use the same playback
+// index. The caller owns the transaction and the file-specific receipts.
+export function insertChunkIndex(store,id,{seq,start,end,target,bytes,sha,header,keys},stamp) {
+  store.run('INSERT INTO chunks VALUES(?,?,?,?,?,?)',id,seq,start,end,target,bytes);
+  store.run('INSERT INTO chunk_identities VALUES(?,?,?,?,?,?)',id,seq,sha,stamp,header,keyframesDigest(keys));
+  for (const key of keys) store.run('INSERT INTO keyframes VALUES(?,?,?,?)',id,key.time,seq,key.offset);
+}
+
 export async function commitSealedDraft(store,source,state,file) {
   const draft=state.draft;
   if (!draft.keyCount || !state.header.video || draft.size!==state.pos || draft.unsupported || !draft.verified()) return false;
@@ -181,11 +189,9 @@ export async function commitSealedDraft(store,source,state,file) {
     // interpret an empty fingerprint as no authority over a physical file.
     const noFile='';
     for (const part of draft.parts) {
-      const {seq,start,end,target,bytes,sha,header,keys}=part;
-      store.run('INSERT INTO chunks VALUES(?,?,?,?,?,?)',source.id,seq,start,end,target,bytes);
-      store.run('INSERT INTO chunk_identities VALUES(?,?,?,?,?,?)',source.id,seq,sha,noFile,header,keyframesDigest(keys));
+      const {seq,target,sha,keys}=part;
+      insertChunkIndex(store,source.id,part,noFile);
       for (const key of keys) {
-        store.run('INSERT INTO keyframes VALUES(?,?,?,?)',source.id,key.time,seq,key.offset);
         store.run('INSERT INTO direct_keyframes VALUES(?,?,?,?,?)',source.id,seq,key.offset,key.time,key.raw_offset);
       }
       const hash=directKeyframesDigest(keys.map(k=>({time:k.time,chunk_offset:k.offset,raw_offset:k.raw_offset})));

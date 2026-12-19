@@ -127,9 +127,25 @@ async function createManagedApp(options,runtime) {
   if(packageInfo.releaseChannel==='beta')current.channel='beta';
   if(packageInfo.buildRevision!==undefined&&!current.version.includes('-beta.'))current.buildId=buildIdentity(current);
   const updates=new Updates(store,{current,activity,...options.updateOptions});
-  await runtime.startup('检查上次更新状态');
-  try{await updates.recover();}
-  catch(error){liveHealth.close();await updates.close();media.close();await recorder.close();await credentials.close();store.close();throw error;}
+  // Until the normal close handler takes ownership, unwind partial startup
+  // in dependency order. A cleanup failure must not hide the original error.
+  async function failStartup(error,listener) {
+    closing=true;
+    for (const release of [
+      ()=>cookieValidation.close(),()=>liveHealth.close(),()=>updates.close(),
+      ()=>publisher.close(),()=>media.close(),()=>recorder.close(),()=>media.waitForSaves(),
+      ()=>listener?.listening && new Promise(resolve=>listener.close(resolve)),
+      ()=>credentials.close(),()=>store.close()
+    ]) {
+      try {await release();}
+      catch (failure) {diagnostics.record('启动清理',failure,{level:'警告'});}
+    }
+    throw error;
+  }
+  try {
+    await runtime.startup('检查上次更新状态');
+    await updates.recover();
+  } catch(error) {return failStartup(error);}
   const desktopExit=new DesktopExit({runtime,activity,recorder,media,preparation,close:()=>app.close()});
   const deleteMaterial=(id,options)=>deletingSessions.delete(id,options);
   function cleanupBusyReason(){
@@ -369,12 +385,13 @@ async function createManagedApp(options,runtime) {
       return await sendFile(req,res,target);
     }catch(e){if(e.code!=='PREVIEW_CANCELLED')diagnostics.record('请求处理',e,{level:'错误'});if(!res.headersSent&&!res.destroyed)json(res,{error:e.code==='ENOENT'?'文件不存在，请检查路径或先构建界面。':e.message},e.status||400);else if(!res.writableEnded)res.destroy();}
   });
-  await runtime.startup('连接本地界面服务');
-  try{port=await listenLocal(server,port);}
-  catch(error){liveHealth.close();media.close();await recorder.close();await credentials.close();store.close();throw error;}
-  port=server.address().port;recorder.bilibili.editorPort=port;
-  try{await runtime.publish(port);await runtime.startup('本地界面服务已就绪',{ready:true});}
-  catch(error){liveHealth.close();media.close();await recorder.close();await media.waitForSaves();await new Promise(resolve=>server.close(resolve));await credentials.close();store.close();throw error;}
+  try {
+    await runtime.startup('连接本地界面服务');
+    port=await listenLocal(server,port);
+    port=server.address().port;recorder.bilibili.editorPort=port;
+    await runtime.publish(port);
+    await runtime.startup('本地界面服务已就绪',{ready:true});
+  } catch(error) {return failStartup(error,server);}
 
   let nextTemporarySweep=0;
   const authorizePublication=(owner,uid,taskId)=>!closing&&(owner.kind==='auto'

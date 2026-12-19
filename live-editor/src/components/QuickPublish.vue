@@ -3,7 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import { LoaderCircle } from 'lucide-vue-next';
 import { ui } from '../../shared/ui-copy.js';
 import { api } from '../api.js';
-import { preventImplicitPublication, publicationAccountLabel, publicationModes, publicationStatus, publicationTransferLabel, publicationValidation } from '../bilibili-publication.js';
+import { preventImplicitPublication, publicationModes, publicationStatus, publicationTransferLabel, publicationValidation } from '../bilibili-publication.js';
+import { usePublicationFields } from '../use-publication-fields.js';
 import PublicationTags from './PublicationTags.vue';
 import PublicationCopyright from './PublicationCopyright.vue';
 import PublicationCategory from './PublicationCategory.vue';
@@ -17,18 +18,11 @@ const loading = ref(true);
 const loaded = ref(false);
 const working = ref(false);
 const error = ref('');
-const accountError = ref('');
+const fields = usePublicationFields();
+const { description, tags, tagInput, categoryId, categoryValid, copyright, source, account, accountError, accountLabel } = fields;
 const title = ref('');
-const description = ref('');
-const tags = ref([]);
-const tagInput = ref(null);
-const categoryId = ref('');
-const categoryValid = ref(false);
-const copyright = ref('');
-const source = ref('');
 const mode = ref('');
 const available = ref([]);
-const account = ref(null);
 const publication = ref(null);
 const titleInput = ref(null);
 let pollTimer;
@@ -38,7 +32,6 @@ const active = computed(() => activeStatuses.includes(publication.value?.status)
 const locked = computed(() => working.value || active.value || ['submitted', 'uncertain'].includes(publication.value?.status)
   || (publication.value?.status === 'failed' && !publication.value.canRetry));
 const variants = computed(() => publicationModes.filter(option => available.value.includes(option.id)));
-const accountLabel = computed(() => publicationAccountLabel(account.value));
 const validationError = computed(() => publicationValidation({
   title: title.value.trim(), tags: tags.value, copyright: copyright.value, source: source.value,
 }));
@@ -47,16 +40,12 @@ const canPublish = computed(() => !locked.value && !!account.value?.uid && !acco
 
 async function readDetails({ hydrate = false } = {}) {
   const details = await api(route, undefined, { signal: AbortSignal.any([request.signal, AbortSignal.timeout(12000)]) });
-  account.value = details.account || null;
-  accountError.value = details.accountError || '';
+  fields.updateAccount(details);
   publication.value = details.publication || null;
   if (hydrate) {
     title.value = details.title || '';
-    description.value = details.description || '';
-    tags.value = details.tags ?? [];
-    categoryId.value = String(details.categoryId ?? '');
+    fields.loadDraft(details);
     copyright.value = details.copyright ? Number(details.copyright) : '';
-    source.value = details.source || '';
     available.value = details.availableModes || [];
     mode.value = available.value.includes(details.mode) ? details.mode : available.value[0] || '';
     loaded.value = true;
@@ -89,8 +78,7 @@ async function submit() {
   error.value = '';
   try {
     const response = await api(route, {
-      title: title.value.trim(), description: description.value.trim(), tags: tags.value,
-      categoryId: categoryId.value, copyright: copyright.value, source: copyright.value === 2 ? source.value.trim() : '',
+      title: title.value.trim(), ...fields.submission(),
       mode: mode.value, accountUid: String(account.value.uid),
     }, { signal: AbortSignal.any([request.signal, AbortSignal.timeout(20000)]) });
     publication.value = response.publication || null;

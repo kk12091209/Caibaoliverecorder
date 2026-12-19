@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { DEFAULT_GIFT_STYLE } from '../../shared/gifts.js';
 import { giftFrame, giftMetrics, giftOpacity, giftTimeline } from '../../shared/gift-layout.js';
 import GiftIcon from './GiftIcon.vue';
+import { bindVideoEvents } from '../video-events.js';
 
 const props=defineProps({
   events:{type:Array,default:()=>[]}, video:Object, style:Object, loading:Boolean,
@@ -55,9 +56,8 @@ function update(){
 }
 function bind(next){
   cancelAnimationFrame(frame);frame=undefined;
-  for(const name of videoEvents)player?.removeEventListener(name,update);
-  player=next;videoSize.value=null;
-  for(const name of videoEvents)player?.addEventListener(name,update);
+  player=bindVideoEvents(player,next,update,videoEvents);
+  videoSize.value=null;
   update();
 }
 watch(()=>props.video,bind);

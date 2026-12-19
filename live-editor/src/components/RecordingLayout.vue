@@ -1,11 +1,11 @@
 <script setup>
 import {ref,watch,onMounted,onBeforeUnmount} from 'vue';
 import {drawRecordingLayout} from '../recording-layout-preview.js';
+import {bindVideoEvents} from '../video-events.js';
 
 const props=defineProps({video:Object,events:{type:Array,default:()=>[]},style:Object,base:{type:Number,default:0},loading:Boolean});
 const canvas=ref(null),active=ref(false);
 let player,observer,frame=0,raf=0;
-const names=['timeupdate','seeking','seeked','loadedmetadata','loadeddata','resize','play','pause','ended','emptied'];
 function cancel(){if(frame&&player?.cancelVideoFrameCallback)player.cancelVideoFrameCallback(frame);if(raf)cancelAnimationFrame(raf);frame=raf=0;}
 function update(){
   const el=canvas.value;if(!el)return;
@@ -18,7 +18,7 @@ function update(){
   }
 }
 function resize(){const el=canvas.value;if(!el)return;const r=el.getBoundingClientRect(),scale=Math.min(window.devicePixelRatio||1,2,2048/Math.max(1,r.width));el.width=Math.max(2,Math.round(r.width*scale));el.height=Math.max(2,Math.round(r.height*scale));update();}
-function bind(value){cancel();for(const event of names)player?.removeEventListener(event,update);player=value;for(const event of names)player?.addEventListener(event,update);update();}
+function bind(value){cancel();player=bindVideoEvents(player,value,update);update();}
 watch(()=>props.video,bind);
 watch(()=>[props.events,props.style,props.base,props.loading],update,{deep:true});
 onMounted(()=>{bind(props.video);observer=new ResizeObserver(resize);observer.observe(canvas.value);resize();});

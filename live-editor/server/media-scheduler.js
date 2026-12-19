@@ -17,25 +17,34 @@ export class MediaScheduler {
   }
   drain() {
     if(this.closed)return;
+    if(!this.queue.length){clearTimeout(this.timer);this.timer=null;return;}
     const recording=this.recording(),foreground=recording?1:Math.max(2,Math.min(4,this.foregroundLimit())),limit=recording?2:foreground+1;
-    while(!this.closed&&this.active.size<limit) {
-      const renders=[...this.active].filter(item=>item.kind!=='interactive').length;
-      const interactive=[...this.active].filter(item=>item.kind==='interactive').length;
-      const backgrounds=[...this.active].filter(item=>item.kind==='background').length;
-      const liveBackgrounds=[...this.active].filter(item=>item.kind==='live-background').length;
+    while(!this.closed&&this.queue.length&&this.active.size<limit) {
+      let interactive=0,backgrounds=0,liveBackgrounds=0,automatic=0;
+      for(const item of this.active){
+        if(item.kind==='interactive')interactive++;
+        else if(item.kind==='background')backgrounds++;
+        else if(item.kind==='live-background')liveBackgrounds++;
+        else if(item.kind==='automatic')automatic++;
+      }
+      const renders=this.active.size-interactive;
       let next=-1;
       for(const kind of ['interactive','foreground','automatic','live-background','background']) {
         if(kind==='interactive'?interactive>=2:renders>=(kind==='foreground'?foreground:recording?1:2))continue;
         // Only explicitly admitted live work gets this slot. Interactive and
         // foreground arrivals still win; ordinary background stays blocked.
         if(kind==='live-background'&&(liveBackgrounds||renders||interactive))continue;
+        // The automatic gate polls writer health. Only consult it for
+        // a real candidate and re-evaluate at every subsequent admission.
+        const index=this.queue.findIndex(item=>item.kind===kind);
+        if(index<0)continue;
         if (kind === 'automatic') {
           const automaticLimit = recording ? 1 : Math.min(2, Math.max(1, this.backgroundLimit()));
           if (!this.automaticAllowed() || renders >= automaticLimit ||
-              (renders && [...this.active].some(item => !['interactive','automatic'].includes(item.kind)))) continue;
+              renders!==automatic) continue;
         }
         if(kind==='background'&&(recording||renders>backgrounds||backgrounds>=Math.min(2,Math.max(1,this.backgroundLimit()))))continue;
-        next=this.queue.findIndex(item=>item.kind===kind);if(next>=0)break;
+        next=index;break;
       }
       if(next<0)break;
       const item=this.queue.splice(next,1)[0];item.signal?.removeEventListener('abort',item.abort);this.active.add(item);

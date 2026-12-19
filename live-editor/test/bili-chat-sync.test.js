@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {Store} from '../server/store.js';
+import {createHash} from 'node:crypto';
 import {Ingestor} from '../server/ingest.js';
 import {biliProjectionWindow} from '../server/bili-chat-sync.js';
 import {layoutComments} from '../server/render-plan.js';
@@ -77,6 +78,34 @@ async function setup(t) {
   f.wait=()=>f.store.get('SELECT COUNT(*) n FROM bili_chat_wait').n;
   return f;
 }
+
+test('independent XML imports lay out ties by receipt and keep byte IDs after restart',async t=>{
+  const legacy={id:'7f0b9876-1234-4321-a123-000000000017'};
+  const prior=createHash('sha256').update(legacy.id+':256').digest('hex').slice(0,32);
+  assert.equal(chatMessageId(legacy,256),prior);
+  const ids=new Set();
+  for (let n=0;n<4;n++) {
+    const f=await setup(t);
+    const prefix=header+' '.repeat(192);
+    const first='<d p="1,1,25,1">甲🥇</d>',second='<d p="1,1,25,1">乙</d>';
+    await f.add(prefix+first);
+    const key=f.rows()[0].id;
+    f.close(); f.open();
+    await f.add(second+'</i>');
+    const input=f.store.all('SELECT rowid,* FROM danmaku ORDER BY rowid DESC');
+    const rows=layoutComments(input);
+    assert.deepEqual(rows.map(m=>m.text),['甲🥇','乙']);
+    assert.deepEqual(rows.map(m=>m.id),[key,chatMessageId(f.source,Buffer.byteLength(prefix+first))]);
+    assert.equal(key,createHash('sha256').update(f.source.id+':'+Buffer.byteLength(prefix)).digest('hex').slice(0,32));
+    assert.deepEqual(layoutComments(input,{rate:1}).map(row=>row.text),['甲🥇']);
+    const old=input.map((row,i)=>({...row,source:legacy.id,id:String(i)}));
+    assert.deepEqual(layoutComments(old).map(row=>row.text),['乙','甲🥇']);
+    for (const row of rows) {
+      assert.match(row.id,/^[a-f0-9]{32}$/);
+      assert.ok(!ids.has(row.id));ids.add(row.id);
+    }
+  }
+});
 
 test('live comments reuse committed pending counts only until a clock change, expiry or restart',async t=>{
   const f=await setup(t);
@@ -458,6 +487,39 @@ function longOpening(origin) {
     [.5,1,1.5,2].map(t=>anchor(t-.01,8+t-.267,origin+8+t-.267)+
       anchor(t+.01,8+t+.267,origin+8+t+.267)).join('');
 }
+
+test('one-Hz terminal samples bridge only to independently established buffered pictures',async t=>{
+  for (const fault of ['valid','short','reset','unreliable','skew','late','missing','key','chunk','edited','order','origin']) {
+    const f=await setup(t);
+    const points=[1,2,3,4,5,5.5].filter(n=>n!==1||fault!=='short').map(n=>{
+      const output=n+5+(fault==='skew' && n===3 ? .38 : 0);
+      return anchor(n+(fault==='late' && n===5.5 ? .4 : 0),output,
+        output+100+(fault==='reset' && n===3?1:0),fault==='unreliable' && n===2?0:1);
+    });
+    const first=message(7.25,'旧段停顿'),next=message(13.25,'换线',0,'gap');
+    const original=header+points.join('')+first+next+'</i>';
+    f.seal(10.5);await f.add(original);
+    const before=f.rows();
+    assert.deepEqual(before.map(r=>r.type),['cb-gap','cb-gap'],fault);
+    if (fault==='edited'||fault==='order') {
+      const field=fault==='edited'?'xmlChanged':'outOfOrder';
+      f.store.run('UPDATE bili_chat_clock SET window=json_set(window,?,1)','$.'+field);
+    }
+    const feed=newSegment(f,{start:24,wall:14,duration:fault==='missing'?2:15,key:fault!=='key',chunks:fault!=='chunk'});
+    const opening=longOpening(fault==='origin'?112:111);
+    const target=await feed(opening);
+    assert.deepEqual(f.rows(),before);
+    f.close();f.open();await feed('</i>',true);await f.add('');
+    const rows=f.rows();
+    if (fault==='valid') {
+      assert.deepEqual(rows.map(r=>[r.type,+r.time.toFixed(3)]),[['d',25.25],['d',31.25]]);
+      assert.deepEqual(rows.map(r=>r.id),before.map(r=>r.id));
+      assert.equal(f.store.get('SELECT COUNT(*) n FROM bili_chat_bridge WHERE target=?',target.id).n,2);
+    } else assert.deepEqual(rows,before,fault);
+    assert.equal(await fs.readFile(f.source.xml,'utf8'),original);
+    assert.equal(await fs.readFile(target.xml,'utf8'),opening+'</i>');
+  }
+});
 
 test('a cached tail cannot stamp late receipts on stale footage before the next file proves their positions',async t=>{
   const f=await setup(t);
@@ -1254,4 +1316,30 @@ test('growth alone cannot reuse pending clock samples when the unread XML was re
   const row=f.store.get("SELECT * FROM danmaku WHERE text='已改写'");
   assert.equal(row.type,'d');assert.equal(row.time,16);
   assert.deepEqual(await fs.readFile(f.source.xml),changed);
+});
+
+test('plain p records preserve entities, short fields and the last duplicate attribute',()=>{
+  for (const [attrs,expected] of [
+    ['p=""',{p:''}],
+    ['p="1&#44;2&amp;3&quot;"',{p:'1,2&3"'}],
+    ['p="1" p="2"',{p:'2'}],
+    ['p="1" user="观众" p="3"',{p:'3',user:'观众'}],
+    ['p="unfinished',{}]
+  ]) {
+    assert.deepEqual(xmlAttributes(attrs),expected);
+    assert.equal(clockedTime(attrs,9),undefined);
+  }
+  assert.equal(clockedTime('cb="gap" p="3&#44;1" user="p=&quot;7"',9),12);
+  assert.equal(clockedTime('p="1" cb="1" p="3"',9),undefined);
+});
+
+test('short chat records cannot inherit color or sender from a previous receipt',async t=>{
+  const f=await setup(t);
+  await f.add('<i><d p="1,1,25,1234,0,0,44,0,extra">A</d><d p="2">B</d>'+
+    '<d p="3,1,25,5432,0,0,55">C</d><d p="4,1,25,">D</d>'+
+    '<d p="5&#44;1,25,99,0,0,66,0">E</d>');
+  const rows=f.store.all('SELECT text,color,uid FROM danmaku LEFT JOIN danmaku_senders ON id=message ORDER BY time');
+  assert.deepEqual(rows.map(row=>[row.text,row.color,row.uid]),[
+    ['A','1234','44'],['B','16777215',null],['C','5432','55'],['D','16777215',null],['E','99','66']
+  ]);
 });

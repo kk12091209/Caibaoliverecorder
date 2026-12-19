@@ -35,13 +35,18 @@ export class LiveRecordingHealth {
     if(at-(state.advanced??state.started)>=8000)return 'unhealthy';
     return state.advanced===null?'observing':'healthy';
   }
-  matches(session, room) {
-    return ['douyin','xiaohongshu'].includes(room.platform)
-      ? session.room===0&&this.store.setting(room.platform+'-session:'+session.id)?.webRid===room.webRid
-      : session.room>0&&(Number(room.roomId)===session.room||Number(room.shortId)===session.room);
+  matches(session, room, addresses) {
+    if(room.platform!=='douyin' && room.platform!=='xiaohongshu')
+      return session.room>0&&(Number(room.roomId)===session.room||Number(room.shortId)===session.room);
+    if(session.room!==0)return false;
+    const key=room.platform+'-session:'+session.id;
+    if(addresses?.has(key))return addresses.get(key)===room.webRid;
+    const id=this.store.setting(key)?.webRid;
+    addresses?.set(key,id);
+    return id===room.webRid;
   }
-  writer(session, room, at) {
-    const sources=this.store.sources(session.id),open=sources.filter(source=>source.closed===0);
+  writer(session, room, at, sources=this.store.sources(session.id)) {
+    const open=sources.filter(source=>source.closed===0);
     if(session.status!=='recording'||session.error||room.error||room.recordingHealth||sources.some(source=>source.error))return {recordingState:'unhealthy'};
     if(open.length!==1)return {recordingState:'observing'};
     const source=open[0],recordingState=this.recordingProgress(room,source.id,at);
@@ -85,9 +90,13 @@ export class LiveRecordingHealth {
     }
     this.unmatchedSince = undefined;
     if (this.platform === 'darwin') this.samplePublicationMemory(at);
+    // Never carry a health decision or a room binding across polls.
+    const sources=rooms.length>1 ? this.store.writerSources?.(sessions.map(s=>s.id)) : null;
+    const addresses=rooms.length>1 ? new Map() : null;
     const writers=rooms.map(room=>{
-      const session=sessions.find(candidate=>this.matches(candidate,room));
-      return {room:String(room.webRid||room.roomId),health:session&&this.writer(session,room,at)};
+      const session=sessions.find(candidate=>this.matches(candidate,room,addresses));
+      const rows=session && sources ? sources.get(session.id)??[] : undefined;
+      return {room:String(room.webRid||room.roomId),health:session&&this.writer(session,room,at,rows)};
     });
     const stalled=writers.find(({health})=>health?.recordingState==='unhealthy');
     if (stalled) return {state:'paused',reason:'录制进度停滞或正在重连',room:stalled.room};

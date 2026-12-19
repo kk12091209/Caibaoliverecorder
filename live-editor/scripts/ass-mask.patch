@@ -1,0 +1,44 @@
+--- a/libavfilter/drawutils.c
++++ b/libavfilter/drawutils.c
+@@ -545,7 +545,29 @@
+     }
+-    for (int x = 0; x < w; x++) {
+-        blend_pixel(dst, src, alpha, mask, mask_linesize, l2depth,
+-                    1 << hsub, hband, hsub + vsub, xm);
+-        dst += dst_delta;
+-        xm += 1 << hsub;
++    // ASS 8-bit coverage masks on planar YUV. Keep partial chroma cells on
++    // the generic path. Unsigned arithmetic matches blend_pixel exactly.
++    if (dst_delta == 1 && l2depth == 3 && w > 0 &&
++        hsub == vsub && hsub <= 1 && hband == (1 << vsub)) {
++        const uint8_t *a = mask + xm;
++        if (hsub == 0) {
++            for (int i = 0; i < w; ++i) {
++                unsigned d = dst[i];
++                dst[i] = (0x1010101u * d + (src - d) * alpha * a[i]) >> 24;
++            }
++        } else {
++            const uint8_t *b = a + mask_linesize;
++            for (int i = 0; i < w; ++i) {
++                unsigned d = dst[i];
++                unsigned m = (a[2*i] + a[2*i+1] + b[2*i] + b[2*i+1]) >> 2;
++                dst[i] = (0x1010101u * d + (src - d) * alpha * m) >> 24;
++            }
++        }
++        xm += w << hsub;
++        dst += w;
++    } else {
++        for (int x = 0; x < w; x++) {
++            blend_pixel(dst, src, alpha, mask, mask_linesize, l2depth,
++                        1 << hsub, hband, hsub + vsub, xm);
++            dst += dst_delta;
++            xm += 1 << hsub;
++        }
+     }
+--- a/libavfilter/vf_subtitles.c
++++ b/libavfilter/vf_subtitles.c
+@@ -285,2 +285,4 @@
+     /* Initialize fonts */
++    // Keep bitmap and composite cache pressure bounded per ASS filter.
++    ass_set_cache_limits(ass->renderer, 0, 96);
+     ass_set_fonts(ass->renderer, NULL, NULL, 1, NULL, 1);

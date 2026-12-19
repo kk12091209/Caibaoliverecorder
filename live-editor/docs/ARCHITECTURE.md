@@ -37,15 +37,21 @@
 | `douyin-chat.js`、`douyin-chat-worker.js`、`douyin-websocket.js`、`douyin-protocol.js`、`douyin-signing.js` | 有界 IPC、独立线程解析、WebSocket 保活/重连、最小 protobuf 解码和本地签名 |
 | `chat-intake.js`、`chat-rules.js`、`lottery-activities.js` | 每房间独立配额、共用长消息/同文规则、分批索引、活动口令与有效窗口 |
 | `desktop-exit.js` | 用户确认退出、保存任务恢复标记、异步停止及收尾 |
-| `ingest.js`、`original-index.js`、`storage-files.js`、`compact-storage.js` | 索引原片和小段、读取租约、核验原片区间、校验一致性后释放重复小段 |
+| `ingest.js`、`chat-index.js` | 轮询活跃房间与历史文件，分批解析 XML，事务内一起提交消息和读取位置 |
+| `bili-media-clock.js`、`bili-clock-samples.js`、`bili-clock-recovery.js`、`bili-clock-boundaries.js` | 时间投影入口、采样判定、停顿和回补、文件开头和结尾的证据 |
+| `bili-clock-continuity.js` | 核对相邻文件的时间原点。原始时间戳归零时，同时检查关键帧间距、AAC 帧相位和两侧到达时间 |
+| `bili-chat-sync.js`、`bili-chat-bridge.js`、`bili-chat-cleanup.js` | 暂存待校时消息、核对相邻片段、整场结束后清理有充分证据的缺口记录 |
+| `source-stream.js`、`original-index.js`、`storage-files.js`、`compact-storage.js` | 原片及分片的索引与读取、读取租约、原片核验和重复分片回收 |
 | `store.js` | 数据库、编辑记录和可重试的素材删除清单 |
-| `media.js`、`dense-ass.js`、`export-encoding.js`、`export-publication.js` | 手动导出队列、编码/码流复制、成片可靠保存及重试 |
+| `media.js`、`media-process.js`、`media-preview.js` | 导出队列与重试、FFmpeg 进程的调度与释放、预览响应 |
+| `encode-job.js`、`dense-ass.js`、`export-encoding.js`、`export-publication.js` | 编码与码流复制、密集弹幕渲染、编码参数及成片保存 |
 | `export-checkpoints.js`、`media-retry.js` | 导出步骤落盘、异常退出后校验复用、临时读写故障的有限重试 |
 | `media-scheduler.js` | 媒体进程统一限额、交互优先、录制期间降载与排队取消 |
 | `idle-render-policy.js` | 闲时块并发的资源门槛、按素材吞吐试验及保守回退 |
 | `live-preparation-policy.js`、`live-recording-health.js`、`live-system-resources.js` | 录中提前处理的运行预算、实际录制推进、写盘/索引/事件循环健康与接电/热状态准入 |
 | `source-range-identity.js`、`render-live-state.js` | 封口区间身份、历史编码头、录中稳定范围与弹幕/连麦索引就绪检查 |
-| `background-preparation.js`、`render-plan.js`、`render-cache.js` | 自动弹幕预处理、缓存块规划与复用 |
+| `background-preparation.js`、`render-plan.js`、`render-cache.js` | 后台预处理、渲染计划及缓存块复用 |
+| `render-layout.js`、`render-timeline.js` | 排版和可见区间查询、跨片段对齐与帧区间计算 |
 | `preparation-reconciliation.js` | 按变更核对已有完整弹幕成片，分批检查历史成片的可用性 |
 | `session-deletion.js`、`deletion-control.js` | 素材删除的读者协调、进展超时和取消 |
 | `deletion.js`、`deletion-work.js`、`deletion-maintenance.js` | 文件身份和引用保护、有限并行清理、未完成删除重试 |
@@ -68,6 +74,8 @@
 
 ## 录制和工作台之间的数据交接
 
+录制核心的 `Room.cs` 管理录制任务。`Room.Danmaku.cs` 属于同一个房间实例，负责弹幕连接、文件交接和视频时钟订阅。换线时在原有房间锁内取消旧订阅，迟到的采样须同时核对文件、来源和任务。工作台仅在同一批不可变的采样内复用定位结果，校正时间跨出区间时重新二分查找。
+
 B 站核心按房间管理弹幕队列。普通消息按接收秒结算，时钟样本有自己的写入期限，断流桥接保留原截止时间。没有到期工作时写入任务等待信号。各房间独立加锁，进程内只共享字节额度。停录和切换文件仍会排空上一代队列。
 
 工作台最多按 4 MiB 的 XML 范围判断视频时钟，按完整事件分批提交，每批最多 512 条。消息、发送者、待校时记录和字节游标在同一事务内更新。同一读取范围共用时钟样本、90 秒等待期限和 4096 条暂存额度，预读不会提前提交时钟或推进游标。只有真正读到结尾并核验过的 XML 才能参与整场缺口清理。活跃房间之间轮流处理积压。布局版本和追加计数按场次隔离，跨连接修改、迟到消息和回撤沿用保守重算。
@@ -81,6 +89,8 @@ B 站核心按房间管理弹幕队列。普通消息按接收秒结算，时钟
 预览与导出共用轨道、文本尺寸和时间参数。首次播放前沿用文档画布。已有至少 128 条可见弹幕且没有画面变更待处理时，合并首次播放事件触发的重复绘制，保留当前画面直到视频帧到达。最多等待 50 毫秒，之后在下一次动画帧继续。定位、编辑、开关和尺寸变化立即解除等待。收到播放器的视频帧回调后，才在原有 20 MiB 缓存预算内复用绘制数据和转移位图。没有帧回调的浏览器以播放中的时间更新为准。文字、字号、颜色和外发光共同决定缓存键。更换字体或显示比例会清空相关缓存。浏览器不支持转移、导入自定义字体或当前帧超预算时使用文档画布。每帧最多转移 128 张新位图，超出部分在同一帧绘制。页面使用 Vue 的 `script setup` 与函数组件，构建省去未使用的 Options API。
 
 ## 媒体调度与复用
+
+弹幕增量排版先检查场次版本和外部数据库版本。新增行数与本次读取条数一致、读取期间没有插入且顺序未倒退时，直接接续上次排版。出现回滚、补写较小的行号或读取期间又有写入时，核对原有范围的条数。记录被替换、排序改变或缓存版本失效时重新排版。
 
 FFmpeg、FFprobe 与波形解码共用 `MediaScheduler`。正常最多 3 个任务，其中非交互任务最多 2 个；录制期间总数降为 2，非交互最多 1 个，普通后台预处理不启动。仅通过独立安全准入的 `live-background` 可以在录制期间运行一个任务。预览/波形优先于手动导出，手动导出优先于后台工作。该队列不包含直播录制核心，也不会中断正在写入的原片；紧急退让只取消预处理进程。
 
@@ -165,7 +175,17 @@ macOS 的可用内存按系统 `memory_pressure -Q` 返回的空闲比例估算�
 
 `UpdatePrompt.vue` 展示后台已验证的新版本，不依赖用户打开设置。启动时重新查询，之后每天检查，沿用主备更新源与签名/哈希校验；网络失败不弹出虚假的更新信息。普通关闭只在当前窗口内屏蔽同一版本；勾选后将发布身份保存到 `update-ignored-version`，新版本身份不会被旧偏好屏蔽。提醒不会覆盖正在编辑的其他弹窗，点击外部不关闭，支持关闭按钮、圆形叉号与键盘焦点约束。立即更新复用现有下载与空闲安装流程，不打断录制或导出。
 
+## 断流和慢盘的维护约束
+
+录制核心保留原始 XML。工作台用源文件和 XML 字节位置识别消息，换段后只更新消息的展示时间和目标片段。新片段内的时钟校准使用固定的前 16 秒采样，同一对重排帧只计一次。校正必须有相邻帧支持，单条移动最多 350 毫秒。遇到时钟跳变、采样不足或来源冲突时，继续使用片段自己的时钟。
+
+跨片段找回弹幕与片段内校时分开处理。用音视频节拍推断换线位置时，两段都必须封口且不重叠，可能的展示区间必须落在实际索引的画面内。交接消息与此前待校时消息保持接收顺序，防止分批读取改变同文过滤结果。整场收尾时仍由 `bili-chat-cleanup.js` 独立判断可清理范围。
+
+FLV 读取共用 `storage-files.js` 的包校验。过渡片段写入之后，可以在等待文件同步时计算内容摘要。只有同步、关闭、改名成功后，才在同一事务中登记索引和推进读取位置。磁盘满后的恢复仍从上一次提交的位置重新读取。
+
 ## 开发与发布
+
+可在 Apple 芯片 Mac 上用 `CAIBO_MAC_ASS_RENDERER=1` 构建密集弹幕辅助程序。构建从已校验的源码开始，逐帧比对通过后随应用签名。仅支持匹配的整场 1080p60 H.264 任务，录制中保持单路渲染。普通导出、预览、重封装和外部 FFmpeg 沿用原工具。辅助程序不可用时退回标准渲染，取消、源文件异常和存储错误仍交给原有恢复流程。
 
 先在当前 PowerShell 中点调用 `scripts/dev-env.ps1`，再恢复依赖、运行测试或构建。`npm run lint` 检查 Vue 界面以及本轮整理的前后端模块；既有业务模块仍由相应回归测试覆盖。开发数据、工具缓存和发布验证目录位于源码仓库 `.tools`，不要对运行中的真实 `data` 创建 `Store` 来检查内容。
 

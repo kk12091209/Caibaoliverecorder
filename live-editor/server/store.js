@@ -1,4 +1,5 @@
 import {installBiliChatSync} from './bili-chat-sync.js';
+import {newSourceId} from './chat-xml.js';
 import {cursorFilter,literalSearchPattern} from './feed-cursor.js';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
@@ -549,6 +550,13 @@ export class Store {
     this.chatRules.drop(id);
   }
   indexRecordingSeams(id,changedSource) { return indexRecordingSeams(this,id,changedSource); }
+  // Publication health needs the active writer and any failed sources, even
+  // failed closed segments. Avoid rebuilding every historical playback seam.
+  writerSources(sessionIds) {
+    const rows=this.all(`SELECT id,session,closed,error,header,duration FROM sources
+      WHERE session IN (SELECT value FROM json_each(?)) AND (closed=0 OR error<>'')`,JSON.stringify(sessionIds));
+    return Map.groupBy(rows,row=>row.session);
+  }
   sourceRows(id) { return this.all('SELECT * FROM sources WHERE session=? ORDER BY start,wall,id',id); }
   sources(id) {
     const rows=this.sourceRows(id);
@@ -574,7 +582,7 @@ export class Store {
     if(this.wasSourceDeleted(file))throw new Error('这份原始素材已经删除。');
     const existing = this.get('SELECT * FROM sources WHERE path=?', file);
     if (existing) { if (closed) this.run('UPDATE sources SET closed=1 WHERE id=?', existing.id); return existing; }
-    const id = randomUUID();
+    const id = newSourceId();
     this.run('INSERT INTO sources(id,session,path,xml,start,wall,closed) VALUES(?,?,?,?,?,?,?)', id, session, file, file.replace(/\.flv$/i, '.xml'), start, wall, +closed);
     return this.get('SELECT * FROM sources WHERE id=?', id);
   }

@@ -12,12 +12,9 @@ using BililiveRecorder.Flv;
 using BililiveRecorder.Flv.Grouping;
 using BililiveRecorder.Flv.Parser;
 using BililiveRecorder.Flv.Pipeline;
-using BililiveRecorder.Flv.Pipeline.Actions;
-using BililiveRecorder.Flv.Pipeline.Rules;
 using BililiveRecorder.Flv.Writer;
 using BililiveRecorder.Flv.Xml;
 using BililiveRecorder.ToolBox.ProcessingRules;
-using Microsoft.Extensions.DependencyInjection;
 using Serilog;
 
 namespace BililiveRecorder.ToolBox.Tool.Fix
@@ -36,10 +33,6 @@ namespace BililiveRecorder.ToolBox.Tool.Fix
                 XmlFlvFile.XmlFlvFileMeta? meta = null;
 
                 var memoryStreamProvider = new RecyclableMemoryStreamProvider();
-                var comments = new List<ProcessingComment>();
-                var context = new FlvProcessingContext();
-                var session = new Dictionary<object, object?>();
-
                 // Input
                 string? inputPath;
                 IFlvTagReader tagReader;
@@ -112,46 +105,9 @@ namespace BililiveRecorder.ToolBox.Tool.Fix
                 // Pipeline
                 using var grouping = new TagGroupReader(tagReader);
                 using var writer = new FlvProcessingContextWriter(tagWriter: tagWriter, allowMissingHeader: true, disableKeyframes: false, logger: logger);
-                var statsRule = new StatsRule();
-                var ffmpegDetectionRule = new FfmpegDetectionRule();
-                var pipeline = new ProcessingPipelineBuilder()
-                    .ConfigureServices(services => services.AddSingleton(request.PipelineSettings ?? new ProcessingPipelineSettings()))
-                    .AddRule(statsRule)
-                    .AddRule(ffmpegDetectionRule)
-                    .AddDefaultRules()
-                    .AddRemoveFillerDataRule()
-                    .Build();
-
-                // Run
-                await Task.Run(async () =>
-                {
-                    var count = 0;
-                    while (!cancellationToken.IsCancellationRequested)
-                    {
-                        var group = await grouping.ReadGroupAsync(cancellationToken).ConfigureAwait(false);
-                        if (group is null)
-                            break;
-
-                        context.Reset(group, session);
-                        pipeline(context);
-
-                        if (context.Comments.Count > 0)
-                        {
-                            comments.AddRange(context.Comments);
-                            logger.Debug("修复逻辑输出 {@Comments}", context.Comments);
-                        }
-
-                        await writer.WriteAsync(context).ConfigureAwait(false);
-
-                        foreach (var action in context.Actions)
-                            if (action is PipelineDataAction dataAction)
-                                foreach (var tag in dataAction.Tags)
-                                    tag.BinaryData?.Dispose();
-
-                        if (count++ % 10 == 0 && progress is not null && flvFileStream is not null)
-                            await progress((double)flvFileStream.Position / flvFileStream.Length);
-                    }
-                }).ConfigureAwait(false);
+                var processing = new FileProcessing();
+                await processing.Run(grouping, writer, request.PipelineSettings, flvFileStream, progress,
+                    logger, "修复逻辑输出 {@Comments}", cancellationToken).ConfigureAwait(false);
 
                 if (cancellationToken.IsCancellationRequested)
                     return new CommandResponse<FixResponse> { Status = ResponseStatus.Cancelled };
@@ -197,9 +153,9 @@ namespace BililiveRecorder.ToolBox.Tool.Fix
                 // Result
                 var response = await Task.Run(() =>
                 {
-                    var (videoStats, audioStats) = statsRule.GetStats();
+                    var (videoStats, audioStats) = processing.Stats.GetStats();
 
-                    var countableComments = comments.Where(x => x.ActionRequired).ToArray();
+                    var countableComments = processing.Comments.Where(x => x.ActionRequired).ToArray();
                     return new FixResponse
                     {
                         InputPath = inputPath,
@@ -208,7 +164,7 @@ namespace BililiveRecorder.ToolBox.Tool.Fix
 
                         NeedFix = outputPaths.Count != 1 || countableComments.Any(),
                         Unrepairable = countableComments.Any(x => x.Type == CommentType.Unrepairable),
-                        FfmpegDetected = ffmpegDetectionRule.LavfEncoderDetected && ffmpegDetectionRule.EndTagDetected,
+                        FfmpegDetected = processing.FfmpegDetected,
 
                         VideoStats = videoStats,
                         AudioStats = audioStats,

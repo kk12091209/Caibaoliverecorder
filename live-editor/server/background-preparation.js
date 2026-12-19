@@ -449,11 +449,11 @@ export class BackgroundPreparation {
     const rows = this.store.all("SELECT session FROM preparation_jobs WHERE reason!='selection'");
     for (const {session} of rows) await this.invalidate(session);
   }
-  invalidate(id) {
+  invalidate(id,{keepLayout=false}={}) {
     if (this.closed || !this.store.session(id)) return;
     const row = this.row(id);
     if (!row && !this.store.edit(id).ranges.some(checkedRange)) return;
-    return this.resetTarget(id,row?.scope || 'selection',{preserveCapacity:true});
+    return this.resetTarget(id,row?.scope || 'selection',{preserveCapacity:true,keepLayout});
   }
   async resetTarget(id, scope, options={}) {
     this.changing.set(id, (this.changing.get(id) || 0) + 1);
@@ -463,7 +463,7 @@ export class BackgroundPreparation {
       if (scope === 'selection' && this.automaticExportPriority === id) this.automaticExportPriority = null;
       await this.interrupt('foreground', id);
       if (!this.closed && this.store.session(id)) {
-        await this.media.invalidatePreparation?.(id);
+        await this.media.invalidatePreparation?.(id,{keepLayout:options.keepLayout});
         await this.media.discardPendingPreparation?.(id);
       }
     } finally {

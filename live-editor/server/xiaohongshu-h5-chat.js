@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {assertChatSlot, closeChatClients} from './xiaohongshu-chat-clients.js';
 import {readBoundedResponse} from './douyin-room.js';
 import {parsePlatformJson} from './linkmic-sei.js';
 import {XHS_USER_AGENT} from './xiaohongshu-room.js';
@@ -12,7 +13,7 @@ export class XiaohongshuH5Chat{
     this.closed=false;
   }
   start(key,details,callbacks){
-    if(this.closed||this.clients.has(key)||this.clients.size>=64)throw Error('小红书弹幕服务暂时不可用。');
+    assertChatSlot(this,key);
     const client={details,callbacks,abort:new AbortController(),connection:'connecting',seen:new Set(),cursor:this.now(),error:''};
     this.clients.set(key,client);
     void this.poll(key,client);
@@ -79,5 +80,5 @@ export class XiaohongshuH5Chat{
     await client.pending;
     this.clients.delete(key);
   }
-  async close(){this.closed=true;await Promise.all([...this.clients.keys()].map(key=>this.stop(key)));}
+  close(){return closeChatClients(this);}
 }

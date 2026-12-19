@@ -1,4 +1,5 @@
 import {ChatIntake} from './chat-intake.js';
+import {assertChatSlot, closeChatClients} from './xiaohongshu-chat-clients.js';
 import {xhsComments, XHS_UID} from './xiaohongshu-protocol.js';
 
 export class XiaohongshuSocketChat {
@@ -17,11 +18,11 @@ export class XiaohongshuSocketChat {
   }
 
   start(key, details, callbacks) {
-    if (this.closed || this.clients.has(key) || this.clients.size >= 64) throw Error('小红书弹幕服务暂时不可用。');
+    assertChatSlot(this, key);
     const client = {details, callbacks, abort: new AbortController(), connection: 'connecting',
       error: '', writeFailed: false, written: false, writeRetryAt: 0};
-    this.clients.set(key, client);
     this.intake.start(key, {start: details.sourceStart});
+    this.clients.set(key, client);
     client.flusher = setInterval(() => { void this.flush(key, client); }, this.flushMs);
     void this.connect(key, client);
   }
@@ -106,8 +107,5 @@ export class XiaohongshuSocketChat {
     this.clients.delete(key);
   }
 
-  async close() {
-    this.closed = true;
-    await Promise.all([...this.clients.keys()].map(key => this.stop(key)));
-  }
+  close() { return closeChatClients(this); }
 }

@@ -58,14 +58,16 @@ export async function* originalTags(handle,start=13,{signal,checkpoint,end=Infin
   }
 }
 
-export function tags(buffer, limit = Infinity) {
+export function tags(buffer, limit = Infinity, offsets = true) {
   const result = []; let offset = 0;
   while (offset + 15 <= buffer.length && result.length < limit) {
     const length = buffer.readUIntBE(offset + 1, 3) + 15;
     if (length > 16 * 1024 * 1024) throw new Error('FLV 数据包大小异常。');
     if (offset + length > buffer.length) break;
     if (buffer.readUInt32BE(offset + length - 4) !== length - 4) throw new Error('FLV 数据包边界校验失败。');
-    result.push({ tag: buffer.subarray(offset, offset + length), offset }); offset += length;
+    const tag=buffer.subarray(offset,offset+length);
+    result.push(offsets ? {tag,offset} : tag);
+    offset+=length;
   }
   return { items: result, consumed: offset };
 }

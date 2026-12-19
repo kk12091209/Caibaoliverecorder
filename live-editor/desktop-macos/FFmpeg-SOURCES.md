@@ -4,6 +4,18 @@ The shipped FFmpeg / FFprobe binaries are Martin Riedl macOS arm64 release
 1789931890_9.0.2. Binary download hashes are pinned in prepare-macos.sh.
 Original configuration and reported versions are preserved in ffmpeg-versions.txt.
 
+Apple silicon packages built with `CAIBO_MAC_ASS_RENDERER=1` also include
+`runtime/ffmpeg/ass/ffmpeg`. This separate FFmpeg 9.0.2 build accelerates
+dense ASS overlays. The Caibo changes to planar mask blending and cache
+limits are in `live-editor/scripts/ass-mask.patch`. The build script
+`live-editor/scripts/build-ass-renderer-macos.sh` lists the original source
+archive hashes, configure flags, dependency builds and decoded frame check.
+To rebuild, place the matching FFmpeg, FreeType, HarfBuzz, FriBidi and
+libass archives under `.tools/media-sources` using the names in the script.
+Prepare the standard Mac runtime and run the script with Bash on Apple
+silicon with Xcode command line tools and pkg-config available. The helper
+uses the same source archives and license inventory as the stock tools.
+
 Source inventory collected on 2026-10-02 from the upstream locations below.
 The release also provides Caibo-0.1.4-FFmpeg-upstream-sources.tar.gz, containing
 these downloaded archives, hashes and the supplier build script snapshot at

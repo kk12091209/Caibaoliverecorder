@@ -4,7 +4,12 @@ import {createHash} from 'node:crypto';
 import {acquireReader,checkedFile,fingerprint,originalTags,isMedia,isCodecHeader} from './storage-files.js';
 
 const digest=value=>createHash('sha256').update(value).digest('hex');
-export const mediaDigest=data=>digest(data);
+export function mediaDigest(data) {
+  if (!Array.isArray(data)) return digest(data);
+  const hash=createHash('sha256');
+  for (const part of data) hash.update(part);
+  return hash.digest('hex');
+}
 export const keyframesDigest=keys=>digest(JSON.stringify(keys.map(key=>[key.time,key.offset])));
 export const directKeyframesDigest=keys=>digest(JSON.stringify(keys.map(key=>[key.time,key.chunk_offset,key.raw_offset])));
 export const staleSource=message=>Object.assign(new Error(message),{code:'PREP_SOURCE_STALE'});
@@ -50,11 +55,13 @@ function range(store,source,from,to) {
   const chunks=store.all('SELECT chunks.*,chunk_identities.sha256,chunk_identities.fingerprint,chunk_identities.header,chunk_identities.keys_hash FROM chunks LEFT JOIN chunk_identities ON chunk_identities.source=chunks.source AND chunk_identities.seq=chunks.seq WHERE chunks.source=? AND chunks.seq>=? AND chunks.start<=? ORDER BY chunks.seq',current.id,key.seq,to+.1);
   if(!chunks.length||chunks.some((chunk,i)=>chunk.seq!==key.seq+i||!chunk.sha256))return {current,key,chunks,reason:'legacy'};
   const header=JSON.parse(chunks[0].header),signature=codecHeaderSignature(header);
-  const codecStable=chunks.every(chunk=>codecHeaderSignature(chunk.header)===signature);
+  // Most adjacent chunks repeat the exact same sequence header. Different
+  // bytes still need normalization: timestamps can change without a new codec.
+  const codecStable=chunks.every(chunk=>chunk.header===chunks[0].header || codecHeaderSignature(chunk.header)===signature);
   // A later sealed chunk proves that the tail of this range is no longer in
   // the ingestor's mutable buffer. Closed historical inputs need no guard.
   const guarded=current.closed===2||!!store.get('SELECT seq FROM chunks WHERE source=? AND start>? LIMIT 1',current.id,to+.1);
-  return {current,key,chunks,header,codecStable,ready:guarded&&codecStable&&!current.error,reason:current.error?'source-error':!codecStable?'codec-change':!guarded?'tail':''};
+  return {current,key,chunks,header,signature,codecStable,ready:guarded&&codecStable&&!current.error,reason:current.error?'source-error':!codecStable?'codec-change':!guarded?'tail':''};
 }
 
 export function stableSourceRangeStatus(store,source,from,to) {
@@ -105,7 +112,7 @@ export async function stableSourceFingerprint(store,source,from,to) {
           await readSealedChunk(store,chunk);
         }
       }
-      rows.push([chunk.seq,chunk.start,chunk.end,chunk.bytes,chunk.sha256,codecHeaderSignature(chunk.header),chunk.keys_hash]);
+      rows.push([chunk.seq,chunk.start,chunk.end,chunk.bytes,chunk.sha256,result.codecStable?result.signature:codecHeaderSignature(chunk.header),chunk.keys_hash]);
     }
     if(recoverDirect){
       const verification=verifiedDirectChunks(store,current,key.seq,chunks.at(-1).seq);
