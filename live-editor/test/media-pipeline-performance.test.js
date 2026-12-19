@@ -13,9 +13,21 @@ import { LiveRecordingHealth } from '../server/live-recording-health.js';
 import { transportFixture, flvTag } from './helpers/source-stream-fixture.js';
 
 async function workspace(t) {
-  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-media-check-'));
-  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
-  return dir;
+  // TestContext.after runs in registration order. Unwind dependencies in
+  // reverse so Windows never has to unlink an open SQLite database.
+  const cleanup=new AsyncDisposableStack();
+  t.after(()=>cleanup.disposeAsync());
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-media-check-'));
+  cleanup.defer(()=>fs.rm(root,{recursive:true,force:true}));
+  return {root,cleanup};
+}
+
+function openMedia(cleanup,store,ingest,options) {
+  cleanup.defer(()=>store.close());
+  cleanup.defer(()=>ingest.stop());
+  const media=new Media(store,options);
+  cleanup.defer(async()=>{media.close();await media.waitForSaves();});
+  return media;
 }
 
 test('scheduler checks automatic admission only for waiting tasks, including after cancellation',async()=>{
@@ -44,8 +56,9 @@ test('scheduler checks automatic admission only for waiting tasks, including aft
 });
 
 test('multiple recording rooms preserve old source errors, writer stalls, aliases and changed bindings',async t=>{
-  const store=new Store(await workspace(t));
-  t.after(()=>store.close());
+  const {root,cleanup}=await workspace(t);
+  const store=new Store(root);
+  cleanup.defer(()=>store.close());
   let now=10000;
   const rooms=[];
   const lag=new Set();
@@ -62,7 +75,7 @@ test('multiple recording rooms preserve old source errors, writer stalls, aliase
   const health=new LiveRecordingHealth({store,recorder:{rooms},platform:'darwin',now:()=>now,
     ingestor:{healthSnapshot:id=>({observedAt:now,unreadBytes:0,writeLatencyMs:lag.has(id)?600:1})},
     loopMonitor:()=>({max:1,enable(){},disable(){},reset(){}})});
-  t.after(()=>health.close());
+  cleanup.defer(()=>health.close());
   const calls=t.mock.method(store,'writerSources');
   const poll=()=>{
     now+=500;health.automaticMemory={at:now,bytes:3*1024**3};
@@ -88,9 +101,9 @@ test('multiple recording rooms preserve old source errors, writer stalls, aliase
 });
 
 test('live metadata reuse is limited to identical bytes, source, seek and tool, without persistent metadata',async t=>{
-  const root=await workspace(t);
+  const {root,cleanup}=await workspace(t);
   const {source,store,ingest,file}=await transportFixture(root,{start:0,seconds:9,live:true,videoBytes:128});
-  const media=new Media(store);t.after(()=>{media.close();ingest.stop();store.close();});
+  const media=openMedia(cleanup,store,ingest);
   const options={background:true,fresh:true,live:true};
   let calls=0;
   media.probe=async f=>{assert.ok((await fs.stat(f)).size>0);return {codec:'h264',width:++calls};};
@@ -115,9 +128,9 @@ test('live metadata reuse is limited to identical bytes, source, seek and tool, 
 });
 
 test('an idle Mac shares the encoder probe and drains it on source failure', {skip:process.platform!=='darwin',timeout:10000}, async t=>{
-  const {source,store,ingest,session}=await transportFixture(await workspace(t),{start:0,seconds:8,videoBytes:64});
-  const media=new Media(store,{exportAcceleration:'auto'});
-  t.after(()=>{media.close();ingest.stop();store.close();});
+  const {root,cleanup}=await workspace(t);
+  const {source,store,ingest,session}=await transportFixture(root,{start:0,seconds:8,videoBytes:64});
+  const media=openMedia(cleanup,store,ingest,{exportAcceleration:'auto'});
   const started=Promise.withResolvers(),ready=Promise.withResolvers();
   let calls=0;
   media.probeSource=async()=>ready.promise;
@@ -144,16 +157,16 @@ test('an idle Mac shares the encoder probe and drains it on source failure', {sk
 });
 
 test('a fractional clip keeps every frame and audio packet when skipping subtitle preroll',async t=>{
-  const root=await workspace(t);
+  const {root,cleanup}=await workspace(t);
   const ffmpeg=process.env.FFMPEG_PATH||'ffmpeg',ffprobe=process.env.FFPROBE_PATH||'ffprobe';
   const file=path.join(root,'test.flv');
   execFileSync(ffmpeg,['-v','error','-f','lavfi','-i','testsrc2=size=320x180:rate=30000/1001',
     '-f','lavfi','-i','sine=frequency=440:sample_rate=48000','-t','4','-c:v','libx264','-threads','2',
     '-bf','2','-g','90','-pix_fmt','yuv420p','-c:a','aac','-f','flv',file]);
   const store=new Store(path.join(root,'data'));store.projectRoot=root;
-  const media=new Media(store,{ffmpeg,ffprobe,exportAcceleration:'software'}),ingest=new Ingestor(store);
+  const ingest=new Ingestor(store);
+  const media=openMedia(cleanup,store,ingest,{ffmpeg,ffprobe,exportAcceleration:'software'});
   media.work=async()=>{};
-  t.after(async()=>{media.close();await media.waitForSaves();ingest.stop();store.close();});
   const session=store.createSession({status:'finished',room:123});
   const source=store.addSource(session.id,file,0,session.created,true);
   const messages=Array.from({length:76},(_,i)=>'<d p="'+(i/20)+',1,25,16777215,0,0,42,0">test '+i+'</d>');
