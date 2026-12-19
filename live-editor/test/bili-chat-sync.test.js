@@ -780,6 +780,67 @@ test('a delayed bridge event must fit after clock correction, and adjacent packe
   assert.deepEqual(rows.filter(r=>r.type==='cb-gap').map(r=>r.text),['缺包','旧包']);
 });
 
+// A handoff can leave a receipt in the old XML while the replacement
+// video is already playing. The next XML opens one short GOP later.
+const shortOpening=(at=-1,step=1)=>Array.from({length:5},(_,i)=>
+  anchor(at+i*step,i*step,34+i*step));
+
+test('a short steady opening restores only bracketed handoff receipts after both files seal',async t=>{
+  for (const [at,split] of [[-1.009,true],[-.991,false],[-1,false]]) {
+    const f=await setup(t);
+    f.seal(3);
+    const prefix=header+base+message(10,'断流中',0,'gap')+message(11.1,'首帧边缘',0,'gap');
+    const input=prefix+message(11.5,'换线首帧',0,'gap')+message(11.9,'末帧边缘',0,'gap');
+    await f.add(input+(split?'':'</i>'));
+    const feed=newSegment(f),samples=shortOpening(at);
+    if(split){
+      await feed(header+samples.slice(0,3).join(''));
+      f.close();f.open();
+      await feed(samples.slice(3).join(''));
+    }else await feed(header+samples.join(''));
+    assert.ok(f.rows().every(row=>row.type==='cb-gap'));
+    const next=await feed('</i>',true);
+    if(split){
+      assert.ok(f.rows().every(row=>row.type==='cb-gap'));
+      await f.add('</i>');
+    }
+    const before=f.rows(),restored=before.filter(row=>row.type==='d');
+    assert.deepEqual(restored.map(r=>r.text),['换线首帧']);
+    const row=restored[0];
+    assert.ok(Math.abs(row.time-(next.start-.5-at))<.001);
+    assert.equal(row.id,chatMessageId(f.source,Buffer.byteLength(prefix)));
+    assert.equal(row.source,f.source.id);
+    assert.equal(f.store.get('SELECT target FROM bili_chat_bridge WHERE message=?',row.id).target,next.id);
+    f.close();f.open();
+    await f.add('');await feed('');
+    assert.deepEqual(f.rows(),before);
+    assert.equal(await fs.readFile(f.source.xml,'utf8'),input+'</i>');
+  }
+});
+
+test('a short opening needs five steady clock samples, an intact XML and a usable video interval',async t=>{
+  for (const cause of ['few','unreliable','reset','drift','burst','change','wall','key','chunk','footer','old']) {
+    const f=await setup(t);f.seal(3);
+    await f.add(header+base+(cause==='old'?anchor(2.2,2.2,2.2,0):'')+message(11.5,'待确认',0,'gap')+'</i>');
+    const feed=newSegment(f,{wall:cause==='wall'?11:12,key:cause!=='key',chunks:cause!=='chunk'});
+    const samples=shortOpening();
+    if(cause==='few')samples.pop();
+    if(cause==='unreliable')samples[4]=anchor(3,4,38,0);
+    if(cause==='reset')samples[3]=anchor(2,3,0);
+    if(cause==='drift')samples[4]=anchor(3.5,4,38);
+    if(cause==='burst')samples[1]=anchor(-.97,1,35);
+    const prefix=header+samples.slice(0,2).join('');
+    const next=await feed(prefix);
+    if(cause==='change'){
+      await fs.rename(next.xml,next.xml+'.old');
+      await fs.writeFile(next.xml,prefix);
+    }
+    await feed(samples.slice(2).join('')+(cause==='footer'?'':'</i>'),true);
+    assert.equal(f.rows()[0].type,'cb-gap',cause);
+    assert.equal(f.store.get('SELECT COUNT(*) n FROM bili_chat_bridge WHERE target IS NOT NULL').n,0,cause);
+  }
+});
+
 // An opening GOP with reordered AVC timestamps that started arriving before
 // the XML. The two points at -1.90 and -1.30 are both real saved pictures.
 const earlyVideo=()=>[[-2.4,.12],[-2.38,.65],[-2.36,.62],[-2.32,1.2],

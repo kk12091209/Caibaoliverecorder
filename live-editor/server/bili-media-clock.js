@@ -949,6 +949,30 @@ export function openingLowerBound(points, fit) {
   return Math.min(...[a,b,c].map(p=>p.at-p.output))-JITTER;
 }
 
+// With a short opening there may be only one or two samples before
+// t=0. Wait for five steady written frames on the same input clock.
+// Only the inner part of a measured interval is transferable. Keep
+// both arrival jitter margins and never extend into the missing video.
+function shortOpeningFrames(points) {
+  const first=points[0];
+  if (first.output-first.at>=1.5) return null;
+  for (let i=1;i<5;i++) {
+    const a=points[i-1],b=points[i];
+    if (!b) return;
+    if (!steady(a,b) || !sameStreamClock(first,b) || b.at-a.at>1.25) return null;
+  }
+  const range=cadenceRange(points.slice(0,5),5);
+  if (!range || range.high>=1.5 || points[4].at-first.at<2) return null;
+  const spans=[];
+  for (let i=1;i<5 && points[i-1].at<0;i++) {
+    const a=points[i-1],b=points[i];
+    const left=a.at+JITTER,right=b.at-JITTER;
+    if (left<0 && right>left)
+      spans.push([left,right,interpolate(a,b,left),interpolate(a,b,right)]);
+  }
+  return spans.length ? spans : null;
+}
+
 // A replacement video can already be running before its XML opens. A
 // rejected burst estimate gives no license to extrapolate. Keep only
 // intervals actually bracketed by two written frames at normal speed.
@@ -961,7 +985,8 @@ export function preOpeningFrames(points) {
     const a=points[i-1],b=points[i];
     if (i>40 || b.at-first.at>MAX_SPAN || !continuous(a,b) || !sameStreamClock(first,b)) return null;
     if (b.at>=0) {
-      return i>=4 && b.at-first.at>=2 && spans.length && steady(a,b) ? spans : null;
+      if (i<4) return shortOpeningFrames(points);
+      return b.at-first.at>=2 && spans.length && steady(a,b) ? spans : null;
     }
     if (!steady(a,b)) continue;
     // A B frame can move the start back by a few ticks.
