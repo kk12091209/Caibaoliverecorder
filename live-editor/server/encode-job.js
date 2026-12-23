@@ -181,17 +181,24 @@ export async function encodeJob(media, job,encoder,prepared={}) {
         const subFile=`${stem}.ass`,labelFile=`names-${stem}.ass`;
         const labelPadding=holdRadioEdges?1/Math.min(cleanFps,fps):0;
         const shownLabels=rangeLabels(labels,start,end,labelPadding);
-        let messages, ass='';
+        let messages, ass='',giftText='';
         if(writeDanmaku) {
           messages=visibleComments(chatLayout,{excluded,filterLottery:job.filterLottery!==false},start,end);
           // ASS uses the input clock, which starts at the preceding keyframe.
-          const window={base,from:start,to:end};
+          const window={base,from:start,to:end,fontScale:job.giftStyle?.appearanceVersion?danmakuAssSize(1,layoutFont):1};
           const gifts=giftTrack ? giftSubtitles(giftTrack,width,height,job.giftStyle,window)
             : giftAss(job.gifts||[],width,height,window);
           if(messages.length || gifts || sourceInfo.pixelFormat!=='yuv420p' || shownLabels.length || job.gifts?.length) {
             const timed=base===0 ? messages : messages.map(m=>({...m,time:m.time-base,end:m.end-base}));
-            await fs.writeFile(path.join(workDir,subFile),assText(timed,width,height,layoutFont,job.danmakuStyle)+gifts);
-            ass=`ass=${subFile}${fontDirectory?':fontsdir='+fontDirectory:''}`;
+            const fonts=fontDirectory?':fontsdir='+fontDirectory:'';
+            // Image-backed cards sit above danmaku but below the gift lettering.
+            if(gifts&&giftTrack&&(job.giftStyle.backgroundKey||Object.values(job.giftStyle.tiers??{}).some(t=>t.background))){
+              const file=`gifts-${stem}.ass`;
+              await fs.writeFile(path.join(workDir,file),assText([],width,height,layoutFont,job.danmakuStyle)+gifts);
+              giftText=`ass=${file}${fonts}`;
+            }
+            await fs.writeFile(path.join(workDir,subFile),assText(timed,width,height,layoutFont,job.danmakuStyle)+(giftText?'':gifts));
+            ass=`ass=${subFile}${fonts}`;
           }
         }
         const cameraEvents=blockCameraEvents(job.cameraEvents,source.id,start,end);
@@ -229,7 +236,7 @@ export async function encodeJob(media, job,encoder,prepared={}) {
         // the extra queued frames. Keep the usual decoder for other inputs.
         const decodeThreads=skip && both && encoder.id==='h264_videotoolbox' && end-start<10 &&
           sourceInfo.bFrames===0 && sourceInfo.fps<=30 && width<=1920 && height<=1080 ? '1' : '2';
-        const overlayFilter=[subtitleClock,ass,giftFilter].filter(Boolean).join(',');
+        const overlayFilter=[subtitleClock,ass,giftFilter,giftText].filter(Boolean).join(',');
         const mux=singlePart&&!videoOnly?['-movflags','+faststart']:[];
         const audio=videoOnly?['-an']:['-map','0:a:0?',...(copyAudio?['-c:a','copy']:['-c:a','aac','-b:a','192k'])];
         const encode=(map,file,baked=false)=>{

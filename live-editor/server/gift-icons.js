@@ -1,11 +1,28 @@
 import { overlayTimeExpression } from './overlay-time.js';
-import {createHash} from 'node:crypto';
+import {giftIconKey,officialById,officialIcon,officialUrls} from './official-gifts.js';
+import {GiftIconArchive} from './gift-icon-archive.js';
+import {crc32} from 'node:zlib';
 import {execFile} from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {safeGiftIcon,giftSegments} from './gifts.js';
 import {giftGeometry} from '../shared/gifts.js';
-export const giftIconKey=url=>createHash('sha256').update(url).digest('hex');
+export {giftIconKey};
+// A truncated cache file must not become a fatal FFmpeg movie input. Accept
+// both the old 96px PNGs and current thumbnails without resizing on upgrade.
+function intactPng(png){
+  if(png.length<45||png.length>128*1024||png.toString('hex',0,8)!=='89504e470d0a1a0a')return false;
+  let pixels=false;
+  for(let i=8;i+12<=png.length;){
+    const end=i+8+png.readUInt32BE(i),kind=png.toString('ascii',i+4,i+8);
+    if(end+4>png.length||png.readUInt32BE(end)!==crc32(png.subarray(i+4,end)))return false;
+    if(i===8&&(kind!=='IHDR'||end!==29||png.readUInt32BE(16)*png.readUInt32BE(20)>4194304))return false;
+    if(kind==='IDAT')pixels=true;
+    if(kind==='IEND')return pixels&&end+4===png.length;
+    i=end+4;
+  }
+  return false;
+}
 async function boundedBody(response,maximum){
   if(!response.ok||Number(response.headers.get('content-length'))>maximum){await response.body?.cancel();throw new Error('礼物图标暂不可用。');}
   const reader=response.body?.getReader();if(!reader)throw new Error('礼物图标为空。');
@@ -16,46 +33,132 @@ async function boundedBody(response,maximum){
 }
 export function normalizeGiftIcon(bytes,ffmpeg,signal){return new Promise((resolve,reject)=>{
   const child=execFile(ffmpeg,['-v','error','-threads','1','-protocol_whitelist','pipe','-f','image2pipe','-max_pixels','4194304','-i','pipe:0','-frames:v','1','-filter_threads','1',
-    '-vf','scale=96:96:force_original_aspect_ratio=decrease,pad=96:96:(ow-iw)/2:(oh-ih)/2:color=0x00000000,format=rgba','-c:v','png','-f','image2pipe','pipe:1'],{encoding:'buffer',maxBuffer:128*1024,timeout:5000,signal},(e,out)=>e?reject(e):resolve(out));
+    '-vf','format=rgba,scale=64:64:force_original_aspect_ratio=decrease,pad=64:64:(ow-iw)/2:(oh-ih)/2:color=0x00000000,format=rgba','-c:v','png','-compression_level','9','-f','image2pipe','pipe:1'],{encoding:'buffer',maxBuffer:128*1024,timeout:5000,signal},(e,out)=>e||!out?.length?reject(e||Error('图标为空')):resolve(out));
   child.stdin.on('error',()=>{});child.stdin.end(bytes);
 });}
+const catalogSetting='bilibili-gift-index';
+const catalogId=g=>g.type==='guard'?g.name:String(g.giftId);
 export class GiftIcons{
-  constructor(store,{ffmpeg='ffmpeg',request=fetch,normalize=normalizeGiftIcon}={}){this.store=store;this.ffmpeg=ffmpeg;this.request=request;this.normalize=normalize;this.pending=new Map();this.abort=new AbortController();this.catalog=new Map();this.catalogUntil=0;}
-  close(){this.closed=true;this.abort.abort();}
-  async enrich(gifts){
-    if(this.closed||!gifts.some(g=>g.platform==='bilibili'&&!g.icon))return gifts;
-    if(this.catalogUntil<Date.now()&&!this.catalogWork){
-      this.catalogUntil=Date.now()+600000;
-      this.catalogWork=(async()=>{try{
-        const response=await this.request('https://api.live.bilibili.com/xlive/web-room/v1/giftPanel/giftConfig?platform=pc&source=live',{redirect:'error',signal:AbortSignal.any([this.abort.signal,AbortSignal.timeout(5000)])});
-        const data=JSON.parse((await boundedBody(response,4*1024*1024)).toString());
-        for(const g of (data.data?.list||[]).slice(0,4096)){const icon=safeGiftIcon(g.img_basic);if(icon)this.catalog.set(String(g.id),icon);}
-      }catch{/* Optional artwork never blocks recording or gift navigation. */}finally{this.catalogWork=null;}})();
+  constructor(store,{ffmpeg='ffmpeg',request=fetch,normalize=normalizeGiftIcon}={}){
+    this.store=store;this.ffmpeg=ffmpeg;this.request=request;this.normalize=normalize;
+    this.pending=new Map();this.abort=new AbortController();
+    this.catalog=new Map();this.urls=new Map();
+    const saved=store.setting(catalogSetting);
+    this.synced=saved?.updated||0;
+    this.catalogUntil=0;
+    for(const row of saved?.rows??[])this.index(row);
+    this.archive=new GiftIconArchive(this);
+  }
+  close(){this.closed=true;this.archive.close();this.abort.abort();}
+  index(g){
+    const key=catalogId(g),original=officialById.get(key);
+    if(!g.name||!safeGiftIcon(g.icon))return;
+    if(original?.name===g.name&&officialIcon(original)===g.icon){
+      this.catalog.delete(key);return;
     }
-    await this.catalogWork;
+    this.catalog.set(key,g);
+    this.urls.set(giftIconKey(g.icon),g.icon);
+  }
+  // Keep deltas across releases, including seasonal gifts no longer listed.
+  async refresh(unknown=false){
+    if(this.closed)return false;
+    if(this.catalogWork)return this.catalogWork;
+    const now=Date.now();
+    if(now<this.catalogUntil||(!unknown&&now-this.synced<6*3600000))return false;
+    this.catalogUntil=now+600000;
+    this.catalogWork=this.downloadCatalog().catch(()=>false).finally(()=>{this.catalogWork=null;});
+    return this.catalogWork;
+  }
+  async downloadCatalog(){
+    const response=await this.request('https://api.live.bilibili.com/xlive/web-room/v1/giftPanel/giftConfig?platform=pc&source=live',
+      {redirect:'error',signal:AbortSignal.any([this.abort.signal,AbortSignal.timeout(8000)])});
+    const {data}=JSON.parse((await boundedBody(response,4*1024*1024)).toString());
+    if(this.closed||!Array.isArray(data?.list)||!data.list.length)return false;
+    for(const g of data.list.slice(0,4096)){
+      if(!/^\d{1,20}$/.test(g?.id)||typeof g.name!=='string')continue;
+      this.index({platform:'bilibili',type:'gift',name:g.name.slice(0,200),giftId:String(g.id),icon:safeGiftIcon(g.img_basic)});
+    }
+    for(const g of data.guard_resources??[]){
+      if(!['舰长','提督','总督'].includes(g?.name))continue;
+      this.index({platform:'bilibili',type:'guard',name:g.name,giftId:'',icon:safeGiftIcon(g.img)});
+    }
+    this.synced=Date.now();
+    this.store.setting(catalogSetting,{updated:this.synced,rows:[...this.catalog.values()]});
+    return true;
+  }
+  resolve(g){
+    return (g.platform==='bilibili'&&this.catalog.get(catalogId(g))?.icon)||officialIcon(g)||this.remembered(g);
+  }
+  // Queue metadata atomically with the chat batch; only the background worker
+  // contacts a platform. A rolled-back batch cannot leave phantom gifts.
+  observe(g,historical=false){
+    if(this.closed||g.type==='sc')return;
+    const url=(g.icon&&safeGiftIcon(g.icon))||this.resolve(g);
+    const id=g.giftId||`name:${g.name}`;
+    const missing=!url&&g.platform==='bilibili'&&g.type==='gift'&&/^\d+$/.test(g.giftId);
+    this.store.run(`INSERT INTO gift_sources(platform,type,gift_id,name,icon,key) VALUES(?,?,?,?,?,?)
+      ON CONFLICT(platform,type,gift_id) DO UPDATE SET icon=excluded.icon,key=excluded.key,name=excluded.name
+      WHERE (gift_sources.icon='' OR ?=0) AND excluded.icon<>'' AND
+        (gift_sources.icon<>excluded.icon OR gift_sources.name<>excluded.name)`,
+    g.platform,g.type,id,g.name,url,url?giftIconKey(url):'',Number(historical));
+    this.archive.enqueue(url,missing?String(g.giftId):'');
+  }
+  async enrich(gifts){
     if(this.closed)return gifts;
-    for(const g of gifts)if(!g.icon&&g.platform==='bilibili'&&this.catalog.has(g.giftId)){
-      g.icon=this.catalog.get(g.giftId);this.store.run('UPDATE gift_events SET icon=? WHERE id=?',g.icon,g.id);
+    for(const g of gifts)if(!g.icon&&g.type!=='sc'){
+      const url=this.resolve(g);
+      if(url){g.icon=url;g.iconUrl=`/api/gift-icons/${giftIconKey(url)}.png`;}
+    }
+    const missing=g=>g.platform==='bilibili'&&g.type==='gift'&&g.giftId&&!g.icon;
+    if(!gifts.some(missing))return gifts;
+    await this.refresh(true);
+    if(this.closed)return gifts;
+    for(const g of gifts)if(missing(g)&&this.catalog.has(g.giftId)){
+      g.icon=this.catalog.get(g.giftId).icon;
       g.iconUrl=`/api/gift-icons/${giftIconKey(g.icon)}.png`;
     }
     return gifts;
   }
+  remembered(g){
+    return this.store.get('SELECT icon FROM gift_sources WHERE platform=? AND type=? AND gift_id=?',g.platform,g.type,g.giftId||`name:${g.name}`)?.icon||'';
+  }
   async get(key,{signal:callerSignal}={}){
     if(!/^[a-f0-9]{64}$/.test(key)||this.closed)return null;
-    const saved=this.store.get('SELECT png FROM gift_icons WHERE key=?',key);if(saved)return Buffer.from(saved.png);
-    const url=this.store.all("SELECT DISTINCT icon FROM gift_events WHERE icon!='' LIMIT 4096").find(g=>giftIconKey(g.icon)===key)?.icon;
-    if(!url||!safeGiftIcon(url))return null;
+    const saved=this.store.get('SELECT png FROM gift_icons WHERE key=?',key);
+    if(saved){
+      const png=Buffer.from(saved.png);
+      if(intactPng(png))return png;
+      this.store.run('DELETE FROM gift_icons WHERE key=?',key);
+      this.store.run('UPDATE gift_icon_jobs SET due=0 WHERE key=?',key);
+      this.archive.wake(1000);
+    }
     if(this.pending.has(key))return this.pending.get(key);
-    if(this.pending.size>=4)return null;
-    const work=(async()=>{try{
+    const url=officialUrls.get(key)||this.urls.get(key)||this.store.get('SELECT icon FROM gift_icon_jobs WHERE key=?',key)?.icon||
+      this.store.get('SELECT icon FROM gift_sources WHERE key=?',key)?.icon||
+      this.store.all("SELECT DISTINCT icon FROM gift_events WHERE icon!='' LIMIT 4096").find(g=>giftIconKey(g.icon)===key)?.icon;
+    if(!url||!safeGiftIcon(url))return null;
+    if(this.pending.size>=4){
+      await Promise.race(this.pending.values());
+      if(this.closed||callerSignal?.aborted)return null;
+      return this.get(key,{signal:callerSignal});
+    }
+    const work=Promise.resolve().then(async()=>{try{
       const signal=AbortSignal.any([this.abort.signal,AbortSignal.timeout(8000),...(callerSignal?[callerSignal]:[])]);
       const bytes=await boundedBody(await this.request(url,{redirect:'error',signal,headers:{Accept:'image/png,image/jpeg,image/webp'}}),2*1024*1024);
       const png=await this.normalize(bytes,this.ffmpeg,signal);
-      if(this.closed)return null;
-      const budget=this.store.get('SELECT COUNT(*) AS n,COALESCE(SUM(length(png)),0) AS bytes FROM gift_icons');
-      if(budget.n<512&&budget.bytes+png.length<=32*1024*1024)this.store.run('INSERT OR IGNORE INTO gift_icons VALUES(?,?,?)',key,png,Date.now());
+      if(this.closed||!intactPng(png))return null;
+      this.store.run('INSERT OR IGNORE INTO gift_icons VALUES(?,?,?)',key,png,Date.now());
+      if(this.store.get('SELECT 1 FROM gift_icon_jobs WHERE key=?',key))return png;
+      const budget=this.store.get(`SELECT COUNT(*) AS n,COALESCE(SUM(length(png)),0) AS bytes FROM gift_icons
+        WHERE key NOT IN (SELECT key FROM gift_icon_jobs)`);
+      if(budget.n>1024||budget.bytes>12*1024*1024){
+        this.store.run(`DELETE FROM gift_icons WHERE key IN (SELECT key FROM
+          (SELECT key,row_number() OVER win AS n,sum(length(png)) OVER win AS bytes
+           FROM gift_icons WHERE key NOT IN (SELECT key FROM gift_icon_jobs) WINDOW win AS (ORDER BY updated DESC,rowid DESC))
+          WHERE n>1024 OR bytes>?)`,12*1024*1024);
+      }
       return png;
-    }catch{return null;}finally{this.pending.delete(key);}})();this.pending.set(key,work);return work;
+    }catch{return null;}finally{this.pending.delete(key);}});this.pending.set(key,work);return work;
   }
   async snapshot(gifts,{timeoutMs=8000}={}){
     await this.enrich(gifts);const icons={},signal=AbortSignal.timeout(timeoutMs);

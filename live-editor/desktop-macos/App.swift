@@ -162,7 +162,7 @@ enum RecordingPowerStatus {
     let authorURL = "https://space.bilibili.com/5162836"
     let studioURL = "https://www.caibao.media/"
     func publicURL(_ value: String?) -> URL? {
-        guard let value, [authorURL, studioURL].contains(value) else { return nil }; return URL(string: value)
+        guard let value, [authorURL, studioURL, "https://favicon.io/favicon-converter/"].contains(value) else { return nil }; return URL(string: value)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -774,15 +774,26 @@ enum RecordingPowerStatus {
         guard webView === web, frame.isMainFrame, trusted(frame.request.url), trusted(webView.url), !choosing, !terminating else { completionHandler(nil); return }
         interaction = .filePanel
         let origin = backend.endpoint?.origin
-        let panel = NSOpenPanel()
-        panel.title = "选择弹幕字体文件"; panel.prompt = "导入字体"
-        panel.canChooseFiles = true; panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = ["ttf", "otf"].compactMap { UTType(filenameExtension: $0) }
-        panel.beginSheetModal(for: window) { [weak self] result in
+        // WKOpenPanelParameters does not expose the input's accept attribute.
+        webView.evaluateJavaScript("document.querySelector('input[data-gift-image]')?.accept || ''") { [weak self] value, _ in
             guard let self else { completionHandler(nil); return }
-            self.interaction = .idle
-            guard !self.terminating, self.backend.endpoint?.origin == origin, self.trusted(self.web.url) else { completionHandler(nil); return }
-            completionHandler(result == .OK ? panel.urls : nil)
+            guard !self.terminating, self.backend.endpoint?.origin == origin, self.trusted(self.web.url) else {
+                self.interaction = .idle; completionHandler(nil); return
+            }
+            let accept = value as? String ?? ""
+            let icon = accept == ".ico", image = !accept.isEmpty
+            let panel = NSOpenPanel()
+            panel.title = icon ? "选择 ICO 图标" : image ? "选择醒目留言背景" : "选择弹幕字体文件"
+            panel.prompt = icon ? "导入图标" : image ? "导入背景" : "导入字体"
+            panel.canChooseFiles = true; panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
+            let extensions = icon ? ["ico"] : image ? ["png", "jpg", "jpeg", "webp"] : ["ttf", "otf"]
+            panel.allowedContentTypes = extensions.compactMap { UTType(filenameExtension: $0) }
+            panel.beginSheetModal(for: self.window) { [weak self] result in
+                guard let self else { completionHandler(nil); return }
+                self.interaction = .idle
+                guard !self.terminating, self.backend.endpoint?.origin == origin, self.trusted(self.web.url) else { completionHandler(nil); return }
+                completionHandler(result == .OK ? panel.urls : nil)
+            }
         }
     }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {

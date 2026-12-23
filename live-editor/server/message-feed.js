@@ -5,7 +5,7 @@ import {messageTime} from '../shared/message-navigation.js';
 
 // The draft can include changes that have not reached the saved edit yet.
 // Drive both primary-key lookups from the short ID list, never from the whole session.
-export function excludedMessages(store,session,ids) {
+export function excludedMessages(store,session,ids,includeGiftId=false) {
   if(!Array.isArray(ids)||!ids.length||ids.length>100||
      ids.some(id=>typeof id!=='string'||!id.trim()||id.length>100||/[\u0000-\u001f\u007f]/u.test(id))){
     throw new Error('已排除记录的查询参数无效。');
@@ -14,12 +14,12 @@ export function excludedMessages(store,session,ids) {
   const chat=store.all(`SELECT d.id,d.type,d.time,d.user,d.text
     FROM json_each(?) k CROSS JOIN danmaku d ON d.id=k.value
     WHERE d.session=? AND d.type='d'`,keys,session);
-  const gifts=store.all(`SELECT g.id,g.type,g.time,g.user,g.platform,g.name,g.count,g.total_price AS totalPrice,g.currency,g.comment,g.icon
+  const gifts=store.all(`SELECT g.id,g.type,g.time,g.user,g.platform,g.name,g.gift_id AS giftId,g.count,g.total_price AS totalPrice,g.currency,g.comment,g.icon
     FROM json_each(?) k CROSS JOIN gift_events g ON g.id=k.value
     WHERE g.session=? AND g.type IN ('gift','guard','sc')`,keys,session);
   const byId=new Map(chat.map(row=>[row.id,row]));
-  for(const {comment,icon,...gift} of gifts){
-    byId.set(gift.id,{...gift,...giftDisplayFields(gift,comment,icon)});
+  for(const {comment,icon,giftId,...gift} of gifts){
+    byId.set(gift.id,{...gift,...(includeGiftId?{giftId}:{}),...giftDisplayFields({...gift,giftId},comment,icon,store)});
   }
   return unique.map(id=>byId.get(id)).filter(Boolean);
 }

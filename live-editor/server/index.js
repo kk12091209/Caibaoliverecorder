@@ -81,6 +81,7 @@ async function createManagedApp(options,runtime) {
   store.projectRoot=path.resolve(options.projectRoot??(options.data?path.dirname(root):projectRoot));
   const ingestor=new Ingestor(store),media=new Media(store,{ffmpeg,ffprobe}),storage=new CompactStorage(store),jobDeletion=new JobDeletion(store,media);
   store.giftIcons=new GiftIcons(store,{ffmpeg});
+  setImmediate(()=>store.giftIcons.archive.backfill());
   const waveform=new WaveformService(store,media),density=new DensityService(store),stylePreview=new DanmakuStylePreview(media);
   store.density=density;
   const policy=!options.noRecorder||options.recordingPolicyOptions ? new RecordingPolicy(store,{

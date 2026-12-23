@@ -21,6 +21,7 @@ function openPublicPage(url) {
 }
 export const openAuthorPage = () => openPublicPage(authorPage);
 export const openStudioPage = () => openPublicPage('https://www.caibao.media/');
+export const openIconGenerator = () => openPublicPage('https://favicon.io/favicon-converter/');
 export function pickExportFolder(initial) {
   if (!isDesktop) return Promise.resolve(null);
   return new Promise((resolve, reject) => {

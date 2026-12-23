@@ -2,6 +2,7 @@ import { savedWorkbenchTheme } from '../shared/workbench-theme.js';
 import {exportJobListColumns,exportJobListIndex,jobSummaries} from './export-job-summary.js';
 import { directories } from './directories.js';
 import { chatRate } from './chat-rules.js';
+import { savedAppearance } from './gift-appearance.js';
 import { savedGiftStyle } from '../shared/gifts.js';
 import { savedDanmakuStyle } from '../shared/danmaku-style.js';
 import { savedRecordingStyle } from '../shared/recording-style.js';
@@ -11,7 +12,7 @@ import { savedTimestampStyle, savedTimestampPosition } from '../shared/timestamp
 export function workbenchSettings(store,media,closeAction,previewTimestamp){return {
   workbenchTheme:savedWorkbenchTheme(store),paths:directories(store),closeAction:closeAction(),previewTimestamp:previewTimestamp(),
   previewTimestampStyle:savedTimestampStyle(store),previewTimestampPosition:savedTimestampPosition(store),
-  recordingStyle:savedRecordingStyle(store),giftStyle:savedGiftStyle(store),danmakuPerSecond:chatRate(store),
+  recordingStyle:savedRecordingStyle(store),giftStyle:savedGiftStyle(store),giftAppearance:savedAppearance(store),danmakuPerSecond:chatRate(store),
   danmakuStyle:savedDanmakuStyle(store),highlightStyle:savedHighlightStyle(store),danmakuFont:media.fonts.snapshot()
 };}
 

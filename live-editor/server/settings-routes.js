@@ -1,5 +1,6 @@
 import { isWorkbenchTheme, WORKBENCH_THEME_SETTING } from '../shared/workbench-theme.js';
 import { json, body } from './http-response.js';
+import {giftCatalog,giftImage,importGiftImage,saveAppearance} from './gift-appearance.js';
 import { writableDirectory, openDirectory, openExistingDirectory } from './directories.js';
 import { reviewStorageCleanup, reconcileTemporaryReceipts } from './storage-cleanup.js';
 import { chatRate, validateChatRate, CHAT_RATE_SETTING } from './chat-rules.js';
@@ -12,6 +13,21 @@ import { validateTimestampStyle, TIMESTAMP_STYLE_SETTING, validateTimestampPosit
 // A matched route returns true after sending its response. Unmatched requests
 // continue through the existing authenticated request pipeline.
 export async function handleSettingsRoutes({req,res,p,url},{store,media,stylePreview,settingsSnapshot,validateCloseAction,recorder,preparation}) {
+  if(p==='/api/gift-appearance'){
+    if(req.method==='GET'){
+      if(url.searchParams.get('refresh')==='1'&&!await store.giftIcons.refresh())return json(res,null);
+      return json(res,giftCatalog(store,url.searchParams.get('preview')==='1'));
+    }
+    if(req.method==='POST')return json(res,saveAppearance(store,await body(req)));
+  }
+  if(p==='/api/gift-images'&&req.method==='POST')return json(res,await importGiftImage(store,await body(req)));
+  const image=/^\/api\/gift-images\/([a-f0-9]{64})\.png$/.exec(p);
+  if(image&&req.method==='GET'){
+    const png=giftImage(store,image[1]);
+    if(!png)return json(res,{error:'图片不可用。'},404);
+    res.writeHead(200,{'Content-Type':'image/png','Cache-Control':'private, max-age=86400, immutable'});
+    res.end(png);return true;
+  }
   if(p==='/api/danmaku-style/preview'&&req.method==='POST'){
     const input=await body(req),controller=new AbortController();res.once('close',()=>controller.abort());
     const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(input.motion===true?30000:15000)]);

@@ -219,6 +219,7 @@ internal sealed class MainWindow : Form
         return uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)
             && uri.IsDefaultPort && uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0
             && ((uri.Host.Equals("space.bilibili.com", StringComparison.OrdinalIgnoreCase) && uri.AbsolutePath.TrimEnd('/') == "/5162836")
+                || (uri.Host.Equals("favicon.io", StringComparison.OrdinalIgnoreCase) && uri.AbsolutePath == "/favicon-converter/")
                 || (uri.Host.Equals("www.caibao.media", StringComparison.OrdinalIgnoreCase) && uri.AbsolutePath == "/"));
     }
     private static void OpenExternalPage(string url) => Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });

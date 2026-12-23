@@ -30,6 +30,7 @@ import { MediaScheduler } from './media-scheduler.js';
 import { IdleRenderPolicy } from './idle-render-policy.js';
 import { ExportCheckpoints } from './export-checkpoints.js';
 import { retryMedia as retryMediaWork, mediaFailure } from './media-retry.js';
+import { freezeGiftArt, savedAppearance } from './gift-appearance.js';
 import { giftHistoryStart, giftMessages } from './gifts.js';
 import { prepareSuperChats } from './super-chat-history.js';
 import { GIFT_LAYOUT_VERSION, savedGiftStyle } from '../shared/gifts.js';
@@ -357,6 +358,7 @@ export class Media {
   async enqueueInternal(id, input, {autoPost} = {}) {
     this.assertSessionAvailable(id);
     const session=this.store.session(id); if(!session) throw new Error('找不到录像。');
+    const appearance=savedAppearance(this.store);
     const scope=input.scope??'clips';if(!['clips','full'].includes(scope))throw new Error('请选择有效的导出范围。');
     await this.store.indexRecordingSeams?.(id);
     const sources=this.store.sources(id);if(scope==='full')this.assertFullReady(session,sources);
@@ -401,7 +403,7 @@ export class Media {
         if(job.gifts.some(gift=>gift.type==='sc'))job.giftStyle.outlineSuperChats=true;
         job.giftCameras=(readCameras(from,to)||[]).filter(event=>event.time<to&&event.end>from);
         const artwork=job.gifts.filter(g=>g.type!=='sc'&&g.time<to).sort((a,b)=>Number(a.time<job.ranges[0].start)-Number(b.time<job.ranges[0].start));
-        job.giftIcons=await this.store.giftIcons?.snapshot(artwork)||{};
+        await freezeGiftArt(this.store,job,artwork,appearance);
       }
     }
     try {

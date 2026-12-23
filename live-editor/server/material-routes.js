@@ -144,7 +144,7 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
   if((match=/^\/api\/sessions\/([\w-]+)\/excluded-messages$/.exec(p))&&req.method==='POST'){
     const id=match[1],input=await body(req,64*1024);
     if(!store.session(id))return json(res,{error:'素材不存在或已删除。'},404);
-    return json(res,{rows:excludedMessages(store,id,input?.ids)});
+    return json(res,{rows:excludedMessages(store,id,input?.ids,input?.includeGiftId===true)});
   }
   if((match=/^\/api\/sessions\/([\w-]+)\/feed$/.exec(p))&&req.method==='GET'){
     const id=match[1];if(!store.session(id))return json(res,{error:'素材不存在或已删除。'},404);
