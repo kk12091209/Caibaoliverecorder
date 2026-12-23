@@ -121,9 +121,12 @@ test('local images survive deletion and restart, deduplicate, validate and fall 
   await fs.unlink(file);
   assert.equal((await importGiftImage(f.store,input)).key,key);
   assert.equal(f.store.get('SELECT count(*) n FROM gift_images').n,1);
-  for(const codec of ['mjpeg','libwebp']){
-    const data=execFileSync(ffmpeg,['-v','error','-f','lavfi','-i','color=red:s=60x36','-frames:v','1','-c:v',codec,'-f','image2pipe','pipe:1']).toString('base64');
-    assert.ok((await importGiftImage(f.store,{kind:'background',data})).key);
+  // The Windows runtime decodes WebP but ships no WebP encoder.
+  const webp='UklGRlQAAABXRUJQVlA4IEgAAACwAwCdASo8ACQAPpFIoEwlpCMiIqgAsBIJZwDTUoAAFR+9CbTFAAD+7tPf/4DdfFtMv/9zgf9zgf9zgfxtQQfvYdrhmPRsAAA=';
+  const jpeg=execFileSync(ffmpeg,['-v','error','-f','lavfi','-i','color=red:s=60x36','-frames:v','1','-c:v','mjpeg','-f','image2pipe','pipe:1']).toString('base64');
+  for(const data of [jpeg,webp]){
+    const decoded=giftImage(f.store,(await importGiftImage(f.store,{kind:'background',data})).key);
+    assert.deepEqual([decoded.readUInt32BE(16),decoded.readUInt32BE(20)],[60,36]);
     await assert.rejects(importGiftImage(f.store,{kind:'icon',data}));
   }
   for(const data of [builtin('flower'),'aW52YWxpZA==',input.data.slice(0,64),input.data+'A'.repeat(3100000)])

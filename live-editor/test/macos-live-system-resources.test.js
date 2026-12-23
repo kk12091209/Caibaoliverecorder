@@ -12,6 +12,8 @@ test('Mac live resource helper builds and reads power/thermal state without chan
     const root=await fs.mkdtemp('/private/tmp/caibao-resource-helper-check-');t.after(()=>fs.rm(root,{recursive:true,force:true}));
     const executable=path.join(root,'live-system-resources');
     await run(process.execPath,[fileURLToPath(new URL('../scripts/build-live-resource-helper.mjs',import.meta.url)),executable],{timeout:130000,maxBuffer:32768});
+    // The first launch of a newly built binary can wait on a macOS security scan.
+    await run(executable,[],{timeout:30000,maxBuffer:4096});
     const {stdout}=await run(executable,[],{timeout:3000,maxBuffer:4096});
     const sample=JSON.parse(stdout);
     assert.equal(sample.version,1);assert.ok([true,false,null].includes(sample.acPower));
