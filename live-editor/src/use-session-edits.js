@@ -5,6 +5,7 @@ const copy = value => JSON.parse(JSON.stringify(value));
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 const sameEdits = (left, right) =>
   ['ranges','excluded','undo','highlighted'].every(key => same(left[key] ?? [], right[key] ?? [])) &&
+  same(left.customMessages??[],right.customMessages??[]) &&
   messageEditsKey(left.messageEdits) === messageEditsKey(right.messageEdits);
 
 function mergeEdits(base, draft, latest) {
@@ -28,6 +29,14 @@ function mergeEdits(base, draft, latest) {
     for(const id of local)if(!original.has(id))ids.add(id);
     merged[field]=[...ids];
   }
+  const entries=value=>new Map((value.customMessages||[]).map(row=>[row.id,row]));
+  const original=entries(base),local=entries(draft),remote=entries(latest);
+  for(const id of new Set([...original.keys(),...local.keys()])){
+    if(same(original.get(id),local.get(id)))continue;
+    if(!same(original.get(id),remote.get(id))&&!same(local.get(id),remote.get(id)))overlap=true;
+    if(local.has(id))remote.set(id,local.get(id));else remote.delete(id);
+  }
+  if(base.customMessages||draft.customMessages||latest.customMessages)merged.customMessages=[...remote.values()];
   const patches=new Map(Object.entries(latest.messageEdits ?? {}));
   for(const id of new Set([...Object.keys(base.messageEdits ?? {}),...Object.keys(draft.messageEdits ?? {})])){
     const before=base.messageEdits?.[id], after=draft.messageEdits?.[id], remote=patches.get(id);

@@ -1,0 +1,101 @@
+/* Permanent 2027 skin. No countdown, activation or playback logic here. */
+.workspace > .library-column {
+  grid-column: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.library-column > .library { flex: 1; }
+:root[data-workbench-theme="newYear2027"] .topbar {
+  color: #fff8e5;
+  border-bottom-color: #e4aa57;
+  box-shadow: inset 0 -2px #ffcb76, inset 0 -4px #830c16;
+}
+.ny-banner {
+  display: grid;
+  place-items: center;
+  align-self: stretch;
+  flex: 1;
+  min-width: 0;
+  max-width: 620px;
+  margin: 0 12px;
+  background: url('./assets/new-year-2027/fireworks.svg') center / 100% auto no-repeat;
+  pointer-events: none;
+  user-select: none;
+}
+.ny-banner span {
+  font: italic bold 32px/1 Georgia, 'Times New Roman', serif;
+  color: #ffe39a;
+  letter-spacing: .045em;
+  padding-bottom: 6px;
+  text-shadow: 0 1px 1px #710318, 0 0 11px #eaa44375;
+}
+:root[data-workbench-theme="newYear2027"] .topbar :is(.top-actions .button.subtle,.core-status:not(.power-strategy-status)) {
+  color: #781410;
+  background: linear-gradient(#fff8e8,#ffdfce);
+  border-color: #f9b99c;
+  box-shadow: inset 0 1px #fff7, 0 2px 5px #590c1740;
+}
+:root[data-workbench-theme="newYear2027"] .topbar .top-actions .button.subtle:is(:hover,[aria-expanded="true"]) {
+  color: #680d0c;
+  background: #ffcb81;
+  border-color: #ffda96;
+}
+:root[data-workbench-theme="newYear2027"] .topbar :is(.brand,.top-actions) > button:focus-visible,
+:root[data-workbench-theme="newYear2027"] .topbar .theme-trigger:focus-visible { outline-color: #ffdf91; }
+:root[data-workbench-theme="newYear2027"] .library-column {
+  background: linear-gradient(#ffe4d3 0, #fff5eb 50%, #ffeade 100%);
+  border-right: 1px solid var(--line-strong);
+}
+:root[data-workbench-theme="newYear2027"] .library {
+  background: transparent;
+  border-right: 0;
+}
+.ny-mascot {
+  display: block;
+  margin: 0 auto 8px;
+  width: clamp(82px, 15vh, 154px);
+  max-width: 78%;
+  aspect-ratio: 1;
+  flex: none;
+  object-fit: contain;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+.theme-options, .inline-themes { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.theme-swatch[data-workbench-theme="newYear2027"] {
+  background: linear-gradient(120deg,#970d19 29%,#ffce75 29% 34%,var(--stage) 34% 66%,#cf2922 66%) border-box;
+}
+@media (max-width: 1130px) {
+  .ny-banner { background-size: 380px auto; }
+  .ny-banner span { font-size: 25px; }
+}
+@media (max-width: 850px) {
+  .ny-banner { visibility: hidden; margin: 0; }
+}
+@media (max-height: 570px) { .ny-mascot { width: 58px; } }
+@media (max-width: 600px) {
+  .library-column { flex: 0 1 auto; }
+  .library-column > .library { flex: auto; }
+  :root[data-workbench-theme="newYear2027"] .library-column {
+    position: relative;
+    padding-right: 64px;
+  }
+  .ny-mascot { position: absolute; bottom: 0; right: 4px; width: 56px; }
+  .inline-themes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+/* Keep the header centered even when a power badge or the comments toggle appears. */
+@media (min-width: 1060px) {
+  :root[data-workbench-theme="newYear2027"] .topbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) min(42vw,620px) minmax(0,1fr);
+  }
+  :root[data-workbench-theme="newYear2027"] .top-actions { justify-self: end; }
+  .ny-banner { width: 100%; margin: 0; }
+}
+:root[data-workbench-theme="newYear2027"] .top-actions .theme-trigger[aria-expanded="true"] {
+  background: #ffdb99;
+  color: #68100d;
+  border-color: #ffe4ae;
+}

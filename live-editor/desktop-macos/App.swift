@@ -159,7 +159,7 @@ enum RecordingPowerStatus {
     var pageDeadline: Date?
     var pageReadySince: Date?
     var pageGeneration = 0, pageRetries = 0
-    let authorURL = "https://space.bilibili.com/5162836"
+    let authorURL = "https://space.bilibili.com/3546729402076115"
     let studioURL = "https://www.caibao.media/"
     func publicURL(_ value: String?) -> URL? {
         guard let value, [authorURL, studioURL, "https://favicon.io/favicon-converter/"].contains(value) else { return nil }; return URL(string: value)

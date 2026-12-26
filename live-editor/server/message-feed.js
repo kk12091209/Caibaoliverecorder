@@ -1,3 +1,4 @@
+import {customRow,customMessageId} from '../shared/custom-messages.js';
 import {giftDisplayFields,giftMessages} from './gifts.js';
 import {lotteryMessages} from './lottery-records.js';
 import {compareFeed,cursorFor,validateCursor} from './feed-cursor.js';
@@ -18,6 +19,10 @@ export function excludedMessages(store,session,ids,includeGiftId=false) {
     FROM json_each(?) k CROSS JOIN gift_events g ON g.id=k.value
     WHERE g.session=? AND g.type IN ('gift','guard','sc')`,keys,session);
   const byId=new Map(chat.map(row=>[row.id,row]));
+  if(unique.some(customMessageId)){
+    const requested=new Set(unique);
+    for(const item of store.edit(session).customMessages||[])if(requested.has(item.id))byId.set(item.id,customRow(item));
+  }
   for(const {comment,icon,giftId,...gift} of gifts){
     byId.set(gift.id,{...gift,...(includeGiftId?{giftId}:{}),...giftDisplayFields({...gift,giftId},comment,icon,store)});
   }

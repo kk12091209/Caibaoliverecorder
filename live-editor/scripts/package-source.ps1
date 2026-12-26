@@ -28,6 +28,8 @@ $editorAssetPaths = @(
     'live-editor/desktop/app.ico',
     'live-editor/desktop/assets/app-original.png',
     'live-editor/src/assets/app-icon.png',
+    'live-editor/src/assets/new-year-2027/bao.png',
+    'live-editor/src/assets/new-year-2027/greeting.webp', # REMOVE_AFTER_2027_01_10
     'live-editor/src/assets/danmaku-style-preview.webp',
     'live-editor/src/assets/sample-gift-lantern.png',
     'live-editor/src/assets/sample-gift-snack.png'

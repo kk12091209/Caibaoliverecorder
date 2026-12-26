@@ -14,7 +14,7 @@ function receive(event) {
 if(bridge)bridge.addEventListener('message',receive);
 if(macBridge)window.addEventListener('caibo-native',receive);
 function post(message){if(bridge)bridge.postMessage(message);else macBridge?.postMessage(message);}
-const authorPage = 'https://space.bilibili.com/5162836';
+export const authorPage = 'https://space.bilibili.com/3546729402076115';
 function openPublicPage(url) {
   if (isDesktop) { post({ action: 'openExternal', url }); return; }
   window.open(url, '_blank', 'noopener');

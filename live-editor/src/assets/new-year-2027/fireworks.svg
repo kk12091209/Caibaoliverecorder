@@ -1,0 +1,26 @@
+<svg width="620" height="56" viewBox="0 0 620 56" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="foil" x2=".5" y2="1">
+      <stop stop-color="#ffebaf"/><stop offset=".6" stop-color="#f4ba52"/><stop offset="1" stop-color="#fff2b0"/>
+    </linearGradient>
+    <path id="ray" d="M0-7Q-1-17 0-22Q1-19 0-7M1-25a1.1 1.1 0 1 1-2.2 0a1.1 1.1 0 1 1 2.2 0" />
+    <g id="cross"><use href="#ray"/><use href="#ray" transform="rotate(90)"/><use href="#ray" transform="rotate(180)"/><use href="#ray" transform="rotate(270)"/></g>
+    <g id="burst"><use href="#cross"/><use href="#cross" transform="rotate(22.5) scale(.8)"/><use href="#cross" transform="rotate(45)"/><use href="#cross" transform="rotate(67.5) scale(.72)"/></g>
+    <path id="star" d="M0 -6Q.8 -.8 5 0Q.8 .8 0 6Q-.8 .8 -5 0Q-.8 -.8 0 -6" />
+    <path id="paper" d="M0 -4L3 0L0 4L-3 0Z"/>
+  </defs>
+  <g fill="url(#foil)">
+    <use href="#burst" transform="translate(119 29) rotate(-9) scale(.91)" opacity=".8"/>
+    <use href="#burst" transform="translate(484 25) rotate(12) scale(.83)" opacity=".83"/>
+    <use href="#star" transform="translate(233 32) scale(.86)"/>
+    <use href="#star" transform="translate(376 21) scale(.95)"/>
+    <use href="#star" transform="translate(74 12) scale(.5)"/>
+    <use href="#paper" transform="translate(188 17) rotate(15)"/>
+    <use href="#paper" transform="translate(422 35) rotate(16) scale(.78)"/>
+    <use href="#paper" transform="translate(157 41) rotate(-10) scale(.65)"/>
+    <use href="#paper" transform="translate(31 35) rotate(-10)"/>
+    <use href="#paper" transform="translate(535 38) rotate(21)"/>
+    <use href="#paper" transform="translate(590 17) rotate(-18) scale(.78)"/>
+    <path d="M256 47Q294 41 358 46L373 47Q323 45 272 49Z"/>
+  </g>
+</svg>

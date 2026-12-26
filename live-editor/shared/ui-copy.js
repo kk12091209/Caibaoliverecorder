@@ -652,6 +652,7 @@ export const ui = Object.freeze({
     打开最近录像: "打开最近录像",
     theme: Object.freeze({
       title: "色彩主题",
+      newYear2027: "2027新年",
       classic: "经典粉",
       rose: "亮玫红",
       blue: "蓝白",

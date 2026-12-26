@@ -129,7 +129,7 @@ export async function encodeJob(media, job,encoder,prepared={}) {
   const info=sourcePlan.entries[0].info;
   const {width,height}=exportPictureSize(info,sources,job.linkmicEvents,job.ranges);
   const layoutFont=job.font?.id?await media.fonts.selection(job.font.id):job.font;
-  const chatLayout=dual||bakedOnly?await media.renderer.layout(job.session,undefined,job.danmakuPerSecond??chatRate(media.store),{width,height,style:job.danmakuStyle,font:layoutFont,highlightStyle:job.highlightStyle,highlighted:job.highlighted||[],messageEdits:job.messageEdits||{}}):null;
+  const chatLayout=dual||bakedOnly?await media.renderer.layout(job.session,undefined,job.danmakuPerSecond??chatRate(media.store),{width,height,style:job.danmakuStyle,font:layoutFont,highlightStyle:job.highlightStyle,highlighted:job.highlighted||[],messageEdits:job.messageEdits||{},customMessages:job.customMessages||[]}):null;
   const giftTrack=job.giftLayoutVersion===GIFT_LAYOUT_VERSION&&job.gifts?.length
     ? giftTimeline(job.gifts,width,height,job.giftStyle,{cameraEvents:job.giftCameras,recordingStyle:job.recordingStyle,
       cameraSizeAt:event=>sources.find(source=>source.id===event.source)?.metadata,

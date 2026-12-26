@@ -1,3 +1,4 @@
+import { claimNewYearGreeting } from './new-year-2027.js'; // REMOVE_AFTER_2027_01_10
 import { isWorkbenchTheme, WORKBENCH_THEME_SETTING } from '../shared/workbench-theme.js';
 import { json, body } from './http-response.js';
 import {giftCatalog,giftImage,importGiftImage,saveAppearance} from './gift-appearance.js';
@@ -35,6 +36,17 @@ export async function handleSettingsRoutes({req,res,p,url},{store,media,stylePre
     if(!result){if(res.destroyed)return true;throw new Error('样式预览超时，请重试。');}
     const {bytes,samples,contentType}=result;
     res.writeHead(200,{'Content-Type':contentType,'Cache-Control':'no-store','Content-Length':bytes.length,'X-Danmaku-Preview-Count':samples});res.end(bytes);return true;
+  }
+  // REMOVE_AFTER_2027_01_10: temporary first-open claim, never run for background snapshots.
+  if(p==='/api/workbench-theme/new-year-2027'&&req.method==='POST'){
+    await body(req);
+    return json(res,claimNewYearGreeting(store));
+  }
+  if(p==='/api/preview-height'&&req.method==='POST'){
+    const {height}=await body(req)??{};
+    if(height!==null&&(!Number.isInteger(height)||height<150||height>16384))return json(res,{error:'预览高度无效。'},400);
+    store.setting('preview-height',height);
+    return json(res,{height});
   }
   if(p==='/api/workbench-theme'&&req.method==='POST'){
     const {theme}=await body(req)??{};

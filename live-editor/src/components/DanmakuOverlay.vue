@@ -380,7 +380,18 @@ watch(() => props.font?.id,()=>changeFont(props.font),{immediate:true});
 watch([()=>props.style?.size,()=>props.style?.opacity,()=>props.style?.speed,()=>props.style?.areaTop,()=>props.style?.areaHeight,()=>props.font?.advanceRatio],updateStyle);
 watch(() => props.style?.fps, () => {resetClock();requestPaint();});
 watch(() => props.video, bind);
-watch(() => props.messages, () => rebuild());
+watch(() => props.messages, (rows,previous) => {
+  // A newly inserted line can occupy a lane already reserved for a later
+  // message. Recompute placement on a manual edit, but keep the old lanes
+  // during ordinary playback as the time window moves forward.
+  const prior=new Map(previous.filter(row=>row.custom).map(row=>[row.id,row]));
+  const changed=rows.some(row=>{
+    if(!row.custom)return false;
+    const old=prior.get(row.id);
+    return !old||old.time!==row.time||old.text!==row.text||old.user!==row.user;
+  });
+  rebuild(changed);
+});
 // Relayout all lanes, but only rasterize the glyphs whose appearance changed.
 watch([()=>props.highlighted,()=>JSON.stringify(props.highlightStyle),()=>props.messageEdits],()=>rebuild(true));
 watch(() => [props.base, props.enabled, props.loading], () => { cancelVideoFrame(); resetClock(); requestPaint(); queueVideoFrame(); });

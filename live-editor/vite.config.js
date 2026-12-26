@@ -1,4 +1,9 @@
 import { defineConfig } from 'vite';
+// REMOVE_AFTER_2027_01_10: warn on the first post-holiday build even if a release agent missed the note.
+import { greetingActive } from './shared/new-year-2027.js';
+if (!greetingActive()) {
+  console.warn('【发布前清理】已过 2027 年 1 月 10 日。按 live-editor/AGENTS.md 移除新年开场和重播，保留 2027新年主题与静态包子。');
+}
 import vue from '@vitejs/plugin-vue';
 import fs from 'node:fs';
 import path from 'node:path';

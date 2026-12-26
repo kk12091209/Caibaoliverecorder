@@ -21,6 +21,8 @@ import { installLayoutTracking } from './layout-tracking.js';
 import {installGifts} from './gifts.js';
 import {installSenders} from './senders.js';
 import {validateSenderFilter} from '../shared/sender-filter.js';
+import { validateCustomMessages, customMessageId } from '../shared/custom-messages.js';
+import { mergeCustomRows } from './custom-message-feed.js';
 import {validateMessageEdits} from '../shared/message-edits.js';
 import {indexRecordingSeams} from './recording-seams.js';
 import {installLotteryRecords} from './lottery-records.js';
@@ -619,14 +621,19 @@ export class Store {
       if(!original)throw new Error('只能编辑这份素材中存在的普通弹幕。');
       if(original.user===patch.user&&original.text===patch.text)delete messageEdits[message];
     }
-    const data = { ranges, excluded, undo, filterLottery: true,...(highlighted.length?{highlighted}:{}),...(Object.keys(messageEdits).length?{messageEdits}:{}) };
+    const customMessages=validateCustomMessages(input.customMessages===undefined?current.customMessages??[]:input.customMessages,this.session(id).duration);
+    const validIds=new Set(customMessages.map(row=>row.id));
+    const keep=key=>!customMessageId(key)||validIds.has(key);
+    const marks=highlighted.filter(keep);
+    const data = { ranges, excluded:excluded.filter(keep), undo:undo.filter(keep), filterLottery: true,...(marks.length?{highlighted:marks}:{}),...(Object.keys(messageEdits).length?{messageEdits}:{}),...(customMessages.length?{customMessages}:{}) };
     this.run('INSERT INTO edits VALUES(?,?,?) ON CONFLICT(session) DO UPDATE SET revision=excluded.revision,data=excluded.data', id, current.revision + 1, JSON.stringify(data));
     return { revision: current.revision + 1, ...data };
   }
   messages(id, from = 0, to = Number.MAX_SAFE_INTEGER, search = '', limit = 300, filterLottery = this.edit(id).filterLottery !== false, at, sender, page) {
     this.chatRules.sync(id);
     const lottery = filterLottery ? " AND NOT EXISTS (SELECT 1 FROM danmaku_filters f WHERE f.message=danmaku.id AND f.reason='lottery')" : '';
-    const patches=this.edit(id).messageEdits||{},hasPatches=Object.keys(patches).length>0;
+    const edit=this.edit(id),patches=edit.messageEdits||{},hasPatches=Object.keys(patches).length>0;
+    const read=(sql,...params)=>mergeCustomRows(this.all(sql,...params),edit.customMessages,{from,to,search,limit,at,page,sender});
     const prefix=hasPatches?"WITH message_patches AS MATERIALIZED (SELECT key AS id,json_extract(value,'$.user') AS user,json_extract(value,'$.text') AS text FROM json_each(?)) ":'';
     const user=hasPatches?'COALESCE(p.user,danmaku.user)':'danmaku.user',text=hasPatches?'COALESCE(p.text,danmaku.text)':'danmaku.text';
     sender=validateSenderFilter(sender);
@@ -642,9 +649,9 @@ export class Store {
     const query=`SELECT ${fields},(SELECT uid FROM danmaku_senders s WHERE s.message=danmaku.id) AS senderId,(SELECT platform FROM danmaku_senders s WHERE s.message=danmaku.id) AS senderPlatform FROM danmaku ${hasPatches?'LEFT JOIN message_patches p ON p.id=danmaku.id ':''}WHERE danmaku.session=? AND danmaku.type='d' AND danmaku.time>=? AND danmaku.time<=? AND (${text} LIKE ? ESCAPE '!' OR ${user} LIKE ? ESCAPE '!'${uidMatch}) AND NOT is_sticker_placeholder(danmaku.text) AND NOT EXISTS (SELECT 1 FROM danmaku_filters f WHERE f.message=danmaku.id AND f.reason IN ('length','repeat','rate'))` + lottery+filter+cursorFilter('d',page,args,'danmaku');
     // Keep the current playback position inside a dense list, then restore
     // chronological order. Search and non-following callers keep their order.
-    if(page)return this.all(prefix+query+` ORDER BY danmaku.time ${page.direction==='before'?'DESC':'ASC'},danmaku.id ${page.direction==='before'?'DESC':'ASC'} LIMIT ?`,...args,limit);
-    if(Number.isFinite(at))return this.all(prefix+'SELECT * FROM ('+query+' ORDER BY ABS(danmaku.time-?),danmaku.time,danmaku.id LIMIT ?) ORDER BY time,id',...args,at,limit);
-    return this.all(prefix+query+' ORDER BY danmaku.time,danmaku.id LIMIT ?',...args,limit);
+    if(page)return read(prefix+query+` ORDER BY danmaku.time ${page.direction==='before'?'DESC':'ASC'},danmaku.id ${page.direction==='before'?'DESC':'ASC'} LIMIT ?`,...args,limit);
+    if(Number.isFinite(at))return read(prefix+'SELECT * FROM ('+query+' ORDER BY ABS(danmaku.time-?),danmaku.time,danmaku.id LIMIT ?) ORDER BY time,id',...args,at,limit);
+    return read(prefix+query+' ORDER BY danmaku.time,danmaku.id LIMIT ?',...args,limit);
   }
   setting(key, value) {
     if (value !== undefined) this.run('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', key, JSON.stringify(value));

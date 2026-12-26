@@ -1,0 +1,74 @@
+.message-tools {display:grid;grid-template-columns:1fr 1.16fr;gap:10px;margin-bottom:10px}
+.message-tools .button {min-height:33px;height:33px;padding:0 10px;font-size:13px;justify-content:center;gap:7px}
+.message-tools .message-add,.message-tools .message-find[aria-expanded=true] {background:rgba(var(--accent-rgb),.085);border-color:rgba(var(--accent-rgb),.32);color:var(--accent-dark)}
+.message-tools .message-add:hover:enabled {background:rgba(var(--accent-rgb),.16);border-color:var(--accent)}
+.message-controls .search-input {max-width:none}
+.custom-badge {flex:none;border:1px solid rgba(var(--accent-rgb),.25);background:rgba(var(--accent-rgb),.075);color:var(--accent-dark);font-weight:500;padding:1px 4px;font-size:10px;border-radius:4px}
+.modal.custom-modal {width:min(440px,95vw)}
+.custom-modal h2 svg {color:var(--accent)}
+.custom-editor {display:grid;gap:16px;margin-top:18px}
+.custom-editor>label,.custom-time {display:grid;gap:7px;font-weight:600;font-size:13px}
+.custom-editor input:not([type=checkbox]),.custom-editor textarea {font-weight:400;font-size:14px;width:100%}
+.custom-editor textarea {resize:vertical;font-family:inherit;line-height:1.55;min-height:82px;max-height:25vh;padding:10px 12px;color:var(--text);background:var(--input);border:1px solid var(--line-strong);border-radius:8px}
+.custom-time>div,.custom-actions,.custom-extras {display:flex;align-items:center;gap:8px}
+.custom-time .icon-button {border:1px solid var(--line);color:var(--text);flex:none}
+.custom-time #custom-time {width:118px;text-align:center;font-variant-numeric:tabular-nums;letter-spacing:1px}
+.custom-time .button {margin-left:auto}
+.custom-editor .custom-hint,.custom-extras {color:var(--muted);font-size:12px;line-height:1.6;margin:0}
+.custom-extras {justify-content:space-between;margin-top:-10px}
+.custom-actions {justify-content:flex-end;padding-top:14px;border-top:1px solid var(--line)}
+.custom-notice-action {font:inherit;font-weight:600;border:none;color:inherit;background:none;text-decoration:underline;text-underline-offset:4px;white-space:nowrap;padding:4px}
+.editor-heading .view-actions,.full-tools {flex:none;gap:6px;display:flex;align-items:center}
+.editor-heading .view-actions time {margin-right:6px}
+.view-action {background:var(--frame-control);color:var(--frame-ink);border:1px solid var(--frame-edge);display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap;font-size:12px;height:30px;min-width:32px;padding:0 8px;border-radius:7px}
+.view-action:hover:enabled,.view-action[aria-expanded=true] {background:var(--frame-hover);border-color:var(--preview-reflection)}
+.preview-divider {flex:0 0 14px;cursor:ns-resize;display:grid;place-items:center;touch-action:none;margin:-10px 0 1px}
+.preview-divider i {width:44px;height:4px;border-radius:4px;background:var(--line-strong)}
+.preview-divider:hover i,.preview-resizing .preview-divider i,.preview-divider:focus-visible i {background:var(--accent)}
+.preview-resizing {cursor:ns-resize;user-select:none}
+.app-shell:not([data-preview=normal]) .workspace {grid-template-columns:0 minmax(0,1fr) var(--danmaku-width);grid-template-rows:minmax(0,1fr)}
+.app-shell:not([data-preview=normal]) .library-column {display:none}
+.app-shell:not([data-preview=normal]) .workspace>.danmaku-panel {grid-column:3;grid-row:1;max-height:none}
+.app-shell:not([data-preview=normal]) .editor>.editor-preview {display:flex;flex-direction:column;min-height:0;flex:1 1 0}
+.app-shell:not([data-preview=normal]) .editor-heading,.app-shell:not([data-preview=normal]) .playback-toolbar {flex-shrink:0}
+.app-shell:not([data-preview=normal]) .editor-preview .video-stage {flex:1 1 0;min-height:0;width:100%;max-height:none;aspect-ratio:auto}
+/* Keep the enlarged player pinned. The timeline, clips and exports share one scroll area. */
+.app-shell[data-preview=large] .editor>.editor-scroll {flex:0 0 auto;max-height:min(34vh,236px);overflow-y:auto;padding-bottom:10px}
+.app-shell[data-preview=large] .bottom-panels {margin-top:10px}
+.app-shell[data-preview=large] .view-actions .jump-clips {font-variant-numeric:tabular-nums;min-width:88px}
+.app-shell[data-preview=large] .editor-heading {height:44px}
+.app-shell[data-preview=large] .playback-toolbar {min-height:46px}
+.app-shell[data-preview=full] :is(.topbar,.statusbar,.editor-scroll,.editor-heading),.app-shell[data-preview=full] .editor-preview>.inline-warning {display:none}
+.app-shell[data-preview=full] .editor {padding:0;background:black}
+.app-shell[data-preview=full] .editor>.editor-preview {position:relative;padding:0;margin:0;border-radius:0;box-shadow:none;background:black}
+.app-shell[data-preview=full] .editor-preview .video-stage {border:none;border-radius:0}
+.app-shell[data-preview=full] .playback-toolbar {
+  position:absolute;z-index:12;left:50%;bottom:22px;transform:translateX(-50%);width:min(1020px,calc(100% - 52px));
+  padding:24px 18px 12px;border-radius:16px;border:1px solid #ffffff29;box-shadow:0 6px 26px #0005;background:rgba(18,18,24,.83);
+  backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);transition:opacity .18s;flex-wrap:wrap;
+  --frame-ink:#fff;--frame-muted:#e4e4e8;--frame-edge:#ffffff25;--frame-control:#ffffff10;--frame-hover:#ffffff26;--preview-reflection:#ffffff42
+}
+.app-shell[data-preview=full].preview-idle .playback-toolbar:not(:hover):not(:has(:focus-visible)) {opacity:0;pointer-events:none}
+.full-tools {margin-left:auto;gap:8px}
+.full-tools .view-action {height:34px;min-width:34px;padding:0 10px;font-size:13px}
+.full-track {height:18px;position:absolute;top:4px;left:20px;right:20px}
+.full-track:before,.full-progress {content:"";position:absolute;left:0;right:0;top:7px;height:4px;border-radius:4px;background:#ffffff48}
+.full-progress {background:var(--accent)}
+.full-progress:after {content:"";position:absolute;right:-5px;top:-3px;width:10px;height:10px;border-radius:50%;background:white}
+.full-track>i {position:absolute;top:1px;width:3px;height:16px;border-radius:3px;background:#ffd274}
+.full-track .timeline-scrubber {inset:0}
+@media(max-width:1150px){.editor-heading .view-actions time {display:none}.full-tools span {display:none}}
+@media(max-width:930px){.app-shell:not([data-preview=normal]) .workspace {--library-width:0px}.app-shell:not([data-preview=normal]) .workspace:not(.danmaku-collapsed){--danmaku-width:260px}}
+
+.app-shell[data-preview=large] :is(.topbar,.statusbar) {display:none}
+.app-shell[data-preview=large] .timeline-section {padding:6px 14px 2px}
+.app-shell[data-preview=large] .timeline-view-controls {margin-bottom:0}
+.app-shell[data-preview=large] .timeline {margin-top:-5px}
+.app-shell[data-preview=large] .signal-density {height:26px;margin:5px 0}
+.app-shell[data-preview=large] .signal-caption,.app-shell[data-preview=large] .timeline-navigator.disabled {display:none}
+.app-shell[data-preview=large] .selection-controls {padding:5px 0 7px}
+.app-shell[data-preview=large] .editor>.editor-preview {margin:8px 0}
+.app-shell[data-preview=normal] .timeline-navigator.disabled {display:none}
+.app-shell[data-preview=normal] .selection-controls {padding-top:5px}
+.app-shell[data-preview=large] .timeline-navigator {margin-bottom:0;padding-bottom:0}
+@media(prefers-reduced-motion:reduce){.app-shell[data-preview=full] .playback-toolbar {transition:none}}

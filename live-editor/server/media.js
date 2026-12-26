@@ -95,6 +95,7 @@ export class Media {
       inputs.push([source.id,from,to,fingerprint,...(seamEnd?[seamEnd]:[])]);
     }
     const snapshot=[job.mode,job.scope,job.ranges,job.excluded,job.filterLottery,job.font,job.danmakuStyle,job.danmakuPerSecond,job.linkmicEvents,job.highlightStyle,job.highlighted,job.messageEdits];
+    if(job.customMessages?.length)snapshot.push(job.customMessages);
     if(job.scope==='clips'&&details.segments.some(({source})=>this.store.setting('metadata:'+source.id)?.bFrames!==0))snapshot.push('presentation-preroll-v1');
     if(Object.hasOwn(job,'recordingStyle'))snapshot.push(job.recordingStyle,job.cameraEvents);
     if(job.gifts?.length)snapshot.push(job.gifts,job.giftIcons);
@@ -375,7 +376,7 @@ export class Media {
     await this.store.linkmic?.ensure(id);
     // Reserve the entire selection before publishing any task. A failed batch
     // must not leave an invisible subset exporting in the background.
-    const batchId=randomUUID(),jobs=(scope==='full'?[ranges]:ranges.map(range=>[range])).map((part,index)=>({id:randomUUID(),session:id,ranges:part,excluded:[...edit.excluded],highlighted:[...(edit.highlighted||[])],highlightStyle:savedHighlightStyle(this.store),messageEdits:edit.messageEdits||{},filterLottery:edit.filterLottery!==false,revision:edit.revision,font:this.fonts.selected(),danmakuStyle:savedDanmakuStyle(this.store),danmakuPerSecond:chatRate(this.store),mode,scope,batchId,clipIndex:index+1,clipCount:scope==='full'?1:ranges.length}));
+    const batchId=randomUUID(),jobs=(scope==='full'?[ranges]:ranges.map(range=>[range])).map((part,index)=>({id:randomUUID(),session:id,ranges:part,excluded:[...edit.excluded],highlighted:[...(edit.highlighted||[])],highlightStyle:savedHighlightStyle(this.store),messageEdits:edit.messageEdits||{},...(mode!=='clean'&&edit.customMessages?.length?{customMessages:edit.customMessages}:{}),filterLottery:edit.filterLottery!==false,revision:edit.revision,font:this.fonts.selected(),danmakuStyle:savedDanmakuStyle(this.store),danmakuPerSecond:chatRate(this.store),mode,scope,batchId,clipIndex:index+1,clipCount:scope==='full'?1:ranges.length}));
     for(const job of jobs) {
       if(autoPost)job.autoPost=autoPost;
       // Saved wall-clock positions in an overlapping tail can select pictures

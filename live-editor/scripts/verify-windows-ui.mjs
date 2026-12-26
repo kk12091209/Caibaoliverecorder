@@ -1,4 +1,5 @@
 // Exercise the actual Windows desktop executable and WebView2, not a standalone browser.
+import { seedScrubFixture, verifyScrubbing } from './verify-scrubbing.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import net from 'node:net';
@@ -12,6 +13,8 @@ assert.equal(process.platform,'win32');
 const {chromium}=await import(pathToFileURL(path.resolve(process.env.CAIBO_PLAYWRIGHT_MODULE)));
 const app=path.join(root,'程序组件','live-editor'),data=path.join(app,'data'),exe=path.join(root,'录播机.exe');
 await fs.mkdir(out,{recursive:true});
+const testScrub=process.argv.includes('--scrub');
+if(testScrub)await seedScrubFixture({app,data,ffmpeg:path.resolve(app,'../runtime/ffmpeg/ffmpeg.exe'),output:out});
 const listener=net.createServer();await new Promise(r=>listener.listen(0,'127.0.0.1',r));const debugPort=listener.address().port;await new Promise(r=>listener.close(r));
 let browser,child,endpoint;const events=[],failures=[];
 const record=(type,detail={})=>events.push({at:new Date().toISOString(),type,...detail});
@@ -139,6 +142,10 @@ try{
   await page.getByRole('button',{name:'设置',exact:true}).waitFor({state:'visible',timeout:10000});
   assert.equal(await page.evaluate(async()=>(await fetch('/api/state')).status),200);
   record('authenticated-reload');
+  if(testScrub){
+   const pictures=await verifyScrubbing(page,out);
+   record('scrub-before-release',{pictures});
+  }
   if(process.argv.includes('--auto-post')){
    await verifyAutoPostMenu(page);
    record('auto-post-menu-preview');

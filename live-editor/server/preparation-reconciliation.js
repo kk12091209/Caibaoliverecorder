@@ -13,7 +13,7 @@ function renderingKey(edit) {
   const cameraEvents=recordingStyle.cameraPosition==='original'?[]:edit.cameraEvents||[];
   return JSON.stringify([
     [...new Set(edit.excluded||[])].sort(),edit.filterLottery!==false,highlighted,edit.font?.id||null,
-    normalizedDanmakuStyle(edit.danmakuStyle),edit.danmakuPerSecond??50,messageEditsKey(edit.messageEdits),
+    normalizedDanmakuStyle(edit.danmakuStyle),edit.danmakuPerSecond??50,messageEditsKey(edit.messageEdits),edit.customMessages||[],
     highlighted.length?normalizedHighlightStyle(edit.highlightStyle):null,
     cameraEvents.length?[recordingStyle,cameraEvents]:null,edit.recordingSeamKey??null
   ]);

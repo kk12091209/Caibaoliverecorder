@@ -64,7 +64,7 @@ $verifiedZip = Get-Content -LiteralPath (Join-Path $qa 'zip/verification.json') 
 $portable = $verifiedZip.extractedRoot
 foreach ($launch in @('first','reopened')) {
     $probeArgs = @('live-editor/scripts/verify-windows-ui.mjs', $portable, (Join-Path $qa "ui/$launch"))
-    if ($launch -eq 'first') { $probeArgs += '--auto-post' }
+    if ($launch -eq 'first') { $probeArgs += @('--auto-post','--scrub') }
     node @probeArgs
     if ($LASTEXITCODE -ne 0) { throw "Packaged Windows desktop UI failed: $launch" }
 }

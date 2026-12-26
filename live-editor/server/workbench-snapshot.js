@@ -10,6 +10,7 @@ import { savedHighlightStyle } from '../shared/highlight-style.js';
 import { savedTimestampStyle, savedTimestampPosition } from '../shared/timestamp-style.js';
 
 export function workbenchSettings(store,media,closeAction,previewTimestamp){return {
+  previewHeight:store.setting('preview-height')??null,customNickname:store.setting('custom-nickname')||'',
   workbenchTheme:savedWorkbenchTheme(store),paths:directories(store),closeAction:closeAction(),previewTimestamp:previewTimestamp(),
   previewTimestampStyle:savedTimestampStyle(store),previewTimestampPosition:savedTimestampPosition(store),
   recordingStyle:savedRecordingStyle(store),giftStyle:savedGiftStyle(store),giftAppearance:savedAppearance(store),danmakuPerSecond:chatRate(store),

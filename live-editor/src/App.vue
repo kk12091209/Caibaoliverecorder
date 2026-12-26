@@ -27,6 +27,10 @@ import StorageCleanupPanel from './components/StorageCleanupPanel.vue';
 import DeferredCleanupPanel from './components/DeferredCleanupPanel.vue';
 import PublicationCleanupRow from './components/PublicationCleanupRow.vue';
 import RecorderStatus from './components/RecorderStatus.vue';
+import newYearBao from './assets/new-year-2027/bao.png';
+// REMOVE_AFTER_2027_01_10: keep the theme and static mascot above.
+import { useNewYearGreeting } from './use-new-year-greeting.js';
+import NewYearGreeting from './components/NewYearGreeting.vue';
 import WorkbenchThemePicker from './components/WorkbenchThemePicker.vue';
 import WorkbenchThemeOptions from './components/WorkbenchThemeOptions.vue';
 import { DEFAULT_WORKBENCH_THEME, isWorkbenchTheme } from '../shared/workbench-theme.js';
@@ -59,7 +63,7 @@ import { formatVideoTime as format, formatClipDuration, sumRangeDuration } from 
 import { previewFrameAt, videoFrameRate } from '../shared/preview-position.js';
 import { toRecordingInput } from './recording-time.js';
 import { overlayWindow as makeOverlayWindow, containsOverlay } from './message-window.js';
-import { isDesktop, isMacDesktop, openAuthorPage, openStudioPage, pickExportFolder, watchPowerStrategy } from './desktop.js';
+import { isDesktop, isMacDesktop, authorPage, openAuthorPage, openStudioPage, pickExportFolder, watchPowerStrategy } from './desktop.js';
 import { api } from './api.js';
 import { publicationCleanupDetails, publicationRetryLabel, publicationStatus, publicationTransferLabel } from './bilibili-publication.js';
 import { roomAvailable } from './room-status.js';
@@ -67,10 +71,12 @@ import { stateSync } from './state-sync.js';
 import { createBackdropClickGuard } from './backdrop-click.js';
 import { usePreview } from './use-preview.js';
 import { useClipMarkers } from './use-clip-markers.js';
+import CustomMessageEditor from './components/CustomMessageEditor.vue';
+import { usePreviewLayout } from './use-preview-layout.js';
 import { useMessageBrowser } from './use-message-browser.js';
 import { useExportDialog } from './use-export-dialog.js';
 import { useSettingsNavigation } from './use-settings-navigation.js';
-import { MessageSquareText, Gift, MessagesSquare, CalendarDays, Link2, AudioLines, CircleCheck, Video, Radio, Film, Play, Pause, StepBack, StepForward, RotateCcw, Undo2, Settings, Plus, Minus, MoreHorizontal, Search, Trash2, Download, X, ChevronUp, ChevronDown, Check, AlertCircle, LoaderCircle, Target, Scissors, Pencil, Trophy, FolderOpen, Volume2, Volume1, VolumeX, Flag } from 'lucide-vue-next';
+import { MessageSquareText, Gift, MessagesSquare, CalendarDays, Link2, AudioLines, CircleCheck, Video, Radio, Film, Play, Pause, StepBack, StepForward, RotateCcw, Undo2, Settings, Plus, Minus, MoreHorizontal, Search, Trash2, Download, X, ChevronUp, ChevronDown, Check, AlertCircle, LoaderCircle, Target, Scissors, Pencil, Trophy, FolderOpen, Volume2, Volume1, VolumeX, Flag, Send, Expand, Shrink, Maximize, Minimize } from 'lucide-vue-next';
 
 const state=ref({sessions:[],rooms:[],jobs:[],recorder:{online:false,error:''},dataPath:'',paths:{},preparation:{enabled:true,items:[]}} );
 const recordingCameraEvents=ref([]);
@@ -96,6 +102,8 @@ const roomUrl=ref(''),addingRoom=ref(false),notice=ref(''),noticeKind=ref('error
 const noticeSequence=ref(0);
 const { theme: themeCopy } = ui.workbench;
 const choosingTheme=ref('');
+// REMOVE_AFTER_2027_01_10: see live-editor/AGENTS.md.
+const {showGreeting, replayEvents} = useNewYearGreeting(state);
 const workbenchTheme=computed(()=>{
   const theme=choosingTheme.value||state.value.workbenchTheme;
   return isWorkbenchTheme(theme)?theme:DEFAULT_WORKBENCH_THEME;
@@ -166,7 +174,10 @@ watch(()=>cookieWarning.value?.generation,()=>{cookieWarningError.value='';});
 const preparationBusyIds=ref([]),preparationErrors=ref({}),preparationSettingsBusy=ref(false),preparationSettingsError=ref(''),preparationEnabledDraft=ref(null),livePreparationEnabledDraft=ref(null);
 const closeActionBusy=ref(false),closeActionError=ref(''),closeActionDraft=ref(null);
 const danmakuPreference=ref(true),bottomTab=ref('clips');
-const danmakuVisible=computed(()=>!!selected.value&&danmakuPreference.value);
+const {enlarged,fullscreen,fullPanel,idle,mode:previewMode,stage,stageSize,resizing,wake,toggleFull,exitView,
+  editorScroll,clipPanels,viewingClips,updateClipView,jumpToClips,scrollFromPlayer,
+  startResize,moveResize,endResize,resizeBy,resetSize}=usePreviewLayout({state,selected,api,tell,bottomTab});
+const danmakuVisible=computed(()=>!!selected.value&&(fullscreen.value?fullPanel.value:danmakuPreference.value));
 watch(selected,()=>{danmakuPreference.value=true;},{flush:'sync'});
 const pendingCleanup=computed(()=>(state.value.pendingCleanup||[]).map(item=>({...item,task:state.value.deletions?.find(task=>task.id===item.id)})));
 const cleanupAfterPublication=computed(()=>new Set(pendingCleanup.value.filter(item=>item.waitingForPublication).map(item=>item.id)));
@@ -208,7 +219,7 @@ const deleteBlock=computed(()=>{
 });
 const confirmAfterPublication=computed(()=>modal.value==='delete-session' &&
   materialSessions.value.some(s=>s.id===confirmTarget.value?.id && s.publicationCleanupEligible));
-const modalTitle=computed(()=>({settings:ui.workbench.设置,'auto-post':ui.autoPost.设置,'quick-publish':ui.autoPost.快速投稿,'edit-message':ui.workbench.编辑文本,lottery:lotteryEditing.value?ui.workbench.编辑奖品备注:ui.workbench.天选时刻中奖名单,'danmaku-style':ui.workbench.调整弹幕样式,'gift-appearance':'礼物样式','recording-style':ui.workbench.调整录制样式,'cookie-management':ui.common.Cookie管理,'xiaohongshu-cookie-notice':ui.credentials.小红书采集提示标题,export:exportScope.value==='full'?ui.workbench.导出完整素材:ui.workbench.导出选段,'choose-room':ui.workbench.选择主播,'remove-room':ui.common.移除监控主播,'delete-session':ui.workbench.删除已录制素材,'delete-job':abandonSave.value?ui.workbench.放弃这次导出:ui.workbench.删除导出任务,'retry-save':ui.workbench.更换保存位置})[modal.value]||'');
+const modalTitle=computed(()=>({settings:ui.workbench.设置,'auto-post':ui.autoPost.设置,'quick-publish':ui.autoPost.快速投稿,'edit-message':ui.workbench.编辑文本,'custom-message':customTarget.value?.message?'编辑自定义弹幕':'添加弹幕',lottery:lotteryEditing.value?ui.workbench.编辑奖品备注:ui.workbench.天选时刻中奖名单,'danmaku-style':ui.workbench.调整弹幕样式,'gift-appearance':'礼物样式','recording-style':ui.workbench.调整录制样式,'cookie-management':ui.common.Cookie管理,'xiaohongshu-cookie-notice':ui.credentials.小红书采集提示标题,export:exportScope.value==='full'?ui.workbench.导出完整素材:ui.workbench.导出选段,'choose-room':ui.workbench.选择主播,'remove-room':ui.common.移除监控主播,'delete-session':ui.workbench.删除已录制素材,'delete-job':abandonSave.value?ui.workbench.放弃这次导出:ui.workbench.删除导出任务,'retry-save':ui.workbench.更换保存位置})[modal.value]||'');
 const activeSession=computed(()=>materialSessions.value.find(s=>s.id===selected.value)||detail.value);
 const preparationEnabled=computed(()=>state.value.preparation?.enabled!==false);
 const livePreparationEnabled=computed(()=>state.value.preparation?.liveEnabled===true);
@@ -323,7 +334,7 @@ const allRangesSelected=computed(()=>edit.value.ranges.length>0&&selectedRanges.
 const rangeDuration=computed(()=>sumRangeDuration(selectedRanges.value));
 const canPreview=computed(()=>selectionReady.value&&duration.value>0.1);
 const {
-  video, previewUrl, position, previewBase, isPlaying, loading, previewEnded, scrubbing, scrubFrame, scrubGap,
+  video, previewUrl, position, previewBase, isPlaying, loading, previewEnded, scrubbing, scrubCanvas, scrubFrame, scrubGap,
   previewVolume, previewMuted, previewSlider, previewVolumeOpen, setPreviewVolume, togglePreviewMute,
   openPreviewVolume, leavePreviewVolume, previewVolumeDown, previewVolumeUp,
   playFrom, playNext, pausePreview, togglePlay, played, loaded, paused, failed, waiting, updateTime, step, returnToLatest, ended,
@@ -384,7 +395,7 @@ function materialPeople(session,kind){const names=[...new Set((session.monitorin
 function date(text){return new Date(text).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',timeZone:'Asia/Shanghai'});}
 function categoryPath(root,category){const raw=String(root||''),value=raw.replace(/[\\/]+$/,'');return raw?value+(raw.startsWith('/')?'/':'\\')+category:category;}
 function formatBytes(bytes,base=1024){const size=Math.max(0,Number(bytes)||0);if(size<base)return size+ui.workbench.字节;const units=['KB','MB','GB','TB'],power=Math.min(4,Math.floor(Math.log(size)/Math.log(base)));return (size/base**power).toFixed(1)+' '+units[power-1];}
-function closeModal(){if(modalBusy.value)return;if(['danmaku-style','recording-style','gift-appearance','cookie-management'].includes(modal.value)){const selector=modal.value==='gift-appearance'?'.open-gift-appearance':modal.value==='cookie-management'?'.open-cookie-management':modal.value==='danmaku-style'?'.open-danmaku-style':'.open-recording-style';modal.value='settings';void nextTick(()=>document.querySelector(selector)?.focus());return;}const kind=modal.value,messageId=kind==='edit-message'?messageEditTarget.value?.message.id:kind==='lottery'?lotteryTarget.value?.record.id:null,jobId=kind==='delete-job'?jobDeleteTarget.value?.id:kind==='retry-save'?retrySaveTarget.value?.id:kind==='quick-publish'?quickPublishTarget.value:null;modal.value='';if(kind==='quick-publish')quickPublishTarget.value=null;if(kind==='auto-post'){autoPostAnchor.value=null;restoreAnchorFocus();}if(kind==='remove-room')restoreAnchorFocus();if(kind==='choose-room'){roomChoice.value=null;roomChoicePlatform.value='';roomChoiceError.value='';void nextTick(()=>document.querySelector('.room-form input')?.focus());}if(kind==='delete-job'){jobPreviewRequest++;jobPreviewLoading.value=false;jobDeleteTarget.value=null;jobDeletePreview.value=null;}if(kind==='retry-save'){retrySaveTarget.value=null;retrySaveError.value='';}if(kind==='lottery'){lotteryDetailRequest++;lotteryLoading.value=false;lotteryTarget.value=null;lotteryError.value='';if(messageId)void nextTick(()=>document.getElementById('danmaku-'+messageId)?.querySelector('.lottery-open')?.focus());}if(kind==='edit-message'){messageEditTarget.value=null;if(messageId)void nextTick(()=>document.getElementById('danmaku-'+messageId)?.querySelector('.message-more')?.focus());}if(jobId)void nextTick(()=>focusJob(jobId));}
+function closeModal(){if(modalBusy.value)return;if(['danmaku-style','recording-style','gift-appearance','cookie-management'].includes(modal.value)){const selector=modal.value==='gift-appearance'?'.open-gift-appearance':modal.value==='cookie-management'?'.open-cookie-management':modal.value==='danmaku-style'?'.open-danmaku-style':'.open-recording-style';modal.value='settings';void nextTick(()=>document.querySelector(selector)?.focus());return;}const kind=modal.value,messageId=kind==='edit-message'?messageEditTarget.value?.message.id:kind==='lottery'?lotteryTarget.value?.record.id:null,jobId=kind==='delete-job'?jobDeleteTarget.value?.id:kind==='retry-save'?retrySaveTarget.value?.id:kind==='quick-publish'?quickPublishTarget.value:null;modal.value='';if(kind==='custom-message')customTarget.value=null;if(kind==='quick-publish')quickPublishTarget.value=null;if(kind==='auto-post'){autoPostAnchor.value=null;restoreAnchorFocus();}if(kind==='remove-room')restoreAnchorFocus();if(kind==='choose-room'){roomChoice.value=null;roomChoicePlatform.value='';roomChoiceError.value='';void nextTick(()=>document.querySelector('.room-form input')?.focus());}if(kind==='delete-job'){jobPreviewRequest++;jobPreviewLoading.value=false;jobDeleteTarget.value=null;jobDeletePreview.value=null;}if(kind==='retry-save'){retrySaveTarget.value=null;retrySaveError.value='';}if(kind==='lottery'){lotteryDetailRequest++;lotteryLoading.value=false;lotteryTarget.value=null;lotteryError.value='';if(messageId)void nextTick(()=>document.getElementById('danmaku-'+messageId)?.querySelector('.lottery-open')?.focus());}if(kind==='edit-message'){messageEditTarget.value=null;if(messageId)void nextTick(()=>document.getElementById('danmaku-'+messageId)?.querySelector('.message-more')?.focus());}if(jobId)void nextTick(()=>focusJob(jobId));}
 function dismissModalFromBackdrop(event){if(modalBackdropClick.click(event))closeModal();}
 function preparationFor(id){return state.value.preparation?.items?.find(item=>item.session===id);}
 function preparationActionLabel(entry,context=false){
@@ -617,6 +628,92 @@ async function saveLotteryRemark(input){
   try{const record=await api(`sessions/${target.session}/lotteries/${target.record.id}/note`,input);
     if(target===lotteryTarget.value&&target.session===selected.value&&target.version===selectionGeneration){target.record=record;lotteryEditing.value=false;invalidateMessages();await loadMessages(true);}
   }catch(e){lotteryError.value=e.message;}finally{modalBusy.value=false;}
+}
+const searchOpen=ref(false),searchButton=ref(null),customTarget=ref(null),customAction=ref(null);
+const activeAction=computed(()=>{
+  const action=customAction.value;
+  return action?.seq===noticeSequence.value&&action.session===selected.value&&action.version===selectionGeneration?action:null;
+});
+watch(selected,()=>{searchOpen.value=false;query.value='';customAction.value=null;if(modal.value==='custom-message')closeModal();});
+function toggleSearch(){
+  if(searchOpen.value||query.value){collapseSearch();return;}
+  searchOpen.value=true;
+  void nextTick(()=>document.getElementById('message-search')?.focus());
+}
+function collapseSearch(){
+  if(query.value)clearMessageSearch();
+  searchOpen.value=false;
+  void nextTick(()=>searchButton.value?.focus());
+}
+function openCustom(message=null){
+  if(!canPreview.value||saving.value||scrubbing.value||modal.value)return;
+  closeContext();
+  if(isPlaying.value&&!loading.value)updateTime();
+  pausePreview();
+  customTarget.value={
+    session:selected.value,version:selectionGeneration,at:Math.max(0,Math.min(Math.round(position.value),Math.ceil(duration.value)-1)),
+    id:message?.id||'custom-'+crypto.randomUUID(),message,nickname:state.value.customNickname,
+    highlighted:!!message&&highlighted.value.has(message.id)
+  };
+  modal.value='custom-message';
+}
+async function changeCustom(target,message,highlight,action){
+  if(!target||modalBusy.value||saving.value)return;
+  const current=()=>selected.value===target.session&&selectionGeneration===target.version;
+  if(!current()){tell(ui.workbench.素材已切换请重新打开要编辑的弹幕);closeModal();return;}
+  const id=target.id,rows=edit.value.customMessages||[],old=rows.find(row=>row.id===id);
+  if(action!=='add'&&action!=='restore'&&!old){tell('这条弹幕已经删除。');return;}
+  const marked=new Set(edit.value.highlighted||[]),wasMarked=marked.has(id),wasExcluded=excluded.value.has(id);
+  if(message&&highlight)marked.add(id);else marked.delete(id);
+  const customMessages=rows.filter(row=>row.id!==id);
+  if(message)customMessages.push(message);
+  const updated={...edit.value,customMessages,highlighted:[...marked]};
+  if(action==='restore'&&target.excluded)updated.excluded=[...updated.excluded,id];
+  modalBusy.value=true;
+  try{
+    edit.value=updated;
+    if(!await save()){
+      if(editConflict.value&&current()){modalBusy.value=false;closeModal();}
+      return;
+    }
+    if(!current())return;
+    modalBusy.value=false;
+    closeModal();
+    if(action==='add'){
+      state.value.customNickname=message.user;
+      if(query.value||showGiftList.value||senderFilter.value){
+        query.value='';searchOpen.value=false;showGiftList.value=false;senderFilter.value=null;searchChanged();
+      }
+    }
+    if(message&&action!=='restore'&&message.time!==target.at)void playFrom(message.time,false);
+    invalidateMessages();
+    await Promise.all([loadMessages(true),loadOverlay()]);
+    if(!current())return;
+    const label={add:'已添加弹幕',edit:'已更新弹幕',delete:'已删除自定义弹幕',undo:'已撤销添加',restore:'已恢复自定义弹幕'}[action];
+    tell(message?label+' · '+format(message.time):label,'success');
+    customAction.value=['add','delete','edit'].includes(action)?{
+      seq:noticeSequence.value,id,session:target.session,version:target.version,action,
+      time:message?.time,old,wasMarked,excluded:wasExcluded
+    }:null;
+  }catch(error){tell(error.message);}finally{modalBusy.value=false;}
+}
+function saveCustom(message,highlight){
+  const target=customTarget.value;
+  return changeCustom(target,message,highlight,target?.message?'edit':'add');
+}
+function deleteCustom(message){
+  closeContext();
+  return changeCustom({id:message.id,session:selected.value,version:selectionGeneration},null,false,'delete');
+}
+function undoCustom(){
+  const action=activeAction.value;
+  if(action)void changeCustom(action,action.old,action.wasMarked,action.old?'restore':'undo');
+}
+function previewCustom(){
+  const action=activeAction.value;
+  if(!action)return;
+  showOverlay.value=true;
+  void playFrom(Math.max(0,action.time-2),true);
 }
 function openMessageEditor(message){
   if(saving.value||!selectionReady.value||message.type!=='d')return;
@@ -986,6 +1083,18 @@ async function changeExclusion(messageId){
   await editor.toggleExclusion(messageId);
   if(sessionId===selected.value&&version===selectionGeneration)void loadSignals(true);
 }
+function startMarkerScrub(which){
+  activeMarker.value=which;
+  startPlaybackScrub(false);
+}
+function moveMarkerScrub(which,time){
+  dragMark(which,time);
+  if(activeMarker.value===which)movePlaybackScrub(time);
+}
+function commitMarkerScrub(time){
+  if(activeMarker.value)commitScrub(time,false);
+  else previewMark(time);
+}
 function startPlaybackScrub(pan){
   if(!pan)startScrub();
   timelineDragging.value=true;
@@ -1040,10 +1149,21 @@ watch(()=>[state.value.updates?.status,state.value.updates?.autoInstall,state.va
 });
 async function applyDanmakuSettings(result){const rateChanged=state.value.danmakuPerSecond!==result.danmakuPerSecond;state.value={...state.value,highlightStyle:result.highlightStyle,danmakuStyle:result.danmakuStyle,danmakuPerSecond:result.danmakuPerSecond,danmakuFont:result.danmakuFont};if(rateChanged){invalidateMessages();invalidateSignals(true);await Promise.all([loadMessages(true),loadOverlay()]);}}
 async function setCloseAction(value){if(closeActionBusy.value)return;closeActionBusy.value=true;closeActionDraft.value=value;closeActionError.value='';try{const result=await api('settings',{closeAction:value});state.value={...state.value,closeAction:result.closeAction};await refresh();}catch(e){closeActionError.value=e.message;}finally{closeActionDraft.value=null;closeActionBusy.value=false;}}
+// Timeline sliders consume key events for seeking. Keep view shortcuts available after a drag.
+function onViewKey(e){
+  if(!selected.value||e.repeat||e.isComposing||e.metaKey||e.ctrlKey||e.altKey||scrubbing.value||timelineDragging.value||
+    modal.value||sessionMenu.value||jobMenu.value||messageMenu.value||anchorMenu.value||showingExcluded.value||
+    !e.target.closest?.('.editor')||e.target.closest('input,textarea,select,[contenteditable]'))return;
+  if(e.code==='KeyF')toggleFull();
+  else if(e.key==='Escape'&&previewMode.value!=='normal')exitView();
+  else return;
+  e.preventDefault();e.stopPropagation();
+}
 function onKey(e){
   const menuOpen=sessionMenu.value||jobMenu.value||messageMenu.value||anchorMenu.value;
   if(e.key==='Escape'){
     if(showingExcluded.value&&!modal.value&&!menuOpen){closeExcluded();return;}
+    if(!menuOpen&&!modal.value&&previewMode.value!=='normal'){exitView();return;}
     if(anchorMenu.value){closeAnchorContextWithFocus();return;}
     const jobId=jobMenu.value?.id;
     closeContext();closeModal();
@@ -1051,6 +1171,9 @@ function onKey(e){
     return;
   }
   if(menuOpen||modal.value||['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName))return;
+  if(e.metaKey||e.ctrlKey||e.altKey)return;
+  wake();
+  if(e.code==='KeyF'&&selected.value&&!e.repeat&&!scrubbing.value){e.preventDefault();toggleFull();return;}
   if(e.code==='Space'){e.preventDefault();void togglePlay();}
   else if(e.code==='ArrowLeft'){e.preventDefault();step(-1);}
   else if(e.code==='ArrowRight'){e.preventDefault();step(1);}
@@ -1062,13 +1185,17 @@ watch(()=>[selected.value,previewUrl.value],()=>{recordingCameraEvents.value=[];
 watch(timelineWindow,()=>{signalsError.value='';queueWindowSignals(false);},{flush:'sync'});
 watch(position,value=>{if(timelineAutoFollow.value&&!timelineDragging.value&&!scrubbing.value&&timelineWindow.value)setTimelineWindow(followWindow(duration.value,timelineWindow.value,value));});
 onMounted(()=>{stateTransport.start();messageTimer=setInterval(()=>{void loadMessages(false);void loadOverlay();},1500);signalsTimer=setInterval(()=>void loadSignals(),3000);document.addEventListener('visibilitychange',signalsVisibility);window.addEventListener('keydown',onKey);window.addEventListener('pointerdown',closeContext);window.addEventListener('pointerup',previewVolumeUp);window.addEventListener('pointercancel',previewVolumeUp);window.addEventListener('blur',closeContext);window.addEventListener('blur',modalBackdropClick.reset);});
+onMounted(()=>window.addEventListener('keydown',onViewKey,true));
+onBeforeUnmount(()=>window.removeEventListener('keydown',onViewKey,true));
 onMounted(()=>window.addEventListener('pagehide',releasePagePreview));
 onBeforeUnmount(()=>window.removeEventListener('pagehide',releasePagePreview));
 onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTimer);invalidateSignals();invalidateMessages();stateTransport.close();clearInterval(messageTimer);clearInterval(signalsTimer);closeMessageBrowser();clearTimeout(noticeTimer);document.removeEventListener('visibilitychange',signalsVisibility);window.removeEventListener('keydown',onKey);window.removeEventListener('pointerdown',closeContext);window.removeEventListener('pointerup',previewVolumeUp);window.removeEventListener('pointercancel',previewVolumeUp);window.removeEventListener('blur',closeContext);window.removeEventListener('blur',modalBackdropClick.reset);modalBackdropClick.reset();});
 </script>
 
 <template>
-  <div class="app-shell">
+  <!-- REMOVE_AFTER_2027_01_10 -->
+  <NewYearGreeting v-if="showGreeting" @close="showGreeting=false"/>
+  <div class="app-shell" :data-preview="previewMode" :class="{'preview-idle':idle&&isPlaying&&!scrubbing&&!modal,'preview-resizing':resizing}" @pointermove.capture="wake" @pointerdown.capture="wake">
     <header class="topbar">
       <div class="brand">
         <img class="brand-icon" :src="appIcon" alt="" width="30" height="30"/>
@@ -1087,6 +1214,7 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
           {{ powerStrategy.enabled ? ui.power.防休眠电源策略开启 : ui.power.防休眠电源策略关闭 }}
         </button>
       </div>
+      <div v-if="workbenchTheme==='newYear2027'" class="ny-banner" aria-hidden="true"><span>2027</span></div>
       <div class="top-actions"><button v-if="selected" class="button subtle panel-toggle" :aria-label="ui.workbench.切换弹幕栏" @keydown.stop :aria-expanded="danmakuVisible" aria-controls="danmaku-panel" :title="ui.workbench.展开或收起弹幕列表" @click="danmakuPreference=!danmakuVisible"><MessageSquareText :size="16"/><span>{{ ui.workbench.弹幕 }}</span></button><WorkbenchThemePicker :theme="workbenchTheme" :saving="!!choosingTheme" @select="setWorkbenchTheme"/><RecorderStatus :recorder="state.recorder" :rooms="state.rooms" :anchors="state.anchors" :connected="connected" :label="coreStatus"/><button class="button subtle workbench-settings-trigger" :aria-label="ui.workbench.设置" @click="openSettings()"><Settings :size="16"/><span>{{ ui.workbench.设置 }}</span></button></div>
     </header>
     <div class="notification-stack">
@@ -1105,6 +1233,7 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
     <DismissibleNotice v-if="state.recovery?.safeMode||state.recovery?.recovering||state.recovery?.isolatedRecords||state.recovery?.coreConfigRecovered||state.recovery?.error" class="update-reminder" :aria-label="ui.workbench.数据恢复" :close-label="ui.workbench.关闭数据恢复提示" :key="recoveryNoticeKey" role="status"><div><strong>{{ state.recovery.safeMode?ui.workbench.已启用安全数据区:state.recovery.recovering?ui.workbench.正在恢复上次任务:ui.workbench.旧数据异常已隔离 }}</strong><p>{{ state.recovery.safeMode?ui.workbench.安全数据区说明:state.recovery.error|| (state.recovery.recovering?ui.workbench.界面已打开任务恢复完成后可继续操作:state.recovery.coreConfigRecovered?ui.workbench.配置恢复说明:ui.workbench.异常数据恢复说明) }}</p></div><button v-if="state.recovery.safeMode" class="button small" @click="openFolder({kind:'retained'})"><FolderOpen :size="16"/>{{ ui.workbench.查看旧录像 }}</button></DismissibleNotice>
     </div>
     <div class="workspace" :class="{'danmaku-collapsed':!danmakuVisible}">
+      <div class="library-column">
       <aside id="library-panel" class="library">
         <button v-if="pendingCleanup.length" class="button subtle" @click="openCleanup">{{ ui.workbench.素材清理进度查看 }}</button>
         <section class="room-section" :aria-label="ui.workbench.监控主播"><h2><Radio :size="17"/>{{ ui.workbench.监控主播 }}<span v-if="state.anchors?.length" class="library-count">{{ state.anchors.length }}</span></h2>
@@ -1144,19 +1273,31 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
           <button v-if="state.sessions.length===200&&!noMoreSessions" type="button" class="button small subtle" :disabled="loadingOlder" @click="loadOlderSessions">{{ ui.workbench.加载更早素材 }}</button>
         </section>
       </aside>
+      <!-- REMOVE_AFTER_2027_01_10: remove v-on only. Keep this illustration as a static part of the theme. -->
+      <img v-if="workbenchTheme==='newYear2027'" class="ny-mascot" :src="newYearBao" alt="" draggable="false" v-on="replayEvents"/>
+      </div>
       <main class="editor" :class="{'editor-empty':!selected}">
         <div v-if="detailError" role="status" class="editor-heading"><span>{{ detailError }}</span><button type="button" class="button small" @click="refreshDetail(true)">{{ ui.workbench.重新加载素材 }}</button></div>
-        <div class="editor-preview">
+        <div class="editor-preview" @wheel.passive="scrollFromPlayer">
         <div v-if="selected" class="editor-heading">
           <div>
             <h1>{{ activeSession?.hostName||activeSession?.title }}</h1>
             <span v-if="activeSession?.status==='recording'" class="recording-label"><i class="live-dot online"/>{{ ui.common.录制中 }}</span>
             <span v-if="activeSession?.hostName && activeSession.title && activeSession.title!==activeSession.hostName" class="editor-title" :title="activeSession.title">{{ activeSession.title }}</span>
           </div>
-          <time v-if="activeSession?.created"><CalendarDays :size="14" aria-hidden="true"/>{{ date(activeSession.created) }}</time>
+          <div class="view-actions">
+            <time v-if="activeSession?.created"><CalendarDays :size="14" aria-hidden="true"/>{{ date(activeSession.created) }}</time>
+            <button v-if="enlarged&&edit.ranges.length" type="button" class="view-action jump-clips" aria-controls="editor-scroll" @click="jumpToClips">
+              <template v-if="viewingClips&&bottomTab==='clips'"><ChevronUp :size="15"/>回到时间轴</template>
+              <template v-else><ChevronDown :size="15"/>选段 {{ selectedRanges.length }}/{{ edit.ranges.length }}</template>
+            </button>
+            <button v-if="enlarged" class="view-action" type="button" :aria-expanded="danmakuVisible" aria-controls="danmaku-panel" aria-label="切换弹幕栏" title="切换弹幕栏" @click="danmakuPreference=!danmakuPreference"><MessageSquareText :size="16"/></button>
+            <button class="view-action" type="button" :aria-pressed="enlarged" @click="enlarged=!enlarged"><Shrink v-if="enlarged" :size="15"/><Expand v-else :size="15"/>{{ enlarged?'还原预览':'放大预览' }}</button>
+            <button class="view-action" type="button" aria-label="全屏剪辑" title="全屏剪辑 (F)" @click="toggleFull"><Maximize :size="16"/></button>
+          </div>
         </div>
         <div v-if="activeSession?.error" class="inline-warning"><AlertCircle :size="16"/><span>{{ activeSession.error }}</span></div>
-        <div v-if="selected" class="video-stage" :class="{'preview-selected':!!selected}">
+        <div v-if="selected" ref="stage" :style="stageSize" class="video-stage" :class="{'preview-selected':!!selected}">
           <video v-if="previewUrl" :key="previewUrl" ref="video" :src="previewUrl" playsinline preload="auto" @loadeddata="loaded" @canplay="loaded" @seeked="loaded" @timeupdate="updateTime" @play="played" @pause="paused" @waiting="waiting" @playing="loaded" @ended="ended" @error="failed" @click="togglePlay"/>
           <div v-if="!previewUrl&&!scrubFrame&&!scrubGap" class="preview-empty"><button v-if="selected" class="preview-start" :disabled="!canPreview" :aria-label="canPreview?ui.workbench.播放预览:ui.workbench.等待录制画面" @click="togglePlay"><Play v-if="canPreview" :size="42" aria-hidden="true"/><Video v-else :size="42" aria-hidden="true"/></button><strong v-if="!canPreview">{{ selected?ui.workbench.等待录制画面:ui.workbench.选择一段录像 }}</strong></div>
           <div v-if="loading" class="video-loading"><LoaderCircle :size="30" class="spin"/><span>{{ ui.workbench.正在读取画面 }}</span></div>
@@ -1167,10 +1308,24 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
             :style="state.giftStyle" :loading="loading" :camera-events="recordingCameraEvents" :recording-style="state.recordingStyle"
             :sources="detail?.sources" @visible="visibleGiftIds=$event"/>
           <RecordingTimestamp v-if="(previewUrl||scrubFrame)&&!scrubGap&&state.previewTimestamp===true&&selectionReady" :video="video" :picture="scrubFrame" :base="previewBase" :session="activeSession" :sources="detail?.sources" :loading="loading" :timestamp-style="state.previewTimestampStyle" :timestamp-position="state.previewTimestampPosition"/>
-          <img v-if="scrubFrame" class="preview-scrub-frame" :src="scrubFrame.url" alt="" draggable="false"/>
+          <canvas ref="scrubCanvas" v-show="scrubFrame" class="preview-scrub-frame" aria-hidden="true"/>
           <div v-if="scrubGap" class="preview-scrub-gap" role="status">{{ ui.workbench.该位置暂时没有录制画面 }}</div>
         </div>
-        <div v-if="selected" class="playback-toolbar"><div class="playback-left"><button class="icon-button" :aria-label="ui.workbench.上一帧" :title="ui.workbench.上一帧左方向键" :disabled="!canPreview" @click="step(-1)"><StepBack :size="21"/></button><button class="icon-button play" :disabled="!canPreview" :aria-label="isPlaying?ui.workbench.暂停:ui.workbench.播放" @click="togglePlay"><Pause v-if="isPlaying" :size="25"/><Play v-else :size="25"/></button><button class="icon-button" :aria-label="ui.workbench.下一帧" :title="ui.workbench.下一帧右方向键" :disabled="!canPreview" @click="step(1)"><StepForward :size="21"/></button><div class="preview-volume" :class="{open:previewVolumeOpen}" @pointerenter="openPreviewVolume" @pointerleave="leavePreviewVolume" @pointerdown="previewVolumeDown"><button type="button" class="icon-button" :disabled="!canPreview" :aria-pressed="previewMuted||previewVolume===0" :aria-label="previewMuted||previewVolume===0?ui.workbench.恢复预览声音:ui.workbench.静音预览" :title="(previewMuted||previewVolume===0?ui.workbench.预览已静音点击恢复声音:ui.workbench.点击静音预览)+ui.workbench.只改变这里的播放导出视频的声音不变" @click="togglePreviewMute"><VolumeX v-if="previewMuted||previewVolume===0" :size="18"/><Volume1 v-else-if="previewVolume<0.5" :size="18"/><Volume2 v-else :size="18"/></button><div class="preview-volume-pop"><div class="preview-volume-rotator"><input type="range" min="0" max="100" step="1" :value="Math.round(previewSlider*100)" :disabled="!canPreview" :aria-label="ui.workbench.预览音量" :title="ui.workbench.预览音量预览音量+Math.round(previewSlider*100)+'%'" @input="setPreviewVolume"/></div></div></div><span class="playback-time">{{ format(position) }} <span>/ {{ format(duration) }}</span></span></div><div class="playback-right"><button v-if="activeSession?.status==='recording'" class="button subtle" :disabled="!canPreview" @click="returnToLatest"><RotateCcw :size="16"/>{{ ui.workbench.回到最新 }}</button>
+        <div v-if="selected" class="playback-toolbar">
+          <div v-if="fullscreen" class="full-track">
+            <div class="full-progress" :style="{width:position/Math.max(duration,.001)*100+'%'}"/>
+            <i v-for="(point,index) in [draftStart,draftEnd]" :key="index" v-show="point!==null" :style="{left:point/Math.max(duration,.001)*100+'%'}"/>
+            <TimelineScrubber :from="0" :to="duration" :duration="duration" :time="position" :disabled="!canPreview" @start="startPlaybackScrub" @change="movePlaybackScrub" @commit="commitScrub" @end="finishPlaybackScrub"/>
+          </div>
+          <div class="playback-left"><button class="icon-button" :aria-label="ui.workbench.上一帧" :title="ui.workbench.上一帧左方向键" :disabled="!canPreview" @click="step(-1)"><StepBack :size="21"/></button><button class="icon-button play" :disabled="!canPreview" :aria-label="isPlaying?ui.workbench.暂停:ui.workbench.播放" @click="togglePlay"><Pause v-if="isPlaying" :size="25"/><Play v-else :size="25"/></button><button class="icon-button" :aria-label="ui.workbench.下一帧" :title="ui.workbench.下一帧右方向键" :disabled="!canPreview" @click="step(1)"><StepForward :size="21"/></button><div class="preview-volume" :class="{open:previewVolumeOpen}" @pointerenter="openPreviewVolume" @pointerleave="leavePreviewVolume" @pointerdown="previewVolumeDown"><button type="button" class="icon-button" :disabled="!canPreview" :aria-pressed="previewMuted||previewVolume===0" :aria-label="previewMuted||previewVolume===0?ui.workbench.恢复预览声音:ui.workbench.静音预览" :title="(previewMuted||previewVolume===0?ui.workbench.预览已静音点击恢复声音:ui.workbench.点击静音预览)+ui.workbench.只改变这里的播放导出视频的声音不变" @click="togglePreviewMute"><VolumeX v-if="previewMuted||previewVolume===0" :size="18"/><Volume1 v-else-if="previewVolume<0.5" :size="18"/><Volume2 v-else :size="18"/></button><div class="preview-volume-pop"><div class="preview-volume-rotator"><input type="range" min="0" max="100" step="1" :value="Math.round(previewSlider*100)" :disabled="!canPreview" :aria-label="ui.workbench.预览音量" :title="ui.workbench.预览音量预览音量+Math.round(previewSlider*100)+'%'" @input="setPreviewVolume"/></div></div></div><span class="playback-time">{{ format(position) }} <span>/ {{ format(duration) }}</span></span></div><div v-if="fullscreen" class="full-tools">
+            <button class="view-action" :disabled="!canPreview||saving||(marksComplete&&draftDuration===null)" @click="marksComplete?addRange():placeMarker()">
+              <Scissors v-if="marksComplete" :size="16"/><Flag v-else :size="16"/>{{ marksComplete?'添加选段':startMarked||endMarked?'标记另一点':'标记点' }}
+            </button>
+            <button v-if="startMarked||endMarked" class="view-action" title="清除标记" aria-label="清除标记" @click="clearDraftMarks"><RotateCcw :size="16"/></button>
+            <button class="view-action" :disabled="!canPreview||saving" aria-label="添加弹幕" title="添加弹幕" @click="openCustom()"><Send :size="16"/><span>添加弹幕</span></button>
+            <button class="view-action" :aria-expanded="fullPanel" aria-controls="danmaku-panel" title="切换弹幕栏" aria-label="切换弹幕栏" @click="fullPanel=!fullPanel"><MessageSquareText :size="17"/></button>
+            <button class="view-action" aria-label="退出全屏剪辑" title="退出全屏剪辑 (Esc)" @click="toggleFull"><Minimize :size="17"/></button>
+          </div><div v-else class="playback-right"><button v-if="activeSession?.status==='recording'" class="button subtle" :disabled="!canPreview" @click="returnToLatest"><RotateCcw :size="16"/>{{ ui.workbench.回到最新 }}</button>
           <div class="preview-display-options" role="group" :aria-label="ui.workbench.画面显示">
             <label class="checkbox"><input v-model="showOverlay" type="checkbox"/>{{ ui.workbench.弹幕 }}</label>
             <label class="checkbox"><input type="checkbox" :checked="previewGifts" :disabled="savingPreviewGifts" @change="setPreviewGifts"/>{{ ui.gifts.礼物 }}</label>
@@ -1178,13 +1333,17 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
           </div>
         </div></div>
         </div>
+        <div v-if="selected&&previewMode==='normal'" class="preview-divider" role="separator" aria-orientation="horizontal" tabindex="0"
+          aria-label="调整预览高度" title="上下拖动调整预览高度，双击恢复默认" @dblclick="resetSize"
+          @pointerdown.prevent="startResize" @pointermove="moveResize" @pointerup="endResize" @pointercancel="endResize($event,true)" @lostpointercapture="endResize"
+          @keydown.up.prevent.stop="resizeBy(-20)" @keydown.down.prevent.stop="resizeBy(20)" @keydown.home.prevent.stop="resetSize"><i/></div>
         <section v-if="!selected && materialSessions.length" class="editor-empty-hint">
           <h1>{{ ui.workbench.选择一段录像 }}</h1>
           <button type="button" class="button" @click="choose(materialSessions[0].id)">
             <Play :size="15" aria-hidden="true"/>{{ ui.workbench.打开最近录像 }}
           </button>
         </section>
-        <div v-if="selected" class="editor-scroll">
+        <div v-if="selected" ref="editorScroll" id="editor-scroll" class="editor-scroll" @scroll.passive="updateClipView">
         <section class="timeline-section" :aria-label="ui.workbench.连续录像时间轴" :data-view-from="viewport.from" :data-view-to="viewport.to">
           <div v-if="coverage.gaps.length" class="recording-gap-notice" role="status" :title="ui.workbench.时间跨度+' '+format(duration)+' '+ui.workbench.可用片段+' '+format(coverage.available)+ui.workbench.空档定位说明"><AlertCircle :size="15"/><div><strong>{{ ui.workbench.有 }} {{ coverage.gaps.length }} {{ ui.workbench.处录制空档共 }} {{ format(coverage.missing) }}</strong></div></div>
           <div class="timeline-view-controls"><span class="timeline-window-label"><AudioLines :size="15" aria-hidden="true"/>{{ timelineWindow?(timelineAutoFollow?ui.workbench.跟随播放:ui.workbench.手动查看):ui.workbench.全场 }} · {{ format(viewSpan) }}</span><div class="timeline-zoom" role="group" :aria-label="ui.workbench.时间轴查看范围" @keydown.stop>
@@ -1199,8 +1358,8 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
             <TimelineSignals kind="audio" :theme="workbenchTheme" :audio="signals?.audio" :from="viewport.from" :to="viewport.to" :data-from="signals?.from??viewport.from" :data-to="signals?.to??viewport.to" :selected="selectionReady" :loading="signalsLoading" :error="signalsError"/>
             <div v-for="{gap,view} in visibleGaps" :key="gap.start" class="recording-gap" :style="rangeStyle(view)" :aria-label="ui.workbench.录制空档+format(gap.start)+ui.workbench.至+format(gap.end)"/>
             <div v-if="draftView" class="draft-range" :style="rangeStyle(draftView)"/>
-            <TimelineMarker v-if="inViewport(draftStart)||activeMarker==='start'" kind="start" :pending="!marksComplete" :duration="duration" @pan="panTimeline" :time="draftStart" :from="viewport.from" :to="viewport.to" :min="0" :max="draftEnd!==null&&draftEnd>0?draftEnd-.001:duration" :fps="frameRateAt(draftStart)" :disabled="!canPreview||saving" @change="dragMark('start',$event)" @commit="previewMark" @start="timelineDragging=true;activeMarker='start';timelineAutoFollow=false" @end="endTimelineDrag"/>
-            <TimelineMarker v-if="inViewport(draftEnd)||activeMarker==='end'" kind="end" :pending="!marksComplete" :duration="duration" @pan="panTimeline" :time="draftEnd" :from="viewport.from" :to="viewport.to" :min="draftStart!==null&&draftStart<duration?draftStart+.001:0" :max="duration" :fps="frameRateAt(draftEnd)" :disabled="!canPreview||saving" @change="dragMark('end',$event)" @commit="previewMark" @start="timelineDragging=true;activeMarker='end';timelineAutoFollow=false" @end="endTimelineDrag"/>
+            <TimelineMarker v-if="inViewport(draftStart)||activeMarker==='start'" kind="start" :pending="!marksComplete" :duration="duration" @pan="panTimeline" :time="draftStart" :from="viewport.from" :to="viewport.to" :min="0" :max="draftEnd!==null&&draftEnd>0?draftEnd-.001:duration" :fps="frameRateAt(draftStart)" :disabled="!canPreview||saving" @change="moveMarkerScrub('start',$event)" @commit="commitMarkerScrub" @start="startMarkerScrub('start')" @end="finishPlaybackScrub"/>
+            <TimelineMarker v-if="inViewport(draftEnd)||activeMarker==='end'" kind="end" :pending="!marksComplete" :duration="duration" @pan="panTimeline" :time="draftEnd" :from="viewport.from" :to="viewport.to" :min="draftStart!==null&&draftStart<duration?draftStart+.001:0" :max="duration" :fps="frameRateAt(draftEnd)" :disabled="!canPreview||saving" @change="moveMarkerScrub('end',$event)" @commit="commitMarkerScrub" @start="startMarkerScrub('end')" @end="finishPlaybackScrub"/>
             <div v-for="{range,index,view} in visibleRanges" :key="index" class="range-highlight" :class="{unselected:range.selected===false}" :title="ui.workbench.选段选段+(index+1)+'：'+format(range.start)+' → '+format(range.end)" :style="rangeStyle(view)"/>
             <div v-if="inViewport(position)" class="playhead" :style="{left:timelinePercent(position)+'%'}"/>
             <TimelineScrubber :key="selected" :from="viewport.from" :to="viewport.to" :duration="duration" :time="position" :disabled="!canPreview" @start="startPlaybackScrub" @change="movePlaybackScrub" @commit="commitScrub" @pan="panTimeline" @end="finishPlaybackScrub"/>
@@ -1228,7 +1387,7 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
           </div>
           <p v-if="markerError" class="position-error" role="status">{{ markerError }}</p>
         </section>
-        <div class="bottom-panels" :class="{'has-jobs':myJobs.length}" :data-tab="bottomTab"><div v-if="myJobs.length" class="bottom-switch" role="tablist" :aria-label="ui.workbench.选段与导出"><button type="button" role="tab" :aria-selected="bottomTab==='clips'" @click="bottomTab='clips'">{{ ui.workbench.选段 }} <span>({{ edit.ranges.length }})</span></button><button type="button" role="tab" :aria-selected="bottomTab==='jobs'" @click="bottomTab='jobs'">{{ ui.workbench.导出 }} <span>({{ myJobs.length }})</span></button></div><section class="clips-panel"><h2><Scissors :size="16"/>{{ ui.workbench.待导出选段 }} <span class="panel-count">({{ edit.ranges.length }})</span><small v-if="edit.ranges.length">{{ ui.workbench.已选 }} {{ selectedRanges.length }}/{{ edit.ranges.length }} · {{ formatClipDuration(rangeDuration) }}</small></h2><div v-if="edit.ranges.length" class="clip-selection-toolbar"><label><input type="checkbox" :aria-label="ui.workbench.全选选段" :checked="allRangesSelected" :indeterminate="selectedRanges.length>0&&!allRangesSelected" :disabled="saving" @change="selectAllRanges($event.target.checked)"/>{{ ui.workbench.全选 }}</label></div><div v-if="!edit.ranges.length" class="panel-empty">{{ ui.workbench.暂无选段 }}</div><div class="clip-list"><div v-for="(range,index) in edit.ranges" :key="index" class="clip-row" :class="{unselected:range.selected===false}"><input class="clip-checkbox" type="checkbox" :aria-label="ui.workbench.选择第+(index+1)+ui.workbench.个选段" :checked="range.selected!==false" :disabled="saving" @change="selectRange(index,$event.target.checked)"/><button class="clip-time" @click="playFrom(range.start,true)">{{ format(range.start) }} <span>→</span> {{ format(range.end) }}</button><div><button class="icon-button" :aria-label="ui.workbench.上移选段" :disabled="index===0||saving" @click="moveRange(index,-1)"><ChevronUp :size="15"/></button><button class="icon-button" :aria-label="ui.workbench.下移选段" :disabled="index===edit.ranges.length-1||saving" @click="moveRange(index,1)"><ChevronDown :size="15"/></button><button class="icon-button" :aria-label="ui.workbench.移除选段" :disabled="saving" @click="removeRange(index)"><X :size="16"/></button></div></div></div></section>
+        <div ref="clipPanels" class="bottom-panels" :class="{'has-jobs':myJobs.length}" :data-tab="bottomTab"><div v-if="myJobs.length" class="bottom-switch" role="tablist" :aria-label="ui.workbench.选段与导出"><button type="button" role="tab" :aria-selected="bottomTab==='clips'" @click="bottomTab='clips'">{{ ui.workbench.选段 }} <span>({{ edit.ranges.length }})</span></button><button type="button" role="tab" :aria-selected="bottomTab==='jobs'" @click="bottomTab='jobs'">{{ ui.workbench.导出 }} <span>({{ myJobs.length }})</span></button></div><section class="clips-panel"><h2><Scissors :size="16"/>{{ ui.workbench.待导出选段 }} <span class="panel-count">({{ edit.ranges.length }})</span><small v-if="edit.ranges.length">{{ ui.workbench.已选 }} {{ selectedRanges.length }}/{{ edit.ranges.length }} · {{ formatClipDuration(rangeDuration) }}</small></h2><div v-if="edit.ranges.length" class="clip-selection-toolbar"><label><input type="checkbox" :aria-label="ui.workbench.全选选段" :checked="allRangesSelected" :indeterminate="selectedRanges.length>0&&!allRangesSelected" :disabled="saving" @change="selectAllRanges($event.target.checked)"/>{{ ui.workbench.全选 }}</label></div><div v-if="!edit.ranges.length" class="panel-empty">{{ ui.workbench.暂无选段 }}</div><div class="clip-list"><div v-for="(range,index) in edit.ranges" :key="index" class="clip-row" :class="{unselected:range.selected===false}"><input class="clip-checkbox" type="checkbox" :aria-label="ui.workbench.选择第+(index+1)+ui.workbench.个选段" :checked="range.selected!==false" :disabled="saving" @change="selectRange(index,$event.target.checked)"/><button class="clip-time" @click="playFrom(range.start,true)">{{ format(range.start) }} <span>→</span> {{ format(range.end) }}</button><div><button class="icon-button" :aria-label="ui.workbench.上移选段" :disabled="index===0||saving" @click="moveRange(index,-1)"><ChevronUp :size="15"/></button><button class="icon-button" :aria-label="ui.workbench.下移选段" :disabled="index===edit.ranges.length-1||saving" @click="moveRange(index,1)"><ChevronDown :size="15"/></button><button class="icon-button" :aria-label="ui.workbench.移除选段" :disabled="saving" @click="removeRange(index)"><X :size="16"/></button></div></div></div></section>
           <section v-if="myJobs.length" class="jobs-panel" tabindex="-1"><h2><Download :size="16"/>{{ ui.workbench.导出任务 }} <span class="panel-count">({{ myJobs.length }})</span></h2><div v-if="!myJobs.length" class="panel-empty">{{ ui.workbench.暂无导出任务 }}</div>
             <div v-for="job in myJobs" :key="job.id" class="job-row" tabindex="0" role="group" aria-haspopup="menu" :aria-label="ui.workbench.导出任务导出任务+jobDescription(job)" :data-job-id="job.id" :title="ui.workbench.右键管理导出任务" @contextmenu.prevent.stop="showJobContext($event,job)" @keydown.shift.f10.prevent.stop="showJobContext($event,job)" @keydown.context-menu.prevent.stop="showJobContext($event,job)">
               <div><LoaderCircle v-if="['running','queued','finalizing','saving','cancelling'].includes(job.status)" class="spin job-ok" :size="15"/><Check v-else-if="job.status==='done'" class="job-ok" :size="15"/><AlertCircle v-else class="job-bad" :size="15"/><span><template v-if="job.clipCount>1">{{ ui.workbench.选段 }} {{ job.clipIndex }}/{{ job.clipCount }} · </template>{{ jobStatusText(job) }}</span><small>{{ date(job.created) }}</small></div>
@@ -1282,10 +1441,14 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
       <aside id="danmaku-panel" v-show="danmakuVisible" class="danmaku-panel">
         <div class="message-stream" :inert="showingExcluded">
           <div class="message-controls">
-            <div class="search-input">
+            <div class="message-tools">
+              <button ref="searchButton" type="button" class="button message-find" :aria-expanded="!!(searchOpen||query)" aria-controls="message-search" @pointerdown.prevent @click="toggleSearch"><Search :size="15"/>搜索</button>
+              <button type="button" class="button message-add" :disabled="!canPreview||saving" @click="openCustom()"><Send :size="15"/>添加弹幕</button>
+            </div>
+            <div v-if="searchOpen||query" class="search-input">
               <Search :size="17" aria-hidden="true"/>
-              <input id="message-search" v-model="query" :aria-label="ui.workbench.搜索弹幕" :placeholder="ui.workbench.搜索弹幕或发送者" @input="searchChanged" @keydown.esc.stop.prevent="clearMessageSearch"/>
-              <button v-if="query" type="button" class="icon-button" :aria-label="ui.workbench.清除搜索" @click="clearMessageSearch"><X :size="15"/></button>
+              <input id="message-search" v-model="query" :aria-label="ui.workbench.搜索弹幕" :placeholder="ui.workbench.搜索弹幕或发送者" @input="searchChanged" @keydown.esc.stop.prevent="collapseSearch" @blur="!query&&(searchOpen=false)"/>
+              <button v-if="query" type="button" class="icon-button" :aria-label="ui.workbench.清除搜索" @pointerdown.prevent @click="collapseSearch"><X :size="15"/></button>
             </div>
             <div v-if="searching" class="message-search-scope">
               <h2>{{ ui.workbench.全场搜索结果 }}</h2>
@@ -1372,7 +1535,7 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
         </template>
       </div>
     </footer>
-    <DismissibleNotice v-if="notice" :key="noticeSequence" class="toast" @dismiss="notice=''" :class="noticeKind" role="status"><Check v-if="noticeKind==='success'" :size="18"/><AlertCircle v-else :size="18"/><span>{{ notice }}</span></DismissibleNotice>
+    <DismissibleNotice v-if="notice" :key="noticeSequence" class="toast" @dismiss="notice=''" :class="noticeKind" role="status"><Check v-if="noticeKind==='success'" :size="18"/><AlertCircle v-else :size="18"/><span>{{ notice }}</span><template v-if="activeAction"><button v-if="activeAction.time!=null" type="button" class="custom-notice-action" @click="previewCustom">试看效果</button><button type="button" class="custom-notice-action" :disabled="saving" @click="undoCustom">撤销</button></template></DismissibleNotice>
     <div
       v-if="anchorMenu&&activeAnchorMenuItem"
       ref="anchorMenuElement"
@@ -1398,7 +1561,7 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
         @click="requestRemove(activeAnchorMenuItem)"
       ><Trash2 :size="16" aria-hidden="true"/>{{ ui.anchors.移除监控操作 }}</button>
     </div>
-    <div v-if="messageMenu" class="session-context message-context" role="menu" :aria-label="ui.workbench.记录操作" :style="{left:messageMenu.x+'px',top:messageMenu.y+'px'}" @pointerdown.stop @keydown.up.prevent="messageMenuKey" @keydown.down.prevent="messageMenuKey"><template v-if="messageMenu.message.type==='lottery'"><button role="menuitem" @click="openLottery(messageMenu.message)"><Trophy :size="16"/>{{ ui.workbench.查看中奖名单 }}</button><button role="menuitem" @click="openLottery(messageMenu.message,true)"><Pencil :size="16"/>{{ ui.workbench.编辑奖品备注 }}</button></template><template v-else><template v-if="messageMenu.message.type==='d'"><button role="menuitem" :disabled="!senderFilterFor(messageMenu.message)" :title="senderFilterFor(messageMenu.message)?'':ui.workbench.这条弹幕没有可区分的发送者信息" @click="filterSender(messageMenu.message)"><Search :size="16"/>{{ ui.workbench.只看此人弹幕 }}</button><button role="menuitem" :disabled="saving" @click="openMessageEditor(messageMenu.message)"><Pencil :size="16"/>{{ ui.workbench.编辑文本 }}</button><button role="menuitem" :disabled="saving" @click="toggleHighlight(messageMenu.message)"><span aria-hidden="true">✦</span>{{ highlighted.has(messageMenu.message.id)?ui.workbench.取消突出显示:ui.workbench.突出显示此条弹幕 }}</button></template><button role="menuitem" :disabled="saving" @click="changeExclusion(messageMenu.message.id);closeContext()"><Trash2 :size="16"/>{{ excluded.has(messageMenu.message.id)?ui.workbench.恢复此条弹幕:ui.workbench.从剪辑中排除此条 }}</button></template></div>
+    <div v-if="messageMenu" class="session-context message-context" role="menu" :aria-label="ui.workbench.记录操作" :style="{left:messageMenu.x+'px',top:messageMenu.y+'px'}" @pointerdown.stop @keydown.up.prevent="messageMenuKey" @keydown.down.prevent="messageMenuKey"><template v-if="messageMenu.message.type==='lottery'"><button role="menuitem" @click="openLottery(messageMenu.message)"><Trophy :size="16"/>{{ ui.workbench.查看中奖名单 }}</button><button role="menuitem" @click="openLottery(messageMenu.message,true)"><Pencil :size="16"/>{{ ui.workbench.编辑奖品备注 }}</button></template><template v-else><template v-if="messageMenu.message.type==='d'"><template v-if="messageMenu.message.custom"><button role="menuitem" :disabled="saving" @click="openCustom(messageMenu.message)"><Pencil :size="16"/>编辑自定义弹幕</button><button role="menuitem" :disabled="saving" @click="deleteCustom(messageMenu.message)"><Trash2 :size="16"/>删除自定义弹幕</button></template><template v-else><button role="menuitem" :disabled="!senderFilterFor(messageMenu.message)" :title="senderFilterFor(messageMenu.message)?'':ui.workbench.这条弹幕没有可区分的发送者信息" @click="filterSender(messageMenu.message)"><Search :size="16"/>{{ ui.workbench.只看此人弹幕 }}</button><button role="menuitem" :disabled="saving" @click="openMessageEditor(messageMenu.message)"><Pencil :size="16"/>{{ ui.workbench.编辑文本 }}</button></template><button role="menuitem" :disabled="saving" @click="toggleHighlight(messageMenu.message)"><span aria-hidden="true">✦</span>{{ highlighted.has(messageMenu.message.id)?ui.workbench.取消突出显示:ui.workbench.突出显示此条弹幕 }}</button></template><button role="menuitem" :disabled="saving" @click="changeExclusion(messageMenu.message.id);closeContext()"><Trash2 :size="16"/>{{ excluded.has(messageMenu.message.id)?ui.workbench.恢复此条弹幕:ui.workbench.从剪辑中排除此条 }}</button></template></div>
     <div v-if="sessionMenu" class="session-context" role="menu" :aria-label="ui.workbench.素材操作" :style="{left:sessionMenu.x+'px',top:sessionMenu.y+'px'}" @pointerdown.stop>
       <button role="menuitem" :disabled="!!fullExportBlock(sessionMenu.session)" :title="fullExportBlock(sessionMenu.session)" @click="openFullExport(sessionMenu.session)"><Download :size="16"/>{{ ui.workbench.导出完整素材 }}</button>
       <p v-if="fullExportBlock(sessionMenu.session)" class="context-hint">{{ fullExportBlock(sessionMenu.session) }}</p>
@@ -1429,7 +1592,7 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
       :action-text="ui.credentials.前往Cookie设置" :dismiss-text="ui.credentials.我已知晓"
       :busy="cookieWarningBusy" :error="cookieWarningError" @acknowledge="acknowledgeCookieWarning"/>
     <UpdatePrompt :state="state.updates" :blocked="!!modal||!!sessionMenu||!!jobMenu||cacheWarningVisible||cookieWarningVisible" @changed="state.updates=$event" @started="tell($event,'success')" @manage="openUpdateSettings"/>
-    <div v-if="modal" class="modal-backdrop" @pointerdown.capture="modalBackdropClick.pointerDown" @pointermove.capture="modalBackdropClick.pointerMove" @pointerup.capture="modalBackdropClick.pointerUp" @pointercancel.capture="modalBackdropClick.reset" @click.self="dismissModalFromBackdrop"><section class="modal" :class="{'danmaku-style-modal':modal==='danmaku-style'||modal==='gift-appearance','settings-modal':modal==='settings'}" :role="confirmation?'alertdialog':'dialog'" aria-modal="true" :aria-label="modalTitle"><button class="icon-button close-modal" :aria-label="ui.workbench.关闭窗口" :disabled="modalBusy" @click="closeModal"><X :size="20"/></button>
+    <div v-if="modal" class="modal-backdrop" @pointerdown.capture="modalBackdropClick.pointerDown" @pointermove.capture="modalBackdropClick.pointerMove" @pointerup.capture="modalBackdropClick.pointerUp" @pointercancel.capture="modalBackdropClick.reset" @click.self="dismissModalFromBackdrop"><section class="modal" :class="{'custom-modal':modal==='custom-message','danmaku-style-modal':modal==='danmaku-style'||modal==='gift-appearance','settings-modal':modal==='settings'}" :role="confirmation?'alertdialog':'dialog'" aria-modal="true" :aria-label="modalTitle"><button class="icon-button close-modal" :aria-label="ui.workbench.关闭窗口" :disabled="modalBusy" @click="closeModal"><X :size="20"/></button>
       <template v-if="confirmation"><h2><Trash2 :size="22"/>{{ modalTitle }}</h2>
         <template v-if="modal==='remove-room'"><p>{{ ui.workbench.确认移除 }}{{ confirmTarget.name||ui.workbench.这位主播 }}{{ ui.workbench.的监控 }}</p><p>{{ ui.workbench.移除主播影响 }}</p></template>
         <template v-else-if="modal==='delete-job'">
@@ -1463,6 +1626,7 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
         <QuickPublish :job-id="quickPublishTarget" @busy="modalBusy=$event" @close="closeModal" @changed="refresh"/>
       </template>
       <template v-else-if="modal==='lottery' && lotteryTarget"><h2><Trophy :size="23"/>{{ lotteryEditing?ui.workbench.编辑奖品备注:ui.workbench.天选时刻中奖名单 }}</h2><LotteryPanel :record="lotteryTarget.record" :editing="lotteryEditing" :busy="modalBusy" :loading="lotteryLoading" :error="lotteryError" @save="saveLotteryRemark" @edit="lotteryEditing=true;lotteryError=''" @refresh="refreshLotteryDetail" @close="closeModal"/></template>
+      <template v-else-if="modal==='custom-message' && customTarget"><h2><Send :size="20"/>{{ modalTitle }}</h2><CustomMessageEditor :target="customTarget" :duration="duration" :busy="modalBusy" @save="saveCustom" @close="closeModal"/></template>
       <template v-else-if="modal==='edit-message' && messageEditTarget"><h2>{{ ui.workbench.编辑文本 }}</h2><MessageTextEditor :message="messageEditTarget.message" :busy="modalBusy" @save="saveMessageText" @close="closeModal"/></template>
       <template v-else-if="modal==='danmaku-style'"><h2><Settings :size="23"/>{{ ui.workbench.调整弹幕样式 }}</h2><DanmakuStyleSettings :style="state.danmakuStyle" :highlight-style="state.highlightStyle" :font="state.danmakuFont" :rate="state.danmakuPerSecond??50" @changed="applyDanmakuSettings" @busy="modalBusy=$event" @close="closeModal"/></template>
       <GiftAppearanceSettings v-else-if="modal==='gift-appearance'" :appearance="state.giftAppearance" :gift-style="state.giftStyle"
@@ -1587,7 +1751,7 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
             <UpdateSettings :state="state.updates" @changed="state.updates=$event"/>
             <section class="settings-group-static about-settings" aria-labelledby="settings-about-title">
               <h3 id="settings-about-title" tabindex="-1">{{ ui.workbench.设置关于 }}</h3>
-              <div class="about-credit"><p>{{ ui.workbench.软件作者瞌睡小菜包 }}</p><p>{{ ui.workbench.技术支持藤椒麦旋风 }}</p><p>{{ ui.workbench.菜包宇宙 }}<a href="https://www.caibao.media/" @click.prevent="openStudioPage">www.caibao.media</a></p><p><a href="https://space.bilibili.com/5162836" @click.prevent="openAuthorPage">{{ ui.workbench.联系我们 }}</a></p></div>
+              <div class="about-credit"><p>{{ ui.workbench.软件作者瞌睡小菜包 }}</p><p>{{ ui.workbench.技术支持藤椒麦旋风 }}</p><p>{{ ui.workbench.菜包宇宙 }}<a href="https://www.caibao.media/" @click.prevent="openStudioPage">www.caibao.media</a></p><p><a :href="authorPage" @click.prevent="openAuthorPage">{{ ui.workbench.联系我们 }}</a></p></div>
             </section>
           </template>
       </SettingsLayout>

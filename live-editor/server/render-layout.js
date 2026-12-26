@@ -13,7 +13,7 @@ function comparePlacement(a,b) {
 
 // Full and incremental layout must agree on what can change a lane.
 export function layoutCandidate(m) {
-  return m.type==='d' && Number.isFinite(m.time) && !m.policyFiltered && !isStickerPlaceholder(m.text);
+  return m.type==='d' && Number.isFinite(m.time) && !m.policyFiltered && (m.custom || !isStickerPlaceholder(m.text));
 }
 
 // The per-second limit is part of placement, so always restart on a whole
@@ -72,7 +72,9 @@ function eligibleComments(messages, rate, highlighted, edits, state) {
   for (let message of feed) {
     const current = Math.floor(message.time);
     if (current !== second) { second = current; count = 0; }
-    if (!(count++ < rate)) continue;
+    // Manual additions are already selected by the editor. They must not
+    // disappear in a busy second, or displace captured chat from that second.
+    if (!message.custom && count++ >= rate) continue;
     if (marked) message = { ...message, highlighted: marked.has(message.id) };
     feed[admitted++] = edits ? applyMessageEdit(message, edits) : message;
   }

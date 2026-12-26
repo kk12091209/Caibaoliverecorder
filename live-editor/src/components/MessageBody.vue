@@ -12,6 +12,7 @@ defineProps({message: {type: Object, required: true}, pattern: RegExp, highlight
 <template>
   <span class="message-meta">
     <time>{{ format(message.time) }}</time>
+    <small v-if="message.custom" class="custom-badge">自定义</small>
     <span :title="message.user"><MessageMatch :text="message.user" :pattern="pattern"/></span>
   </span>
   <span v-if="message.type==='d'" class="message-text">

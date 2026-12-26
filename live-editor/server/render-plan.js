@@ -23,6 +23,7 @@ import { liveRenderBlocks, liveMetadataReady, blockLinkmicEvents, liveLayoutWith
 import { savedRecordingStyle, normalizedRecordingStyle, originalRecordingStyle, blockCameraEvents } from '../shared/recording-style.js';
 import { recordingLayoutFilter } from './recording-layout.js';
 import { savedHighlightStyle, normalizedHighlightStyle } from '../shared/highlight-style.js';
+import { customRow } from '../shared/custom-messages.js';
 import { messageEditsKey } from '../shared/message-edits.js';
 import { CPU_CHECKPOINT_SECONDS, presentationSegments, seamFramePhase, renderBlocks, preparationIntervals, splitForCache, frameSpan, balancedSpans, checkpointSpans, cleanCheckpointParts, completeMixedSources } from './render-timeline.js';
 import { hashRender, orderedLayout, affectedSecond, editSecond, resumeBefore, layoutCommentsAsync, visibleComments, commentSignature, assertRenderActive } from './render-layout.js';
@@ -98,7 +99,7 @@ export class RenderPipeline {
       }
     }
     // Seam aliases may project a later source into an earlier second.
-    const replay=second=>!aliases?.size && Number.isFinite(second)
+    const replay=second=>!geometry.customMessages?.length && !aliases?.size && Number.isFinite(second)
       ? resumeBefore(this.store,id,cached,second,stamp.last) : null;
     let incremental=!!previous && stamp.last>previous.last,rows,resume;
     if(incremental){
@@ -125,6 +126,9 @@ export class RenderPipeline {
     }
     else if(!incremental){ rows=await readRows(0);stamp.count=rows.length; }
     const state=resume?.state??(incremental?{...cached.state,active:cached.state.active.slice(),rowUses:cached.state.rowUses.slice()}:{});
+    // Custom rows belong to the submitted edit. Keep them out of SQLite's
+    // append cursor and only insert them on a full layout, never twice.
+    if (!incremental && geometry.customMessages?.length) rows.push(...geometry.customMessages.map(customRow));
     const added=await layoutCommentsAsync(rows,{rate,...geometry,signal,state});
     assertRenderActive(signal);
     if(revision!==this.store.layoutVersion?.(id)||external!==this.store.get('PRAGMA data_version').data_version)throw Object.assign(new Error('弹幕规则已更新，请重试。'),{code:'PREP_STALE'});
@@ -195,7 +199,7 @@ export class RenderPipeline {
     const profile={font:font?.id||null,assFontScale:danmakuAssSize(1,font),danmakuStyle,highlightStyle,danmakuPerSecond,version:RENDER_VERSION,width,height,fps:danmakuStyle.fps,encoder:selected,arguments:options.cpuCheckpoints?checkpointEncoderArguments(selected):preparedEncoderArguments(selected,this.media.idlePolicy?.threads||2),...(options.cpuCheckpoints?{checkpointSeconds:CPU_CHECKPOINT_SECONDS,cleanClock:'output-v1'}:{})};
     if(snapshot.mode!=='clean')profile.danmakuMotion=DANMAKU_MOTION_VERSION;
     if(cameraEvents.length)profile.recordingStyle=recordingStyle;
-    return {id,session,sources,info,font,profile,profileHash:hashRender(profile),linkmicEvents,recordingStyle,cameraEvents,automatic:!!snapshot.autoPost,cpuCheckpoints:!!options.cpuCheckpoints,layout:snapshot.mode==='clean'?[]:await this.layout(id,options.signal,danmakuPerSecond,{width,height,style:danmakuStyle,font,highlightStyle,highlighted,messageEdits}),snapshot:{excluded:new Set(snapshot.excluded||[]),filterLottery:snapshot.filterLottery!==false},blocks:live?liveSelection.blocks:allBlocks,...(live?{live,allBlocks,waiting:liveSelection.waiting,nextEligibleAt:liveSelection.nextEligibleAt,retryAfterMs:liveSelection.retryAfterMs}:{})};
+    return {id,session,sources,info,font,profile,profileHash:hashRender(profile),linkmicEvents,recordingStyle,cameraEvents,automatic:!!snapshot.autoPost,cpuCheckpoints:!!options.cpuCheckpoints,layout:snapshot.mode==='clean'?[]:await this.layout(id,options.signal,danmakuPerSecond,{width,height,style:danmakuStyle,font,highlightStyle,highlighted,messageEdits,customMessages:snapshot.customMessages||[]}),snapshot:{excluded:new Set(snapshot.excluded||[]),filterLottery:snapshot.filterLottery!==false},blocks:live?liveSelection.blocks:allBlocks,...(live?{live,allBlocks,waiting:liveSelection.waiting,nextEligibleAt:liveSelection.nextEligibleAt,retryAfterMs:liveSelection.retryAfterMs}:{})};
   }
   async sourceFingerprint(source,from,to) {
     const stable=await stableSourceFingerprint(this.store,source,from,to);
@@ -345,7 +349,7 @@ export class RenderPipeline {
     const stamp=this.store.get('SELECT COUNT(*) AS count,COALESCE(MAX(rowid),0) AS last FROM danmaku WHERE session=? AND time<?',id,to);
     const flags=this.store.all('SELECT f.message,f.reason FROM danmaku_filters f JOIN danmaku d ON d.id=f.message WHERE d.session=? AND d.time<? ORDER BY f.message',id,to);
     const edit=this.store.edit(id);
-    return hashRender([stamp,this.store.layoutVersion?.(id,true),this.store.get('PRAGMA data_version').data_version,flags,[...(edit.excluded||[])].sort(),edit.filterLottery!==false,messageEditsKey(edit.messageEdits),savedDanmakuStyle(this.store),chatRate(this.store),this.media.fonts.selected()?.id||null,
+    return hashRender([stamp,this.store.layoutVersion?.(id,true),this.store.get('PRAGMA data_version').data_version,flags,[...(edit.excluded||[])].sort(),edit.filterLottery!==false,messageEditsKey(edit.messageEdits),edit.customMessages||[],savedDanmakuStyle(this.store),chatRate(this.store),this.media.fonts.selected()?.id||null,
       blockLinkmicEvents(this.store.linkmic?.events(id)||[],block.source.id,block.startMs/1000,to),savedRecordingStyle(this.store),
       blockCameraEvents(this.store.linkmic?.cameraEvents?.(id)||[],block.source.id,block.startMs/1000,to)]);
   }

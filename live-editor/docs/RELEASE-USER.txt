@@ -70,7 +70,7 @@ Node、FFmpeg、录制核心已包含，无需开发 SDK。系统组件缺少时
 发布与下载：https://github.com/kk12091209/Caibaoliverecorder/releases
 作者：糊涂小菜包
 技术支持：藤椒麦旋风
-联系我们：https://space.bilibili.com/5162836
+联系我们：https://space.bilibili.com/3546729402076115
 
 基于 BililiveRecorder，采用 GPL-3.0。许可见程序组件/LICENSE 和 licenses。
 此包为本地候选构建。公开发布时须同时提供对应版本的完整项目源码及依赖源码获取说明。
