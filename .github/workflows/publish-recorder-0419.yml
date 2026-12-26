@@ -1,0 +1,222 @@
+name: Publish verified recorder 0.4.19 on 2026-12-31
+on:
+  push:
+    branches: [ops/recorder-0419-dec31]
+permissions: {}
+concurrency:
+  group: recorder-0419-timed-release
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'kk12091209/Caibaoliverecorder'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check exact draft and asset pins without publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I - check <<'PYTHON'
+          """One-shot release of the verified stable desktop build. No checkout or external actions."""
+          import datetime as dt
+          import hashlib
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          REPO='kk12091209/Caibaoliverecorder'
+          API='https://api.github.com/repos/'+REPO
+          TAG='v0.4.19'
+          START=dt.datetime.fromisoformat('2026-12-31T00:00:00+08:00').timestamp()
+          PIN={"id":498310322,"rev":"04f03211e755f5c6be86f8c530adb31591e08f4f","prev":494964276,"digest":"a0104a8cd1d4e4df05c61ef6670e79c85024fce58f944fad0a679a091d43f6a0"}
+
+          def require(condition,reason):
+              if not condition:
+                  raise RuntimeError(reason)
+
+          def signature(rel):
+              # Pin the entire asset inventory, source, notes and title. No arbitrary draft can be released.
+              rows=sorted((a['name'],a['digest'],a['state'],a['size'],a['id']) for a in rel['assets'])
+              payload=[rel['id'],rel['tag_name'],rel['target_commitish'],rel['name'],rel['body'],rows]
+              return hashlib.sha256(json.dumps(payload,ensure_ascii=True,separators=(',',':')).encode('ascii')).hexdigest()
+
+          def request(suffix,data=None):
+              headers={'Accept':'application/vnd.github+json','Authorization':'Bearer '+os.environ['GH_TOKEN'],
+                       'User-Agent':'caibo-0419-release','Cache-Control':'no-cache'}
+              if data is not None:headers['Content-Type']='application/json'
+              req=urllib.request.Request(API+suffix,headers=headers,method='PATCH' if data is not None else 'GET',
+                                         data=json.dumps(data).encode() if data is not None else None)
+              with urllib.request.urlopen(req,timeout=30) as r:
+                  return json.load(r)
+
+          def validate(rel):
+              require(rel['tag_name']==TAG and rel['id']==PIN['id'] and not rel['prerelease'],'Wrong release')
+              require(rel['target_commitish']==PIN['rev'] and signature(rel)==PIN['digest'],'Draft identity, text or files changed')
+
+          def attempt(preflight):
+              path='/releases/'+str(PIN['id'])
+              rel=request(path)
+              validate(rel)
+              if not rel['draft']:
+                  require(not preflight and time.time()>=START and bool(rel['published_at']),'Unexpected publication state')
+                  print('Already published',rel['html_url'])
+                  return
+              prev=request('/releases/latest')
+              require(prev['tag_name']=='v0.4.18' and prev['id']==PIN['prev'],'Latest stable changed, stopping')
+              if preflight:
+                  print('Release, draft status, previous stable and all 17 assets verified. No publication in this job.')
+                  return
+              require(START<=time.time()<START+5400,'Outside authorized release window')
+              result=request(path,{'tag_name':TAG,'target_commitish':PIN['rev'],'body':rel['body'],'name':rel['name'],
+                                   'draft':False,'prerelease':False,'make_latest':'true'})
+              validate(result)
+              require(not result['draft'] and result['published_at'],'Release did not become public')
+              print('Published',result['published_at'],result['html_url'])
+
+          def main():
+              require(os.environ['GITHUB_REPOSITORY']==REPO,'Wrong repository')
+              preflight=sys.argv[1]=='check'
+              require(preflight or sys.argv[1]=='publish','Unknown action')
+              if not preflight:
+                  delay=START-time.time()
+                  require(delay<5000,'Deployment gate did not hold, failing closed')
+                  if delay>0:
+                      print('Waiting for 2026-12-31 00:00:00 Asia/Shanghai',flush=True)
+                      while time.time()<START:time.sleep(max(0,min(30,START-time.time())))
+              for i in range(8):
+                  try:
+                      attempt(preflight)
+                      return
+                  except (urllib.error.URLError,TimeoutError,ConnectionError) as error:
+                      if i==7:raise
+                      print('Transient GitHub status',getattr(error,'code',None),'retry',i+1,flush=True)
+                      time.sleep(min(60,5*(i+1)))
+
+          if __name__=='__main__':
+              main()
+
+          PYTHON
+  publish:
+    needs: verify
+    environment: recorder-0419-dec31-2026
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    permissions:
+      contents: write
+    steps:
+      - name: Publish only at or after 2026-12-30 16:00 UTC
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I - publish <<'PYTHON'
+          """One-shot release of the verified stable desktop build. No checkout or external actions."""
+          import datetime as dt
+          import hashlib
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          REPO='kk12091209/Caibaoliverecorder'
+          API='https://api.github.com/repos/'+REPO
+          TAG='v0.4.19'
+          START=dt.datetime.fromisoformat('2026-12-31T00:00:00+08:00').timestamp()
+          PIN={"id":498310322,"rev":"04f03211e755f5c6be86f8c530adb31591e08f4f","prev":494964276,"digest":"a0104a8cd1d4e4df05c61ef6670e79c85024fce58f944fad0a679a091d43f6a0"}
+
+          def require(condition,reason):
+              if not condition:
+                  raise RuntimeError(reason)
+
+          def signature(rel):
+              # Pin the entire asset inventory, source, notes and title. No arbitrary draft can be released.
+              rows=sorted((a['name'],a['digest'],a['state'],a['size'],a['id']) for a in rel['assets'])
+              payload=[rel['id'],rel['tag_name'],rel['target_commitish'],rel['name'],rel['body'],rows]
+              return hashlib.sha256(json.dumps(payload,ensure_ascii=True,separators=(',',':')).encode('ascii')).hexdigest()
+
+          def request(suffix,data=None):
+              headers={'Accept':'application/vnd.github+json','Authorization':'Bearer '+os.environ['GH_TOKEN'],
+                       'User-Agent':'caibo-0419-release','Cache-Control':'no-cache'}
+              if data is not None:headers['Content-Type']='application/json'
+              req=urllib.request.Request(API+suffix,headers=headers,method='PATCH' if data is not None else 'GET',
+                                         data=json.dumps(data).encode() if data is not None else None)
+              with urllib.request.urlopen(req,timeout=30) as r:
+                  return json.load(r)
+
+          def validate(rel):
+              require(rel['tag_name']==TAG and rel['id']==PIN['id'] and not rel['prerelease'],'Wrong release')
+              require(rel['target_commitish']==PIN['rev'] and signature(rel)==PIN['digest'],'Draft identity, text or files changed')
+
+          def attempt(preflight):
+              path='/releases/'+str(PIN['id'])
+              rel=request(path)
+              validate(rel)
+              if not rel['draft']:
+                  require(not preflight and time.time()>=START and bool(rel['published_at']),'Unexpected publication state')
+                  print('Already published',rel['html_url'])
+                  return
+              prev=request('/releases/latest')
+              require(prev['tag_name']=='v0.4.18' and prev['id']==PIN['prev'],'Latest stable changed, stopping')
+              if preflight:
+                  print('Release, draft status, previous stable and all 17 assets verified. No publication in this job.')
+                  return
+              require(START<=time.time()<START+5400,'Outside authorized release window')
+              result=request(path,{'tag_name':TAG,'target_commitish':PIN['rev'],'body':rel['body'],'name':rel['name'],
+                                   'draft':False,'prerelease':False,'make_latest':'true'})
+              validate(result)
+              require(not result['draft'] and result['published_at'],'Release did not become public')
+              print('Published',result['published_at'],result['html_url'])
+
+          def main():
+              require(os.environ['GITHUB_REPOSITORY']==REPO,'Wrong repository')
+              preflight=sys.argv[1]=='check'
+              require(preflight or sys.argv[1]=='publish','Unknown action')
+              if not preflight:
+                  delay=START-time.time()
+                  require(delay<5000,'Deployment gate did not hold, failing closed')
+                  if delay>0:
+                      print('Waiting for 2026-12-31 00:00:00 Asia/Shanghai',flush=True)
+                      while time.time()<START:time.sleep(max(0,min(30,START-time.time())))
+              for i in range(8):
+                  try:
+                      attempt(preflight)
+                      return
+                  except (urllib.error.URLError,TimeoutError,ConnectionError) as error:
+                      if i==7:raise
+                      print('Transient GitHub status',getattr(error,'code',None),'retry',i+1,flush=True)
+                      time.sleep(min(60,5*(i+1)))
+
+          if __name__=='__main__':
+              main()
+
+          PYTHON
+      - name: Check the public catalog and signed website feed
+        timeout-minutes: 48
+        run: |
+          python3 -I - <<'PYTHON'
+          import json, time, urllib.request, hashlib
+          def read(name):
+              url='https://caibao.media/releases/'+name
+              headers={'User-Agent':'Caibao-Release-Verification','Cache-Control':'no-cache'}
+              with urllib.request.urlopen(urllib.request.Request(url,headers=headers),timeout=15) as resp:
+                  return json.loads(resp.read(2**20))
+          until=time.monotonic()+2600
+          while time.monotonic()<until:
+              try:
+                  doc=read('caibo-recorder-update.json')
+                  digest=hashlib.sha256(json.dumps(doc,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+                  if digest=='566eedcda632b7f39d8def6c99fd40a0ecc68b51af94536002573f4320ba697e' and read('catalog.json')['products']['caibo-recorder']['version']=='v0.4.19':
+                      print('Pinned Windows and macOS update and website catalog confirmed.')
+                      break
+              except Exception as e:
+                  print(type(e).__name__,flush=True)
+              time.sleep(25)
+          else:
+              raise SystemExit('GitHub published, website needs verification')
+          PYTHON
