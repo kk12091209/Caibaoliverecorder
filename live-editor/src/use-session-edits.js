@@ -3,9 +3,19 @@ import { messageEditsKey } from '../shared/message-edits.js';
 
 const copy = value => JSON.parse(JSON.stringify(value));
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+// The store orders custom messages by time. A response lost after commit
+// must still be recognised when the user inserted an earlier message.
+function sameCustomMessages(left,right){
+  if(left.length!==right.length)return false;
+  const byId=new Map(left.map(row=>[row.id,row]));
+  return right.every(({id,time,user,text})=>{
+    const row=byId.get(id);
+    return row&&row.time===time&&row.user===user&&row.text===text;
+  });
+}
 const sameEdits = (left, right) =>
   ['ranges','excluded','undo','highlighted'].every(key => same(left[key] ?? [], right[key] ?? [])) &&
-  same(left.customMessages??[],right.customMessages??[]) &&
+  sameCustomMessages(left.customMessages??[],right.customMessages??[]) &&
   messageEditsKey(left.messageEdits) === messageEditsKey(right.messageEdits);
 
 function mergeEdits(base, draft, latest) {
@@ -66,7 +76,8 @@ export function useSessionEdits({selected,selectionReady,edit,api,tell,selection
     return save();
   }
   let base;
-  const unsavedEdit=computed(()=>drafts.value.has(selected.value));
+  const hasUnsavedEdit=id=>drafts.value.has(id);
+  const unsavedEdit=computed(()=>hasUnsavedEdit(selected.value));
   const editConflict=computed(()=>drafts.value.get(selected.value)?.conflict);
   function accept(id,server,initial){
     if(id!==selected.value||saving.value&&!initial)return;
@@ -84,18 +95,18 @@ export function useSessionEdits({selected,selectionReady,edit,api,tell,selection
     if(!current(id,version))return false;
     base=copy(result);edit.value=copy(result);return true;
   }
-  async function submit(id,version,entry){
+  async function submit(id,version,entry,fromForm=false){
     try{
       const result=await api('sessions/'+id+'/edit',entry.draft,{signal:AbortSignal.timeout(10000)});
       return saved(id,version,result);
     }catch(error){
-      if(error.status===409){
-        entry.conflict='changed';
+      if(error.status===409||fromForm){
         try{
           const latest=await read(id);
           if(latest.revision===entry.draft.revision+1&&sameEdits(latest,entry.draft))
             return saved(id,version,latest);
-        }catch{/* A later conflict action can fetch the revision again. */}
+        }catch{/* A later retry can still check the revision. */}
+        if(error.status===409)entry.conflict='changed';
       }
       if(current(id,version))tell(error.message);
       return false;
@@ -115,6 +126,28 @@ export function useSessionEdits({selected,selectionReady,edit,api,tell,selection
     saving.value=true;
     try{return await submit(id,version,entry);}finally{saving.value=false;}
   }
+  // Keep a fallible modal submission out of autosave, reconnect and other
+  // clip operations. Only a real conflict hands the form over to recovery.
+  async function saveForm(candidate){
+    if(saving.value||!selectionReady.value)return false;
+    const id=selected.value,version=selectionVersion();
+    if(editConflict.value){
+      // Explicit submissions can still join a pending merge, never an automatic retry.
+      edit.value=candidate;
+      capture(id);
+      return false;
+    }
+    const entry={base:copy(base),draft:{...copy(candidate),filterLottery:true}};
+    saving.value=true;
+    try{
+      const ok=await submit(id,version,entry,true);
+      if(!ok&&entry.conflict&&current(id,version)){
+        drafts.value.set(id,entry);
+        edit.value=copy(entry.draft);
+      }
+      return ok;
+    }finally{saving.value=false;}
+  }
   async function resolveConflict(useDraft){
     if(!editConflict.value||saving.value||!selectionReady.value)return false;
     const id=selected.value,version=selectionVersion(),entry=capture(id);
@@ -133,5 +166,5 @@ export function useSessionEdits({selected,selectionReady,edit,api,tell,selection
     }catch(error){if(current(id,version))tell(error.message);return false;}
     finally{saving.value=false;}
   }
-  return {unsavedEdit, editConflict, saving, accept, save, resolveConflict, forget, excluded, lastExcludedId, toggleExclusion};
+  return {unsavedEdit, hasUnsavedEdit, editConflict, saving, accept, save, saveForm, resolveConflict, forget, excluded, lastExcludedId, toggleExclusion};
 }

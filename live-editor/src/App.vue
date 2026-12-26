@@ -189,8 +189,11 @@ const storageCleanupRevision = computed(() => JSON.stringify([
 const requestedDeletions=new Map();
 function cleanupLabel(item){const task=item.task;if(!task)return item.canKeep?ui.workbench.有文件已保留:item.purge_error?ui.workbench.等待重试:ui.workbench.等待清理;const count=task.total?`（${task.completed}/${task.total}）`:'';return ({resources:ui.workbench.正在释放占用,checking:ui.workbench.正在核对文件,files:ui.workbench.正在清理文件,cache:ui.workbench.正在清理缓存,temporary:ui.workbench.正在清理临时文件,records:ui.workbench.正在清理记录,waiting:ui.workbench.等待占用释放随后自动重试})[task.phase]+count;}
 const selectionReady=computed(()=>!!selected.value&&detail.value?.id===selected.value);
-const editor=useSessionEdits({selected,selectionReady,edit,api,tell,selectionVersion:()=>selectionGeneration});
+const editor=useSessionEdits({selected,selectionReady,edit,api,tell:message=>tell(message,'edit-error'),selectionVersion:()=>selectionGeneration});
 const {unsavedEdit,editConflict,saving,save,excluded,lastExcludedId}=editor;
+watch([unsavedEdit,modal],([pending,dialog])=>{
+  if(!pending&&!dialog&&noticeKind.value==='edit-error')notice.value='';
+});
 
 const confirmation=computed(()=>['remove-room','delete-session','delete-job'].includes(modal.value));
 const jobMenuTarget=computed(()=>visibleJobs.value.find(job=>job.id===jobMenu.value?.id));
@@ -368,7 +371,7 @@ const {
   exportRanges, exportExcluded, versionDescription, exportCategory, exportDuration, exportBlock,
   fullExportBlock, openExport, openFullExport, browseFolder, commitExportDirectory, openFolder, exportClip
 }=useExportDialog({
-  state, selected, selectedRanges, activeSession, edit, modal, modalBusy, tell, refresh, closeContext
+  state, selected, selectedRanges, activeSession, edit, editor, selectionReady, modal, modalBusy, tell, refresh, closeContext
 });
 const {
   settingsTab, openSettingsSection, openSettings, openCleanup, openPowerStrategySettings, openUpdateSettings, openAbout
@@ -671,8 +674,9 @@ async function changeCustom(target,message,highlight,action){
   if(action==='restore'&&target.excluded)updated.excluded=[...updated.excluded,id];
   modalBusy.value=true;
   try{
-    edit.value=updated;
-    if(!await save()){
+    const fromForm=action==='add'||action==='edit';
+    if(!fromForm)edit.value=updated;
+    if(!await (fromForm?editor.saveForm(updated):save())){
       if(editConflict.value&&current()){modalBusy.value=false;closeModal();}
       return;
     }
@@ -726,8 +730,7 @@ async function saveMessageText(patch){
   modalBusy.value=true;
   try{
     const patches={...(edit.value.messageEdits||{})};if(patch===null)delete patches[target.message.id];else patches[target.message.id]=patch;
-    edit.value={...edit.value,messageEdits:patches};
-    if(await save()){
+    if(await editor.saveForm({...edit.value,messageEdits:patches})){
       invalidateMessages();await Promise.all([loadMessages(true),loadOverlay()]);
       if(selected.value===target.session&&selectionGeneration===target.version){modalBusy.value=false;closeModal();tell(patch===null?ui.workbench.已恢复这条弹幕的原文:ui.workbench.已保存这条弹幕的昵称和内容,'success');}
     }else if(editConflict.value&&selected.value===target.session&&selectionGeneration===target.version){
@@ -967,7 +970,7 @@ function tell(text,kind='error'){noticeSequence.value++;notice.value=text;notice
 const stateTransport=stateSync({read:signal=>api('state?view=summary',undefined,{signal}),apply:applyState,connected:value=>{
   const reconnected=value&&!connected.value;
   connected.value=value;
-  if(reconnected&&unsavedEdit.value&&!editConflict.value&&selectionReady.value&&!saving.value)void save();
+  if(reconnected&&unsavedEdit.value&&!editConflict.value&&selectionReady.value&&!saving.value)void retryEditSave();
 },detail:()=>refreshDetail()});
 async function refreshDetail(force=false){
   if(disposing||detailBusy||!selected.value||(!force&&document.hidden))return;
@@ -1000,6 +1003,9 @@ async function refreshDetail(force=false){
 }
 function refreshEditMedia(){
   invalidateMessages();void loadMessages(true);void loadOverlay();void loadSignals(true);
+}
+async function retryEditSave(){
+  if(await save())refreshEditMedia();
 }
 async function resolveConflict(useDraft){
   if(await editor.resolveConflict(useDraft))refreshEditMedia();
@@ -1521,9 +1527,9 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
         </div>
       </aside>
     </div>
-    <footer class="statusbar">
+    <footer class="statusbar" :class="{'edit-recovery':unsavedEdit&&!saving}">
       <button type="button" class="statusbar-contact" aria-haspopup="dialog" @click="openAbout"><MessagesSquare :size="14" aria-hidden="true"/>{{ ui.workbench.联系我们 }}</button>
-      <div v-if="saving||selected" class="edit-save-status">
+      <div v-if="saving||selected" class="edit-save-status" @keydown.space.stop>
         <template v-if="editConflict&&!saving">
           <span role="status">{{ editConflict==='overlap'?ui.workbench.剪辑同项冲突:ui.workbench.其他窗口已修改剪辑 }}</span>
           <button type="button" class="text-button" @click="resolveConflict(false)">{{ ui.workbench.采用最新剪辑 }}</button>
@@ -1531,7 +1537,7 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
         </template>
         <template v-else>
           <CircleCheck v-if="!saving&&!unsavedEdit" :size="14" aria-hidden="true"/><span>{{ saving?ui.workbench.正在保存剪辑:unsavedEdit?ui.workbench.有未保存剪辑:ui.workbench.剪辑自动保存 }}</span>
-          <button v-if="unsavedEdit&&!saving" type="button" class="text-button" @click="save">{{ ui.workbench.重试保存剪辑 }}</button>
+          <button v-if="unsavedEdit&&!saving" type="button" class="text-button" @click="retryEditSave">{{ ui.workbench.重试保存剪辑 }}</button>
         </template>
       </div>
     </footer>
@@ -1760,7 +1766,7 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
           <label class="export-mode" :class="{chosen:exportMode==='clean'}"><input v-model="exportMode" type="radio" name="export-mode" value="clean"/><span><strong>{{ ui.workbench.纯净版本 }}</strong><small>{{ ui.workbench.无弹幕的MP4 }}</small></span></label>
           <label class="export-mode" :class="{chosen:exportMode==='danmaku'}"><input v-model="exportMode" type="radio" name="export-mode" value="danmaku"/><span><strong>{{ ui.workbench.弹幕版本 }}</strong><small>{{ ui.workbench.叠加弹幕的MP4 }}</small></span></label>
           <label class="export-mode" :class="{chosen:exportMode==='dual'}"><input v-model="exportMode" type="radio" name="export-mode" value="dual"/><span><strong>{{ ui.workbench.纯净弹幕双文件版本 }}</strong><small>{{ ui.workbench.分别生成两份MP4 }}</small></span></label>
-        </fieldset><label class="checkbox"><input v-model="exportGifts" type="checkbox" :disabled="exportMode==='clean'"/>{{ ui.workbench.本次弹幕版展示礼物 }}</label><label class="checkbox"><input v-model="exportSC" type="checkbox" :disabled="exportMode==='clean'"/>本次弹幕版展示醒目留言</label><p class="muted">{{ ui.workbench.导出礼物筛选说明 }}</p><p v-if="exportMode!=='clean'&&(exportScope==='full'||exportExcluded>0)" class="muted"><template v-if="exportScope==='full'">{{ ui.workbench.弹幕版沿用这份素材的弹幕排除设置 }}</template><template v-else>{{ ui.workbench.已排除的 }} {{ exportExcluded }} {{ ui.workbench.条弹幕不会进入弹幕版 }}</template></p><p v-if="exportBlock" class="inline-warning">{{ exportBlock }}</p><button class="button primary wide" :disabled="modalBusy||saving||!!exportBlock" @click="exportClip"><LoaderCircle v-if="modalBusy" class="spin" :size="16"/>{{ ui.workbench.开始导出 }}</button></template>
+        </fieldset><label class="checkbox"><input v-model="exportGifts" type="checkbox" :disabled="exportMode==='clean'"/>{{ ui.workbench.本次弹幕版展示礼物 }}</label><label class="checkbox"><input v-model="exportSC" type="checkbox" :disabled="exportMode==='clean'"/>本次弹幕版展示醒目留言</label><p class="muted">{{ ui.workbench.导出礼物筛选说明 }}</p><p v-if="!exportBlock&&exportMode!=='clean'&&(exportScope==='full'||exportExcluded>0)" class="muted"><template v-if="exportScope==='full'">{{ ui.workbench.弹幕版沿用这份素材的弹幕排除设置 }}</template><template v-else>{{ ui.workbench.已排除的 }} {{ exportExcluded }} {{ ui.workbench.条弹幕不会进入弹幕版 }}</template></p><p v-if="exportBlock" class="inline-warning" role="alert">{{ exportBlock }}</p><button class="button primary wide" :disabled="modalBusy||saving||!!exportBlock" @click="exportClip"><LoaderCircle v-if="modalBusy" class="spin" :size="16"/>{{ ui.workbench.开始导出 }}</button></template>
     </section></div>
   </div>
 </template>

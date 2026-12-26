@@ -42,6 +42,12 @@ import { presentationClock, assText, encodeConnectedClip, encodeJob } from './en
 export { assText };
 export { presentationClock };
 
+function checkExportRevision(expected,current){
+  if(expected===undefined)return; // Automatic exports and older clients have no confirmation snapshot.
+  if(!Number.isSafeInteger(expected)||expected<0)throw new Error('剪辑版本无效。');
+  if(expected!==current)throw Object.assign(new Error('剪辑已更改，请核对最新内容后重新导出。'),{status:409});
+}
+
 export class Media {
   exportContext = new AsyncLocalStorage();
   preparationContext = new AsyncLocalStorage();
@@ -363,7 +369,10 @@ export class Media {
     const scope=input.scope??'clips';if(!['clips','full'].includes(scope))throw new Error('请选择有效的导出范围。');
     await this.store.indexRecordingSeams?.(id);
     const sources=this.store.sources(id);if(scope==='full')this.assertFullReady(session,sources);
-    const edit=this.store.edit(id),requested=scope==='full'?[{start:0,end:session.duration}]:input.ranges??edit.ranges;
+    const edit=this.store.edit(id);
+    const expectedRevision=input.mode==='clean'?undefined:input.expectedRevision;
+    checkExportRevision(expectedRevision,edit.revision);
+    const requested=scope==='full'?[{start:0,end:session.duration}]:input.ranges??edit.ranges;
     if(!Array.isArray(requested)||requested.some(r=>!r||typeof r!=='object'))throw new Error('请选择有效的导出选段。');
     const ranges=validateRanges(requested.filter(r=>r.selected!==false),session.duration);
     if(['includeDanmaku','burn','danmakuFps'].some(key=>key in input))throw new Error('不支持的导出选项，请使用纯净版、弹幕版或双文件模式。');
@@ -422,6 +431,9 @@ export class Media {
       if(!this.store.session(id))throw new Error('素材不存在，无法导出。');
       const created=new Date().toISOString();
       this.store.transaction(()=>{
+        // Art preparation and output reservations can yield to another edit.
+        // Reject the entire batch before the first insert, releasing reservations below.
+        if(expectedRevision!==undefined)checkExportRevision(expectedRevision,this.store.get('SELECT revision FROM edits WHERE session=?',id)?.revision??0);
         for(const job of jobs)this.store.run('INSERT INTO jobs(id,session,created,status,data,file,mode) VALUES(?,?,?,?,?,?,?)',job.id,id,created,'queued',JSON.stringify(job),mode==='danmaku'?clipFile(job.output.file,'danmaku'):job.output.file,job.mode);
       });
       void this.work(); return jobs.length===1?jobs[0]:{jobs};

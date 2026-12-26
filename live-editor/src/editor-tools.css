@@ -71,4 +71,11 @@
 .app-shell[data-preview=normal] .timeline-navigator.disabled {display:none}
 .app-shell[data-preview=normal] .selection-controls {padding-top:5px}
 .app-shell[data-preview=large] .timeline-navigator {margin-bottom:0;padding-bottom:0}
+/* Keep recovery reachable outside the scroll pane and auto-hiding toolbar. */
+.app-shell:not([data-preview=normal]) .statusbar.edit-recovery {
+  display:flex;justify-content:center;padding:6px 12px;
+}
+.app-shell:not([data-preview=normal]) .edit-recovery .statusbar-contact {display:none}
+.app-shell:not([data-preview=normal]) .edit-recovery .edit-save-status {justify-content:center}
+.app-shell:not([data-preview=normal]) .edit-recovery + .toast.edit-error {top:64px;bottom:auto}
 @media(prefers-reduced-motion:reduce){.app-shell[data-preview=full] .playback-toolbar {transition:none}}

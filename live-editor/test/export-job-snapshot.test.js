@@ -149,3 +149,46 @@ test('a compact clip snapshot is restored after restart and renders the same dec
   const framesAt = file => execFileSync(ffmpeg,['-v','error','-xerror','-i',file,'-map','0:v','-f','framemd5','pipe:1'],{encoding:'utf8'});
   assert.equal(framesAt(completed.file),framesAt(oldOutput));
 });
+
+test('弹幕导出在确认后和预留目录期间核对剪辑版本，冲突时整批回退',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-confirm-edit-'));
+  const ffmpeg=process.env.FFMPEG_PATH||'ffmpeg',ffprobe=process.env.FFPROBE_PATH||'ffprobe';
+  const store=new Store(path.join(root,'data'));
+  const media=new Media(store,{ffmpeg,ffprobe,exportAcceleration:'software'});
+  media.work=async()=>{};
+  t.after(async()=>{media.close();await media.waitForSaves();store.close();await fs.rm(root,{recursive:true,force:true});});
+  const input=path.join(root,'video.flv');
+  execFileSync(ffmpeg,['-v','error','-f','lavfi','-i','color=black:s=160x160:r=15','-t','4','-c:v','libx264','-g','15','-bf','0','-f','flv',input]);
+  const {id}=store.createSession({status:'finished'});
+  store.addSource(id,input,0,undefined,true);
+  const ingest=new Ingestor(store);
+  for(let i=0;i<5;i++)await ingest.tick();
+  const ranges=[{start:0,end:1},{start:2,end:3}];
+  const clip={ranges,mode:'dual',exportDirectory:path.join(root,'exports'),expectedRevision:0};
+  store.saveEdit(id,{revision:0,ranges,excluded:['hide']});
+  await assert.rejects(media.enqueue(id,clip),{status:409});
+  await assert.rejects(media.enqueue(id,{...clip,expectedRevision:'1'}),/剪辑版本/);
+  await assert.rejects(media.enqueue(id,{...clip,scope:'full',mode:'danmaku'}),{status:409});
+  const reserve=media.reserveOutput.bind(media),dirs=[];
+  media.reserveOutput=async(...args)=>{
+    const output=await reserve(...args);
+    dirs.push(output.reservation||output.dir);
+    if(dirs.length===2)store.saveEdit(id,{revision:1,ranges,excluded:['new']});
+    return output;
+  };
+  await assert.rejects(media.enqueue(id,{...clip,expectedRevision:1}),{status:409});
+  assert.equal(store.get('SELECT COUNT(*) AS n FROM jobs').n,0);
+  assert.equal(dirs.length,2);
+  for(const dir of dirs)await assert.rejects(fs.stat(dir),{code:'ENOENT'});
+  media.reserveOutput=reserve;
+  const {jobs}=await media.enqueue(id,{...clip,expectedRevision:2});
+  store.saveEdit(id,{revision:2,ranges,excluded:[]});
+  assert.equal(jobs.length,2);
+  for(const job of jobs){
+    const snapshot=JSON.parse(store.get('SELECT data FROM jobs WHERE id=?',job.id).data);
+    assert.equal(snapshot.revision,2);
+    assert.deepEqual(snapshot.excluded,['new']);
+  }
+  const clean=await media.enqueue(id,{...clip,mode:'clean'});
+  assert.equal(clean.jobs.length,2);
+});
