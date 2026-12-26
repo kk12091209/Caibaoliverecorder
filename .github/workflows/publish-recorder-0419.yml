@@ -33,7 +33,7 @@ jobs:
           API='https://api.github.com/repos/'+REPO
           TAG='v0.4.19'
           START=dt.datetime.fromisoformat('2026-12-31T00:00:00+08:00').timestamp()
-          PIN={"id":498310322,"rev":"04f03211e755f5c6be86f8c530adb31591e08f4f","prev":494964276,"digest":"2289923959f491ecb51297abda2fd65050c58bd513b0d8f196995f9051574b3f"}
+          PIN={"id":498310322,"rev":"c946769dd863c83e90a8234083458f768d9dea2e","prev":494964276,"digest":"19abbc21c0c3806f90455de99837a62d59eb73ae2020a7e00495af7ea036637c"}
 
           def require(condition,reason):
               if not condition:
@@ -128,7 +128,7 @@ jobs:
           API='https://api.github.com/repos/'+REPO
           TAG='v0.4.19'
           START=dt.datetime.fromisoformat('2026-12-31T00:00:00+08:00').timestamp()
-          PIN={"id":498310322,"rev":"04f03211e755f5c6be86f8c530adb31591e08f4f","prev":494964276,"digest":"2289923959f491ecb51297abda2fd65050c58bd513b0d8f196995f9051574b3f"}
+          PIN={"id":498310322,"rev":"c946769dd863c83e90a8234083458f768d9dea2e","prev":494964276,"digest":"19abbc21c0c3806f90455de99837a62d59eb73ae2020a7e00495af7ea036637c"}
 
           def require(condition,reason):
               if not condition:
@@ -211,7 +211,7 @@ jobs:
               try:
                   doc=read('caibo-recorder-update.json')
                   digest=hashlib.sha256(json.dumps(doc,sort_keys=True,separators=(',',':')).encode()).hexdigest()
-                  if digest=='b4e6a27abebdd3e8bc46fefc0297293e21d17490dc84c7e2e428e0c518799249' and read('catalog.json')['products']['caibo-recorder']['version']=='v0.4.19':
+                  if digest=='90060cacab54884d33a32ae68ee3e48a21cb172872c4261c27136e5c4b06d483' and read('catalog.json')['products']['caibo-recorder']['version']=='v0.4.19':
                       print('Pinned Windows and macOS update and website catalog confirmed.')
                       break
               except Exception as e:
