@@ -1,10 +1,10 @@
 name: Publish verified recorder 0.4.19 on 2026-12-31
 on:
   push:
-    branches: [ops/recorder-0419-dec31]
+    branches: [ops/recorder-0419-dec31-note]
 permissions: {}
 concurrency:
-  group: recorder-0419-timed-release
+  group: recorder-0419-timed-release-note
   cancel-in-progress: false
 jobs:
   verify:
@@ -33,7 +33,7 @@ jobs:
           API='https://api.github.com/repos/'+REPO
           TAG='v0.4.19'
           START=dt.datetime.fromisoformat('2026-12-31T00:00:00+08:00').timestamp()
-          PIN={"id":498310322,"rev":"04f03211e755f5c6be86f8c530adb31591e08f4f","prev":494964276,"digest":"a0104a8cd1d4e4df05c61ef6670e79c85024fce58f944fad0a679a091d43f6a0"}
+          PIN={"id":498310322,"rev":"04f03211e755f5c6be86f8c530adb31591e08f4f","prev":494964276,"digest":"2289923959f491ecb51297abda2fd65050c58bd513b0d8f196995f9051574b3f"}
 
           def require(condition,reason):
               if not condition:
@@ -103,7 +103,7 @@ jobs:
           PYTHON
   publish:
     needs: verify
-    environment: recorder-0419-dec31-2026
+    environment: recorder-0419-dec31-note
     runs-on: ubuntu-latest
     timeout-minutes: 110
     permissions:
@@ -128,7 +128,7 @@ jobs:
           API='https://api.github.com/repos/'+REPO
           TAG='v0.4.19'
           START=dt.datetime.fromisoformat('2026-12-31T00:00:00+08:00').timestamp()
-          PIN={"id":498310322,"rev":"04f03211e755f5c6be86f8c530adb31591e08f4f","prev":494964276,"digest":"a0104a8cd1d4e4df05c61ef6670e79c85024fce58f944fad0a679a091d43f6a0"}
+          PIN={"id":498310322,"rev":"04f03211e755f5c6be86f8c530adb31591e08f4f","prev":494964276,"digest":"2289923959f491ecb51297abda2fd65050c58bd513b0d8f196995f9051574b3f"}
 
           def require(condition,reason):
               if not condition:
@@ -211,7 +211,7 @@ jobs:
               try:
                   doc=read('caibo-recorder-update.json')
                   digest=hashlib.sha256(json.dumps(doc,sort_keys=True,separators=(',',':')).encode()).hexdigest()
-                  if digest=='566eedcda632b7f39d8def6c99fd40a0ecc68b51af94536002573f4320ba697e' and read('catalog.json')['products']['caibo-recorder']['version']=='v0.4.19':
+                  if digest=='b4e6a27abebdd3e8bc46fefc0297293e21d17490dc84c7e2e428e0c518799249' and read('catalog.json')['products']['caibo-recorder']['version']=='v0.4.19':
                       print('Pinned Windows and macOS update and website catalog confirmed.')
                       break
               except Exception as e:
