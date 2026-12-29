@@ -26,17 +26,36 @@ function shareApi(text: string) {
   return containsXhsLink(text) ? xhsApi : mainApi
 }
 
+// Bound metadata exchanges only. The resolver has a 45 s budget of its own.
+// Browser file transfers and server-side preparation are never timed out here.
 async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
-  const response = await fetch(url, options)
-  if (!response.headers.get('content-type')?.includes('application/json'))
-    throw new Error('下载服务暂时不可用，请稍后重试。')
-  const value = await response.json()
-  if (!response.ok)
-    throw Object.assign(new Error(value.error || '操作失败，请重试。'), {
-      status: response.status,
-      code: value.code,
-    })
-  return value as T
+  const resolving = url.endsWith('/resolve') || url.endsWith('/start')
+  const controller = new AbortController()
+  const abort = () => controller.abort(options.signal?.reason)
+  options.signal?.throwIfAborted()
+  options.signal?.addEventListener('abort', abort, { once: true })
+  const timer = setTimeout(() => controller.abort(), options.method === 'POST' ? 60000 : 20000)
+  try {
+    const response = await fetch(url, { ...options, signal: controller.signal })
+    if (!response.headers.get('content-type')?.includes('application/json'))
+      throw new Error('下载服务暂时不可用，请稍后重试。')
+    const value = await response.json()
+    if (!response.ok)
+      throw Object.assign(new Error(value.error || '操作失败，请重试。'), {
+        status: response.status,
+        code: value.code,
+        rejected: value.state === 'failed',
+      })
+    return value as T
+  } catch (error) {
+    options.signal?.throwIfAborted()
+    if (controller.signal.aborted)
+      throw new Error(resolving ? '等待解析结果超时，已保留原链接。' : '服务响应超时，请稍后再试。')
+    throw error
+  } finally {
+    clearTimeout(timer)
+    options.signal?.removeEventListener('abort', abort)
+  }
 }
 // The independent Xiaohongshu service retains its original resolve/jobs API.
 export const supportsDownloadStart = (text: string) => shareApi(text) === mainApi
@@ -60,6 +79,8 @@ export function prepareDownloaderSession(base = mainApi): Promise<string> {
     .then((value) => value.token)
     .catch((error) => {
       tokens.delete(base)
+      // No request body can be sent without the initial configuration.
+      if (error instanceof Error) throw Object.assign(error, { rejected: true })
       throw error
     })
   tokens.set(base, token)

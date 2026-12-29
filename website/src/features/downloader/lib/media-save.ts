@@ -124,6 +124,49 @@ export function albumShareCount(
   return 0
 }
 
+const rangeThreshold = 2 * 1024 ** 2
+const rangeModule = '/downloader-range-transfer.mjs'
+type RangeTransfer = {
+  downloadAddress: (url: string, origin: string) => unknown
+  acceleratedDownload: (request: Request, options: { parallel: number }) => Promise<Response>
+}
+
+function albumAddress(file: DownloadFile) {
+  if (typeof window === 'undefined' || !file.etag || !/^"[^"\s]+"$/.test(file.etag)) return
+  let url: URL
+  try {
+    url = new URL(file.url, window.location.origin)
+  } catch {
+    // The ordinary per-file error handler can keep the rest of this batch.
+    return
+  }
+  const match = /^\/api\/downloader-xhs-v2\/jobs\/[a-f0-9]{36}\/files\/([a-f0-9]{36})$/.exec(
+    url.pathname,
+  )
+  if (
+    url.origin === window.location.origin &&
+    match &&
+    match[1] === file.id &&
+    !url.username &&
+    !url.password
+  )
+    return url
+}
+
+async function readAlbumFile(file: DownloadFile, url: URL | undefined, signal: AbortSignal) {
+  if (url && file.bytes >= rangeThreshold && typeof AbortSignal.any === 'function') {
+    // Deployed as a public module shared with the existing transfer worker.
+    // Older workers or cached modules may still know only the main API.
+    const ranges: RangeTransfer | undefined = await import(/* @vite-ignore */ rangeModule).catch(
+      () => undefined,
+    )
+    signal.throwIfAborted()
+    if (ranges?.downloadAddress(url.href, url.origin))
+      return ranges.acceleratedDownload(new Request(url, { signal }), { parallel: 2 })
+  }
+  return fetch(file.url, { signal })
+}
+
 export async function fetchAlbumFiles(
   files: DownloadFile[],
   signal: AbortSignal,
@@ -147,9 +190,14 @@ export async function fetchAlbumFiles(
     else received += data.size
   }
   if (received) onProgress(received, total)
-  async function transfer(file: DownloadFile) {
-    const response = await fetch(file.url, { signal })
-    if (!response.ok || response.headers.get('content-type')?.split(';')[0] !== file.type) {
+  const addresses = files.map(albumAddress)
+  async function transfer(file: DownloadFile, url: URL | undefined) {
+    const response = await readAlbumFile(file, url, signal)
+    if (
+      !response.ok ||
+      response.headers.get('content-type')?.split(';')[0] !== file.type ||
+      (url && response.headers.get('etag') !== file.etag)
+    ) {
       await response.body?.cancel().catch(() => {})
       throw new Error('文件传输失败，请重新准备。')
     }
@@ -160,6 +208,7 @@ export async function fetchAlbumFiles(
     try {
       for (;;) {
         const { done, value } = await reader.read()
+        signal.throwIfAborted()
         if (done) break
         size += value.byteLength
         received += value.byteLength
@@ -170,33 +219,45 @@ export async function fetchAlbumFiles(
       }
       if (size !== file.bytes) throw new Error('文件没有传输完整，请重新准备。')
       return new File(chunks, file.name, { type: file.type })
+    } catch (error) {
+      // Only roll back this file. Its neighbour may have made progress meanwhile.
+      received -= size
+      throw error
     } finally {
       await reader.cancel().catch(() => {})
       reader.releaseLock()
     }
   }
   let failure: Error | undefined
-  for (const file of files) {
+  async function prepare(index: number) {
     signal.throwIfAborted()
+    const file = files[index]
     const saved = cache?.get(file.id)
     if (saved) {
-      result.push(saved)
-      continue
+      result[index] = saved
+      return
     }
-    const before = received
     try {
-      const data = await transfer(file)
+      const data = await transfer(file, addresses[index])
       signal.throwIfAborted()
       if (file.id) cache?.set(file.id, data)
-      result.push(data)
+      result[index] = data
     } catch (reason) {
       signal.throwIfAborted()
       if (!cache) throw reason
       // Keep preparing subsequent files. Retrying only requests the holes.
       failure ??= reason instanceof Error ? reason : new Error('文件传输失败，请重试。')
-      received = before
       onProgress(received, total)
     }
+  }
+  const smallPhoto = (i: number) =>
+    addresses[i] && files[i].type.startsWith('image/') && files[i].bytes < rangeThreshold
+  // Two network readers at most, either two photos or two ranges of one file.
+  for (let i = 0; i < files.length; i++) {
+    if (cache && smallPhoto(i) && smallPhoto(i + 1)) {
+      await Promise.all([prepare(i), prepare(i + 1)])
+      i++
+    } else await prepare(i)
   }
   if (failure) throw failure
   return result

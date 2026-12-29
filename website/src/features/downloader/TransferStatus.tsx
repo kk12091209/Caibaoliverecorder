@@ -1,6 +1,7 @@
 import { CheckIcon } from '@radix-ui/react-icons'
 import { formatBytes, motionAudioSummary } from './lib/media-downloader'
 import type { DownloadView } from './useMediaDownloader'
+import { serverProgress } from './lib/transfer-feedback'
 const formatMilliseconds = (ms: number) =>
   ms < 1000 ? `${ms} 毫秒` : `${(ms / 1000).toFixed(1)} 秒`
 
@@ -24,7 +25,11 @@ export function TransferStatus({
                   <CheckIcon /> 服务器文件已就绪
                 </>
               ) : job.status === 'failed' ? (
-                `下载中断：${job.error}`
+                job.archive && job.failedIndices?.length ? (
+                  '部分文件已打包'
+                ) : (
+                  `下载中断 · ${job.error || '请重新尝试'}`
+                )
               ) : job.status === 'cancelled' ? (
                 '任务已取消'
               ) : job.recovering ? (
@@ -33,12 +38,7 @@ export function TransferStatus({
                 job.phase
               ))}
           </strong>
-          <span>
-            服务器已获取 {formatBytes(job.bytes)}
-            {!!job.outputBytes && ` · 已生成文件 ${formatBytes(job.outputBytes)}`}
-            {job.count > 1 && ` · 已准备 ${job.current}/${job.count} 个文件`}
-            {!!job.retries && ` · 自动重试 ${job.retries} 次`}
-          </span>
+          <span>{serverProgress(job)}</span>
           {job.status === 'done' &&
             job.id !== guideJob &&
             job.files.some((file) => file.paired) && (
@@ -74,6 +74,19 @@ export function TransferStatus({
           )}
           {job.status === 'failed' && !!job.failedIndices?.length && (
             <div className="md-recover">
+              <span>
+                未完成第 {job.failedIndices.join('、')} 项
+                {job.archive && job.error ? ' · ' + job.error : ''}
+              </span>
+              {job.archive?.url && (
+                <a href={job.archive.url} download={job.archive.name}>
+                  保存已完成的 ZIP
+                </a>
+              )}
+              <button disabled={busy || pending} onClick={() => void retryFailed(job)}>
+                只补下失败的 {job.failedItems?.length || job.failedIndices.length} 个文件
+                {job.animationLimits?.length ? '（超限动图保留原件）' : ''}
+              </button>
               {job.count > 1 && job.files.length > 0 && (
                 <button disabled={busy || pending} onClick={() => void retryFailed(job, 'zip')}>
                   {job.animationLimits?.length
@@ -81,7 +94,6 @@ export function TransferStatus({
                     : '补齐并下载完整 ZIP'}
                 </button>
               )}
-              <span>未完成第 {job.failedIndices.join('、')} 项</span>
               {job.files.map((file) => (
                 <a key={file.id} href={file.url} download={file.name}>
                   保存第 {file.index} 项 ·{' '}
@@ -90,10 +102,6 @@ export function TransferStatus({
                     : file.type.split('/').at(-1)?.toUpperCase()}
                 </a>
               ))}
-              <button disabled={busy || pending} onClick={() => void retryFailed(job)}>
-                只补下失败的 {job.failedItems?.length || job.failedIndices.length} 个文件
-                {job.animationLimits?.length ? '（超限动图保留原件）' : ''}
-              </button>
             </div>
           )}
           {job.browser && (
@@ -122,8 +130,17 @@ export function TransferStatus({
               {job.timings?.firstReadyMs != null && (
                 <span>服务器开始提供文件 {formatMilliseconds(job.timings.firstReadyMs)}</span>
               )}
-              {job.timings?.stages.sourceOpen && (
+              {job.timings?.stages?.sourceOpen && (
                 <span>连接音视频源 {formatMilliseconds(job.timings.stages.sourceOpen.workMs)}</span>
+              )}
+              {job.timings?.stages?.download && (
+                <span>获取源文件累计 {formatMilliseconds(job.timings.stages.download.workMs)}</span>
+              )}
+              {job.timings?.stages?.mux && (
+                <span>合并音画 {formatMilliseconds(job.timings.stages.mux.workMs)}</span>
+              )}
+              {job.timings?.stages?.archive && (
+                <span>打包 {formatMilliseconds(job.timings.stages.archive.workMs)}</span>
               )}
               {job.status === 'done' && job.timings && (
                 <span>服务器处理总用时 {formatMilliseconds(job.timings.elapsedMs)}</span>

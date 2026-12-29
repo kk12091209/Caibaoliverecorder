@@ -19,6 +19,9 @@ export async function prepareImage(
   const info = await stage('images', imageTasks, async () => {
     const source = await images.download(role === 'photo' ? asset.photoUrls : asset.urls, {
       imageFormat,
+      ...(result.platform === 'xiaohongshu'
+        ? { imageSource: { width: asset.width, height: asset.height } }
+        : {}),
       referer: result.url,
       signal,
       owner: job.session.owner,

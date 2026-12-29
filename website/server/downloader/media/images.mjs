@@ -2,6 +2,7 @@ import sharp from 'sharp'
 import { openRemote } from '../infrastructure/network.mjs'
 import { ExpiringCache, WorkPool, SharedWork } from '../infrastructure/cache.mjs'
 import { animationDuration, convertAnimation } from './animations.mjs'
+import { resourceError } from '../infrastructure/limits.mjs'
 
 sharp.concurrency(1)
 sharp.cache({ memory: 16, files: 0, items: 32 })
@@ -23,21 +24,45 @@ function imageTooLarge() {
   return Object.assign(new Error('图片文件或分辨率过大。'), { code: 'DOWNLOAD_TOO_LARGE' })
 }
 
+async function readMetadata(image) {
+  const metadata = await image.metadata().catch((error) => {
+    if (/exceeds pixel limit/i.test(error.message)) throw imageTooLarge()
+    throw error
+  })
+  if (!extensions.has(metadata.mediaType)) throw new Error('不支持的图片类型。')
+  return metadata
+}
+
+function sourceKey(urls, imageSource) {
+  return imageSource
+    ? JSON.stringify(['xhs', imageSource.width, imageSource.height, urls])
+    : urls.join('\n')
+}
+
+// A CDN can respond with HTTP 200 but send a placeholder or a verification
+// page. Check the media before caching so another original can still be tried.
+async function verifySource(data, url, source) {
+  const image = await readMetadata(sharp(data, inputOptions).timeout({ seconds: 30 }))
+  // An untransformed CDN key is the original source of truth. The note's
+  // declared dimensions can differ from that file; other candidates must
+  // prove they carry at least the same dimensions, including rotated images.
+  if (/^https:\/\/sns-img-(?:bd|qc)\.xhscdn\.com\/[\w./-]+$/.test(url)) return
+  const { width, height } = image.autoOrient
+  if (width < source.width || height < source.height)
+    throw new Error('图片来源只返回了缩略图，未取得原图。')
+}
+
 export async function compatibleImage(input, { imageFormat = 'auto', signal } = {}) {
   signal?.throwIfAborted()
   if (!imageFormats.has(imageFormat)) throw new Error('不支持的图片格式。')
   if (input.length > maxInputBytes) throw imageTooLarge()
   const image = sharp(input, inputOptions).timeout({ seconds: 30 })
-  const metadata = await image.metadata().catch((error) => {
-    if (/exceeds pixel limit/i.test(error.message)) throw imageTooLarge()
-    throw error
-  })
+  const metadata = await readMetadata(image)
   signal?.throwIfAborted()
   // Identify originals from their bytes, never the remote filename or MIME
   // header. In particular, do not pass through arbitrary formats like SVG.
   const { mediaType: type, width, height, pages } = metadata
   const extension = extensions.get(type)
-  if (!extension) throw new Error('不支持的图片类型。')
   const animated = pages > 1 && (extension === 'webp' || extension === 'gif')
   if (animated && (imageFormat === 'mp4' || (imageFormat === 'gif' && extension !== 'gif')))
     return convertAnimation(input, metadata, imageFormat, signal)
@@ -93,18 +118,25 @@ export class MediaImages {
       signal,
     )
   }
-  async original(urls, { referer, signal, onProgress, owner } = {}) {
+  async original(urls, { referer, signal, onProgress, owner, imageSource } = {}) {
     const result = await this.cached(
-      'raw:' + urls.join('\n'),
+      'raw:' + sourceKey(urls, imageSource),
       (active) =>
         this.fetches.run(
           async () => {
+            // On XHS, a missing first origin could hold up every item for
+            // 45 seconds per URL. Limit connection and idle reads separately,
+            // retaining a shared ceiling across every alternative.
+            const deadline = imageSource && AbortSignal.timeout(45000)
             let last
             for (const url of urls) {
+              active.throwIfAborted()
+              if (deadline?.aborted) throw new Error('获取原图超时，请稍后重试。')
               try {
                 const response = await this.open(url, {
                   headers: { Referer: referer },
-                  signal: AbortSignal.any([active, AbortSignal.timeout(45000)]),
+                  ...(imageSource && { timeout: 6000 }),
+                  signal: AbortSignal.any([active, deadline || AbortSignal.timeout(45000)]),
                 })
                 const type = response.headers['content-type'] || '',
                   total = Number(response.headers['content-length']) || 0
@@ -129,10 +161,19 @@ export class MediaImages {
                 }
                 if (!bytes || (total && bytes !== total))
                   throw new Error('图片未下载完整，请重试。')
-                return { data: Buffer.concat(chunks), type: type.split(';')[0] }
+                const data = Buffer.concat(chunks)
+                if (imageSource)
+                  await this.conversions.run(
+                    () => verifySource(data, response.url || url, imageSource),
+                    {
+                      signal: active,
+                      owner,
+                    },
+                  )
+                return { data, type: type.split(';')[0] }
               } catch (error) {
-                last = error
-                if (active.aborted) throw error
+                if (active.aborted || (imageSource && resourceError(error))) throw error
+                last = deadline?.aborted ? new Error('获取原图超时，请稍后重试。') : error
               }
             }
             throw last || new Error('没有可用的图片地址。')
@@ -150,7 +191,7 @@ export class MediaImages {
     const { imageFormat = 'auto' } = options
     if (!imageFormats.has(imageFormat)) throw new Error('不支持的图片格式。')
     const result = await this.cached(
-      `compatible:${imageFormat}:` + urls.join('\n'),
+      `compatible:${imageFormat}:` + sourceKey(urls, options.imageSource),
       (active) =>
         this.tasks.run(
           async () => {

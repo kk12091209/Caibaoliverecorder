@@ -26,14 +26,8 @@ import {
   resourceError,
   diskSpaceError,
 } from '../infrastructure/limits.mjs'
-import { archive } from './archive.mjs'
-import {
-  plannedOutputs,
-  videoName,
-  pvtStem,
-  archiveName,
-  streamAttachment,
-} from './output-plan.mjs'
+import { prepareArchive } from './archive.mjs'
+import { plannedOutputs, videoName, pvtStem, streamAttachment } from './output-plan.mjs'
 import { prepareImage } from './image-output.mjs'
 import { createVideoProcessor } from './video-output.mjs'
 
@@ -75,6 +69,13 @@ async function retainCompletedFile(file, dir, signal) {
   if (!info.isFile() || info.size !== file.bytes)
     throw new Error('原任务的文件已不完整，请重新下载。')
   return { ...file, id: newId(), path: target }
+}
+
+// An opted-in archive is a complete, immutable artifact, even though the
+// originating job stays failed so its original selection can be retried.
+export function preparedDownload(job) {
+  if (job.status === 'done') return job.archive || job.files[0]
+  if (job.status === 'failed' && job.allowPartial && job.failedIndices.length) return job.archive
 }
 
 export const completedFileEtag = (file) => `"${file.id}"`
@@ -223,7 +224,11 @@ export class DownloadJobs {
       throw new Error('请选择要下载的图片或分 P。')
     const unique = [...new Set(indices)].sort((a, b) => a - b)
     const outputs = plannedOutputs(session.result, unique, delivery, options)
-    return this.#schedule(session, unique, delivery, outputs)
+    if (options.allowPartial !== undefined && typeof options.allowPartial !== 'boolean')
+      throw new Error('部分打包选项无效。')
+    return this.#schedule(session, unique, delivery, outputs, {
+      allowPartial: options.allowPartial,
+    })
   }
   retryFailed(job, { rebuild = false, keepAnimations = false } = {}) {
     if (!job || this.jobs.get(job.id) !== job)
@@ -252,18 +257,26 @@ export class DownloadJobs {
       const indices = full ? job.indices : job.failedIndices
       const selection = full ? planned : planned.filter((output) => indices.includes(output.index))
       return this.#schedule(job.session, indices, job.delivery, selection, {
-        previous: job,
-        pending: outputs,
-        files: retained,
+        allowPartial: job.allowPartial,
+        rebuild: { previous: job, pending: outputs, files: retained },
       })
     }
-    return this.#schedule(job.session, job.failedIndices, job.delivery, outputs)
+    return this.#schedule(job.session, job.failedIndices, job.delivery, outputs, {
+      allowPartial: job.allowPartial,
+    })
   }
-  #schedule(session, unique, delivery, outputs, rebuild) {
+  #schedule(session, unique, delivery, outputs, { allowPartial, rebuild }) {
     if (this.closed || this.draining) throw new Error('下载服务正在停止，请稍后重试。')
     const { linkedPart: _linkedPart, ...media } = session.result
+    // Only explicit file downloads may include a list of missing items. Keep
+    // strict clients, photo albums and previews isolated from that decision.
+    const partialZip =
+      allowPartial === true &&
+      media.kind === 'images' &&
+      outputs.length > 1 &&
+      (delivery === 'stream' || delivery === 'file')
     const reuseKey = createHash('sha256')
-      .update(JSON.stringify([session.owner, media, outputs]))
+      .update(JSON.stringify([session.owner, media, outputs, partialZip]))
       .digest('hex')
     const ready = [...this.jobs.values()].find(
       (job) =>
@@ -313,6 +326,7 @@ export class DownloadJobs {
       created: this.now(),
       reuseKey,
       delivery,
+      allowPartial: partialZip,
       timings: new StageTimings(),
       session,
       indices: unique,
@@ -401,9 +415,9 @@ export class DownloadJobs {
       downloadUrl:
         job.parts ||
         (job.album && job.outputs.length > 1) ||
-        ['failed', 'cancelled'].includes(job.status)
+        (!isProcessing(job) && !preparedDownload(job))
           ? ''
-          : `${this.apiBase}/jobs/${job.id}/${job.attachment && job.status !== 'done' ? 'stream' : 'download'}`,
+          : `${this.apiBase}/jobs/${job.id}/${job.attachment && isProcessing(job) ? 'stream' : 'download'}`,
       ...(job.parts
         ? {
             downloads: job.parts.map(({ index, name, stream }) => {
@@ -550,6 +564,7 @@ export class DownloadJobs {
           this.saveMedia(urls, target, {
             referer,
             signal: active,
+            platform: result.platform,
             retryWithRange: result.platform === 'bilibili',
             maxBytes,
             onProgress: onProgress(target),
@@ -638,6 +653,7 @@ export class DownloadJobs {
               if (
                 result.kind !== 'images' ||
                 signal.aborted ||
+                error.code === 'EPERM' ||
                 (resourceError(error) && !error?.animationLimit)
               )
                 throw error
@@ -659,34 +675,28 @@ export class DownloadJobs {
       signal.throwIfAborted()
       await releaseMusic()
       job.files.sort(outputOrder)
-      // Failed downloads remain retryable by their original gallery index.
-      // Never publish a smaller archive as if it contained the full selection.
-      if (failed.length) {
-        job.failedItems = failed.sort(outputOrder)
-        job.failedIndices = [...new Set(failed.map(({ index }) => index))]
-        throw firstFailure
-      }
-      if (job.pendingPairs.length || job.files.length !== job.outputs.length)
+      if (
+        job.files.length + job.pendingPairs.length + failed.length !== job.outputs.length ||
+        (!failed.length && job.pendingPairs.length)
+      )
         throw new Error('所选文件不完整，请重新下载。')
-      if (job.files.length > 1 && !job.album && !job.parts) {
-        job.phase = '正在打包所选文件'
-        const target = path.join(dir, 'selected.zip')
-        await stage('archive', this.media, () => archive(job.files, target, signal))
-        job.archive = {
-          id: newId(),
-          name: archiveName(result, job.outputs),
-          path: target,
-          type: 'application/zip',
-          bytes: (await stat(target)).size,
-        }
-        if (job.archive.bytes > this.maxJobBytes) throw sizeLimitError(this.maxJobBytes, '打包文件')
-        if (job.archive.bytes > this.maxFileBytes)
-          throw sizeLimitError(this.maxFileBytes, '打包文件')
-        checkLimits()
-      }
+      failed.sort(outputOrder)
+      const failedIndices = [...new Set(failed.map(({ index }) => index))]
+      const preparedArchive = await prepareArchive(this, context, failedIndices)
       clearInterval(capacityTimer)
       await capacityCheck
       signal.throwIfAborted()
+      if (preparedArchive) {
+        job.archive = { ...preparedArchive, id: newId() }
+        checkLimits()
+      }
+      // Commit the retry plan only after the ZIP and all capacity checks
+      // succeed. A structural, I/O or cancellation failure cannot be partial.
+      if (failed.length) {
+        job.failedItems = failed
+        job.failedIndices = failedIndices
+        throw firstFailure
+      }
       job.status = 'done'
       job.finishedAt = this.now()
       job.phase = '下载准备完成'
@@ -703,12 +713,15 @@ export class DownloadJobs {
       }
       const partial = job.failedIndices.length > 0 && job.files.length > 0
       const unpaired = job.failedIndices.length > 0 && job.pendingPairs.length > 0
+      if (!partial || !job.allowPartial) job.archive = null
       job.phase = cancelled ? '已取消' : partial ? '部分文件准备失败' : '下载失败'
       job.error = cancelled
         ? ''
         : partial
           ? `有 ${job.failedIndices.length} 项未能完整下载，已准备的 ${job.files.length} 个文件可单独保存。`
           : (capacityFailure || error).message
+      if (job.archive)
+        job.error = `已打包 ${job.files.length} 个文件，${job.failedIndices.length} 项未完成，详见 ZIP 内的未完成项目.txt。`
       if (unpaired) job.error += '未配对的实况文件将在补下成功后一起打包。'
       if (partial && job.animationLimits.length) job.error += '部分动图超出转码限制，可保留原件。'
       if (!cancelled)
@@ -724,6 +737,7 @@ export class DownloadJobs {
         const complete = new Set(
           [...job.files, ...job.pendingPairs].map((file) => path.basename(file.path)),
         )
+        if (job.archive) complete.add(path.basename(job.archive.path))
         await Promise.all(
           (await readdir(dir))
             .filter((file) => !complete.has(file))
@@ -734,7 +748,6 @@ export class DownloadJobs {
         job.pendingPairs = []
         await rm(dir, { recursive: true, force: true })
       }
-      job.archive = null
     }
   }
   async close() {

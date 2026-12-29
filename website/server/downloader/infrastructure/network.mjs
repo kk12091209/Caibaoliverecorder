@@ -11,6 +11,7 @@ import { sizeLimitError } from './limits.mjs'
 import { setTimeout as delay } from 'node:timers/promises'
 import { remoteBody, upstreamError, readRemoteText } from './remote-body.mjs'
 import { withDeadline } from './deadline.mjs'
+import { helpSlowSource } from './slow-source.mjs'
 
 export const MOBILE_UA =
   'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Version/17.5 Mobile/15E148 Safari/604.1'
@@ -399,6 +400,7 @@ export async function saveRemote(
     onProgress,
     maxBytes = 8 * 1024 ** 3,
     parallel = true,
+    platform,
     retryWithRange = false,
     open = openRemote,
     retryDelayMs,
@@ -456,6 +458,8 @@ export async function saveRemote(
           }
         }
       }
+      if (parallel && platform === 'xiaohongshu')
+        response = helpSlowSource(response, { open, headers, signal, total })
       const bytes = await saveResponse(response, target, {
         signal,
         onProgress,
@@ -464,7 +468,7 @@ export async function saveRemote(
         expected: undefined,
       })
       if (total && bytes !== total) throw new Error('媒体文件没有下载完整，请重试。')
-      return { bytes, type, parts: 1 }
+      return { bytes, type, parts: response.parts || 1 }
     } catch (error) {
       last = error
       if (signal?.aborted || error.progressFailure) throw error

@@ -111,6 +111,7 @@ export type DownloadPosts = {
       sessionId: string
       indices: number[]
       delivery?: 'album' | 'preview' | 'parts' | 'stream'
+      allowPartial?: boolean
     } & Partial<GallerySettings>
     response: DownloadJob
   }

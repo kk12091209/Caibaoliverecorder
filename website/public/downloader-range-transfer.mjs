@@ -1,15 +1,16 @@
 const MiB = 1024 ** 2
-const jobPath = /^\/api\/downloader\/jobs\/([a-f0-9]{36})\/(download|stream|files\/[a-f0-9]{36})$/
+const jobPath =
+  /^(\/api\/downloader(?:-xhs-v2)?)\/jobs\/([a-f0-9]{36})\/(download|stream|files\/[a-f0-9]{36})$/
 const streamVersion = 'X-Caibao-Stream-Version'
 const streamOffset = 'X-Caibao-Stream-Offset'
 
 export function downloadAddress(value, origin) {
   const url = new URL(value, origin)
   const match = jobPath.exec(url.pathname)
-  if (url.origin !== origin || !match) return null
+  if (url.origin !== origin || url.username || url.password || !match) return null
   url.searchParams.delete('parallel')
   url.searchParams.delete('transfer')
-  return { url: url.href, job: match[1], stream: match[2] === 'stream' }
+  return { url: url.href, api: match[1], job: match[2], stream: match[3] === 'stream' }
 }
 
 // Observe the bytes delivered to the browser without keeping a second copy.
@@ -115,6 +116,11 @@ export async function acceleratedDownload(
   const origin = new URL(request.url).origin
   const address = downloadAddress(request.url, origin)
   if (!address) throw new Error('Invalid download address')
+  // Older XHS servers support Range but do not identify the representation.
+  // Never splice parts from those servers into an in-flight attachment.
+  const xhs = address.api === '/api/downloader-xhs-v2'
+  const versioned = (tag) => !xhs || /^"[^"]+"$/.test(tag || '')
+  const sameJob = (other) => other?.api === address.api && other.job === address.job
   const read = (url, options = {}) =>
     fetcher(url, { credentials: 'same-origin', cache: 'no-store', ...options })
   const direct = async () =>
@@ -292,6 +298,7 @@ export async function acceleratedDownload(
   function growingResponse(initial) {
     let reader = initial.body.getReader()
     let ready, wakeForReady
+    let position = 0
     async function untilReady(work) {
       const available = new Promise((resolve) => {
         wakeForReady = resolve
@@ -306,10 +313,11 @@ export async function acceleratedDownload(
     const part = new URL(address.url).searchParams.get('part')
     const version = initial.headers.get(streamVersion)
     const poll = (async () => {
+      let polls = 0
       try {
         while (!signal.aborted) {
           try {
-            const response = await read(`${origin}/api/downloader/jobs/${address.job}`, {
+            const response = await read(`${origin}${address.api}/jobs/${address.job}`, {
               signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
             })
             if ([401, 403, 404, 410].includes(response.status)) return
@@ -318,8 +326,13 @@ export async function acceleratedDownload(
               const file = completedFile(state, type, part)
               const target = file && downloadAddress(file.url, origin)
               if (
-                target?.job === address.job &&
+                sameJob(target) &&
+                !target.stream &&
+                versioned(file.etag) &&
                 Number.isSafeInteger(file.bytes) &&
+                // Only wake a pending read if ranges will take over. A wake-up
+                // followed by resuming the same reader would discard that read.
+                (!xhs || file.bytes - position >= minBytes) &&
                 file.bytes > 0
               ) {
                 ready = { url: target.url, total: file.bytes, etag: file.etag }
@@ -331,7 +344,7 @@ export async function acceleratedDownload(
           } catch {
             // A transient status error does not interrupt the active transfer.
           }
-          await wait(pollMs)
+          await wait(xhs && polls++ < 3 ? Math.min(pollMs, 1200) : pollMs)
         }
       } catch {
         // The transfer completed or was cancelled.
@@ -383,7 +396,6 @@ export async function acceleratedDownload(
     }
 
     const iterator = (async function* () {
-      let position = 0
       try {
         for (;;) {
           if (ready) {
@@ -428,7 +440,11 @@ export async function acceleratedDownload(
       }
       if (total > 0 && initial.headers.get('accept-ranges') === 'bytes') {
         const resolved = downloadAddress(initial.url || address.url, origin)
-        if (!resolved || resolved.job !== address.job) throw new Error('下载地址不一致')
+        if (!sameJob(resolved)) throw new Error('下载地址不一致')
+        if (!versioned(initial.headers.get('etag'))) {
+          detach()
+          return attachmentResponse(initial)
+        }
         await initial.body.cancel()
         return asResponse(
           parts(resolved.url, 0, total, initial.headers.get('etag')),
@@ -448,6 +464,7 @@ export async function acceleratedDownload(
       !range ||
       range.start !== 0 ||
       range.end !== 0 ||
+      !versioned(probe.headers.get('etag')) ||
       range.total < minBytes
     ) {
       await probe.body?.cancel()

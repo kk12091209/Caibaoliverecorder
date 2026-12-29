@@ -10,7 +10,7 @@ import {
   browserResolveXiaohongshu,
   closeBrowser,
 } from './infrastructure/browser.mjs'
-import { completedFileEtag, DownloadJobs } from './jobs/manager.mjs'
+import { completedFileEtag, DownloadJobs, preparedDownload } from './jobs/manager.mjs'
 import { approvedUrl } from './infrastructure/network.mjs'
 import { DownloadAccess } from './http/access.mjs'
 import { MediaImages } from './media/images.mjs'
@@ -262,7 +262,7 @@ export function createDownloaderApi({
       throw Object.assign(new Error('请选择单个分 P 下载。'), { status: 400 })
     if (parts[4] === 'download') await jobs.wait(job, signal)
     if (
-      job.status !== 'done' &&
+      !preparedDownload(job) &&
       !(
         parts[4] === 'files' &&
         (job.album || job.parts || (job.status === 'failed' && job.failedIndices?.length)) &&
@@ -274,7 +274,7 @@ export function createDownloaderApi({
       })
     const file =
       parts[4] === 'download'
-        ? job.archive || job.files[0]
+        ? preparedDownload(job)
         : [...job.files, job.archive].filter(Boolean).find((f) => f.id === parts[5])
     if (!file) throw Object.assign(new Error('文件不存在。'), { status: 404 })
     return {
@@ -417,6 +417,7 @@ export function createDownloaderApi({
           liveMode: data.liveMode,
           imageFormat: data.imageFormat,
           acceptStill: data.acceptStill,
+          allowPartial: data.allowPartial,
         })
         renewVisitor()
         return json(res, 201, created)
@@ -460,11 +461,7 @@ export function createDownloaderApi({
           const attachment = part ? { name: part.name, type: 'video/mp4' } : job.attachment
           if (!attachment) return json(res, 404, { error: '文件不存在。' })
           const readyFile = () =>
-            part
-              ? job.files.find((file) => file.index === part.index)
-              : job.status === 'done'
-                ? job.archive || job.files[0]
-                : undefined
+            part ? job.files.find((file) => file.index === part.index) : preparedDownload(job)
           const invalidJob = () => ['failed', 'cancelled'].includes(job.status)
           const version = part ? `${job.id}-p${part.index}` : job.id
           const startHeader = req.headers['x-caibao-stream-offset']

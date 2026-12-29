@@ -1,11 +1,35 @@
+import { useEffect, useState } from 'react'
 import { Cross2Icon, DownloadIcon } from '@radix-ui/react-icons'
 import type { DownloadView } from './useMediaDownloader'
+
+// Keep the waiting clock local so a slow link doesn't re-render the entire
+// downloader or keep a timer running after cancellation.
+function WaitHint() {
+  const [seconds, setSeconds] = useState(0)
+  useEffect(() => {
+    const began = performance.now()
+    const timer = setInterval(
+      () => setSeconds(Math.floor((performance.now() - began) / 1000)),
+      5000,
+    )
+    return () => clearInterval(timer)
+  }, [])
+  if (seconds < 4) return null
+  return (
+    <p>
+      已等待 {seconds} 秒 ·{' '}
+      {seconds >= 15 ? '响应较慢，停止等待后会保留原链接' : '正在等待平台响应'}
+    </p>
+  )
+}
 
 export function DownloadFeedback({
   error,
   setError,
   notice,
   retryEntry,
+  retryAction,
+  retryResolve,
   recent,
   busy,
   pending,
@@ -22,6 +46,15 @@ export function DownloadFeedback({
         <div role="alert" className="md-error">
           <Cross2Icon aria-hidden="true" />
           <span>{error}</span>
+          {retryAction && (
+            <button type="button" disabled={busy || pending} onClick={retryResolve}>
+              {retryAction.kind === 'receipt'
+                ? '查看原任务'
+                : retryAction.download
+                  ? '重试下载'
+                  : '重新解析'}
+            </button>
+          )}
           <button aria-label="关闭提示" onClick={() => setError('')}>
             <Cross2Icon />
           </button>
@@ -32,7 +65,7 @@ export function DownloadFeedback({
           <span>{notice}</span>
           {retryEntry && recent.some((row) => row.id === retryEntry.id) && (
             <button disabled={busy || pending} onClick={() => void retryDownload(retryEntry)}>
-              重新发起下载
+              {retryEntry.kind === 'start' ? '查看原任务' : '重新发起下载'}
             </button>
           )}
         </div>
@@ -76,7 +109,8 @@ export function DownloadFeedback({
         <div className="md-loading" role="status">
           <span className="md-loader" />
           <DownloadIcon aria-hidden="true" />
-          <h2>{preparingFile ? '正在准备下载' : '正在读取作品'}</h2>
+          <h2>{preparingFile || pending ? '正在准备下载' : '正在读取作品'}</h2>
+          <WaitHint />
         </div>
       )}
     </>

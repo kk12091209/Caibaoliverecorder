@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { getDownloadJob, type DownloadJob } from './lib/media-downloader'
 import { startBrowserDownload, type BrowserTransfer } from './lib/desktop-download'
 import type { RecentDownload } from './lib/recent-downloads'
+import { missingItems, partialNotice } from './lib/transfer-feedback'
 import type { useDownloadHistory } from './useDownloadHistory'
 
 const browserDownloadNotice = '已发出下载请求。浏览器下载列表出现任务后，可以关闭此页。'
@@ -71,6 +72,7 @@ export function useFileTransfers(
         await pauseDownload(controller.signal, Math.min(30000, 2000 * (failures + 1)))
         try {
           job = await getDownloadJob(job.id, controller.signal)
+          controller.signal.throwIfAborted()
           setTransferJobs((current) =>
             current.map((value) =>
               value.id === job.id ? { ...value, ...job, monitoringError: undefined } : value,
@@ -96,9 +98,20 @@ export function useFileTransfers(
             reason &&
             typeof reason === 'object' &&
             'status' in reason &&
-            [401, 404].includes(Number(reason.status))
+            [401, 403, 404, 410].includes(Number(reason.status))
           ) {
             forget(job.id)
+            setTransferJobs((rows) =>
+              rows.map((row) =>
+                row.id === job.id
+                  ? {
+                      ...row,
+                      status: 'cancelled',
+                      monitoringError: '任务已过期或当前会话无法访问，请重新解析链接。',
+                    }
+                  : row,
+              ),
+            )
             return
           }
         }
@@ -136,13 +149,11 @@ export function useFileTransfers(
     timings: Pick<TransferJob, 'resolveMs' | 'jobRequestMs' | 'startMs'> = {},
     receipt?: RecentDownload,
   ) {
-    if (job.status === 'failed' && job.failedIndices?.length) {
+    if (missingItems(job)) {
       setTransferJobs((rows) =>
         [{ ...job, title }, ...rows.filter((row) => row.id !== job.id)].slice(0, 4),
       )
-      setNotice(
-        job.files.length ? '可单独保存已准备好的文件，再补下失败项。' : '请检查失败提示后重试。',
-      )
+      setNotice(partialNotice(job))
       return
     }
     if (job.status === 'failed' || job.status === 'cancelled') {

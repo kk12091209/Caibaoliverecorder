@@ -42,6 +42,7 @@ test('a live ZIP and a still saved to the album keep separate file and album opt
     indices: [2, 1],
     ...settings,
     delivery: 'stream',
+    allowPartial: true,
   })
   const still = planDownload(gallery, [1], settings, 'album')
   assert.equal(still.intent, 'album')

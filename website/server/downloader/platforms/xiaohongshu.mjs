@@ -80,35 +80,69 @@ const validKey = (value) =>
     ? value
     : ''
 
+function originalKey(url) {
+  if (/^sns-web(?:pic)?-[\w-]+\.(?:xhscdn|rednotecdn)\.com$/.test(url.hostname))
+    return validKey(url.pathname.match(/^\/[\da-z]+\/[\da-z]+\/(.+?)(?:!|$)/i)?.[1])
+  if (
+    /^sns-img-[\w-]+\.(?:xhscdn|rednotecdn)\.com$/.test(url.hostname) ||
+    url.hostname === 'ci.xiaohongshu.com'
+  )
+    return validKey(url.pathname.slice(1).split('!')[0])
+  return ''
+}
+
+// Keep the exact signed URL if the post supplies an untransformed copy of
+// the same asset. Preview fields may identify its key but are never downloads.
+function originalLink(value, key) {
+  if (!key || !value) return ''
+  const url = new URL(value)
+  if (originalKey(url) !== key || /[!~]/.test(url.pathname)) return ''
+  if (
+    /(?:imageView|imageMogr|x-oss-process|resize|thumbnail|(?:[?&])(?:w|h|width|height|quality|format)=)/i.test(
+      url.search,
+    )
+  )
+    return ''
+  return value
+}
+
 export function xiaohongshuImages(image = {}) {
   image ??= {}
   const info = Array.isArray(image.infoList) ? image.infoList : []
   const previews = unique(
     [image.urlDefault, image.url, ...info.map((v) => v?.url), image.urlPre].map(mediaUrl),
   )
+  const originals = unique(
+    [
+      image.urlOriginal,
+      image.originalUrl,
+      image.originUrl,
+      ...info
+        .filter((v) => /^(?:WB_)?(?:ORI|ORIGIN|ORIGINAL)$/i.test(v?.imageScene))
+        .map((v) => v.url),
+      image.url,
+    ].map(mediaUrl),
+  )
   let key = validKey(image.fileId)
-  if (!key)
-    for (const value of previews) {
-      const url = new URL(value)
-      if (/^sns-web(?:pic)?-[\w-]+\.(?:xhscdn|rednotecdn)\.com$/.test(url.hostname)) {
-        key = validKey(url.pathname.match(/^\/[\da-z]+\/[\da-z]+\/(.+?)(?:!|$)/i)?.[1])
-      } else if (
-        /^sns-img-[\w-]+\.(?:xhscdn|rednotecdn)\.com$/.test(url.hostname) ||
-        url.hostname === 'ci.xiaohongshu.com'
-      ) {
-        key = validKey(url.pathname.slice(1).split('!')[0])
-      }
-      if (key) break
-    }
-  // Try both untransformed originals before a JPEG fallback can flatten animation.
-  const urls = key
-    ? [
-        `https://sns-img-bd.xhscdn.com/${key}`,
-        `https://sns-img-qc.xhscdn.com/${key}`,
-        `https://ci.xiaohongshu.com/${key}?imageView2/format/jpg`,
-      ]
-    : []
-  return { urls, thumbnail: previews[0] || urls[0] || '' }
+  for (const value of [...previews, ...originals]) {
+    if (key) break
+    key = originalKey(new URL(value))
+  }
+  const thumbnail = previews[0] || originals[0]
+  if (!key) return { urls: [], thumbnail: thumbnail || '' }
+  const urls = [`https://sns-img-bd.xhscdn.com/${key}`, `https://sns-img-qc.xhscdn.com/${key}`]
+  // A JPEG derivative can flatten GIF and animated WebP. Exhaust original
+  // sources first, and bound the number of requests even on malformed notes.
+  if (Number(image.width) > 0 && Number(image.height) > 0)
+    urls.push(
+      ...originals
+        .map((value) => originalLink(value, key))
+        .filter(Boolean)
+        .slice(0, 2),
+    )
+  const animated = image.animated === true || image.mimeType === 'image/gif' || /\.gif$/i.test(key)
+  if (!animated) urls.push(`https://ci.xiaohongshu.com/${key}?imageView2/format/jpg`)
+  return { urls: unique(urls), thumbnail: thumbnail || urls[0] }
 }
 
 export function xiaohongshuVideo(video = {}, { allowSilent = false } = {}) {

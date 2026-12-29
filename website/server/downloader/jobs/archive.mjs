@@ -1,8 +1,10 @@
-import { readFile } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { createReadStream, createWriteStream } from 'node:fs'
 import path from 'node:path'
 import { once } from 'node:events'
 import { Zip, ZipPassThrough } from 'fflate'
+import { sizeLimitError } from '../infrastructure/limits.mjs'
+import { archiveName } from './output-plan.mjs'
 
 const pvtMetadata = Buffer.from(
   '<?xml version="1.0" encoding="UTF-8"?>' +
@@ -11,7 +13,33 @@ const pvtMetadata = Buffer.from(
 )
 const livePhotoGuide = new URL('../media/live-photo-guide.jpg', import.meta.url)
 
-export async function archive(files, target, signal) {
+export async function prepareArchive(
+  { media, maxJobBytes, maxFileBytes },
+  { job, stage, dir, signal },
+  failedIndices,
+) {
+  const partial = failedIndices.length > 0
+  if (partial) {
+    // Keep unpaired components private. Even one successful file must
+    // stay in a ZIP once the native browser has accepted ZIP headers.
+    if (!job.allowPartial || !job.files.length) return null
+  } else if (job.files.length < 2 || job.album || job.parts) return null
+
+  job.phase = partial ? '正在打包可用文件' : '正在打包所选文件'
+  const target = path.join(dir, 'selected.zip')
+  await stage('archive', media, () => archive(job.files, target, signal, failedIndices))
+  const bytes = (await stat(target)).size
+  if (bytes > maxJobBytes) throw sizeLimitError(maxJobBytes, '打包文件')
+  if (bytes > maxFileBytes) throw sizeLimitError(maxFileBytes, '打包文件')
+  return {
+    name: archiveName(job.session.result, job.outputs, failedIndices.length),
+    path: target,
+    type: 'application/zip',
+    bytes,
+  }
+}
+
+export async function archive(files, target, signal, failedIndices = []) {
   const out = createWriteStream(target)
   let failure
   out.on('error', (error) => {
@@ -27,6 +55,19 @@ export async function archive(files, target, signal) {
     if (final) out.end()
   })
   try {
+    // Native ZIP headers are sent before source retrieval. Put the missing
+    // indices first in the archive too, without error details or source URLs.
+    if (failedIndices.length) {
+      const notice = new ZipPassThrough('未完成项目.txt')
+      zip.add(notice)
+      notice.push(
+        Buffer.from(
+          `只有部分文件下载成功。\r\n未完整保存的项目为第 ${failedIndices.join('、')} 项。\r\n` +
+            '请返回菜包下载助手补下未完成项，或选择补齐并下载完整 ZIP。\r\n',
+        ),
+        true,
+      )
+    }
     for (const file of files) {
       signal.throwIfAborted()
       const folder = file.pvt ? `${path.parse(file.name).name}.pvt/` : ''

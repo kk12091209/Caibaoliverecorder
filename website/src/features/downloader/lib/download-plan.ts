@@ -75,11 +75,18 @@ export function planDownload(
       key += ':' + options.liveMode + ':' + options.imageFormat + ':' + options.acceptStill
   }
 
+  // The server may include a partial archive only when this client can
+  // distinguish it from a complete download and offer the missing items.
+  const allowPartial =
+    media.kind === 'images' &&
+    jobMode === 'stream' &&
+    (indices.length > 1 || ['pvt', 'pair', 'both'].includes(options.liveMode))
   const request = {
     sessionId: media.sessionId,
     indices,
     ...(media.kind === 'images' ? options : {}),
     delivery: jobMode,
+    ...(allowPartial ? { allowPartial: true } : {}),
   } satisfies DownloadPosts['jobs']['request']
   return { request, key, intent, motion, liveZip, route }
 }

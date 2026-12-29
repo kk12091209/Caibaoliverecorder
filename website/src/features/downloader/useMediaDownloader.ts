@@ -15,6 +15,12 @@ import { useFileTransfers, pauseDownload } from './useFileTransfers'
 import { planDownload, mediaRoute } from './lib/download-plan'
 import { useMediaSession } from './useMediaSession'
 import { parseLinks, type QueueResult } from './lib/link-queue'
+import {
+  missingItems,
+  partialNotice,
+  resolveRetry,
+  type ResolveRetry,
+} from './lib/transfer-feedback'
 import { newStartId, type RecentDownload } from './lib/recent-downloads'
 import {
   awaitingReceipt,
@@ -29,7 +35,12 @@ export function useMediaDownloader() {
   const [preparingFile, setPreparingFile] = useState(false)
   const [input, writeInput] = useState(''),
     [busy, setBusy] = useState(false),
-    [error, setError] = useState('')
+    [error, writeError] = useState('')
+  const [retryAction, setRetryAction] = useState<ResolveRetry | null>(null)
+  function setError(message: string, action: ResolveRetry | null = null) {
+    writeError(message)
+    setRetryAction(action)
+  }
 
   const [album, setAlbum] = useState<DownloadJob | null>(null)
   const [pending, setStarting] = useState(false)
@@ -80,10 +91,13 @@ export function useMediaDownloader() {
   function clearHistory() {
     clearAlbumProgress()
     clearEntries()
+    if (retryAction?.kind === 'receipt') setRetryAction(null)
     setRetryEntry(null)
   }
 
   function cancelResolve() {
+    // The independent service resolves first, then starts a separate file request.
+    if (activeResolve.current) activeDownload.current?.abort()
     activeResolve.current?.abort()
     activeResolve.current = null
     setBusy(false)
@@ -116,6 +130,7 @@ export function useMediaDownloader() {
     startDownload = false,
     queued = false,
   ): Promise<QueueResult> {
+    if (activeResolve.current || activeDownload.current) return 'cancelled'
     if (!text.trim()) {
       setError('请先粘贴一个分享链接。')
       return 'failed'
@@ -170,19 +185,23 @@ export function useMediaDownloader() {
         )
         return 'sent'
       }
-      if (startDownload && !combined) return await downloadLinkedVideo(value, ms)
+      if (startDownload && !combined) {
+        const result = await downloadLinkedVideo(value, ms)
+        return controller.signal.aborted ? 'cancelled' : result
+      }
       return 'select'
     } catch (reason) {
       if (!controller.signal.aborted) {
-        if (
-          receipt &&
-          reason &&
-          typeof reason === 'object' &&
-          'status' in reason &&
-          Number(reason.status) < 500
-        )
-          forget(receipt.id)
-        setError(reason instanceof Error ? reason.message : '解析失败，请重试。')
+        const action = resolveRetry(reason, startDownload, receipt)
+        if (receipt && action.kind === 'resolve') forget(receipt.id)
+        const message =
+          reason instanceof TypeError
+            ? '网络连接中断，已保留原链接。'
+            : reason instanceof Error
+              ? reason.message
+              : '解析失败，请重试。'
+        // Queues already keep a retry button next to each failed URL.
+        setError(message, queued && action.kind === 'resolve' ? null : action)
         return 'failed'
       }
       return 'cancelled'
@@ -207,6 +226,7 @@ export function useMediaDownloader() {
       const value = await findRecentJob(entry, controller.signal)
       controller.signal.throwIfAborted()
       if (value.state === 'pending') {
+        setRetryEntry(entry)
         setNotice('服务器仍在解析，可以稍后在最近任务中继续。')
         return
       }
@@ -245,8 +265,10 @@ export function useMediaDownloader() {
       )
     } catch (e) {
       if (!controller.signal.aborted) {
-        if (awaitingReceipt(entry, e)) setNotice('下载请求尚未确认，请稍后在最近任务中查看。')
-        else if (invalidHistoryError(e)) {
+        if (awaitingReceipt(entry, e)) {
+          setRetryEntry(entry)
+          setNotice('下载请求尚未确认，请稍后在最近任务中查看。')
+        } else if (invalidHistoryError(e)) {
           forget(entry.id)
           setError('这个任务已过期或当前会话无法访问，请重新提交链接。')
         } else setError(e instanceof Error ? e.message : '暂时无法读取任务，请稍后重试。')
@@ -275,6 +297,10 @@ export function useMediaDownloader() {
 
   async function retryFailed(job: DownloadJob, mode: 'album' | 'zip' | 'files' = 'files') {
     if (activeDownload.current || activeResolve.current || !job.failedIndices?.length) return
+    // A recovery request creates a fresh job ID. Keep the original ID as the
+    // in-flight key so a second tap cannot enqueue another recovery.
+    const recoveryKey = 'recover:' + job.id
+    if (mode !== 'album' && alreadyRequested(recoveryKey, false)) return
     const entry = recent.find((row) => row.id === job.id)
     const title = entry?.title || result?.title || '图集'
     const route = entry?.route || (result ? mediaRoute(result) : 'main')
@@ -297,7 +323,7 @@ export function useMediaDownloader() {
         await deliverFile(
           next,
           title + (mode === 'zip' ? ' · 完整图集' : ' · 补下'),
-          'retry:' + next.id,
+          recoveryKey,
           controller.signal,
           route,
           true,
@@ -402,6 +428,8 @@ export function useMediaDownloader() {
   }
 
   const guideJob = guideFor(liveGuideId)
+  const currentTransfer = retryEntry && transferJobs.find((job) => job.id === retryEntry.id)
+  const interrupted = currentTransfer && missingItems(currentTransfer) ? currentTransfer : null
   return {
     dismissResult,
     form: {
@@ -422,8 +450,14 @@ export function useMediaDownloader() {
     feedback: {
       error,
       setError,
-      notice,
-      retryEntry,
+      notice: interrupted ? partialNotice(interrupted) : notice,
+      retryEntry: interrupted ? null : retryEntry,
+      retryAction,
+      retryResolve: () => {
+        if (!retryAction || busy || pending) return
+        if (retryAction.kind === 'receipt') void retryDownload(retryAction.entry)
+        else void resolve(input, retryAction.download)
+      },
       recent,
       busy,
       pending,

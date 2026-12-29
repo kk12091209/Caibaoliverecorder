@@ -18,7 +18,16 @@ export function supportsParallelDownload(
     !/Android|iPhone|iPad|iPod|Mobile/.test(agent.userAgent)
   )
 }
-let workerReady: Promise<boolean> | undefined
+type WorkerScope = '/api/downloader/' | '/api/downloader-xhs-v2/'
+const workers = new Map<WorkerScope, Promise<boolean>>()
+export function transferScope(url: URL, origin: string): WorkerScope | null {
+  if (url.origin !== origin || url.username || url.password) return null
+  const found =
+    /^(\/api\/downloader(?:-xhs-v2)?\/)jobs\/[a-f0-9]{36}\/(?:download|stream|files\/[a-f0-9]{36})$/.exec(
+      url.pathname,
+    )
+  return found ? (found[1] as WorkerScope) : null
+}
 const activeFrames = new Set<HTMLIFrameElement>()
 async function supportsCompletion(worker: ServiceWorker | null) {
   if (!worker) return false
@@ -39,7 +48,9 @@ async function supportsCompletion(worker: ServiceWorker | null) {
     }
   })
 }
-export function prepareParallelDownloads(): Promise<boolean> {
+export function prepareParallelDownloads(
+  scope: WorkerScope = '/api/downloader/',
+): Promise<boolean> {
   if (
     !supportsParallelDownload() ||
     !('serviceWorker' in navigator) ||
@@ -47,10 +58,12 @@ export function prepareParallelDownloads(): Promise<boolean> {
     !('any' in AbortSignal)
   )
     return Promise.resolve(false)
-  workerReady ??= navigator.serviceWorker
+  const registered = workers.get(scope)
+  if (registered) return registered
+  const workerReady = navigator.serviceWorker
     .register('/downloader-transfer-worker.js', {
       type: 'module',
-      scope: '/api/downloader/',
+      scope,
       updateViaCache: 'none',
     })
     .then((registration) => {
@@ -75,9 +88,10 @@ export function prepareParallelDownloads(): Promise<boolean> {
     })
     .catch(() => false)
     .then((ready) => {
-      if (!ready) workerReady = undefined
+      if (!ready) workers.delete(scope)
       return ready
     })
+  workers.set(scope, workerReady)
   return workerReady
 }
 export async function startBrowserDownload(
@@ -93,21 +107,13 @@ export async function startBrowserDownload(
     onTransfer?: (stats: BrowserTransfer | null) => void
   } = {},
 ) {
-  const ready = parallel && (await prepareParallelDownloads())
+  const target = new URL(url, window.location.origin)
+  const scope = transferScope(target, window.location.origin)
+  const ready = parallel && scope && (await prepareParallelDownloads(scope))
   signal?.throwIfAborted()
   // An old/stalled worker must not leave an unbounded number of hidden frames.
   // Native downloads remain available while the small active-frame budget is full.
   if (!ready || activeFrames.size >= 4) {
-    saveFile(url, name)
-    return false
-  }
-  const target = new URL(url, window.location.origin)
-  if (
-    target.origin !== window.location.origin ||
-    !/^\/api\/downloader\/jobs\/[a-f0-9]{36}\/(download|stream|files\/[a-f0-9]{36})$/.test(
-      target.pathname,
-    )
-  ) {
     saveFile(url, name)
     return false
   }

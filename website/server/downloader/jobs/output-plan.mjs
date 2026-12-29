@@ -26,7 +26,8 @@ function pvtTitle(result) {
 export function pvtStem(result, index) {
   return `${pvtTitle(result)}_${String(index).padStart(3, '0')}_实况`
 }
-export function archiveName(result, outputs) {
+export function archiveName(result, outputs, missing = 0) {
+  if (missing) return `${pvtTitle(result)}_部分成功_${missing}项未完成.zip`
   if (outputs.some((output) => output.pvt)) {
     const count = new Set(outputs.map(({ index }) => index)).size
     // Files names a multi-entry extraction folder after the ZIP. A .pvt

@@ -83,7 +83,9 @@ function AlbumSession({ job: initialJob, onClose, onRetryFailed }: AlbumProps) {
       </div>
       {pending && !pollError && (
         <p role="status">
-          服务器正在准备文件 · {job.current} / {job.count}
+          {job.recovering ? '连接波动，正在自动重试' : job.phase || '服务器正在准备文件'} · 已准备{' '}
+          {job.files.length} / {job.count}
+          {job.bytes > 0 && ' · 已获取 ' + formatBytes(job.bytes)}
         </p>
       )}
       {pollError && (
@@ -104,6 +106,7 @@ function AlbumSession({ job: initialJob, onClose, onRetryFailed }: AlbumProps) {
         <div className="md-album-issue">
           <p role="alert">
             {job.error || '部分文件准备失败。'}
+            {!!failed.length && '未完成第 ' + failed.join('、') + ' 项。'}
             {job.files.length > 0 && '请先保存已准备好的文件。'}
             {(!onRetryFailed || !failed.length) && '其余文件请重新选择后重试。'}
           </p>
