@@ -44,7 +44,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Editor static checks failed.' }
 npm run build
 if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed.' }
 Set-Location $root
-dotnet publish BililiveRecorder.Cli/BililiveRecorder.Cli.csproj -c Release -r win-x64 -p:RuntimeIdentifiers=win-x64 --self-contained true -o (Join-Path $runtime 'recorder')
+dotnet publish Caibo.Recorder/Caibo.Recorder.csproj -c Release -r win-x64 -p:RuntimeIdentifiers=win-x64 --self-contained true -o (Join-Path $runtime 'recorder')
 if ($LASTEXITCODE -ne 0) { throw 'Recording core publish failed.' }
 dotnet test test/BililiveRecorder.Core.UnitTests/BililiveRecorder.Core.UnitTests.csproj -c Release -f net8.0
 if ($LASTEXITCODE -ne 0) { throw 'Recording core tests failed.' }

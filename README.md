@@ -51,8 +51,8 @@ npm run dev:downloader
 | --- | --- |
 | `website/` | 官网和在线产品、下载 API、独立测试与部署模板 |
 | `live-editor/` | 录包机工作台、后台、Windows / macOS 桌面壳及打包工具 |
-| `BililiveRecorder.*`、`test/` | 上游录制核心、配套项目及核心测试 |
-| `webui/`、`config_gen/` | 录制核心配套界面与配置生成工具 |
+| [Caibo.sln](Caibo.sln)、[Caibo.Recorder/](Caibo.Recorder/README.md) | 录包机桌面工程和 B 站录制进程 |
+| `BililiveRecorder.*`、`test/`、`config_gen/` | 定制的上游引擎、可选独立 CLI、测试与配置生成 |
 | `docs/` | 仓库总览和录包机使用指南 |
 
 详细依赖边界、变更入口和发布关系见[架构说明](docs/ARCHITECTURE.md)。网站源码公开不自动部署生产；开发中的功能与线上版本区别见 [website/README.md](website/README.md#源码与线上版本)。

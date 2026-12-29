@@ -5,7 +5,9 @@
 
 using BililiveRecorder.Core.Config;
 using BililiveRecorder.Core.Config.V3;
+#if !CAIBO_DESKTOP
 using GraphQL.Types;
+#endif
 using HierarchicalPropertyDefault;
 #nullable enable
 namespace BililiveRecorder.Web.Models
@@ -246,6 +248,7 @@ namespace BililiveRecorder.Web.Models.Rest
 
 }
 
+#if !CAIBO_DESKTOP
 namespace BililiveRecorder.Web.Models.Graphql
 {
     internal class RoomConfigType : ObjectGraphType<RoomConfig>
@@ -417,3 +420,4 @@ namespace BililiveRecorder.Web.Models.Graphql
     }
 
 }
+#endif

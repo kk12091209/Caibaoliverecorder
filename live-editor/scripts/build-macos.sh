@@ -26,7 +26,8 @@ cd "$ROOT"
 # the application. Only this build's generated runtime is copied below.
 PUBLISH=$(mktemp -d "$ROOT/.tools/recorder-publish.XXXXXX")
 trap 'rm -rf "$PUBLISH"' EXIT
-dotnet publish BililiveRecorder.Cli/BililiveRecorder.Cli.csproj -c Release -m:2 -r osx-arm64 -p:RuntimeIdentifiers=osx-arm64 --self-contained true -o "$PUBLISH"
+dotnet publish Caibo.Recorder/Caibo.Recorder.csproj -c Release -m:2 -r osx-arm64 -p:RuntimeIdentifiers=osx-arm64 --self-contained true -o "$PUBLISH"
+node live-editor/scripts/verify-desktop-core.mjs "$PUBLISH" osx-arm64
 mkdir -p "$OUTPUT"
 APP="$OUTPUT/菜播·录包机.app"
 CONTENTS="$APP/Contents"

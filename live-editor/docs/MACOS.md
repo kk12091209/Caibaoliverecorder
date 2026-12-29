@@ -22,6 +22,9 @@ git clone --recurse-submodules https://github.com/kk12091209/Caibaoliverecorder.
 cd Caibaoliverecorder
 ./live-editor/scripts/prepare-macos.sh
 source ./live-editor/scripts/dev-env.sh
+dotnet publish Caibo.Recorder/Caibo.Recorder.csproj -c Release -r osx-arm64 -p:RuntimeIdentifiers=osx-arm64 --self-contained true -o .tools/desktop-core
+node live-editor/scripts/verify-desktop-core.mjs .tools/desktop-core osx-arm64
+export RECORDER_PATH="$PWD/.tools/desktop-core/BililiveRecorder.Cli"
 cd live-editor
 npm test
 npm run test:dev

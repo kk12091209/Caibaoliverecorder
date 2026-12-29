@@ -16,14 +16,12 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
-using BililiveRecorder.Cli.Configure;
 using BililiveRecorder.Core;
 using BililiveRecorder.Core.Api;
 using BililiveRecorder.Core.Config;
 using BililiveRecorder.Core.Config.V3;
 using BililiveRecorder.DependencyInjection;
 using BililiveRecorder.Flv.Pipeline;
-using BililiveRecorder.ToolBox;
 using BililiveRecorder.Web;
 using BililiveRecorder.Web.Models.Rest.Logs;
 using Microsoft.AspNetCore.Hosting;
@@ -40,8 +38,11 @@ using Serilog.Templates;
 
 namespace BililiveRecorder.Cli
 {
-    internal class Program
+    internal static partial class Program
     {
+        static partial void AddStandaloneCommands(RootCommand root, CommandLineBuilder builder);
+        static partial void AddStandaloneWebServices(IServiceCollection services, SharedArguments args);
+
         private static int Main(string[] args)
         {
             // The desktop reads the pipes as UTF-8. Detached Windows cores
@@ -120,8 +121,6 @@ namespace BililiveRecorder.Cli
                     {
                         cmd_run,
                         cmd_portable,
-                        new ConfigureCommand(),
-                        new ToolCommand(),
                     };
                 }
                 catch (Exception ex)
@@ -133,36 +132,7 @@ namespace BililiveRecorder.Cli
 
             var builder = new CommandLineBuilder(root);
 
-            builder.AddMiddleware(async (context, next) =>
-            {
-                var isToolCommand = false;
-                var tct = typeof(ToolCommand);
-                var cr = context.ParseResult.CommandResult;
-                while (cr is not null)
-                {
-                    if (cr.Command.GetType() == tct)
-                    {
-                        isToolCommand = true;
-                        break;
-                    }
-                    cr = cr.Parent as CommandResult;
-                }
-                cr = null;
-
-                if (isToolCommand)
-                {
-                    // hack to enable logging for tool commands
-                    using var logger = BuildLogger(LogEventLevel.Fatal, LogEventLevel.Verbose);
-                    Log.Logger = logger;
-                    await next(context);
-                    return;
-                }
-                else
-                {
-                    await next(context);
-                }
-            });
-
+            AddStandaloneCommands(root, builder);
             builder.UseDefaults();
             var parser = builder.Build();
             return parser.Invoke(args);
@@ -282,7 +252,7 @@ namespace BililiveRecorder.Cli
                         services.AddSingleton(recorderAccessProxy);
                         services.AddSingleton(serviceProvider.GetRequiredService<BililiveRecorder.Core.Api.RuntimeCookie>());
 
-                        services.AddSingleton(new BililiveRecorderFileExplorerSettings(sharedArguments.EnableFileBrowser));
+                        AddStandaloneWebServices(services, sharedArguments);
 
                         sharedArguments.HttpBasicUser ??= Environment.GetEnvironmentVariable("BREC_HTTP_BASIC_USER");
                         sharedArguments.HttpBasicPass ??= Environment.GetEnvironmentVariable("BREC_HTTP_BASIC_PASS");
@@ -294,11 +264,6 @@ namespace BililiveRecorder.Cli
                         {
                             services.AddSingleton(new BasicAuthCredential(sharedArguments.HttpBasicUser ?? string.Empty, sharedArguments.HttpBasicPass ?? string.Empty));
                         }
-
-                        if (sharedArguments.HttpOpenAccess || Environment.GetEnvironmentVariable("BREC_HTTP_OPEN_ACCESS") is not null)
-                        {
-                            services.AddSingleton(new DisableOpenAccessWarningConfig());
-                        }
                     })
                     .ConfigureWebHost(webBuilder =>
                     {
@@ -306,6 +271,11 @@ namespace BililiveRecorder.Cli
                         .UseKestrel(option =>
                         {
                             (var scheme, var host, var port) = ParseBindArgument(sharedArguments.HttpBind, logger);
+#if CAIBO_DESKTOP
+                            if (!host.Equals("localhost", StringComparison.OrdinalIgnoreCase) &&
+                                (!IPAddress.TryParse(host, out var address) || !IPAddress.IsLoopback(address)))
+                                throw new InvalidOperationException("Desktop recording control requires a loopback address.");
+#endif
 
                             if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
                             {

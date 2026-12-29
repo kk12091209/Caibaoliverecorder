@@ -5,7 +5,9 @@ export default function (data: ConfigEntry[]): string {
     const secrets = new Set(["Cookie", "WebHookUrls", "WebHookUrlsV2"]);
     let result = `using BililiveRecorder.Core.Config;
 using BililiveRecorder.Core.Config.V3;
+#if !CAIBO_DESKTOP
 using GraphQL.Types;
+#endif
 using HierarchicalPropertyDefault;
 #nullable enable
 `;
@@ -94,7 +96,7 @@ using HierarchicalPropertyDefault;
     write_rest_dto("Global");
 
     // +++++++++++++++++ Graphql +++++++++++++++++
-    result += '}\n\nnamespace BililiveRecorder.Web.Models.Graphql\n{\n'
+    result += '}\n\n#if !CAIBO_DESKTOP\nnamespace BililiveRecorder.Web.Models.Graphql\n{\n'
 
     { // ====== RoomConfigType ======
         result += "internal class RoomConfigType : ObjectGraphType<RoomConfig>\n{\n";
@@ -149,6 +151,6 @@ using HierarchicalPropertyDefault;
         result += "}\n}\n\n";
     }
 
-    result += `}\n`;
+    result += `}\n#endif\n`;
     return result;
 }

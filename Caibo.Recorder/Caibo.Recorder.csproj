@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../BililiveRecorder.Cli/RecorderHost.props" />
+  <PropertyGroup>
+    <!-- Both native launchers and existing repair receipts use this executable name. -->
+    <AssemblyName>BililiveRecorder.Cli</AssemblyName>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <DefineConstants>$(DefineConstants);CAIBO_DESKTOP</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.NewtonsoftJson" Version="6.0.8" />
+    <Compile Include="../BililiveRecorder.Cli/Program.cs" Link="Program.cs" />
+    <!-- Share the REST contract. New web controllers must opt in explicitly. -->
+    <Compile Include="../BililiveRecorder.Web/BasicAuthCredential.cs" LinkBase="Auth" />
+    <Compile Include="../BililiveRecorder.Web/BasicAuthMiddleware.cs" LinkBase="Auth" />
+    <Compile Include="../BililiveRecorder.Web/SameOriginMiddleware.cs" LinkBase="Auth" />
+    <Compile Include="../BililiveRecorder.Web/Api/RoomController.cs" LinkBase="Api" />
+    <Compile Include="../BililiveRecorder.Web/Api/ConfigController.cs" LinkBase="Api" />
+    <Compile Include="../BililiveRecorder.Web/Api/CredentialsController.cs" LinkBase="Api" />
+    <Compile Include="../BililiveRecorder.Web/Api/LogController.cs" LinkBase="Api" />
+    <Compile Include="../BililiveRecorder.Web/Models/Config.gen.cs" Link="Models/Config.gen.cs" />
+    <Compile Include="../BililiveRecorder.Web/Models/Rest/**/*.cs" Exclude="../BililiveRecorder.Web/Models/Rest/Files/**/*.cs" LinkBase="Models/Rest" />
+  </ItemGroup>
+</Project>

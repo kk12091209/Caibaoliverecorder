@@ -60,6 +60,15 @@ test('真实录制核心自动启动、编辑器重启复用，完整退出清�
   app=await createApp(options);await until(()=>app.recorder.bilibili.online,'core did not become ready: '+app.recorder.bilibili.error);
   owned=app.recorder.bilibili.ownedEndpoint;assert.ok(owned.pid>0);assert.notEqual(app.port,owned.port);
   assert.deepEqual((await findOwnedCore(owned)).pid,owned.pid);
+  const core=app.recorder.bilibili;
+  const base='http://127.0.0.1:'+core.port;
+  const headers={Authorization:'Basic '+Buffer.from('editor:'+core.secret).toString('base64')};
+  assert.equal((await globalThis.fetch(base+'/api/room')).status,401);
+  assert.equal((await globalThis.fetch(base+'/api/room',{headers:{...headers,Origin:'https://foreign.example'}})).status,403);
+  for(const route of ['/api/file','/file/','/ui/','/swagger/index.html','/graphql']){
+    const response=await globalThis.fetch(base+route,{headers,method:route==='/graphql'?'POST':'GET'});
+    assert.equal(response.status,404,route);
+  }
   async function assertWebhookConfiguration(){
     // Public config intentionally omits token-bearing callback URLs. Verify
     // the persisted fixture privately, including rebinding after UI restart.

@@ -1,3 +1,5 @@
+> 本页保留上游项目的历史说明。当前桌面应用请参阅[菜播开发入口](Caibo.Recorder/README.md)。旧 WPF、WebUI 和容器构建步骤适用于[历史版本](https://github.com/kk12091209/Caibaoliverecorder/tree/e4dac0c69c7e14c85d3ed3c63fac425f69981025)。
+
 <div style="text-align:center">
 <img width="20%" src=".github/assets/logo.svg">
 

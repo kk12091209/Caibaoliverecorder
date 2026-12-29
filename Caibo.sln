@@ -1,0 +1,58 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Caibo.Recorder", "Caibo.Recorder\Caibo.Recorder.csproj", "{C03BCB00-3393-47EF-8116-23291467DEAC}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RecorderDesktop", "live-editor\desktop\RecorderDesktop.csproj", "{8046C032-2A2A-4F79-8EBF-77F0D4BC7B8A}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BililiveRecorder.Core", "BililiveRecorder.Core\BililiveRecorder.Core.csproj", "{A6D73846-2870-4063-A5C9-144CE866A082}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BililiveRecorder.Flv", "BililiveRecorder.Flv\BililiveRecorder.Flv.csproj", "{690D999A-CB56-43D5-A9DA-BB915B711A2E}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "test", "test", "{C4EB3709-DEFF-48E0-8735-DC3E32B43F60}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BililiveRecorder.Core.UnitTests", "test\BililiveRecorder.Core.UnitTests\BililiveRecorder.Core.UnitTests.csproj", "{9756182A-C603-44C4-9AB2-1960BDA22AE2}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BililiveRecorder.Flv.Tests", "test\BililiveRecorder.Flv.Tests\BililiveRecorder.Flv.Tests.csproj", "{24689F66-475A-440E-A1B8-E0ABFC782BF8}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{C03BCB00-3393-47EF-8116-23291467DEAC}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{C03BCB00-3393-47EF-8116-23291467DEAC}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{C03BCB00-3393-47EF-8116-23291467DEAC}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{C03BCB00-3393-47EF-8116-23291467DEAC}.Release|Any CPU.Build.0 = Release|Any CPU
+		{8046C032-2A2A-4F79-8EBF-77F0D4BC7B8A}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{8046C032-2A2A-4F79-8EBF-77F0D4BC7B8A}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{8046C032-2A2A-4F79-8EBF-77F0D4BC7B8A}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{8046C032-2A2A-4F79-8EBF-77F0D4BC7B8A}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A6D73846-2870-4063-A5C9-144CE866A082}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A6D73846-2870-4063-A5C9-144CE866A082}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A6D73846-2870-4063-A5C9-144CE866A082}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A6D73846-2870-4063-A5C9-144CE866A082}.Release|Any CPU.Build.0 = Release|Any CPU
+		{690D999A-CB56-43D5-A9DA-BB915B711A2E}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{690D999A-CB56-43D5-A9DA-BB915B711A2E}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{690D999A-CB56-43D5-A9DA-BB915B711A2E}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{690D999A-CB56-43D5-A9DA-BB915B711A2E}.Release|Any CPU.Build.0 = Release|Any CPU
+		{9756182A-C603-44C4-9AB2-1960BDA22AE2}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{9756182A-C603-44C4-9AB2-1960BDA22AE2}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{9756182A-C603-44C4-9AB2-1960BDA22AE2}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{9756182A-C603-44C4-9AB2-1960BDA22AE2}.Release|Any CPU.Build.0 = Release|Any CPU
+		{24689F66-475A-440E-A1B8-E0ABFC782BF8}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{24689F66-475A-440E-A1B8-E0ABFC782BF8}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{24689F66-475A-440E-A1B8-E0ABFC782BF8}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{24689F66-475A-440E-A1B8-E0ABFC782BF8}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{9756182A-C603-44C4-9AB2-1960BDA22AE2} = {C4EB3709-DEFF-48E0-8735-DC3E32B43F60}
+		{24689F66-475A-440E-A1B8-E0ABFC782BF8} = {C4EB3709-DEFF-48E0-8735-DC3E32B43F60}
+	EndGlobalSection
+EndGlobal

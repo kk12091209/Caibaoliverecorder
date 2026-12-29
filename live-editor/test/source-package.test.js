@@ -55,6 +55,13 @@ async function verifySourcePackage(t,powershell,environment){
   const manifest=JSON.parse(await fs.readFile(path.join(tempRoot,'source.manifest.json'),'utf8'));
   const included=new Set(manifest.files.map(file=>file.path));
   for(const required of [
+    'Caibo.sln',
+    'Caibo.Recorder/Caibo.Recorder.csproj',
+    'Caibo.Recorder/Startup.cs',
+    'BililiveRecorder.Cli/RecorderHost.props',
+    'BililiveRecorder.Cli/Program.Standalone.cs',
+    'live-editor/scripts/verify-desktop-core.mjs',
+    'live-editor/installer/retired-recorder-dlls.txt',
     'BililiveRecorder.Core/Api/Danmaku/DanmakuReconnectPolicy.cs',
     'BililiveRecorder.Core/Danmaku/ClockedDanmakuWriter.cs',
     'BililiveRecorder.Core/Recording/RecordingClockSampler.cs',
@@ -97,8 +104,9 @@ async function verifySourcePackage(t,powershell,environment){
     'live-editor/src/components/DanmakuStyleSettings.vue',
     'live-editor/src/assets/danmaku-style-preview.webp'
   ])assert.ok(included.has(required),`missing corresponding source: ${required}`);
-  if(manifest.submodules.find(module=>module.path==='webui/source')?.initialized)
-    assert.ok(included.has('webui/source/.github/default.conf'),'initialized Web UI source must retain its build configuration');
+  assert.ok(manifest.submodules.some(module=>module.path==='test/data'));
+  assert.ok(!manifest.submodules.some(module=>module.path==='webui/source'));
+  assert.ok(![...included].some(file=>/^(BililiveRecorder\.WPF|webui)\//.test(file)));
   assert.ok(!manifest.excluded.some(file=>file.path.endsWith('.cs')),'tracked C# source must not be filtered as generated data');
   for(const file of manifest.files){
     const policyPath=file.path.replace(/^test\/data\//,'test/fixtures/');

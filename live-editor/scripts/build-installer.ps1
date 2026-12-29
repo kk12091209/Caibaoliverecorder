@@ -33,7 +33,8 @@ $assetHelper = Join-Path ([IO.Path]::GetTempPath()) ('caibo-upgrade-assets-' + [
 if (Test-Path -LiteralPath $assetHelper) { throw 'Installer helper output already exists.' }
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $assetSource = Join-Path (Split-Path $PSScriptRoot -Parent) 'installer\UpgradeAssets.cs'
-& $csc /nologo /target:exe /optimize+ /codepage:65001 /nowarn:0649 /reference:System.Runtime.Serialization.dll ("/out:$assetHelper") $assetSource | Out-Host
+$retiredDlls = Join-Path (Split-Path $PSScriptRoot -Parent) 'installer\retired-recorder-dlls.txt'
+& $csc ("/resource:$retiredDlls,RetiredRecorderDlls") /nologo /target:exe /optimize+ /codepage:65001 /nowarn:0649 /reference:System.Runtime.Serialization.dll ("/out:$assetHelper") $assetSource | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'Could not compile the installer asset verifier.' }
 $numericVersion = ($Version -split '-beta\.', 2)[0]
 $compilerArguments = @('/Qp',("/DStageDir=$Stage"),("/DAssetHelper=$assetHelper"),("/DAppVersion=$Version"),("/DAppNumericVersion=$numericVersion"),("/DSetupOutputDir=$OutputRoot"),("/DSetupAppId=$AppId"),("/DSetupBaseName=$BaseName"),("/DInnoLicense=" + (Join-Path $compilerRoot 'LICENSE.TXT')))

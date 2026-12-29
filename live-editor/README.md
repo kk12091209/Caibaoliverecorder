@@ -2,7 +2,7 @@
 
 普通用户请先阅读[项目首页](../README.md)并下载 Release 运行包。
 
-当前 Windows / Mac 版本为 **0.3.0**，公开下载文件见 Release。在「设置 → 调整弹幕样式」预览字号、字体、每秒上限和不透明度，点击「保存样式」后用于预览与新建导出。轨道根据视频高度和字号计算，分散到上下区域，样式窗口与导出使用同一排布和 ASS 字体渲染。数量仅由每秒上限控制，字号放大不会自动减量；可结合预览自行调整。默认字号为 0.6，原始弹幕及已有导出任务不改写。
+Windows 和 Mac 的当前发布版本以 [Releases](https://github.com/kk12091209/Caibaoliverecorder/releases/latest) 为准。在「设置 → 调整弹幕样式」预览字号、字体、每秒上限和不透明度，点击「保存样式」后用于预览与新建导出。轨道根据视频高度和字号计算，分散到上下区域，样式窗口与导出使用同一排布和 ASS 字体渲染。数量仅由每秒上限控制，字号放大不会自动减量；可结合预览自行调整。默认字号为 0.6，原始弹幕及已有导出任务不改写。
 
 0.2.6 新增 B 站 / 抖音连麦名牌及抖音观众语音麦位头像，支持预览与各类导出，说明与支持范围见 [连麦身份显示](docs/LINKMIC.md)。
 
@@ -34,7 +34,7 @@ macOS Apple Silicon v0.2.6 测试版提供 DMG / ZIP，见 [Mac 下载与构建�
 
 桌面程序自动分配本机地址，无需设置端口。重复打开同一份软件会返回已有窗口。点击关闭可选择退出或后台运行，勾选“不再提示”记住所选操作；在设置的“关闭窗口时”中可修改或恢复每次询问。空闲或仅监控时直接退出，录制或导出中退出需确认；确认后立即关窗并停止任务，下次启动自动恢复监控、录制和未完成导出。已编码的视频继续保存，无需重编；关闭期间的直播无法补录。后台运行时继续工作。在左侧点击房间的“停止”可停止录制或监控；停止状态会保存，重新打开软件后仍保持停止，点击“开始”才重新启用。尚未安装 Windows 开机自启服务。录制核心异常退出时后台会自动恢复，监控房间继续保留；存活核心会复用，不启动第二个写入进程。后台版本切换等待任务结束后进行。
 
-发布包自带 Node.js、FFmpeg/FFprobe 和官方录制核心，不需要用户另装开发工具。开发时安装 Node.js 24+，运行 `npm ci`、`npm run dev`，使用下方说明的独立开发环境；运行 `npm test` 验证媒体流程。FFmpeg 默认使用程序目录 `程序组件/runtime/ffmpeg` 中的工具，也可通过 `FFMPEG_PATH` / `FFPROBE_PATH` 指定。
+发布包自带 Node.js、FFmpeg/FFprobe 和桌面录制核心，不需要用户另装开发工具。开发时安装 Node.js 24+，运行 `npm ci`、`npm run dev`，使用下方说明的独立开发环境；运行 `npm test` 验证媒体流程。FFmpeg 默认使用程序目录 `程序组件/runtime/ffmpeg` 中的工具，也可通过 `FFMPEG_PATH` / `FFPROBE_PATH` 指定。
 
 ## 使用
 
@@ -180,11 +180,14 @@ npm run build
 npm run dev
 ```
 
+桌面开发请使用 [Caibo.sln 和桌面核心](../Caibo.Recorder/README.md)。录制核心默认只还原 Windows x64、macOS x64 和 macOS arm64 的依赖。当前桌面发布目标为 Windows x64 和 macOS arm64。单平台构建时请让 `-r` 和 `-p:RuntimeIdentifiers` 指向同一平台。其他平台仅在显式指定时还原。
+
 构建 Windows 录制核心需要 .NET 8 SDK；从仓库根目录运行：
 
 ```powershell
 . ./live-editor/scripts/dev-env.ps1
-dotnet publish ./BililiveRecorder.Cli/BililiveRecorder.Cli.csproj -c Release -r win-x64 --self-contained true -o ./.tools/public-runtime/recorder
+dotnet publish ./Caibo.Recorder/Caibo.Recorder.csproj -c Release -r win-x64 -p:RuntimeIdentifiers=win-x64 --self-contained true -o ./.tools/public-runtime/recorder
+node live-editor/scripts/verify-desktop-core.mjs ./.tools/public-runtime/recorder win-x64
 ./live-editor/desktop/build.ps1 -DotNet dotnet -OutputDirectory ./.tools/public-desktop
 ```
 
@@ -196,7 +199,7 @@ dotnet publish ./BililiveRecorder.Cli/BililiveRecorder.Cli.csproj -c Release -r 
 
 录制和剪辑所需的内部业务数据默认位于 `程序组件/live-editor/data`：
 
-- `originals`：官方录制核心生成的原始 FLV、同名 XML 和本地配置。即使剪辑失败也保留。
+- `originals`：桌面录制核心生成的原始 FLV、同名 XML 和本地配置。即使剪辑失败也保留。
 - `chunks`：录制中按约一秒媒体时间保存的内部数据，非独立小视频。仅本版本启用后新开始、由实时录制事件登记的素材，正常录制结束后后台核对完整原片与这些分片的媒体字节、关键帧及编码信息，建立原片字节索引；确认读取切换且旧读者退出后自动删除对应分片实文件，只保留小型数据库索引。
 - `editor.sqlite`：连续会话、关键帧索引、弹幕和编辑记录；备份时应退出编辑服务并同时保留 WAL 文件，或使用 SQLite 备份工具。
 - `archives`：仅保留旧版本生成的完整归档，不再自动产生新副本；删除对应素材时会一并清理本程序的旧归档。

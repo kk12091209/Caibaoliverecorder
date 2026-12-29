@@ -34,7 +34,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Core recovery tests failed' }
           dotnet build BililiveRecorder.Core/BililiveRecorder.Core.csproj -c Release -f net472
           if ($LASTEXITCODE -ne 0) { throw 'Legacy core compatibility build failed' }
-          dotnet publish BililiveRecorder.Cli/BililiveRecorder.Cli.csproj -c Release -r win-x64 -p:RuntimeIdentifiers=win-x64 --self-contained true -o .tools/chat-candidate
+          dotnet publish Caibo.Recorder/Caibo.Recorder.csproj -c Release -r win-x64 -p:RuntimeIdentifiers=win-x64 --self-contained true -o .tools/chat-candidate
           if ($LASTEXITCODE -ne 0) { throw 'Candidate core build failed' }
       - name: Reuse verified public media tools only
         shell: pwsh

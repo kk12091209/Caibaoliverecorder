@@ -7,6 +7,12 @@ Windows uninstall registration. Uninstaller files live under `程序组件/卸�
 root shortcut makes them discoverable. Uninstall removes only installed program
 files and shortcuts, never generated recordings, databases or exported videos.
 
+During upgrades the installer checks the previous manifest and the exact
+filenames embedded from `retired-recorder-dlls.txt`. It retires an old core DLL
+only if the new manifest omits it, the new engine files verify, and the old
+file's identity and hash still match. Linked, locked and modified files stay
+in place. Keep this list in sync with the desktop packaging checks.
+
 Before replacing/removing program files, maintenance mode checks the private
 local service and its data lock. Busy recording/processing refuses maintenance
 without requesting an exit. Idle services and current desktop windows shut down

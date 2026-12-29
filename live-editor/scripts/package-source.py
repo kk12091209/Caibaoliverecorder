@@ -52,8 +52,8 @@ with zipfile.ZipFile(out, 'x', zipfile.ZIP_DEFLATED, compresslevel=9) as archive
     add('SOURCE-README.txt', f'''Caibo {version} corresponding application source at {revision}.
 Includes committed source and exact submodule contents; no local recordings,
 credentials, caches, SDKs or development runtime downloads are included.
-The upstream repository contains public test fixtures and a legacy WPF helper.
-They are tracked upstream inputs, not recordings from this installation.
+Use Caibo.sln for desktop development. The test/data submodule contains
+public recorder fixtures. The optional standalone CLI has its own project.
 
 Recorder GitVersion requires Git history. Build from the matching checkout:
   git clone --recurse-submodules https://github.com/kk12091209/Caibaoliverecorder.git

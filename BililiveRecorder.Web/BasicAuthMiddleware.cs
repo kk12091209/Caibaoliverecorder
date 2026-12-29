@@ -11,15 +11,15 @@ namespace BililiveRecorder.Web
     public class BasicAuthMiddleware
     {
         private readonly RequestDelegate next;
-        private readonly CompositeFileProvider fileProvider;
+        private readonly CompositeFileProvider? fileProvider;
         private const string BasicAndSpace = "Basic ";
 
         private static string? Html401Page;
 
-        public BasicAuthMiddleware(RequestDelegate next, CompositeFileProvider fileProvider)
+        public BasicAuthMiddleware(RequestDelegate next, CompositeFileProvider? fileProvider = null)
         {
             this.next = next ?? throw new ArgumentNullException(nameof(next));
-            this.fileProvider = fileProvider ?? throw new ArgumentNullException(nameof(fileProvider));
+            this.fileProvider = fileProvider;
         }
 
         public Task InvokeAsync(HttpContext context)
@@ -57,9 +57,11 @@ namespace BililiveRecorder.Web
         private async Task ResponseWith401Async(HttpContext context)
         {
             context.Response.StatusCode = 401;
-            context.Response.ContentType = "text/html";
             context.Response.Headers.Append(HeaderNames.WWWAuthenticate, $"{BasicAndSpace}realm=\"BililiveRecorder {GitVersionInformation.FullSemVer}\"");
 
+            // The desktop API has no embedded login page.
+            if (this.fileProvider is null) return;
+            context.Response.ContentType = "text/html";
             if (Html401Page is null)
             {
                 using var file = this.fileProvider.GetFileInfo("/401.html").CreateReadStream();

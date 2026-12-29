@@ -131,6 +131,8 @@ while ($assets.Count) {
         }
     }
 }
+node (Join-Path $PSScriptRoot 'verify-desktop-core.mjs') (Join-Path $RuntimeRoot 'recorder') win-x64
+if ($LASTEXITCODE -ne 0) { throw 'Unexpected Windows recorder components. Publish into a fresh directory.' }
 foreach ($relative in @('node','recorder')) {
     # Published recorder output is flat; runtime config/deps JSON are explicitly allowed.
     foreach ($file in Get-ChildItem -LiteralPath (Join-Path $RuntimeRoot $relative) -File) {

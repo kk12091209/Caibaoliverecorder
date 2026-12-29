@@ -19,6 +19,27 @@ internal static class UpgradeAssets
     private const uint DirectoryAttribute=0x10, ReparseAttribute=0x400;
     private static readonly StringComparer Names = StringComparer.OrdinalIgnoreCase;
 
+    private const string Engine = "程序组件/runtime/recorder/";
+    private static readonly HashSet<string> RetiredDlls = ReadRetiredDlls();
+
+    // Only exact paths embedded in this installer are eligible. The previous
+    // manifest proves ownership of a matching file, never permission to glob.
+    private static HashSet<string> ReadRetiredDlls()
+    {
+        var files = new HashSet<string>(Names);
+        using (var reader = new StreamReader(typeof(UpgradeAssets).Assembly.GetManifestResourceStream("RetiredRecorderDlls")))
+        {
+            string name;
+            while ((name = reader.ReadLine()) != null)
+            {
+                if (!Regex.IsMatch(name, @"^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.dll\z"))
+                    throw new InvalidDataException("Unexpected recorder file");
+                files.Add(Engine + name);
+            }
+        }
+        return files;
+    }
+
     [DataContract] internal sealed class Entry
     {
         [DataMember(IsRequired=true)] public string path;
@@ -141,7 +162,9 @@ internal static class UpgradeAssets
     }
     private static string CheckAsset(string root,Entry entry,string captured=null)
     {
-        if (!entry.path.StartsWith(Prefix,StringComparison.Ordinal) || !HashedAsset.IsMatch(entry.path.Substring(Prefix.Length))) throw new InvalidDataException("Unexpected asset name");
+        if (!RetiredDlls.Contains(entry.path) &&
+            (!entry.path.StartsWith(Prefix,StringComparison.Ordinal) || !HashedAsset.IsMatch(entry.path.Substring(Prefix.Length))))
+            throw new InvalidDataException("Unexpected asset name");
         using (var file=OpenFile(Path.Combine(root,entry.path),captured!=null))
         using (var stream=new FileStream(file,FileAccess.Read))
         {
@@ -163,7 +186,7 @@ internal static class UpgradeAssets
         var old=Entries(ReadJson(Path.Combine(root,ManifestPath)));
         var vite=ReadJson(Path.Combine(root,Prefix+"asset-manifest.json"),old[Prefix+"asset-manifest.json"].sha256);
         var candidates=new List<Captured>();
-        foreach (var entry in KnownAssets(old,vite))
+        foreach (var entry in KnownAssets(old,vite).Concat(old.Values.Where(e => RetiredDlls.Contains(e.path))))
         {
             try
             {
@@ -193,6 +216,17 @@ internal static class UpgradeAssets
                 reads.Add(stream);
                 if (stream.Length!=row.bytes || !Names.Equals(Digest(stream),row.sha256)) throw new InvalidDataException("Incomplete installed UI");
             }
+            // Do not retire dependencies until the new executable, its dependency
+            // graph and the managed assemblies match the embedded release manifest.
+            foreach (var name in new[] { "BililiveRecorder.Cli.exe", "BililiveRecorder.Cli.deps.json",
+                "BililiveRecorder.Cli.dll", "BililiveRecorder.Core.dll", "BililiveRecorder.Flv.dll" })
+            {
+                var row=next[Engine+name];
+                var stream=new FileStream(OpenFile(Path.Combine(root,row.path)),FileAccess.Read);
+                reads.Add(stream);
+                if (stream.Length!=row.bytes || !Names.Equals(Digest(stream),row.sha256))
+                    throw new InvalidDataException("Incomplete installed recorder");
+            }
             int removedFiles=0;
             long removedBytes=0;
             foreach (var item in Decode<List<Captured>>(ReadJson(plan,planHash)))
@@ -204,7 +238,7 @@ internal static class UpgradeAssets
                 }
                 catch (IOException) {} catch (Win32Exception) {}
             }
-            Console.WriteLine("Retired UI assets: {0} files, {1} bytes",removedFiles,removedBytes);
+            Console.WriteLine("Retired package files: {0} files, {1} bytes",removedFiles,removedBytes);
         }
         finally { foreach (var stream in reads) stream.Dispose(); }
     }
@@ -216,6 +250,7 @@ internal static class UpgradeAssets
             if (args.Length<3) return 2;
             string root=Path.GetFullPath(args[1]);
             PinParents(Path.GetFullPath(Path.Combine(root,Prefix,"assets")),pins);
+            PinParents(Path.GetFullPath(Path.Combine(root,"程序组件","runtime","recorder")),pins);
             if (args[0]=="capture" && args.Length==3) Capture(root,args[2]);
             else if (args[0]=="apply" && args.Length==5) Apply(root,args[2],args[3],args[4]);
             else return 2;

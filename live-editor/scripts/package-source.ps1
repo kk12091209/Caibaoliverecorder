@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory=$true)][string]$ProjectRoot,
     [Parameter(Mandatory=$true)][string]$OutputFile,
     [string]$AppRoot = '',
-    [string]$RepositoryUrl = 'https://github.com/BililiveRecorder/BililiveRecorder.git'
+    [string]$RepositoryUrl = 'https://github.com/kk12091209/Caibaoliverecorder.git'
 )
 $ErrorActionPreference = 'Stop'
 if (!$AppRoot) { $AppRoot = Split-Path $PSScriptRoot -Parent }
@@ -111,6 +111,11 @@ Add-Source (Join-Path $AppRoot '../shared/recording-policy.mjs') 'shared/recordi
 # Recorder additions may not yet be tracked by Git. Keep this list exact so the
 # binary's corresponding source is complete without scanning private/build trees.
 $recorderSourceAdditions = @(
+    'Caibo.sln',
+    'Caibo.Recorder/Caibo.Recorder.csproj',
+    'Caibo.Recorder/Startup.cs',
+    'BililiveRecorder.Cli/RecorderHost.props',
+    'BililiveRecorder.Cli/Program.Standalone.cs',
     'shared/RecyclableMemoryStreamProvider.cs',
     'BililiveRecorder.ToolBox/ProcessingRules/FileProcessing.cs',
     'BililiveRecorder.Core/Danmaku/BoundedDanmakuBuffer.cs',
@@ -192,9 +197,9 @@ $($manifest.upstreamRevision), including required tracked icons and other build
 assets. It intentionally contains no Git database, local recordings, credentials,
 development dependencies or runtime executables.
 
-The upstream recorder build uses GitVersion and can require Git history. This ZIP
-alone is not claimed to build the entire upstream solution. Prepare the exact
-baseline checkout, then overlay the contents of this source archive into it:
+Caibo.sln builds the desktop projects. The standalone CLI remains available
+at BililiveRecorder.Cli/BililiveRecorder.Cli.csproj. GitVersion uses repository
+history. Prepare the exact checkout, then overlay this archive:
 
 git clone $RepositoryUrl source-build
 git -C source-build checkout $($manifest.upstreamRevision)
@@ -205,8 +210,7 @@ live-editor/scripts. Keep the cloned .git directory; the archive does not replac
 it. Do not substitute a newer upstream checkout for the recorded baseline.
 
 SOURCE-MANIFEST.json records every included file hash and every excluded tracked
-file. Public upstream FLV test fixtures and the legacy WPF miniffmpeg executable
-are omitted. The current CLI and editor builds do not use that legacy executable.
+file. Public FLV test fixtures are kept in the pinned test/data submodule.
 To restore omitted upstream fixtures, clone the recorded submodule source URL and
 check out its exact commit below; these are upstream public fixtures, not recordings
 from this installation. In a full Git checkout, git submodule update --init --recursive

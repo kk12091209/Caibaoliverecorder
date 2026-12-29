@@ -103,6 +103,9 @@ db.close();
     $previousUpgrade=$null
     $previousPayloadFiles=@()
     $oldOnlyAssets=@()
+    $retiredDlls=@(Get-Content -LiteralPath (Join-Path $PSScriptRoot '../installer/retired-recorder-dlls.txt') -Encoding UTF8 |
+        ForEach-Object { '程序组件/runtime/recorder/' + $_ })
+    $oldOnlyDlls=@()
     $currentFiles=@{}
     foreach ($file in $manifest.files) { $currentFiles[$file.path]=$file.sha256 }
     $oldManifest=Get-Content (Join-Path $target '程序组件/release-manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -123,11 +126,14 @@ db.close();
         foreach ($file in $previousManifest.files) {
             $changed=$currentFiles.ContainsKey($file.path) -and $currentFiles[$file.path] -ne $file.sha256
             $oldAsset=!$currentFiles.ContainsKey($file.path) -and $file.path -cmatch '^程序组件/live-editor/dist/assets/[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8}\.(js|css|png|webp|svg|jpg|woff2?)$'
-            if ($changed -or $oldAsset) {
+            $oldDll=!$currentFiles.ContainsKey($file.path) -and $retiredDlls -ccontains $file.path
+            if ($changed -or $oldAsset -or $oldDll) {
                 $previousFile=Join-Path $previousRoot $file.path
                 Assert-Installer ((Get-FileHash -LiteralPath $previousFile).Hash.ToLowerInvariant() -eq $file.sha256) ('Previous payload differs from its manifest: '+$file.path)
                 Copy-Item -LiteralPath $previousFile -Destination (Join-Path $target $file.path) -Force
-                if ($oldAsset) { $oldOnlyAssets+=@($file.path) } else { $previousPayloadFiles+=@($file.path) }
+                if ($oldDll) { $oldOnlyDlls+=@($file.path) }
+                elseif ($oldAsset) { $oldOnlyAssets+=@($file.path) }
+                else { $previousPayloadFiles+=@($file.path) }
             }
         }
         Assert-Installer ($previousPayloadFiles.Count -gt 0) 'Previous application payload must differ from the replacement.'
@@ -169,6 +175,9 @@ db.close();
         $previousUpgrade=[ordered]@{version=$previousVersion;buildRevision=$previousRevision;changedFiles=$previousPayloadFiles.Count;verifiedFiles=$manifest.files.Count}
     }
 
+    foreach ($old in $oldOnlyDlls) {
+        Assert-Installer (!(Test-Path -LiteralPath (Join-Path $target $old))) ('Verified obsolete engine DLL was left behind: '+$old)
+    }
     foreach ($old in $oldOnlyAssets) {
         # Source enumeration is deliberately narrower than every hashed filename in the old release.
         $relative=$old.Substring('程序组件/live-editor/dist/'.Length)

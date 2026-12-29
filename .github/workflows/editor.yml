@@ -67,6 +67,12 @@ jobs:
           # arm64 binaries shipped to users, including actual subtitle rendering.
           [[ $(uname -m) == arm64 ]] || { echo 'This job requires an arm64 Mac runner'; exit 1; }
           source live-editor/scripts/dev-env.sh
+          # The publish step overrides RuntimeIdentifiers and would hide extra default restore targets.
+          default_rids=$(dotnet msbuild Caibo.Recorder/Caibo.Recorder.csproj -nologo -getProperty:RuntimeIdentifiers)
+          if [[ "$default_rids" == *linux* ]]; then
+            echo "::error::Linux runtime packs must remain opt-in. Default restore targets are $default_rids"
+            exit 1
+          fi
           node live-editor/scripts/fetch-tool.mjs 'https://ffmpeg.martin-riedl.de/download/macos/arm64/1789931890_9.0.2/ffmpeg.zip' .tools/downloads/ffmpeg.zip c8ed4c4e6978a03c485edbfe4e0a5dc2380f8a30bba5150531b31b094492d924
           node live-editor/scripts/fetch-tool.mjs 'https://ffmpeg.martin-riedl.de/download/macos/arm64/1789931890_9.0.2/ffprobe.zip' .tools/downloads/ffprobe.zip fcbe839537485eaee7a7a8bc5cbc0f90d53617e80943e8a5b2e31cb851197ea6
           mkdir -p .tools/runtime/ffmpeg
@@ -80,7 +86,8 @@ jobs:
           node live-editor/scripts/fetch-tool.mjs 'https://raw.githubusercontent.com/notofonts/noto-cjk/523d033d6cb47f4a80c58a35753646f5c3608a78/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf' "$CAIBO_TEST_FONT" 2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b
           RID=osx-x64
           if [[ $(uname -m) == arm64 ]]; then RID=osx-arm64; fi
-          dotnet publish BililiveRecorder.Cli/BililiveRecorder.Cli.csproj -c Release -r "$RID" -p:RuntimeIdentifiers="$RID" --self-contained true -o .tools/runtime/recorder
+          dotnet publish Caibo.Recorder/Caibo.Recorder.csproj -c Release -r "$RID" -p:RuntimeIdentifiers="$RID" --self-contained true -o .tools/runtime/recorder
+          node live-editor/scripts/verify-desktop-core.mjs .tools/runtime/recorder "$RID"
           python3 test/recovery-replay/verify.py --cli "$RECORDER_PATH" --ffmpeg "$FFMPEG_PATH" --ffprobe "$FFPROBE_PATH" --output "$RUNNER_TEMP/caibo-recovery-replay"
           cd live-editor
           npm ci
@@ -91,6 +98,8 @@ jobs:
           cd ..
           dotnet test test/BililiveRecorder.Core.UnitTests/BililiveRecorder.Core.UnitTests.csproj -c Release -f net8.0
           dotnet test test/BililiveRecorder.Flv.Tests/BililiveRecorder.Flv.Tests.csproj -c Release -f net8.0
+          # The standalone CLI still ships its own API and toolbox for source users.
+          dotnet build BililiveRecorder.Cli/BililiveRecorder.Cli.csproj -c Release
           dotnet test test/BililiveRecorder.Web.Tests/BililiveRecorder.Web.Tests.csproj -c Release -f net8.0
           source live-editor/scripts/macos-swift.sh
           build_caibo_desktop .tools/CaiboDesktop
