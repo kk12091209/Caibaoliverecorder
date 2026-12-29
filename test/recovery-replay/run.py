@@ -98,6 +98,7 @@ class Replay:
         self.output = output
         self.lock = threading.Lock()
         self.done = threading.Event()
+        self.sample_sent = threading.Event()
         self.epoch = None
         self.attempts = dict.fromkeys('ABC', 0)
         self.events = []
@@ -192,6 +193,7 @@ class Replay:
                 handler.wfile.write(sample.frames[index])
                 index += 1
             if index == len(sample.frames):
+                self.sample_sent.set()
                 # Last packet usually precedes the horizon by a few milliseconds.
                 # Keep this socket open so EOF cannot create a spurious final reconnection.
                 self.done.wait(max(0, self.duration - self.now()))
@@ -308,6 +310,11 @@ class Replay:
                                 if response.status != 200:
                                     raise RuntimeError('room stop rejected')
                                 self.event('manual_stop_ack')
+                        # These audits require the complete sample. At the nominal deadline the
+                        # sender can still be waking up for the last AAC packet. Never cancel
+                        # its wait early, or relax the packet checks to hide a truncated replay.
+                        if self.scenario in ('first-503', 'short') and not self.sample_sent.wait(2):
+                            raise RuntimeError('replay sender did not deliver the complete sample')
                         self.done.set()
                         with self.lock:
                             opened = {e['file'] for e in self.events if e.get('event') == 'FileOpening'}
