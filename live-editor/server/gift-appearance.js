@@ -165,7 +165,7 @@ export function saveAppearance(store,value){
 
 // Only copy used artwork into the persisted job. Old jobs without artworkKey
 // continue to use their original URL-based snapshots and legacy fallbacks.
-export async function freezeGiftArt(store,job,artwork,appearance){
+export async function freezeGiftArt(store,job,artwork,appearance,{cachedOnly=false}={}){
   job.giftStyle.appearanceVersion=2;
   const icons={},pending=[],cache=new Map();
   function freeze(key,kind){
@@ -194,7 +194,7 @@ export async function freezeGiftArt(store,job,artwork,appearance){
     if(freeze(key,'icon'))gift.artworkKey=key;
     else pending.push(gift);
   }
-  const official=await store.giftIcons?.snapshot(pending)||{};
+  const official=(cachedOnly ? store.giftIcons?.cachedSnapshot?.(pending) : await store.giftIcons?.snapshot(pending))||{};
   for(const gift of pending)if(!gift.icon||!official[digest(gift.icon)])gift.noArtwork=true;
   job.giftIcons={...official,...icons};
 }

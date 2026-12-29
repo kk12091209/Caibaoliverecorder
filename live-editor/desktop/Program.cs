@@ -16,12 +16,43 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        // Read-only child of the media service. Exit before installing handlers,
+        // opening a window, creating directories or starting another backend.
+        if (args.Length == 1 && args[0] == "--live-power") return ReadLivePower();
         var maintenance = args.Length >= 1 && args[0] == "--prepare-maintenance";
         var root = RuntimeDependencies.ProjectRoot(maintenance ? (args.Length == 2 ? args[1] : AppContext.BaseDirectory) : Environment.GetEnvironmentVariable("RECORDER_PROJECT_ROOT") ?? AppContext.BaseDirectory);
         InitializeRuntime(root);
         if (maintenance) return PrepareMaintenance(root);
         RunApplication(root);
         return 0;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SystemPowerStatus
+    {
+        public byte AcLineStatus, BatteryFlag, BatteryLifePercent, SystemStatusFlag;
+        public uint BatteryLifeTime, BatteryFullLifeTime;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetSystemPowerStatus(out SystemPowerStatus status);
+
+    private static int ReadLivePower()
+    {
+        try
+        {
+            if (!GetSystemPowerStatus(out var power) || power.AcLineStatus > 1 || power.SystemStatusFlag > 1) return 2;
+            var sample = new {
+                version = 1, sampledAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                acPower = power.AcLineStatus == 1, lowPowerMode = power.SystemStatusFlag == 1
+            };
+            var bytes = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(sample));
+            using var output = Console.OpenStandardOutput();
+            output.Write(bytes, 0, bytes.Length);
+            return 0;
+        }
+        catch { return 2; }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

@@ -221,6 +221,9 @@ test('real FFmpeg freezes local SC and gift art before reset for full dual and c
     const result=await media.enqueue(session.id,{...options,giftsEnabled:true,superChatEnabled:true,exportDirectory:path.join(root,'out')});
     return result.id||result.jobs[0].id;
   };
+  store.setting('gift-style',{...DEFAULT_GIFT_STYLE,export:true,scExport:true});
+  const prepared=await media.prepareNext(session.id);
+  assert.ok(prepared.done&&prepared.preparedSeconds>2.9);
   const full=await enqueue({scope:'full',mode:'dual'});
   const tiers={30:{background:'plum',nickname:'#ffcc55',price:'#55ffcc',body:'#ffeecc'},100:{background,frame:reduced}};
   saveAppearance(store,{...appearance,background:'',tiers});
@@ -232,7 +235,10 @@ test('real FFmpeg freezes local SC and gift art before reset for full dual and c
     const row=store.get('SELECT * FROM jobs WHERE id=?',id);
     assert.equal(row.status,'done',row.error);
     const job=JSON.parse(row.data);
-    if(id===full)assert.deepEqual(job.giftStyle.backgroundFrame,enlarged);
+    if(id===full){
+      assert.deepEqual(job.giftStyle.backgroundFrame,enlarged);
+      assert.equal(job.renderedVideoSeconds,0,'frozen background and custom icons must use the verified cache');
+    }
     else assert.deepEqual(job.giftStyle.tiers,tiers);
     for(const k of [key,background,'governor'])assert.ok(job.giftIcons[k]);
     return [row.file,job.output?.danmakuFile];

@@ -124,8 +124,11 @@ test('a full recording with over 100 gift intervals resumes after the former FFm
  const flat=times.map(time=>`gte(t,${time.toFixed(4)})*lt(t,${(time+5).toFixed(4)})`).join('+');
  let legacyFailure;
  media.processExportVideo=async(args,options)=>{
-   if(!args.includes('part-1-danmaku.mp4'))return processVideo(args,options);
-   const graphIndex=args.indexOf('-filter_complex')+1;
+   // The checkpoint renderer draws the second source into part-1.mp4.
+   // Inject into the actual command on either route, before the mux.
+   if(!args.some(arg=>typeof arg==='string'&&/^part-1(-danmaku)?\.mp4$/.test(path.basename(arg))))return processVideo(args,options);
+   const graphIndex=args.findIndex(option=>option==='-vf'||option==='-filter_complex')+1;
+   assert.ok(graphIndex>0&&args[graphIndex].includes("enable='"));
    const graph=args[graphIndex].replace(/enable='[^']*'/,()=>"enable='"+flat+"'");
    const legacy=[...args];legacy[graphIndex]=graph;
    try{await processVideo(legacy,options);}
@@ -138,7 +141,7 @@ test('a full recording with over 100 gift intervals resumes after the former FFm
  assert.equal(failed.processingRecovery.completedSteps,1);
 
  media.processExportVideo=async(args,options)=>{
-   assert.ok(!args.includes('part-0-danmaku.mp4'),'completed source part should be reused');
+   assert.ok(!args.some(arg=>typeof arg==='string'&&/^part-0(-danmaku)?\.mp4$/.test(path.basename(arg))),'completed source part should be reused');
    return processVideo(args,options);
  };
  assert.equal((await media.retryExport(id)).status,'queued');

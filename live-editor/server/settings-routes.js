@@ -1,11 +1,12 @@
 import { claimNewYearGreeting } from './new-year-2027.js'; // REMOVE_AFTER_2027_01_10
 import { isWorkbenchTheme, WORKBENCH_THEME_SETTING } from '../shared/workbench-theme.js';
 import { json, body } from './http-response.js';
-import {giftCatalog,giftImage,importGiftImage,saveAppearance} from './gift-appearance.js';
+import {giftCatalog,giftImage,importGiftImage,saveAppearance,savedAppearance} from './gift-appearance.js';
 import { writableDirectory, openDirectory, openExistingDirectory } from './directories.js';
 import { reviewStorageCleanup, reconcileTemporaryReceipts } from './storage-cleanup.js';
 import { chatRate, validateChatRate, CHAT_RATE_SETTING } from './chat-rules.js';
-import { GIFT_SETTING, validateGiftStyle } from '../shared/gifts.js';
+import { giftSettingsKey } from './gift-export.js';
+import { GIFT_SETTING, validateGiftStyle, savedGiftStyle } from '../shared/gifts.js';
 import { savedDanmakuStyle, validateDanmakuStyle, DANMAKU_STYLE_SETTING } from '../shared/danmaku-style.js';
 import { savedRecordingStyle, validateRecordingStyle, RECORDING_STYLE_SETTING } from '../shared/recording-style.js';
 import { HIGHLIGHT_SETTING, savedHighlightStyle, validateHighlightStyle } from '../shared/highlight-style.js';
@@ -19,7 +20,13 @@ export async function handleSettingsRoutes({req,res,p,url},{store,media,stylePre
       if(url.searchParams.get('refresh')==='1'&&!await store.giftIcons.refresh())return json(res,null);
       return json(res,giftCatalog(store,url.searchParams.get('preview')==='1'));
     }
-    if(req.method==='POST')return json(res,saveAppearance(store,await body(req)));
+    if(req.method==='POST'){
+      const value=await body(req),style=savedGiftStyle(store);
+      const before=giftSettingsKey(style,savedAppearance(store));
+      const result=saveAppearance(store,value);
+      if(before!==giftSettingsKey(style,result))await preparation.invalidateTargets();
+      return json(res,result);
+    }
   }
   if(p==='/api/gift-images'&&req.method==='POST')return json(res,await importGiftImage(store,await body(req)));
   const image=/^\/api\/gift-images\/([a-f0-9]{64})\.png$/.exec(p);
@@ -71,7 +78,8 @@ export async function handleSettingsRoutes({req,res,p,url},{store,media,stylePre
     try{
       const font='danmakuFont' in input?await media.fonts.selection(input.danmakuFont):undefined;
       const directory='exportDirectory' in input?await writableDirectory(input.exportDirectory):undefined;
-      const changed=(style&&JSON.stringify(style)!==JSON.stringify(savedDanmakuStyle(store)))||
+      const changed=(giftStyle&&giftSettingsKey(giftStyle)!==giftSettingsKey(savedGiftStyle(store)))||
+        (style&&JSON.stringify(style)!==JSON.stringify(savedDanmakuStyle(store)))||
         (highlightStyle&&JSON.stringify(highlightStyle)!==JSON.stringify(savedHighlightStyle(store)))||
         (recordingStyle&&JSON.stringify(recordingStyle)!==JSON.stringify(savedRecordingStyle(store)))||
         (font!==undefined&&(font?.id||null)!==(media.fonts.snapshot()?.id||null))||

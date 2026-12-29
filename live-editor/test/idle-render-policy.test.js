@@ -121,3 +121,21 @@ test('shutdown aborts preparation, waits for its settlement and keeps final diag
   await assert.rejects(task,{name:'AbortError'});assert.equal(media.preparationCalls.size,0);assert.ok(media.preparationMetrics.has('session'));
   await assert.rejects(media.prepareNext('session'),{name:'AbortError'});
 });
+
+test('only opt-in software blocks use closed B pictures without raising thread or CRF limits',()=>{
+  for(const threads of [1,2,4,6]){
+    const encoder={...softwareEncoder(),threads};
+    const legacy=preparedEncoderArguments(encoder),current=preparedEncoderArguments(encoder,2,{compact:true});
+    assert.equal(legacy[legacy.indexOf('-bf')+1],'0');
+    assert.equal(current[current.indexOf('-bf')+1],'1');
+    assert.equal(current[current.indexOf('-flags')+1],'+cgop');
+    assert.equal(current[current.indexOf('-g')+1],'120');
+    assert.equal(current[current.indexOf('-threads')+1],String(Math.min(threads,2)));
+    assert.equal(current.filter(key=>key==='-crf').length,1);
+    assert.ok(Number(current[current.indexOf('-crf')+1])<=20);
+  }
+  for(const id of ['h264_nvenc','h264_qsv','h264_amf','h264_videotoolbox']){
+    const encoder={id,hardware:true,args:[]};
+    assert.deepEqual(preparedEncoderArguments(encoder,2,{compact:true}),preparedEncoderArguments(encoder));
+  }
+});

@@ -68,20 +68,22 @@ test('recording completion can verify the same pending block without rerendering
   assert.equal(result.preparedSeconds,60);assert.equal(f.renders,1);assert.equal(f.media.renderCache.pending.size,0);
 });
 
-test('live selection only accepts full sealed blocks behind the tail and distinguishes index/codec waits',()=>{
+test('live selection only accepts full sealed blocks behind the tail and distinguishes index/codec waits',async()=>{
   const source={id:'a',start:0,duration:219},blocks=renderBlocks([source]);
-  assert.deepEqual(liveRenderBlocks([source],blocks,{rangeStatus:()=>({ready:true,codecStable:true})}).blocks.map(b=>b.startMs),[0,60000]);
-  assert.equal(liveRenderBlocks([source],blocks,{rangeStatus:()=>({ready:false,codecStable:true})}).waiting,'metadata');
-  assert.equal(liveRenderBlocks([source],blocks,{rangeStatus:()=>({ready:false,codecStable:false})}).waiting,'codec');
-  assert.equal(liveRenderBlocks([source],blocks,{tailSeconds:300,rangeStatus:()=>assert.fail()}).blocks.length,0);
+  assert.deepEqual((await liveRenderBlocks([source],blocks,{rangeStatus:()=>({ready:true,codecStable:true})})).blocks.map(b=>b.startMs),[0,60000]);
+  assert.equal((await liveRenderBlocks([source],blocks,{rangeStatus:()=>({ready:false,codecStable:true})})).waiting,'metadata');
+  assert.equal((await liveRenderBlocks([source],blocks,{rangeStatus:()=>({ready:false,codecStable:false})})).waiting,'codec');
+  assert.equal((await liveRenderBlocks([source],blocks,{tailSeconds:300,rangeStatus:()=>assert.fail()})).blocks.length,0);
 });
 
 test('live runs one full block, remains unfinished at the tail, and closed export reuses the same specifications',async t=>{
   const f=await fixture(t);const a=await f.renderer.prepareNext(f.session.id,{live:{tailSeconds:90}});
   assert.equal(f.renders,1);assert.equal(a.live,true);assert.equal(a.done,false);assert.equal(a.preparedSeconds,60);
+  assert.deepEqual([a.completedSeconds,a.pendingSeconds],[60,60]);
   const b=await f.renderer.prepareNext(f.session.id,{live:{tailSeconds:90}});
   assert.equal(f.renders,2);assert.equal(b.preparedSeconds,120);assert.equal(b.waiting,'tail');assert.equal(b.nextEligibleAt,270);assert.ok(b.retryAfterMs>=20000&&b.retryAfterMs<=22000);
   const c=await f.renderer.prepareNext(f.session.id,{live:{tailSeconds:90}});assert.equal(f.renders,2);assert.equal(c.preparedSeconds,120);
+  assert.deepEqual([b.completedSeconds,b.pendingSeconds,c.completedSeconds,c.pendingSeconds],[60,0,0,0]);
   await assert.rejects(plan(f,false),/wait for recording/);
   const previous=[...f.cache.keys()];await finish(f);const final=await plan(f,false);
   for(let i=0;i<2;i++)assert.equal(hashRender(await f.renderer.spec(final,final.blocks[i])),previous[i]);
@@ -92,6 +94,7 @@ test('live selected preparation waits for the selected tail without warming earl
   const result=await f.renderer.prepareNext(f.session.id,{live:{tailSeconds:90},ranges});
   assert.equal(result.done,false);assert.equal(result.waiting,'tail');
   assert.equal(result.preparedSeconds,60);assert.equal(result.totalSeconds,120);
+  assert.equal(result.pendingSeconds,0,'the unselected hour and unstable tail do not contribute');
   assert.deepEqual([...f.cache.values()].map(spec=>spec.startMs),[60000]);
   await finish(f);
   f.media.idlePolicy.choose=async()=>({concurrency:1,reason:'last-block'});
@@ -246,5 +249,181 @@ test('large layouts defer before probing or sorting while preserving every row a
     assert.equal(count,limit+1,'no comments or link-mic data are discarded by the live limit');
     f.media.probeSource=probe;await finish(f);await plan(f,false);
     assert.equal(layoutCalls,1,'finished material still takes the unrestricted canonical layout path');
+  }
+});
+
+test('a live gift changing on a minute boundary invalidates both visible blocks but no quiet neighbor',async t=>{
+  const f=await fixture(t),id=f.session.id;
+  const {DEFAULT_GIFT_STYLE}=await import('../shared/gifts.js');
+  const {saveGift,giftFromXml}=await import('../server/gifts.js');
+  f.store.setting('gift-style',{...DEFAULT_GIFT_STYLE,export:true});
+  const event=(time,n)=>giftFromXml('gift',{ts:String(time),giftname:'花束',user:'观众',giftcount:'1',platform:'douyin'},f.source,n);
+  const key=async(plan,n)=>hashRender(await f.renderer.spec(plan,plan.blocks[n]));
+  const p0=await plan(f);
+  const initial=await Promise.all([key(p0,0),key(p0,1)]);
+  saveGift(f.store,event(59.8,1));
+  const p1=await plan(f);
+  assert.notEqual(await key(p1,0),initial[0]);assert.notEqual(await key(p1,1),initial[1]);
+  await f.renderer.prepareNext(id,{live:true});
+  await f.renderer.prepareNext(id,{live:true});
+  assert.equal(f.renders,2);
+  saveGift(f.store,event(212,2));
+  const before=f.renders;
+  await f.renderer.prepareNext(id,{live:true});assert.equal(f.renders,before);
+  await finish(f);
+  const sealed=await plan(f,false);
+  for(const n of [0,1])assert.equal(await key(p1,n),await key(sealed,n),'stable clock and local gift appearance match the finished session');
+  const quiet=await key(sealed,2);
+  f.store.run("UPDATE gift_events SET name='换了文字' WHERE session=? AND time<60",id);
+  const edited=await plan(f,false);
+  assert.equal(await key(edited,2),quiet);
+  for(const n of [0,1])assert.notEqual(await key(edited,n),await key(sealed,n));
+});
+
+const paced=(readRate=1,mode='software')=>({tailSeconds:90,pace:{mode,readRate,maxPixels:1280*720}});
+const software={id:'libx264',hardware:false,threads:2,label:'CPU 编码'};
+async function pacedFixture(t) {
+  const f=await fixture(t);
+  f.media.renderCache=new RenderCache(f.store.root,{minFreeBytes:0});
+  f.renderer.encoder=async()=>software;
+  f.renderer.renderVideo=async(_plan,_source,_from,_to,file)=>{
+    f.renders++;await fs.writeFile(file,minimalMp4);await f.onRender?.();
+  };
+  return f;
+}
+
+test('the measured pace selects bounded blocks and can never switch to an unapproved encoder or oversized picture',async t=>{
+  const f=await fixture(t),id=f.session.id;
+  f.renderer.encoder=async()=>software;
+  const live=paced();
+  const p=await f.renderer.describe(id,f.store.edit(id),null,{live});
+  assert.equal(p.blocks[0].endMs,12000);assert.equal(p.blocks.at(-1).endMs,156000);
+  const faster=await f.renderer.describe(id,f.store.edit(id),null,{live:paced(2.5)});
+  assert.equal(faster.blocks[0].endMs,30000);assert.equal(p.profileHash,faster.profileHash);
+  const boost=await f.renderer.describe(id,f.store.edit(id),null,{live:{...paced(3.25),catchUp:true}});
+  assert.equal(boost.profileHash,p.profileHash);assert.equal(boost.blocks[0].endMs,30000);
+  for(const invalid of [true,paced(0),paced(-1),paced(3),{...paced(3.26),catchUp:true},{...paced(3),catchUp:1},paced(1,'hardware'),{pace:{mode:'software',readRate:1}}]){
+    assert.equal((await f.renderer.prepareNext(id,{live:invalid})).waiting,'codec');
+  }
+  f.media.idlePolicy.threads=4;
+  assert.equal((await f.renderer.prepareNext(id,{live})).waiting,'codec');
+  f.media.idlePolicy.threads=2;
+  f.media.probeSource=async()=>({width:1920,height:1080,fps:30,codec:'h264'});
+  assert.equal((await f.renderer.prepareNext(id,{live})).waiting,'picture-budget');
+  f.renderer.encoder=async()=>hardware;
+  assert.equal((await f.renderer.prepareNext(id,{live})).waiting,'codec');
+  assert.equal(f.renders,0);
+});
+
+test('after a live interruption both a cold cache reload and a finished export find the previous 12-second checkpoints',async t=>{
+  const f=await pacedFixture(t),id=f.session.id,live=paced();
+  for(let n=1;n<=3;n++){
+    const status=await f.renderer.prepareNext(id,{live});
+    assert.equal(status.preparedSeconds,n*12);assert.equal(status.done,false);
+  }
+  const abort=new AbortController();f.onRender=()=>abort.abort();
+  await assert.rejects(f.renderer.prepareNext(id,{live,signal:abort.signal}),{code:'PREP_CANCELLED'});
+  assert.equal(f.media.renderCache.entries.size,3);
+  await f.media.renderCache.close();await finish(f);
+  f.media.renderCache=new RenderCache(f.store.root,{minFreeBytes:0});
+  const final=await plan(f,false);
+  assert.deepEqual(final.blocks.slice(0,6).map(b=>b.endMs),[12000,24000,36000,48000,60000,120000]);
+  const leases=[];
+  try{
+    const parts=await f.renderer.foregroundParts(final,[{source:final.sources[0],from:0,to:120}],leases);
+    assert.equal(leases.length,3);assert.deepEqual(parts.filter(p=>p.cached).map(p=>p.to),[12,24,36]);
+    assert.equal(parts.reduce((s,p)=>s+p.to-p.from,0),120);
+  }finally{for(const lease of leases)await lease.release();}
+  const selected=await f.renderer.describe(id,f.store.edit(id),null,{ranges:[{start:13,end:14}]});
+  assert.deepEqual(selected.blocks.map(b=>b.startMs),[12000]);
+  const withHardware=await f.renderer.describe(id,f.store.edit(id),hardware);
+  assert.equal(withHardware.blocks[0].endMs,60000);
+});
+
+test('short checkpoints change only where a late comment is visible and a source change cannot publish new pixels',async t=>{
+  const f=await pacedFixture(t),id=f.session.id,live=paced();
+  for(let i=0;i<4;i++)await f.renderer.prepareNext(id,{live});
+  const initial=[...f.media.renderCache.entries.values()];assert.equal(initial.length,4);
+  f.comment('near-boundary',11.5);
+  const first=await f.renderer.prepareNext(id,{live});assert.equal(first.preparedSeconds,36);
+  const second=await f.renderer.prepareNext(id,{live});assert.equal(second.preparedSeconds,48);
+  const added=[...f.media.renderCache.entries.values()].slice(4);
+  assert.deepEqual(added.map(e=>e.spec.startMs),[0,12000]);
+  const part=f.store.get('SELECT path FROM chunks WHERE source=? AND start>=50 ORDER BY seq LIMIT 1',f.source.id);
+  const data=await fs.readFile(part.path);data[18]^=1;await fs.writeFile(part.path,data);
+  const stale=await f.renderer.prepareNext(id,{live});assert.equal(stale.waiting,'codec');
+  assert.equal(f.media.renderCache.entries.size,6);
+});
+
+test('a growing live inventory audits one earlier range and does not reread all old files on each append',async t=>{
+  const f=await pacedFixture(t),id=f.session.id,live=paced(),ranges=[{start:0,end:60}];
+  const fingerprint=f.renderer.sourceFingerprint.bind(f.renderer);let calls=[];
+  f.renderer.sourceFingerprint=async(source,from,to,...args)=>{calls.push([from,to]);return fingerprint(source,from,to,...args);};
+  for(let n=0;n<5;n++){
+    calls=[];await f.renderer.prepareNext(id,{live,ranges});
+    assert.ok(calls.length<=4);assert.ok(calls.every(([a,b])=>b-a<=12));
+  }
+  const next=flvTag(9,251000,40,{key:true});await fs.appendFile(f.file,next);await f.ingest.tick();
+  f.comment('later-append',249);
+  const checked=new Set();
+  for(let n=0;n<10;n++){
+    calls=[];const result=await f.renderer.prepareNext(id,{live,ranges});
+    assert.equal(result.preparedSeconds,60);assert.equal(result.done,false);
+    assert.equal(calls.length,1);checked.add(calls[0][0]);
+  }
+  assert.equal(checked.size,5);assert.equal(f.renders,5);
+  const first=[...f.media.renderCache.entries.values()][0];
+  await fs.appendFile(first.file,'tamper');
+  for(let n=0;n<5&&f.renders===5;n++)await f.renderer.prepareNext(id,{live,ranges});
+  assert.equal(f.renders,6,'released files are periodically rechecked');
+});
+
+test('a busy chat can finish an observed watermark on the regular ingestion loop, including UTF-8 retracts',async t=>{
+  const f=await fixture(t),sources=f.store.sources(f.session.id);
+  await fs.appendFile(f.source.xml,'<d p="45,1,25,16777215">测试跨帧</d>');
+  assert.equal(await liveMetadataReady(f.store,sources),false);
+  f.ingest.start();
+  assert.equal(await liveMetadataReady(f.store,sources),true);
+  assert.equal(f.store.get('SELECT text FROM danmaku WHERE session=?',f.session.id).text,'测试跨帧');
+  f.ingest.stop();
+  await fs.appendFile(f.source.xml,'<sc_retract id="x" ts="201"/>');
+  assert.equal(await liveMetadataReady(f.store,sources),false);
+});
+
+test('a higher-resolution source after reconnect cannot start a paced decoder using the earlier source size',async t=>{
+  const f=await fixture(t);
+  f.media.probeSource=async()=>({width:3840,height:2160,fps:60});
+  const first={id:'first'},next={id:'after-reconnect'};
+  const plan={live:paced(),sources:[first,next],info:{width:320,height:180,fps:30},profile:{width:320,height:180,fps:60}};
+  await assert.rejects(f.renderer.renderSequence(plan,next,[{from:0,to:12}]),{code:'PREP_PICTURE_BUDGET'});
+});
+
+test('a saved edit rechecks changed live pixels and one audit, not every previous chunk on disk',async t=>{
+  const f=await pacedFixture(t),id=f.session.id,live=paced(),ranges=[{start:0,end:72}];
+  for(let i=0;i<6;i++)await f.renderer.prepareNext(id,{live,ranges});
+  assert.equal(f.renders,6);
+  const check=f.renderer.sourceFingerprint.bind(f.renderer),reads=new Set();
+  f.media.idlePolicy.reset=key=>assert.equal(key,id);
+  f.renderer.sourceFingerprint=async(s,from,...rest)=>{reads.add(from);return check(s,from,...rest);};
+  f.store.saveEdit(id,{...f.store.edit(id),customMessages:[
+    {id:'custom-00000000-0000-4000-8000-000000000111',time:38,text:'只改这里',user:'测试'}]});
+  f.renderer.invalidate(id,{keepLayout:true});
+  const result=await f.renderer.prepareNext(id,{live,ranges});
+  assert.equal(result.preparedSeconds,72);assert.equal(f.renders,7);
+  assert.ok(reads.has(36)&&reads.size<=2,JSON.stringify([...reads]));
+  f.renderer.invalidate(id);assert.equal(f.renderer.preparationPlans.has(id),false);
+});
+
+test('hardware thermal transitions share the same verified 30-second cache grid before and after close',async t=>{
+  const f=await pacedFixture(t),id=f.session.id;
+  f.renderer.encoder=async()=>hardware;
+  const cooler={tailSeconds:90,blockSeconds:30},warmer={...cooler,...paced(4,'hardware')};
+  const first=await f.renderer.prepareNext(id,{live:warmer});assert.equal(first.preparedSeconds,30);
+  const next=await f.renderer.prepareNext(id,{live:cooler});assert.equal(next.preparedSeconds,60);
+  assert.equal(f.renders,2);await finish(f);
+  const sealed=await plan(f,false);assert.deepEqual(sealed.blocks.slice(0,3).map(b=>b.endMs),[30000,60000,120000]);
+  for(const b of sealed.blocks.slice(0,2)){
+    const lease=await f.media.renderCache.acquire(await f.renderer.spec(sealed,b));
+    assert.ok(lease);lease.release();
   }
 });

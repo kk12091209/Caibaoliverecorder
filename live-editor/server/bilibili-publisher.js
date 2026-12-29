@@ -153,6 +153,7 @@ function untilAbort(signal, work) {
 
 export class BilibiliPublisher {
   #active = null;
+  #preuploads = new Map();
   #sdk;
   #categoryCatalog;
   #closed = false;
@@ -255,7 +256,7 @@ export class BilibiliPublisher {
     return { identity: fingerprint(stat), bytes: Number(stat.size) };
   }
 
-  async submit({ owner, uid, config, parts, beforeSend }) {
+  async submit({ owner, uid, config, parts, beforeSend, preuploadId }) {
     if (!['auto', 'quick'].includes(owner?.kind) || !validId(owner.id)) throw new Error('投稿任务来源无效。');
     const account = await this.account();
     if (String(uid) !== account.uid) throw new PublicationError('B站投稿账号已改变，请重新核对。');
@@ -284,9 +285,16 @@ export class BilibiliPublisher {
     const partsJson = JSON.stringify(videos);
     const checkpoint = previous?.status === 'failed' && previous.uid === account.uid && previous.parts === partsJson
       ? JSON.parse(previous.checkpoint) : {};
+    const early=this.#preuploads.get(preuploadId);
+    if(early&&owner.kind==='auto'&&early.uid===account.uid&&early.session===owner.id&&videos.length===2&&
+       early.path===videos[1].path&&early.identity===videos[1].identity&&early.title===videos[1].title&&
+       reusableReceipt(early.receipt,this.now())){
+      (checkpoint.parts??=[])[1]=early.receipt;
+    }
     this.store.run(`INSERT INTO bilibili_publisher_jobs(id,owner_kind,owner_id,uid,config,parts,status,checkpoint)
       VALUES(?,?,?,?,?,?,'staged',?)`, taskId, owner.kind, owner.id, account.uid, JSON.stringify(metadata), partsJson,
     JSON.stringify({parts:checkpoint.parts, previous:previous?.id}));
+    this.#preuploads.delete(preuploadId);
     this.log({id:taskId,owner_kind:owner.kind,owner_id:owner.id},
       `已获得本地任务编号${previous ? '；上次 '+previous.id : ''}`);
     return { taskId, target: embeddedTarget };
@@ -442,6 +450,92 @@ export class BilibiliPublisher {
     return true;
   }
 
+  async sendPart(row,active,part,verified,{index,count,uploadedBytes,total,partStart,onStage,onBytes}){
+    const signal=active.controller.signal;
+    const transfer = this.bandwidth.transfer();
+    Object.assign(active, { transfer, part: index + 1, parts: count });
+    const upload = new this.#sdk.WebVideoUploader({ path: part.path, title: part.title }, verified.client.auth, {
+      onUploadStage: value => { if (uploadStages.has(value)) onStage?.(value); },
+      concurrency: active.automatic ? 1 : 2, bandwidth: {
+        ...transfer,
+        confirm: (chunk, bytes) => {
+          transfer.confirm(chunk, bytes);
+          active.progress = (uploadedBytes + transfer.metrics().confirmed) / total * .99;
+        },
+      },
+      retryTimes: 2, retryDelay: 750,
+    });
+    requestOptions(upload.request, signal, active.automatic ? 90000 : 12000);
+    active.cancelUpload = () => upload.cancel();
+    upload.on('error', () => {});
+    try {
+      return await untilAbort(signal, () => { if(!active.authorized())throw denied;return upload.upload(); });
+    } finally {
+      const elapsed = Date.now() - partStart;
+      const { emitted, repeated, pausedMs } = transfer.metrics();
+      onBytes?.(emitted);
+      this.log(row, `P${index+1} 发送 ${emitted} 字节；均速 ${(emitted*1000/Math.max(1,elapsed)/MiB).toFixed(2)} MiB/s；重传 ${repeated} 字节；保护等待 ${pausedMs} ms`);
+      active.transfer = null;
+      active.cancelUpload = null;
+    }
+  }
+
+  preuploading(jobId) {
+    return !!this.#active?.early&&(this.#active.id===jobId||this.#active.cleanId===jobId);
+  }
+
+  preuploadStage(jobId) {
+    if(this.preuploading(jobId))return 'uploading-clean';
+    const part=this.#preuploads.get(jobId);
+    if(part&&reusableReceipt(part.receipt,this.now()))return 'uploaded-clean';
+  }
+
+  canPreupload(id) {
+    return !this.#closed&&!this.#preuploads.has(id)&&!this.hasWork()&&this.bandwidth.rate!==0&&this.isOnline();
+  }
+
+  // This lane can upload a *published clean file only*. It cannot submit a
+  // draft. The normal armed two-part task rechecks the file fingerprint, UID,
+  // consent and receipt lifetime. A crash simply loses this optional shortcut.
+  preuploadClean({id,cleanId,session,uid,category,part,authorized}){
+    if(!this.canPreupload(id)||!authorized()||!part.identity||part.title!=='纯净版')return;
+    const [file]=videoParts([part]),controller=new AbortController(),signal=controller.signal;
+    const row={id,owner_kind:'auto',owner_id:session,uid};
+    const active={id,cleanId,controller,row,early:true,automatic:true,authorized,progress:0};
+    this.#active=active;
+    const entry={uid,session,...file};
+    this.#preuploads.set(id,entry);
+    while(this.#preuploads.size>24)this.#preuploads.delete(this.#preuploads.keys().next().value);
+    const guard=()=>{
+      signal.throwIfAborted();
+      if(!authorized()||this.#closed||!this.snapshot().configured||this.snapshot().accountUid!==uid)throw denied;
+    };
+    active.done=Promise.resolve().then(async()=>{
+      guard();
+      const identity=await this.fileIdentity(file.path);
+      if(identity.identity!==file.identity)throw denied;
+      Object.assign(file,identity);
+      guard();
+      await untilAbort(signal,()=>this.assertCategory(category,uid));
+      guard();
+      const verified=await this.verifyAccount(row,signal);
+      await this.checkFiles([file]);
+      guard();
+      if(verified.raw!==this.credentials.get('bilibili'))throw denied;
+      this.log(row,'弹幕版正在导出，开始提前上传已保存的纯净版');
+      const result=await this.sendPart(row,active,file,verified,{index:1,count:2,total:file.bytes,uploadedBytes:0,partStart:Date.now()});
+      guard();
+      await this.checkFiles([file]);
+      guard();
+      if(!validPartReceipt(result))throw denied;
+      entry.receipt={cid:Number(result.cid),filename:result.filename,at:this.now()};
+      this.log(row,'已收到纯净版上传回执，等待双版本成片校验');
+    }).catch(()=>{
+      this.log(row,'提前上传未完成，双版本保存后按常规流程重新核对');
+    }).finally(()=>{if(this.#active===active)this.#active=null;});
+    return active.done;
+  }
+
   async run(row, active, authorize) {
     const signal = active.controller.signal;
     const guard = () => {
@@ -498,35 +592,10 @@ export class BilibiliPublisher {
         }
         const partStart = Date.now();
         this.log(row, `P${index+1} 开始上传；${part.bytes} 字节`);
-        const transfer = this.bandwidth.transfer();
-        Object.assign(active, { transfer, part: index + 1, parts: parts.length });
-        const upload = new this.#sdk.WebVideoUploader({ path: part.path, title: part.title }, verified.client.auth, {
-          onUploadStage: value => { if (uploadStages.has(value)) sdkStage = value; },
-          concurrency: active.automatic ? 1 : 2, bandwidth: {
-            ...transfer,
-            confirm: (chunk, bytes) => {
-              transfer.confirm(chunk, bytes);
-              active.progress = (uploadedBytes + transfer.metrics().confirmed) / total * .99;
-            },
-          },
-          retryTimes: 2, retryDelay: 750,
-        });
-        requestOptions(upload.request, signal, active.automatic ? 90000 : 12000);
-        active.cancelUpload = () => upload.cancel();
-        upload.on('error', () => {});
-        let result;
-        try {
-          uploading = true;
-          result = await untilAbort(signal, () => upload.upload());
-          uploading = false;
-        } finally {
-          const elapsed = Date.now() - partStart;
-          const { emitted, repeated, pausedMs } = transfer.metrics();
-          emittedBytes = emitted;
-          this.log(row, `P${index+1} 发送 ${emitted} 字节；均速 ${(emitted*1000/Math.max(1,elapsed)/MiB).toFixed(2)} MiB/s；重传 ${repeated} 字节；保护等待 ${pausedMs} ms`);
-          active.transfer = null;
-        }
-        active.cancelUpload = null;
+        uploading = true;
+        const result=await this.sendPart(row,active,part,verified,{index,count:parts.length,uploadedBytes,total,partStart,
+          onStage:value=>{sdkStage=value;},onBytes:value=>{emittedBytes=value;}});
+        uploading = false;
         guard();
         if (!validPartReceipt(result)) {
           throw new PublicationError('B站未返回有效的分 P 上传结果，请重试。');

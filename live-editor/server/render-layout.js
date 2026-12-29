@@ -2,8 +2,9 @@ import { createHash } from 'node:crypto';
 import { isStickerPlaceholder } from './chat-filter.js';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { danmakuGeometry, danmakuDuration } from '../shared/danmaku-style.js';
-import { compareTimeAndReceipt, scrollingTracks, scrollingTrackEvents } from '../shared/danmaku-tracks.js';
+import { compareTimeAndReceipt, scrollingTracks, scrollingTrackEvents, localTrackEvents } from '../shared/danmaku-tracks.js';
 import { applyMessageEdit } from '../shared/message-edits.js';
+import { customRow } from '../shared/custom-messages.js';
 
 export const hashRender = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
@@ -96,21 +97,60 @@ function trackOptions(eligible,width,height,style,font,highlightStyle,state) {
 
 export function layoutComments(messages, { rate = 50, width = 1280, height = 720, style, font,highlightStyle,highlighted,messageEdits } = {}) {
   const eligible = eligibleComments(messages, rate, highlighted, messageEdits);
-  return scrollingTracks(eligible, trackOptions(eligible,width,height,style,font,highlightStyle));
+  return scrollingTracks(eligible, {...trackOptions(eligible,width,height,style,font,highlightStyle),localHighlights:!!highlighted});
 }
 
 // Long recordings may contain hundreds of thousands of comments. Yield between
 // bounded batches so dense layout cannot block recording, cleanup or cancellation.
-export async function layoutCommentsAsync(messages, { rate = 50, width = 1280, height = 720, style, font,highlightStyle,highlighted,messageEdits, signal, state = {} } = {}) {
+export async function layoutCommentsAsync(messages, { rate = 50, width = 1280, height = 720, style, font,highlightStyle,highlighted,messageEdits, legacyPlacement, signal, state = {} } = {}) {
   assertRenderActive(signal);
   const eligible = eligibleComments(messages, rate, highlighted, messageEdits, state);
-  const result = [], events = scrollingTrackEvents(eligible, trackOptions(eligible,width,height,style,font,highlightStyle,state));
+  const result = [], events = scrollingTrackEvents(eligible, {...trackOptions(eligible,width,height,style,font,highlightStyle,state),legacyPlacement,localHighlights:!!highlighted});
   for (const event of events) {
     result.push(event);
     if (result.length % 512 === 0) { await yieldTurn(); assertRenderActive(signal); }
   }
   assertRenderActive(signal);
   return result;
+}
+
+// A durable queue created before local placement was introduced must still
+// produce the layout it captured, including when it resumes a checkpoint.
+export function legacyCommentPlacement(snapshot) {
+  return !!snapshot.mode&&!snapshot.localCommentPlacement&&
+    (!!snapshot.highlighted?.length||!!snapshot.customMessages?.length||Object.keys(snapshot.messageEdits||{}).length>0);
+}
+
+export async function placeLocalComments(base,{width=1280,height=720,style,font,highlightStyle,
+  messageEdits={},highlighted,customMessages=[]},originals,signal) {
+  const changes=[],marked=highlighted?new Set(highlighted):null;
+  if(originals.size){
+    for(let i=0;i<base.length;i++){
+      const m=base[i];
+      // Work only on admitted messages. A suppressed message cannot reappear
+      // via a correction, and a manual message never consumes the rate cap.
+      if(originals.has(m.id)){
+        const raw={...m,text:originals.get(m.id)};
+        if(marked)raw.highlighted=marked.has(m.id);
+        changes.push(applyMessageEdit(raw,messageEdits));
+      }
+      if(i%8192===8191){await yieldTurn();assertRenderActive(signal);}
+    }
+  }
+  for(const row of customMessages){
+    const message=customRow(row);
+    if(marked)message.highlighted=marked.has(row.id);
+    changes.push(message);
+  }
+  if(!changes.length)return base;
+  const next=[],options=trackOptions(changes,width,height,style,font,highlightStyle);
+  for(const event of localTrackEvents(base,changes,options)){
+    next.push(event);
+    if(next.length%512===0){await yieldTurn();assertRenderActive(signal);}
+  }
+  assertRenderActive(signal);
+  orderedLayout(next);
+  return next;
 }
 
 const intervalIndexes = new WeakMap();

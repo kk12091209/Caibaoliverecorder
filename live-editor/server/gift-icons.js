@@ -160,6 +160,20 @@ export class GiftIcons{
       return png;
     }catch{return null;}finally{this.pending.delete(key);}});this.pending.set(key,work);return work;
   }
+  // A recorder must never wait for a network fetch or start another icon job.
+  // Use the same ordering, item and byte limits as the final export snapshot.
+  cachedSnapshot(gifts){
+    for(const gift of gifts)if(!gift.icon)gift.icon=this.resolve(gift)||'';
+    const icons={};let bytes=0;
+    for(const url of [...new Set(gifts.map(g=>g.icon).filter(Boolean))].slice(0,64)){
+      const key=giftIconKey(url),row=this.store.get('SELECT png FROM gift_icons WHERE key=?',key);
+      if(!row)continue;
+      const png=Buffer.from(row.png);
+      if(!intactPng(png)||bytes+png.length>2*1024*1024)continue;
+      bytes+=png.length;icons[key]=png.toString('base64');
+    }
+    return icons;
+  }
   async snapshot(gifts,{timeoutMs=8000}={}){
     await this.enrich(gifts);const icons={},signal=AbortSignal.timeout(timeoutMs);
     const urls=[...new Set(gifts.map(g=>g.icon).filter(Boolean))].slice(0,64);let bytes=0,cursor=0;

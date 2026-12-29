@@ -41,7 +41,19 @@ export function seamFramePhase(sources,source,fps) {
   return 0;
 }
 
-export function renderBlocks(sources, seconds = 60, fps = 60, ranges) {
+// Only a minute that already has short live pieces gets a finer grid after
+// stop. The catalog is a hint for where to cut, never evidence of a hit.
+// Every resulting interval goes through normal source, pixel and file checks.
+function savedStep(candidates,id,from,to,step) {
+  if(!candidates?.size||step!==60000||candidates.has(id+':'+from+':'+to))return step;
+  for(const size of [12000,30000]){
+    for(let start=from;start+size<=to;start+=size)
+      if(candidates.has(id+':'+start+':'+(start+size)))return size;
+  }
+  return step;
+}
+
+export function renderBlocks(sources, seconds = 60, fps = 60, ranges, candidates) {
   const result = [];
   const selected = ranges && Map.groupBy(
     ranges.filter(r=>r.selected!==false).flatMap(r=>presentationSegments(availableSegments(sources,r))), segment=>segment.source.id);
@@ -49,12 +61,16 @@ export function renderBlocks(sources, seconds = 60, fps = 60, ranges) {
     const segments = selected?.get(source.id);
     if (selected && !segments) continue;
     const start = Math.round(source.start * 1000), end = Math.round(visibleSourceEnd(source) * 1000);
-    for (let from = start; from < end; from += seconds * 1000) {
-      const to = Math.min(end, from + seconds * 1000);
-      if (segments && !segments.some(s => frameSpan(Math.max(s.from, from/1000), Math.min(s.to, to/1000), fps).frames)) continue;
-      // Keep existing cache boundaries. A rounded zero-frame tail contributes
-      // no output frames and must not become an impossible encoding task.
-      if (frameSpan(from / 1000, to / 1000, fps).frames) result.push({ source, startMs: from, endMs: to });
+    for (let base = start; base < end; base += seconds * 1000) {
+      const limit=Math.min(end,base+seconds*1000);
+      const step=savedStep(candidates,source.id,base,limit,seconds*1000);
+      for(let from=base;from<limit;from+=step){
+        const to=Math.min(limit,from+step);
+        if (segments && !segments.some(s => frameSpan(Math.max(s.from, from/1000), Math.min(s.to, to/1000), fps).frames)) continue;
+        // Keep existing cache boundaries. A rounded zero-frame tail contributes
+        // no output frames and must not become an impossible encoding task.
+        if (frameSpan(from / 1000, to / 1000, fps).frames) result.push({ source, startMs: from, endMs: to });
+      }
     }
   }
   return result;
@@ -89,9 +105,12 @@ export function frameSpan(from, to, fps = 60) {
   return { from: start / fps, to: end / fps, frames: Math.max(0, end - start), duration: Math.max(0, end - start) / fps };
 }
 
-export function balancedSpans(from,to,fps=60) {
+export function balancedSpans(from,to,fps=60,pairWorkers=false) {
   const span=frameSpan(from,to,fps);if(!span.frames)return [];
-  const count=Math.max(span.duration>=60?2:1,Math.ceil(span.duration/60)),first=Math.round(span.from*fps);
+  const minimum=Math.max(span.duration>=60?2:1,Math.ceil(span.duration/60)),first=Math.round(span.from*fps);
+  // For an automatic pair, avoid a final wave with only one worker, keeping
+  // every actual cut on the same frame grid as the original full interval.
+  const count=pairWorkers&&minimum>2?minimum+minimum%2:minimum;
   return Array.from({length:count},(_,index)=>({
     from:(first+Math.round(span.frames*index/count))/fps,
     to:(first+Math.round(span.frames*(index+1)/count))/fps

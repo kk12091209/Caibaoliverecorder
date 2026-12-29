@@ -101,7 +101,7 @@ export class TemporaryWorkspaces {
   }
   inactive(directory, marker) {
     const state = this.active.get(key(directory));
-    if (marker.pendingSpawns || marker.childPids.some(pid => this.alive(pid))) return false;
+    if (state?.liveSpawn || marker.pendingSpawns || marker.childPids.some(pid => this.alive(pid))) return false;
     if (state) return state.completed && marker.token === state.data.token && marker.ownerPid === process.pid;
     return marker.cleanupKept || !this.alive(marker.ownerPid);
   }
@@ -123,12 +123,15 @@ export class TemporaryWorkspaces {
     catch (error) { await fs.rmdir(directory).catch(() => {}); throw error; }
     this.active.set(key(directory), state); return directory;
   }
-  write(state, data) {
+  stageMarker(state,data) {
     const existing = readMarker(this.root, state.directory);
     if (!existing || existing.token !== state.data.token || existing.ownerPid !== state.data.ownerPid) throw new Error('临时工作区所有权标记异常，已保留。');
     // Keep the last valid owner until the new copy has been flushed and renamed.
     const text=JSON.stringify(data);if(Buffer.byteLength(text)>16384)throw new Error('临时工作区归属记录超过安全大小，已保留文件。');
-    const temporary=path.join(state.directory,`.bili-temp-owner-${randomUUID()}.tmp`);let handle;
+    return {existing,text,temporary:path.join(state.directory,`.bili-temp-owner-${randomUUID()}.tmp`)};
+  }
+  write(state, data) {
+    const {text,temporary}=this.stageMarker(state,data);let handle;
     try{
       handle=sync.openSync(temporary,'wx',0o600);sync.writeFileSync(handle,text);sync.fsyncSync(handle);sync.closeSync(handle);handle=undefined;
       sync.renameSync(temporary,path.join(state.directory,MARKER));state.data=data;
@@ -143,6 +146,7 @@ export class TemporaryWorkspaces {
     if (!marker || marker.cleanupKept || (marker.retained && marker.retained.jobId !== jobId) || (requireRetained && !marker.retained)) throw new Error('保留导出的所有权或任务标记不匹配，已保留文件。');
     let state = this.active.get(key(directory));
     if (state) {
+      if (state.liveSpawn) throw new Error('录制时临时工作区仍在使用，不能改变保留状态。');
       if (state.finishing) throw new Error('临时工作区正在清理，不能改变保留状态。');
       if (marker.token !== state.data.token || marker.ownerPid !== state.data.ownerPid || marker.ownerPid !== process.pid) throw new Error('临时工作区所有权已变化，已保留文件。');
       if (requireRetained && (marker.pendingSpawns || marker.childPids.some(pid => this.alive(pid)))) throw new Error('保留导出仍有视频进程运行或启动中，请稍后重试。');
@@ -179,8 +183,64 @@ export class TemporaryWorkspaces {
     state.completed = false;
     return true;
   }
+  // A live render/probe exclusively owns one scratch directory. Its durable
+  // pending marker protects the child until the PID has been flushed. Hold
+  // this reservation through child close, including cancellation and failure.
+  // Shared export workspaces retain their existing serialized owner writes.
+  async withLiveSpawn(directory,run){
+    const state=directory&&this.active.get(key(directory));
+    if(!state||state.data.retained)return run();
+    if(state.liveSpawn||state.completed||state.finishing||this.removing.has(key(directory))||
+      state.data.pendingSpawns||state.data.childPids.length)throw new Error('录制时临时工作区仍在使用，暂不能启动新进程。');
+    state.liveSpawn=true;
+    let reserved=false,registered,exited;
+    try{
+      await this.writeLiveMarker(state,{...state.data,pendingSpawns:1});
+      reserved=true;
+      if(state.completed||state.finishing)throw new Error('录制时临时工作区已结束。');
+      const register=child=>{
+        exited=new Promise(resolve=>child.once('close',resolve));
+        if(!pidValid(child.pid))return Promise.resolve();
+        registered=this.writeLiveMarker(state,{...state.data,childPids:[child.pid],pendingSpawns:0});
+        return registered;
+      };
+      // Preserve the original marker write error if stopping the child in
+      // response to it also reports a closed pipe.
+      let result;
+      try{result=await run(register);}
+      catch(error){await registered;throw error;}
+      await registered;
+      return result;
+    }finally{
+      await Promise.allSettled([registered,exited]);
+      if(reserved)await this.writeLiveMarker(state,{...state.data,childPids:[],pendingSpawns:0}).catch(()=>{});
+      state.liveSpawn=false;
+      if(state.completed)await this.finish(directory);
+    }
+  }
+  async writeLiveMarker(state,data){
+    const {existing,text,temporary}=this.stageMarker(state,data);
+    const owner=JSON.stringify(existing),directory=state.directory,identity=directoryIdentity(directory);
+    const invalid=()=>new Error('录制时临时工作区归属已变化，已保留。');
+    if(owner!==JSON.stringify(state.data))throw invalid();
+    // fsync can take hundreds of ms on a busy disk. Yield the main thread
+    // while keeping the same flush-before-rename and ownership requirements.
+    const file=await fs.open(temporary,'wx',0o600);
+    let copy;
+    try{
+      await file.writeFile(text);
+      await file.sync();
+      copy=await file.stat({bigint:true});
+    }finally{await file.close();}
+    const current=readMarker(this.root,directory),stat=sync.lstatSync(temporary,{bigint:true});
+    if(directoryIdentity(directory)!==identity||JSON.stringify(current)!==owner||
+      !ordinary(stat)||stat.dev!==copy.dev||stat.ino!==copy.ino||stat.size!==copy.size||
+      sync.readFileSync(temporary,'utf8')!==text)throw invalid();
+    sync.renameSync(temporary,path.join(directory,MARKER));state.data=data;
+  }
   beforeSpawn(directory) {
     const state = directory && this.active.get(key(directory)); if (!state) return null;
+    if (state.liveSpawn) throw new Error('录制时临时工作区仍在使用，不能启动新进程。');
     if (state.completed || state.finishing) throw new Error('临时工作区已完成或正在清理，不能启动新进程。');
     this.write(state, { ...state.data, pendingSpawns: state.data.pendingSpawns + 1 }); return state;
   }
@@ -210,7 +270,7 @@ export class TemporaryWorkspaces {
       ownedDirectory(this.root, directory);
       const directoryId = directoryIdentity(directory);
       const currentOwner = () => {
-        if (!this.checkRoot()) return null;
+        if (this.active.get(directoryKey)?.liveSpawn || !this.checkRoot()) return null;
         const owner = readMarker(this.root, directory);
         if (directoryIdentity(directory) !== directoryId || !owner || owner.token !== expected.token ||
           owner.ownerPid !== expected.ownerPid || owner.retained || owner.pendingSpawns ||
@@ -304,6 +364,7 @@ export class TemporaryWorkspaces {
   async finish(directory, { checkReferences = false } = {}) {
     const state = this.active.get(key(directory)); if (!state) return false;
     state.completed = true;
+    if(state.liveSpawn)return false;
     if(state.data.retained&&!state.data.pendingSpawns&&!state.data.childPids.some(pid=>this.alive(pid)))
       try{this.write(state,{...state.data,retained:{...state.data.retained,ownerReleased:true}});}catch{ /* Uncertain markers stay protected. */ }
     if (state.finishing) return state.finishing;

@@ -656,3 +656,69 @@ for (const action of ['关闭自动投稿', '移除主播', '重开旧库']) {
     assert.equal(f.submitted.length,0);
   });
 }
+
+test('live preparation is limited to the authorized overlay recording and follows its existing session through reconnect',async t=>{
+  const {store,credentials,service}=await setup(t);
+  credentials.configured=true;credentials.cookie='SESSDATA=test; DedeUserID=123; bili_jct=mock';
+  const auto=service();await auto.settings(key,settings);
+  const session=store.createSession({room:123,status:'recording',created:new Date(Date.now()+5000).toISOString()});
+  auto.capture(session,key);assert.deepEqual(auto.liveTargets(),[session.id]);
+  store.run("UPDATE sessions SET status='waiting' WHERE id=?",session.id);
+  assert.deepEqual(auto.liveTargets(),[session.id]);
+  credentials.cookie='SESSDATA=test; DedeUserID=456; bili_jct=mock';
+  assert.deepEqual(auto.liveTargets(),[]);
+  credentials.cookie='SESSDATA=test; DedeUserID=123; bili_jct=mock';
+  store.run("UPDATE sessions SET status='finishing' WHERE id=?",session.id);
+  assert.deepEqual(auto.liveTargets(),[]);
+  await auto.settings(key,{...settings,mode:'clean'});
+  const other=store.createSession({room:123,status:'recording',created:new Date(Date.now()+8000).toISOString()});
+  auto.capture(other,key);assert.deepEqual(auto.liveTargets(),[]);
+  await auto.close();
+});
+
+test('two-file opt-in is separate from automatic posting, rejects malformed switches and stays off on existing settings',async t=>{
+  const f=await setup(t);f.credentials.configured=true;
+  f.credentials.cookie='SESSDATA=synthetic; DedeUserID=123; bili_jct=test';
+  const post=f.service();await post.settings(key,settings);
+  assert.notEqual((await post.settings(key)).overlapUpload,true);
+  await assert.rejects(post.settings(key,{...settings,overlapUpload:'true'}),/设置无效/);
+  assert.equal((await post.settings(key,{...settings,overlapUpload:true})).overlapUpload,true);
+  assert.notEqual((await post.settings(key,{...settings,overlapUpload:true,mode:'clean'})).overlapUpload,true);
+  await post.close();
+});
+
+test('cancelling either part of an automatic pair cancels the one publication, including after restart',async t=>{
+  for(const cancel of ['linked-clean','linked-chat'])await t.test(cancel,async t=>{
+    const f=await setup(t);f.credentials.configured=true;
+    f.credentials.cookie='SESSDATA=synthetic; DedeUserID=123; bili_jct=test';
+    const post=f.service();
+    await post.settings(key,{...settings,overlapUpload:true});
+    const session=f.store.createSession({room:123,status:'finished',created:new Date(Date.now()+30000).toISOString()});
+    f.store.run('UPDATE sessions SET duration=120 WHERE id=?',session.id);
+    post.capture(session,key);
+    for(const [id,mode,link] of [['linked-clean','clean',{pairedDanmakuId:'linked-chat'}],['linked-chat','danmaku',{pairedCleanId:'linked-clean'}]]){
+      f.store.run("INSERT INTO jobs(id,session,created,status,data,mode) VALUES(?,?,?,'queued',?,?)",id,session.id,session.created,
+        JSON.stringify({id,session:session.id,mode,scope:'full',batchId:'one',autoPost:session.id,...link}),mode);
+    }
+    f.store.run("UPDATE auto_post_jobs SET export_job='linked-chat',status='exporting' WHERE session=?",session.id);
+    const media=new Media(f.store);await media.cancelExport(cancel);
+    assert.equal(post.snapshot().jobs[0].status,'cancelled');
+    await post.close();media.close();f.reopen();
+    const fresh=f.service();await fresh.tick();
+    assert.equal(fresh.snapshot().jobs[0].status,'cancelled');assert.equal(f.submitted.length,0);
+    assert.equal(f.history.length,0);await fresh.close();
+  });
+});
+
+test('polling a running automatic export avoids loading its gift bitmaps; completion still validates the actual job',async t=>{
+  const f=await scheduledExport(t);
+  f.store.run("UPDATE jobs SET status='running',data=json_set(data,'$.giftIcons',?) WHERE id=?",'x'.repeat(500000),f.jobId);
+  const read=f.store.get.bind(f.store);
+  let full=0;
+  f.store.get=(sql,...args)=>{if(/SELECT \* FROM jobs WHERE session=/i.test(sql))full++;return read(sql,...args);};
+  await f.post.tick();await f.post.tick();assert.equal(full,0);
+  f.store.run("UPDATE jobs SET status='done' WHERE id=?",f.jobId);
+  await f.post.tick();
+  assert.ok(full>0);assert.equal(f.submitted.length,0,'a missing file still blocks submission');
+  await f.post.close();
+});

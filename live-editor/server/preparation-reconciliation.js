@@ -3,6 +3,9 @@ import {normalizedDanmakuStyle,savedDanmakuStyle} from '../shared/danmaku-style.
 import {normalizedHighlightStyle,savedHighlightStyle} from '../shared/highlight-style.js';
 import {normalizedRecordingStyle,originalRecordingStyle,savedRecordingStyle} from '../shared/recording-style.js';
 import {chatRate} from './chat-rules.js';
+import {savedGiftStyle} from '../shared/gifts.js';
+import {savedAppearance} from './gift-appearance.js';
+import {giftSettingsKey} from './gift-export.js';
 import {exportedJobFile} from './output-names.js';
 import {messageEditsKey} from '../shared/message-edits.js';
 import {recordingSeamKey} from './recording-seams.js';
@@ -15,7 +18,7 @@ function renderingKey(edit) {
     [...new Set(edit.excluded||[])].sort(),edit.filterLottery!==false,highlighted,edit.font?.id||null,
     normalizedDanmakuStyle(edit.danmakuStyle),edit.danmakuPerSecond??50,messageEditsKey(edit.messageEdits),edit.customMessages||[],
     highlighted.length?normalizedHighlightStyle(edit.highlightStyle):null,
-    cameraEvents.length?[recordingStyle,cameraEvents]:null,edit.recordingSeamKey??null
+    cameraEvents.length?[recordingStyle,cameraEvents]:null,edit.recordingSeamKey??null,edit.giftSettingsKey??null
   ]);
 }
 
@@ -58,7 +61,8 @@ export class PreparationReconciliation {
   currentSettings(){
     const font=this.owner.media.fonts?.selected();
     return {font:font?.id?{id:font.id}:null,danmakuStyle:savedDanmakuStyle(this.store),danmakuPerSecond:chatRate(this.store),
-      highlightStyle:savedHighlightStyle(this.store),recordingStyle:savedRecordingStyle(this.store)};
+      highlightStyle:savedHighlightStyle(this.store),recordingStyle:savedRecordingStyle(this.store),
+      giftSettingsKey:giftSettingsKey(savedGiftStyle(this.store),savedAppearance(this.store))};
   }
   currentKey(id,duration){
     const settings=this.currentSettings();
@@ -100,24 +104,34 @@ export class PreparationReconciliation {
     {
       const session=this.store.session(id);
       let currentKey;
-      let matched=false;
+      let matched=false,kept=false;
+      const draft=target.status==='exported'?this.store.edit(id):null;
       for(const job of this.store.all("SELECT * FROM jobs WHERE session=? AND status='done' AND mode IN ('danmaku','dual') ORDER BY created DESC",id)) {
         let data;try{data=JSON.parse(job.data);}catch{continue;}
         if(data.scope!=='full'||data.ranges?.length!==1||data.ranges[0].start!==0||Math.abs(data.ranges[0].end-session.duration)>.001)continue;
         currentKey??=this.currentKey(id,session.duration);
-        if(renderingKey(data)!==currentKey)continue;
+        const exact=renderingKey(data)===currentKey;
+        if(!exact&&(!draft||kept||renderingKey({...data,excluded:draft.excluded,filterLottery:draft.filterLottery,
+          highlighted:draft.highlighted,messageEdits:draft.messageEdits,customMessages:draft.customMessages})!==currentKey))continue;
         const file=exportedJobFile(job,'danmaku');if(!file)continue;
         try {const stat=await fs.stat(file);if(!stat.isFile()||stat.size<=0)continue;} catch {continue;}
         if(this.owner.closed||!this.owner.available(id)||this.owner.row(id)?.generation!==target.generation)return;
         // Recheck after I/O: deletion/editing may have changed the evidence.
         const currentJob=this.store.get('SELECT status,data FROM jobs WHERE id=?',job.id);
         if(currentJob?.status!=='done'||currentJob.data!==job.data||this.currentKey(id,session.duration)!==currentKey)continue;
+        // Keep looking for an exact match, e.g. the user just undid an edit.
+        if(!exact){kept=true;continue;}
         await this.owner.interrupt('exported',id);
         if(this.owner.closed||!this.owner.available(id)||this.owner.row(id)?.generation!==target.generation||this.currentKey(id,session.duration)!==currentKey)return;
-        this.store.run("UPDATE preparation_jobs SET status='exported',reason='',error='',next_retry=0,updated=? WHERE session=? AND status!='exported'",this.owner.stamp(),id);
+        this.store.run("UPDATE preparation_jobs SET status='exported',reason='',error='',next_retry=0,updated=? WHERE session=? AND (status!='exported' OR reason!='')",this.owner.stamp(),id);
         matched=true;break;
       }
-      if(!matched)this.store.run(`UPDATE preparation_jobs SET status=CASE WHEN paused=1 THEN 'paused' ELSE 'queued' END,
+      // An editor crash between saving a draft and notifying the scheduler
+      // must not turn that edit into a full render on the next startup.
+      if(kept&&!matched&&target.reason!=='edited')this.store.run(
+        "UPDATE preparation_jobs SET reason='edited',updated=? WHERE session=? AND status='exported' AND generation=?",
+        this.owner.stamp(),id,target.generation);
+      if(!matched&&!kept)this.store.run(`UPDATE preparation_jobs SET status=CASE WHEN paused=1 THEN 'paused' ELSE 'queued' END,
         reason=CASE WHEN paused=1 THEN 'user' ELSE '' END,updated=? WHERE session=? AND status='exported' AND generation=?`,
         this.owner.stamp(),id,target.generation);
     }

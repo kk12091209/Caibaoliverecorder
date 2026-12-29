@@ -44,6 +44,7 @@ export class IdleRenderPolicy {
     const state=this.state(id,signature),decision={mode:this.mode,decision:state.decision,concurrency:1,threads:this.threads,reason:'serial'};
     const finish=reason=>(this.last={...decision,reason});
     if(['single','legacy'].includes(this.mode))return finish(this.mode);
+    if(plan.profile?.encoder?.maxSessions===1)return finish('single-encoder');
     if(blocks.length<2)return finish('last-block');
     // The regular 60-second blocks are comparable; tiny tails are not useful
     // calibration samples and do not justify another concurrent decoder.

@@ -48,6 +48,20 @@ test('export history projects the required fields, recovers old rows and tracks 
   assert.equal(refreshed.canRetryExport,false);
   assert.equal(refreshed.hasRetainedFiles,false);
   assert.equal(refreshed.automaticRetries,3);
+  store.run("UPDATE jobs SET data=? WHERE id='legacy'",JSON.stringify({scope:'full',cleanStreamCopy:true,
+    performance:{elapsedMs:4567,cacheRatio:.75,stages:{render:{name:'not shown'}}},gifts:[{user:'not shown'}]}));
+  const timed=read().jobs[0];
+  assert.deepEqual(timed.timing,{elapsedMs:4567,cacheRatio:.75,cleanCopy:true});
+  assert.doesNotMatch(JSON.stringify(timed),/not shown/);
+  store.run("UPDATE jobs SET data=? WHERE id='legacy'",JSON.stringify({scope:'full',cleanStreamCopy:true,renderedVideoSeconds:8,
+    performance:{elapsedMs:9123,cacheRatio:7192/7200,patchCount:1,patchSeconds:8}}));
+  const {cacheRatio,...summary}=read().jobs[0].timing;
+  // SQLite JSON projections round real values to decimal before JavaScript reads them.
+  assert.ok(Math.abs(cacheRatio-7192/7200)<1e-12);
+  assert.deepEqual(summary,{elapsedMs:9123,cleanCopy:true,renderedSeconds:8});
+  store.run("UPDATE jobs SET data=? WHERE id='legacy'",JSON.stringify({scope:'full',cleanStreamCopy:true,
+    performance:{elapsedMs:300000,cacheRatio:0,assistedSeconds:960,assistedBlocks:16}}));
+  assert.deepEqual(read().jobs[0].timing,{elapsedMs:300000,cleanCopy:true,cacheRatio:0,assistedSeconds:960});
   store.jobDetails = originalDetails;
   store.run("UPDATE jobs SET data=? WHERE id='legacy'",JSON.stringify({id:'other'}));
   const invalid = read().jobs[0];

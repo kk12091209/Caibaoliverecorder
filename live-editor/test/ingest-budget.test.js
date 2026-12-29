@@ -245,9 +245,19 @@ test('the final cursor check drops stale, deleted and stopped inputs from a shar
   assert.equal(source(rooms[3].id).xmlpos,0);
 });
 
-test('large XML and partial UTF-8 keep their own cursors while another room finishes',async t=>{
+for(const slow of [false,true])test('large XML and partial UTF-8 keep their own cursors while another room finishes'+(slow?' after yielding to the next tick':''),async t=>{
   const {ingest,rooms,store,source,append,texts}=await liveRooms(t);
+  // A busy disk can consume the 230 ms backlog budget. Exercise both
+  // scheduling orders with real files, independently of other test I/O.
+  let now=0;
+  t.mock.method(performance,'now',()=>now);
+  const index=ingest.indexChatBatch.bind(ingest);
+  if(slow)ingest.indexChatBatch=(row,...args)=>{
+    if(row.id===rooms[1].id)now+=350;
+    return index(row,...args);
+  };
   await append(1);
+  const prefix=(await fs.stat(rooms[0].xml)).size;
   const xml=Buffer.from('<d p="2,1,25,16777215,0,0,1,0">尾部消息</d>');
   await fs.appendFile(rooms[0].xml,xml.subarray(0,xml.length-6));
   await fs.appendFile(rooms[1].xml,' '.repeat(66000)+xml.toString());
@@ -255,6 +265,14 @@ test('large XML and partial UTF-8 keep their own cursors while another room fini
   store.run('UPDATE sources SET closed=1 WHERE id=?',rooms[2].id);
   await ingest.tick();
   assert.equal(source(rooms[2].id).closed,2);
+  assert.equal(source(rooms[0].id).xmlpos,prefix);
+  if(slow){
+    assert.deepEqual(texts(),['0-1','1-1','2-1','3-1']);
+    assert.equal(source(rooms[1].id).xmlpos,prefix);
+    await ingest.tick();
+  }
+  assert.equal(source(rooms[0].id).xmlpos,prefix);
+  assert.equal(source(rooms[1].id).xmlpos,(await fs.stat(rooms[1].xml)).size);
   assert.equal(texts().filter(x=>x==='尾部消息').length,1);
   await fs.appendFile(rooms[0].xml,xml.subarray(-6));
   await ingest.tick();

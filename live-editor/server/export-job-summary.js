@@ -24,6 +24,11 @@ function detailsFrom(id, data) {
       'hasPendingPublication', document -> '$.pendingPublication' NOT IN ('false','0','""','null'),
       'automaticRetries', document -> '$.automaticRetries',
       'resumedExportSteps', document -> '$.resumedExportSteps',
+      'timing', CASE WHEN json_type(document,'$.performance.elapsedMs') IN ('integer','real')
+        THEN json_array(json_extract(document,'$.performance.elapsedMs'),
+          json_extract(document,'$.performance.cacheRatio'),json_extract(document,'$.cleanStreamCopy'),
+          CASE WHEN json_extract(document,'$.performance.patchCount')>0 THEN json_extract(document,'$.renderedVideoSeconds') END,
+          json_extract(document,'$.performance.assistedSeconds')) END,
       'outputRoot', document -> '$.outputRoot'
     ) END FROM (
       WITH parsed AS MATERIALIZED (
@@ -36,6 +41,12 @@ function detailsFrom(id, data) {
 }
 
 export function installExportJobSummaries(db) {
+  // Upgrade the two projections, without walking the large historical job
+  // payloads again. Old summaries remain valid and gain timing on their next write.
+  const legacy=db.prepare(`SELECT 1 FROM sqlite_master WHERE type='trigger'
+    AND name IN ('export_job_summary_insert','export_job_summary_update')
+    AND instr(sql,'$.performance.patchCount')=0 LIMIT 1`).get();
+  if(legacy)db.exec('DROP TRIGGER IF EXISTS export_job_summary_insert; DROP TRIGGER IF EXISTS export_job_summary_update;');
   // A covering index also avoids reading overflow pages of the large data
   // column just to reach small fields near the end of the original row.
   db.exec(`CREATE INDEX IF NOT EXISTS ${exportJobListIndex}
@@ -77,9 +88,13 @@ export function jobSummaries(store, rows) {
       }
     }
     const details = data ? JSON.parse(data) : {};
-    const {scope,clipIndex,clipCount,canRetrySave,recoveryInvalid,hasProcessingRecovery,hasPendingPublication}=details;
+    const {scope,clipIndex,clipCount,canRetrySave,recoveryInvalid,hasProcessingRecovery,hasPendingPublication,timing}=details;
+    const completed=job.status==='done'&&Array.isArray(timing)&&Number.isFinite(timing[0])&&timing[0]>=0;
     return {
-      ...job, ...(details.autoPost ? {autoPostExport:true} : {}), scope:scope||'clips', clipIndex:clipIndex??undefined,
+      ...job,...(completed?{timing:{elapsedMs:timing[0],cacheRatio:Number.isFinite(timing[1])?timing[1]:null,cleanCopy:timing[2]===1,
+        ...(Number.isFinite(timing[3])&&timing[3]>0?{renderedSeconds:timing[3]}:{}),
+        ...(Number.isFinite(timing[4])&&timing[4]>0?{assistedSeconds:timing[4]}:{})}}:{}),
+      ...(details.autoPost ? {autoPostExport:true} : {}), scope:scope||'clips', clipIndex:clipIndex??undefined,
       clipCount:clipCount??undefined, danmaku_file:exportedJobFile({...job,data:details},'danmaku')||'',
       canRetrySave:canRetrySave===1, canRetryExport:['failed','interrupted','save_failed'].includes(job.status)&&!recoveryInvalid,
       hasProcessingRecovery:!!hasProcessingRecovery, savedExportSteps:details.savedExportSteps||0,

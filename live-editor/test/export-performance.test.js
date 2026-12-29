@@ -151,3 +151,14 @@ test('检测硬编使用实际双输出编码，驱动不可用时降级且关�
 });
 
 test.after(async()=>{for(const store of opened)try{store.close();}catch{};await fs.rm(root,{recursive:true,force:true});});
+
+test('a busy Windows driver can retain its one usable encoder without stealing a second session',async()=>{
+  const calls=[];
+  const encoder=await detectExportEncoder(async args=>{
+    const outputs=args.filter(x=>x==='-frames:v').length;
+    calls.push(outputs);
+    if(outputs>1||!args.includes('h264_qsv'))throw Error('busy');
+  },{platform:'win32',allowSingle:true});
+  assert.equal(encoder.id,'h264_qsv');assert.equal(encoder.maxSessions,1);
+  assert.deepEqual(calls,[2,2,2,1,1]);
+});

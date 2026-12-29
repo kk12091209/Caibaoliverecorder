@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {LiveRecordingHealth} from '../server/live-recording-health.js';
+import {LivePreparationPolicy} from '../server/live-preparation-policy.js';
 
 function fixture(t,{platform='darwin'}={}){
   let now=100000,probes=0,blocked=false,enabled=0,disabled=0,resets=0;
@@ -21,7 +22,7 @@ function fixture(t,{platform='darwin'}={}){
     return health.context();
   }
   return {health,room,session,source,ingest,resource,monitor,sessions,rooms,sources,settings,tick,
-    get now(){return now;},get probes(){return probes;},get disabled(){return disabled;},get enabled(){return enabled;},get resets(){return resets;},block:()=>{blocked=true;}};
+    get now(){return now;},get probes(){return probes;},get disabled(){return disabled;},get enabled(){return enabled;},get resets(){return resets;},block:(value=true)=>{blocked=value;}};
 }
 
 test('live admission waits for actual bytes and media progress and releases its lazy monitor',async t=>{
@@ -128,4 +129,119 @@ test('automatic work uses macOS pressure estimates and checks every recording wr
   assert.equal(f.health.automaticWorkHealthy(),false,'either recording can require the media queue to yield');
   nextIndex.writeLatencyMs=1;
   assert.equal(f.health.automaticWorkHealthy(),true);
+});
+
+test('Windows probes hardware only after measured load and power signals from the desktop host',async t=>{
+  const f=fixture(t,{platform:'win32'});await f.health.context();
+  Object.assign(f.resource,{source:'windows-native',cores:6,cpuUsage:null,thermal:undefined});
+  assert.equal((await f.tick()).hardwareAvailable,false);assert.equal(f.probes,0);
+  f.resource.cpuUsage=.76;assert.equal((await f.tick()).hardwareAvailable,false);
+  f.resource.cpuUsage=.22;assert.equal((await f.tick()).hardwareAvailable,true);
+  assert.equal(f.probes,1);
+});
+
+test('software capability is explicit and coalesced, and rechecked on export encoder changes',async t=>{
+  const f=fixture(t,{platform:'win32'});let probes=0;
+  Object.assign(f.resource,{source:'windows-native',cores:4,cpuUsage:.18,thermal:undefined});
+  f.health.media.liveEncoderMode=async()=>{probes++;return probes===1?'software':'hardware';};
+  await f.health.context();
+  const a=await Promise.all([f.tick(),f.health.context()]);
+  assert.ok(a.every(c=>c.softwareAvailable&&!c.hardwareAvailable));assert.equal(probes,1);
+  f.ingest.writeLatencyMs=190;assert.equal((await f.tick()).writeLatencyMs,190);
+  f.health.media.exportEncoder=Promise.resolve({});const b=await f.tick();
+  assert.equal(b.softwareAvailable,false);assert.equal(b.hardwareAvailable,true);assert.equal(probes,2);
+});
+
+test('a failed hardware probe cannot be interpreted as proof of software support',async t=>{
+  const f=fixture(t);f.health.media.liveHardwareAvailable=async()=>false;
+  await f.health.context();const ctx=await f.tick();
+  assert.equal(ctx.softwareAvailable,false);assert.equal(ctx.hardwareAvailable,false);
+});
+
+test('actual Mac telemetry must be measured before probing a warm machine',async t=>{
+  const f=fixture(t);await f.health.context();
+  Object.assign(f.resource,{source:'macos-native',cores:8,cpuUsage:null,thermal:'fair'});
+  assert.equal((await f.tick()).resourceWait,'cpu-observation');assert.equal(f.probes,0);
+  f.resource.cpuUsage=.46;assert.equal((await f.tick()).resourceWait,'thermal-warm');assert.equal(f.probes,0);
+  f.resource.cpuUsage=.24;assert.equal((await f.tick()).hardwareAvailable,true);assert.equal(f.probes,1);
+});
+
+test('the original Douyin writer and durable index flush are measured independently',async t=>{
+  const f=fixture(t);f.session.room=0;
+  Object.assign(f.room,{webRid:'321',platform:'douyin',recordingProgress:{
+    bytes:400,mediaMs:1000,observedAt:f.now,writeLatencyMs:2,inFlightWriteSince:null}});
+  f.settings.set('douyin-session:recording',{webRid:'321'});await f.health.context();
+  f.room.recordingProgress.bytes+=64;f.room.recordingProgress.mediaMs+=1000;
+  f.ingest.writeLatencyMs=204;
+  const ctx=await f.health.context();
+  assert.equal(ctx.writeLatencyMs,2);assert.equal(ctx.indexWriteLatencyMs,204);
+  f.room.recordingProgress.inFlightWriteSince=f.now-230;
+  assert.equal((await f.health.context()).writeLatencyMs,230);
+});
+
+test('a failed capability check is bounded to one attempt per recording and can recover next time',async t=>{
+  const f=fixture(t,{platform:'win32'});let attempts=0;
+  Object.assign(f.resource,{source:'windows-native',cores:4,cpuUsage:.19,totalMemoryBytes:7.7*1024**3,availableMemoryBytes:3.1*1024**3});
+  f.health.media.liveEncoderMode=async()=>++attempts===1?null:'hardware';
+  await f.health.context();await f.tick();await f.tick();assert.equal(attempts,1);
+  f.session.id='next';f.source.id='next-source';await f.tick();
+  assert.equal((await f.tick()).hardwareAvailable,true);assert.equal(attempts,2);
+});
+
+test('a reconnect re-observes the new writer without imposing a second full tail on an older sealed source',async t=>{
+  const f=fixture(t);await f.health.context();await f.tick();
+  f.source.closed=2;
+  const next={...f.source,closed:0,id:'source-2',start:180,duration:5};
+  f.sources.push(next);
+  assert.equal((await f.tick()).recordingState,'observing');
+  const active=await f.tick();
+  assert.equal(active.recordingHealthy,true);assert.equal(active.sourceSeconds,185);assert.equal(active.sourceReady,true);
+  next.header=JSON.stringify({video:'no audio yet'});
+  assert.equal((await f.tick()).sourceReady,false);
+});
+
+test('a foreground delay needs separate fresh byte, media and index progress before it can be cleared',async t=>{
+  const f=fixture(t);f.session.room=0;f.settings.set('douyin-session:recording',{webRid:'123'});
+  Object.assign(f.room,{roomId:'douyin:123',webRid:'123',platform:'douyin',recordingProgress:{
+    observedAt:f.now,bytes:1000,mediaMs:1000,writeLatencyMs:1,inFlightWriteSince:null}});
+  f.block();await f.health.context();
+  const w=f.room.recordingProgress;
+  w.bytes+=1024;w.mediaMs+=1000;w.observedAt=f.now+1000;
+  const busy=await f.tick();assert.equal(busy.foreground,true);assert.equal(busy.writerAdvancedAt,f.now);
+  w.bytes+=300;w.observedAt=f.now+1000;f.source.duration++;
+  assert.equal((await f.tick()).writerAdvancedAt,busy.writerAdvancedAt,'new bytes alone do not prove media progress');
+  w.mediaMs+=2000;w.observedAt=f.now+1000;
+  assert.equal((await f.tick()).writerAdvancedAt,f.now);
+  const other=fixture(t);await other.health.context();
+  assert.equal((await other.tick()).writerAdvancedAt,undefined,'index-only telemetry must not stand in for a separate writer');
+});
+
+test('original-writer telemetry can confirm a delayed foreground poll without opening a new live grant',async t=>{
+  for(const [platform,mode] of [['darwin','hardware'],['win32','software']]){
+    const f=fixture(t,{platform});
+    Object.assign(f.resource,{source:platform==='darwin'?'macos-native':'windows-native',cores:8,cpuUsage:.1});
+    f.health.media.liveEncoderMode=async()=>mode;
+    const policy=new LivePreparationPolicy({now:()=>f.now,resources:f.health.resources});
+    const w={observedAt:f.now,mediaMs:20000,bytes:90000,writeLatencyMs:.78,inFlightWriteSince:null};
+    Object.assign(f.room,{roomId:'douyin:123',webRid:'123',platform:'douyin',recordingProgress:w});
+    f.session.room=0;f.settings.set('douyin-session:recording',{webRid:'123'});
+    const step=async({index=true,latency=4,loop=20}={})=>{
+      w.observedAt=f.now+1000;w.mediaMs+=1000;w.bytes+=500;
+      if(index)f.source.duration++;
+      f.ingest.writeLatencyMs=latency;f.monitor.max=loop*1e6;
+      return policy.evaluate(await f.tick());
+    };
+    await f.health.context();await step();
+    for(let i=0;i<30;i++)await step();
+    f.block();await step();
+    const delayed=await step({latency:302,loop:252.45});
+    assert.equal(delayed.urgent,false);assert.equal(delayed.allowed,false);
+    f.block(false);
+    assert.equal((await step({index:false})).reason,'event-loop-pressure');
+    assert.equal(policy.start('recording'),null);
+    assert.equal((await step()).reason,'health-observation');
+    for(let i=0;i<29;i++)assert.equal((await step()).allowed,false);
+    const next=await step();assert.equal(next.allowed,true);assert.ok(!next.catchUp);
+    assert.equal(policy.state('recording').failures,0);
+  }
 });

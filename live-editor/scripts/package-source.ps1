@@ -68,7 +68,7 @@ function Add-Source([string]$source, [string]$relative, [string]$origin) {
          $relative.StartsWith('BililiveRecorder.Web/Models/Rest/Logs/'))) {
         $policyPath = $relative.Replace('/Runtime/', '/SourceRuntime/').Replace('/Logs/', '/LogModels/')
     }
-    $rendererPatch = $relative -ceq 'live-editor/scripts/ass-mask.patch'
+    $rendererPatch = $relative -cin @('live-editor/scripts/ass-mask.patch','live-editor/scripts/x264-mp4.patch')
     if ((!$syntheticFixture -and $policyPath -match $forbidden) -or (!$allowedAsset -and !$rendererPatch -and $extension -notin $textExtensions -and $name -notin $textNames -and $name -notlike 'Dockerfile.*')) {
         $excluded.Add([ordered]@{path=$relative;reason='Private/runtime/build/binary path excluded by source allowlist'})
         return

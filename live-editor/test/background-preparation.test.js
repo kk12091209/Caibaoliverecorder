@@ -517,3 +517,54 @@ test('only an explicit full-session job accelerates automatic publication and sc
   state.prepare=async(_,options)=>{assert.deepEqual(options.ranges,[{start:2,end:8}]);return done;};
   await next.tick();assert.equal(next.status('a').scope,'selection');
 });
+
+test('workbench chat edits keep a completed MP4 quiet across restart, allow undo and explicit preparation',async t=>{
+  const f=await fixture(t),id='after-publish';
+  f.add(id);f.scheduler.enqueue(id);
+  const file=path.join(f.root,'finished.mp4'),capture='existing finished video';
+  await fs.writeFile(file,capture);
+  const data={scope:'full',mode:'danmaku',ranges:[{start:0,end:120}],excluded:[],output:{file,danmakuFile:file}};
+  f.store.run('INSERT INTO jobs(id,session,status,file,mode,data) VALUES(?,?,?,?,?,?)','original',id,'done',file,'danmaku',JSON.stringify(data));
+  await f.scheduler.tick();
+  const custom={id:'custom-00000000-0000-4000-8000-000000000111',time:22,text:'新加的内容',user:'我'};
+  async function change(scheduler,customMessages){
+    f.store.saveEdit(id,{...f.store.edit(id),customMessages});
+    await scheduler.invalidate(id,{keepLayout:true});
+    await scheduler.tick();
+  }
+  // Simulate a quit just after committing the edit, before the API can
+  // notify the scheduler. Restart must preserve the exported version too.
+  f.store.saveEdit(id,{...f.store.edit(id),customMessages:[custom]});
+  const next=await f.restart();await next.tick();
+  assert.equal(next.status(id).status,'exported');assert.equal(next.status(id).reason,'edited');
+  await change(next,[]);
+  assert.equal(next.status(id).reason,'');assert.equal(next.status(id).status,'exported');
+  await change(next,[custom]);
+  assert.deepEqual(f.state.calls,[]);
+  assert.equal(f.store.get("SELECT data FROM jobs WHERE id='original'").data,JSON.stringify(data));
+  assert.equal(await fs.readFile(file,'utf8'),capture);
+  await next.setScope(id,'full');await next.tick();
+  assert.equal(next.status(id).status,'ready');assert.deepEqual(f.state.calls,[id]);
+  await change(next,[{...custom,time:23}]);
+  assert.equal(next.status(id).reason,'edited');
+  await fs.rename(file,file+'.moved');f.state.now+=60001;
+  await next.tick();assert.equal(next.status(id).status,'ready');
+  assert.deepEqual(f.state.calls,[id,id]);
+});
+
+test('an unrelated edit does not abort a verified worker or let its old progress overwrite the new generation',async t=>{
+  const f=await fixture(t),id='unrelated';
+  f.add(id);f.scheduler.enqueue(id);
+  const started=deferred(),finish=deferred();
+  f.state.prepare=async(_,options)=>{started.resolve(options.signal);await finish.promise;return done;};
+  const running=f.scheduler.tick(),signal=await started.promise;
+  f.media.renderer={canFinishAfterEdit:()=>true};
+  const previous=f.store.edit(id),saved=f.store.saveEdit(id,{...previous,customMessages:[
+    {id:'custom-00000000-0000-4000-8000-000000000111',time:82,text:'edit',user:'test'}]});
+  await f.scheduler.invalidate(id,{keepLayout:true,previous,saved});
+  assert.equal(signal.aborted,false);
+  finish.resolve();await running;
+  assert.equal(f.scheduler.status(id).status,'queued');
+  f.state.prepare=null;await f.scheduler.tick();
+  assert.equal(f.scheduler.status(id).status,'ready');
+});

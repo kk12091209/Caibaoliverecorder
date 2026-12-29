@@ -10,13 +10,16 @@ export const missingAutoExport = '找不到原自动导出任务，本场投稿�
 // enqueue may have written the child's marker but not the parent's export ID.
 export function stopAutoPostExport(store, job, {cancelled}) {
   if (!store.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_post_jobs'")) return;
-  store.run(`UPDATE auto_post_jobs SET status=?,export_job=?,error=?
-    WHERE session=? AND (export_job=? OR (export_job IS NULL AND EXISTS (
+  store.run(`UPDATE auto_post_jobs SET status=?,export_job=COALESCE(export_job,?),error=?
+    WHERE session=? AND (export_job=? OR EXISTS (
+      SELECT 1 FROM jobs WHERE id=auto_post_jobs.export_job AND session=auto_post_jobs.session
+        AND CASE WHEN json_valid(data) THEN json_extract(data,'$.pairedCleanId') END=?)
+      OR (export_job IS NULL AND EXISTS (
       SELECT 1 FROM jobs WHERE id=? AND session=auto_post_jobs.session
         AND CASE WHEN json_valid(data) THEN json_extract(data,'$.autoPost') END=auto_post_jobs.session)))
     AND (status IN ('queued','exporting','blocked') OR (status='failed'
       AND (result IS NULL OR (json_valid(result) AND json_extract(result,'$.taskId') IS NULL))))`,
-    cancelled ? 'cancelled' : 'blocked', job.id, cancelled ? '' : missingAutoExport, job.session, job.id, job.id);
+    cancelled ? 'cancelled' : 'blocked', job.id, cancelled ? '' : missingAutoExport, job.session, job.id, job.id, job.id);
 }
 
 // Standalone material libraries do not necessarily have a publisher installed.

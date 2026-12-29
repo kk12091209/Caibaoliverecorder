@@ -79,7 +79,7 @@ test('late packets reflow a whole second with its rate limit, live tracks and im
   assert.equal(f.pipeline.lastLayoutWork.readRows,1);
 });
 
-test('edits may reuse a safe prefix but filter, early edit and explicit resets invalidate it',async t=>{
+test('local text and marker edits preserve the raw track even at the start; filters and explicit resets rebuild it',async t=>{
   const f=await fixture(t),id=f.session.id;
   f.add(Array.from({length:2300},(_,i)=>({id:String(i),time:i/10,text:'消息'+i})));
   f.geometry.highlighted=[];
@@ -98,14 +98,18 @@ test('edits may reuse a safe prefix but filter, early edit and explicit resets i
     assert.ok(f.pipeline.lastLayoutWork.laidOut<=60);
     assert.deepEqual(updated,layoutComments(f.all(),f.geometry));
   }
+  f.geometry.highlighted=['1','2261'];
+  const marked=await f.layout();
+  assert.deepEqual(marked,layoutComments(f.all(),f.geometry));
+  assert.equal(f.pipeline.lastLayoutWork.readRows,2);
+  assert.equal(marked[1000],first[1000]);
   for(const reset of [
-    ()=>{f.geometry.highlighted=['1','2261'];},
     ()=>f.store.run("INSERT INTO danmaku_filters VALUES('2250','repeat')"),
     ()=>f.pipeline.invalidate(id)
   ]){
     reset();
     assert.deepEqual(await f.layout(),layoutComments(f.all(),f.geometry));
-    assert.equal(f.pipeline.lastLayoutWork.readRows,2300);
+    assert.equal(f.pipeline.lastLayoutWork.readRows,2302); // full input plus the two marked originals
   }
 });
 

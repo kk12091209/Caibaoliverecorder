@@ -6,12 +6,24 @@ Original configuration and reported versions are preserved in ffmpeg-versions.tx
 
 Apple silicon packages built with `CAIBO_MAC_ASS_RENDERER=1` also include
 `runtime/ffmpeg/ass/ffmpeg`. This separate FFmpeg 9.0.2 build accelerates
-dense ASS overlays. The Caibo changes to planar mask blending and cache
-limits are in `live-editor/scripts/ass-mask.patch`. The build script
+dense ASS overlays and can composite PNG gift artwork on supported H.264
+recordings. The Caibo changes to planar mask blending and cache
+limits are in `live-editor/scripts/ass-mask.patch`. The v3 helper also
+uses the pinned x264 archive from the inventory below. It is built with
+`--enable-gpl --enable-libx264`. The additional changes in
+`live-editor/scripts/x264-mp4.patch` configure the AVC picture counters
+and header fields for the helper's closed-GOP, stitchable MP4 profile.
+Encoding starts from uncompressed pictures. No published recording is an
+input to the helper. A software-produced block must match the actual
+hardware decoder configuration before the application will accept it.
+
+The build script
 `live-editor/scripts/build-ass-renderer-macos.sh` lists the original source
-archive hashes, configure flags, dependency builds and decoded frame check.
-To rebuild, place the matching FFmpeg, FreeType, HarfBuzz, FriBidi and
-libass archives under `.tools/media-sources` using the names in the script.
+archive hashes, configure flags, dependency builds and decoded frame checks
+for both text and animated icon placement. It verifies the software AVC
+configuration and decodes the output with the stock tool.
+To rebuild, place the matching FFmpeg, FreeType, HarfBuzz, FriBidi, libass and
+x264 archives under `.tools/media-sources` using the names in the script.
 Prepare the standard Mac runtime and run the script with Bash on Apple
 silicon with Xcode command line tools and pkg-config available. The helper
 uses the same source archives and license inventory as the stock tools.

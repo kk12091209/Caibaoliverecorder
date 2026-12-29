@@ -1,17 +1,34 @@
-import { liveSystemResources } from './live-system-resources.js';
+import { limitedLiveDevice, liveSystemResources, measuredLoad, smallLiveDevice, warmHardwareRoom } from './live-system-resources.js';
+import { liveBlockSeconds } from './render-live-state.js';
+import { catchUpPressure, LivePreparationFeedback, observeSoftwareBlock,
+  openingPressure, openingTrial, verifiedOpening } from './live-preparation-feedback.js';
 
 const GiB=1024**3;
 
+// Only a separate recorder clock can prove that the original stream kept
+// advancing while the editor and the index were briefly slow together.
+function canCheckForegroundWriter(c,at) {
+  return c.recordingState==='healthy'&&c.recordingWriteHealthy===true&&c.ingestLagMs===0&&
+    c.writerSource!=null&&Number.isFinite(c.writerAdvancedAt)&&c.writerAdvancedAt>=0&&
+    c.writerAdvancedAt<=at&&at-c.writerAdvancedAt<=1000&&
+    Number.isFinite(c.sourceSeconds)&&c.sourceSeconds>=0&&
+    Number.isFinite(c.writeLatencyMs)&&c.writeLatencyMs>=0&&c.writeLatencyMs<=100&&
+    Number.isFinite(c.indexWriteLatencyMs)&&c.indexWriteLatencyMs>=0&&c.indexWriteLatencyMs<=400&&
+    Number.isFinite(c.loopDelayMs)&&c.loopDelayMs>=0;
+}
+
 export class LivePreparationPolicy {
   constructor({now=Date.now,resources=liveSystemResources({now}),windowMs=60000,budgetMs=18000,
-    healthyMs=30000,sampleMaxAgeMs=30000,tailSeconds=90}={}) {
+    healthyMs=30000,sampleMaxAgeMs=30000,tailSeconds=90,adaptive=true}={}) {
     if(!(windowMs>0&&budgetMs>0&&budgetMs<=windowMs&&healthyMs>=0&&sampleMaxAgeMs>0))throw new Error('Invalid live preparation budget');
     Object.assign(this,{now,resources,windowMs,budgetMs,healthyMs,sampleMaxAgeMs,tailSeconds});
+    this.adaptive=adaptive&&budgetMs===18000&&windowMs===60000;
+    this.nextCatchUpAt=0;
     this.sessions=new Map();this.history=[];this.active=null;this.grant=null;this.nextStartAt=0;this.lastNow=-Infinity;this.evaluation=0;
   }
   state(identity) {
     let state=this.sessions.get(identity);
-    if(!state){state={healthySince:null,failures:0,cooldownUntil:0,fault:null,disabled:false};this.sessions.set(identity,state);}
+    if(!state){state={feedback:new LivePreparationFeedback(),healthySince:null,failures:0,cooldownUntil:0,fault:null,disabled:false};this.sessions.set(identity,state);}
     while(this.sessions.size>16)this.sessions.delete(this.sessions.keys().next().value);
     return state;
   }
@@ -21,75 +38,281 @@ export class LivePreparationPolicy {
       (this.active?Math.max(0,at-Math.max(at-this.windowMs,this.active.startedAt)):0);
   }
   fault(state,reason,at) {
+    state.foregroundStall=null;
     state.healthySince=null;
     if(state.fault)return;
+    state.feedback.fault(reason);
     state.fault=reason;state.failures++;state.cooldownUntil=at+[60000,120000,300000][Math.min(2,state.failures-1)];
-    if(state.failures>=3)state.disabled=true;
+    if(state.failures>=3){state.disabled=true;state.disabledBy??=reason;}
   }
   async evaluate(context={}) {
     const revision=++this.evaluation,at=this.now(),identity=String(context.recordingIdentity||context.sessionId||'');
     this.grant=null;
-    const result=(reason,{allowed=false,urgent=false,retryAfterMs=null}={})=>({allowed,reason,urgent,retryAfterMs,
-      tailSeconds:this.tailSeconds,budgetMs:this.budgetMs,usedMs:this.used(this.now())});
-    if(at<this.lastNow){this.lastNow=at;this.nextStartAt=at+this.windowMs;for(const state of this.sessions.values())state.healthySince=null;return result('clock-changed',{urgent:!!this.active,retryAfterMs:this.windowMs});}
+    const result=(reason,{allowed=false,urgent=false,retryAfterMs=null}={})=>{
+      if(urgent&&this.active?.startupTrial)this.active.proof=null;
+      return {allowed,reason,urgent,retryAfterMs,tailSeconds:this.tailSeconds,
+        budgetMs:this.active?.budgetMs??this.budgetMs,usedMs:this.used(this.now())};
+    };
+    if(at<this.lastNow){
+      this.lastNow=at;this.nextCatchUpAt=this.nextStartAt=at+this.windowMs;
+      for(const state of this.sessions.values()){state.healthySince=null;state.opening=null;state.feedback.reset();}
+      return result('clock-changed',{urgent:!!this.active,retryAfterMs:this.windowMs});
+    }
     this.lastNow=at;
-    if(!identity||context.recordingCount!==1)return result('single-recording-required',{urgent:!!this.active});
+    if(!identity||context.recordingCount!==1){
+      for(const state of this.sessions.values()){state.opening=null;state.feedback.reset();}
+      return result('single-recording-required',{urgent:!!this.active});
+    }
     const state=this.state(identity);
-    if(this.active&&this.active.identity!==identity)return result('recording-changed',{urgent:true});
-    const unsafe=(reason)=>{this.fault(state,reason,this.now());return result(state.disabled?'disabled-for-recording':reason,{urgent:true,retryAfterMs:state.disabled?null:Math.max(0,state.cooldownUntil-this.now())});};
-    if(context.recordingState==='observing'||context.recordingHealthy===undefined){state.healthySince=null;return result('recording-observation',{urgent:!!this.active,retryAfterMs:1000});}
+    state.firstSeen??=at;
+    if(state.opening&&(state.opening.source!==context.writerSource||state.opening.generation!==context.generation||
+       context.softwareAvailable!==true||context.hardwareAvailable))state.opening=null;
+    if(this.active&&(this.active.identity!==identity||this.active.writerSource!==undefined&&
+      context.writerSource!==undefined&&this.active.writerSource!==context.writerSource)){
+      state.feedback.reset();
+      return result('recording-changed',{urgent:true});
+    }
+    const feedback=state.feedback;
+    const unsafe=(reason)=>{
+      // Severe stops also count in the report. Base jobs already have
+      // the incident cooldown and must not pay a second penalty for it.
+      if(this.active)this.active.safetyStop=true;
+      if(this.active?.catchUp)this.active.pressure=true;
+      state.opening=this.adaptive&&!this.active?openingPressure(state,context,reason,at,this.tailSeconds):null;
+      this.fault(state,reason,this.now());
+      if(state.disabled&&!state.opening)return {...result('disabled-for-recording',{urgent:true}),disabledBy:state.disabledBy};
+      return result(reason,{urgent:true,retryAfterMs:Math.max(0,state.cooldownUntil-this.now())});
+    };
+    if(context.recordingState==='observing'||context.recordingHealthy===undefined){feedback.reset();state.healthySince=null;return result('recording-observation',{urgent:!!this.active,retryAfterMs:1000});}
     if(context.recordingHealthy!==true)return unsafe('recording-unhealthy');
-    if(context.recordingWriteHealthy===false)return unsafe('recording-write-pressure');
+    if(context.recordingWriteHealthy===false){
+      // The hard write gate combines both writers. Only attribute a stall
+      // to indexing alone when the original stream has its own good sample.
+      const indexOnly=Number.isFinite(context.writeLatencyMs)&&context.writeLatencyMs>=0&&context.writeLatencyMs<=500&&
+        Number.isFinite(context.indexWriteLatencyMs)&&context.indexWriteLatencyMs>500;
+      return unsafe(indexOnly?'index-pressure':'recording-write-pressure');
+    }
     if(Number.isFinite(context.ingestLagMs)&&context.ingestLagMs>15000)return unsafe('ingest-behind');
-    if(Number.isFinite(context.loopDelayMs)&&context.loopDelayMs>250)return unsafe('event-loop-pressure');
-    if(context.hardwareAvailable!==true){state.healthySince=null;return result('hardware-unavailable',{urgent:!!this.active});}
+    const pending=state.foregroundStall;
+    if(pending){
+      // Nothing can start on a provisional reading. The same writer must
+      // advance both bytes and media, and the index must seal a later time.
+      if(this.active||at<pending.at||at-pending.at>5000||!canCheckForegroundWriter(context,at)||
+        context.writerSource!==pending.source||context.generation!==pending.generation||
+        context.sourceSeconds<pending.seconds||context.loopDelayMs>250)return unsafe('event-loop-pressure');
+      if(context.writerAdvancedAt<=pending.at||context.sourceSeconds===pending.seconds||
+        context.indexWriteLatencyMs>150||context.loopDelayMs>100)
+        return result('event-loop-pressure',{retryAfterMs:1000});
+      state.foregroundStall=null;
+    }
+    if(Number.isFinite(context.loopDelayMs)&&context.loopDelayMs>250){
+      // A repeated stall or one during work keeps the full incident policy.
+      const isolated=!this.active&&context.loopDelayMs<=500&&context.recordingState==='healthy'&&
+        context.recordingWriteHealthy===true&&context.ingestLagMs===0&&
+        Number.isFinite(context.writeLatencyMs)&&context.writeLatencyMs>=0&&context.writeLatencyMs<=100&&
+        Number.isFinite(context.indexWriteLatencyMs)&&context.indexWriteLatencyMs>=0&&
+        at-(state.lastStallAt??-Infinity)>=30000;
+      state.lastStallAt=at;feedback.reset();
+      if(!isolated)return unsafe('event-loop-pressure');
+      state.healthySince=null;
+      if(context.indexWriteLatencyMs>150){
+        if(context.foreground!==true||state.disabled||!canCheckForegroundWriter(context,at))
+          return unsafe('event-loop-pressure');
+        state.foregroundStall={at,source:context.writerSource,generation:context.generation,seconds:context.sourceSeconds};
+        return result('event-loop-pressure',{retryAfterMs:1000});
+      }
+      state.resumeAt=at+Math.max(this.healthyMs,5000);
+      return result('event-loop-pressure',{retryAfterMs:state.resumeAt-at});
+    }
+    if(context.foreground){
+      if(state.opening)state.opening.window=null;
+      feedback.reset();return result('foreground',{urgent:!!this.active,retryAfterMs:1000});
+    }
+    const software=context.hardwareAvailable!==true&&context.softwareAvailable===true;
+    if(context.hardwareAvailable!==true&&!software){state.healthySince=null;return result(context.resourceWait||'hardware-unavailable',{urgent:!!this.active});}
+    if(state.software!==software){
+      state.software=software;state.healthySince=null;feedback.reset();
+      if(this.active)return result('encoder-changed',{urgent:true});
+    }
     let resource;
     try{resource=await this.resources();}catch{state.healthySince=null;return result('resources-unavailable',{urgent:!!this.active});}
     if(revision!==this.evaluation)return result('superseded',{retryAfterMs:1000});
     const checked=this.now();
+    // Budget the grant from the writer snapshot, including any async power
+    // check. A slow system helper must never refresh an old writer decision.
+    const writerAt=context.writerCheckedAt??at;
+    if(!Number.isFinite(writerAt)||writerAt>checked||checked-writerAt>1000){
+      feedback.reset();
+      return result('recording-observation',{urgent:!!this.active,retryAfterMs:1000});
+    }
     if(!resource?.supported||!Number.isFinite(resource.sampledAt)||resource.sampledAt>checked+1000||checked-resource.sampledAt>this.sampleMaxAgeMs){
       state.healthySince=null;return result(resource?.reason||'resources-stale',{urgent:!!this.active});
     }
     if(resource.acPower!==true||resource.lowPowerMode!==false){state.healthySince=null;return result('power-saving',{urgent:!!this.active});}
-    if(!['nominal','fair','serious','critical'].includes(resource.thermal)){state.healthySince=null;return result('thermal-unavailable',{urgent:!!this.active});}
+    const windows=resource.source==='windows-native',small=limitedLiveDevice(resource);
+    if(smallLiveDevice(resource)){state.healthySince=null;return result('small-device',{urgent:!!this.active});}
+    if((windows||resource.source==='macos-native'||software)&&!measuredLoad(resource)){state.healthySince=null;return result('cpu-observation',{urgent:!!this.active,retryAfterMs:10000});}
+    if(windows&&context.ingestLagMs>5000)return unsafe('ingest-behind');
+    if(resource.cpuUsage>.9&&this.active)return unsafe('cpu-pressure');
+    if(!windows&&!['nominal','fair','serious','critical'].includes(resource.thermal)){state.healthySince=null;return result('thermal-unavailable',{urgent:!!this.active});}
     if(resource.thermal==='serious'||resource.thermal==='critical')return unsafe('thermal-pressure');
-    if(!Number.isFinite(resource.totalMemoryBytes)||resource.totalMemoryBytes<8*GiB){state.healthySince=null;return result('small-device',{urgent:!!this.active});}
     if(!Number.isFinite(resource.availableMemoryBytes)) {state.healthySince=null;return result('memory-unavailable',{urgent:!!this.active});}
-    if(resource.availableMemoryBytes<Math.max(2*GiB,resource.totalMemoryBytes*.15))return unsafe('memory-pressure');
-    // Fair thermal state and busy CPU are ordinary pauses. Starting more work
-    // would increase heat/load, but this is not a recording fault or a retry.
-    if(resource.thermal!=='nominal'||(Number.isFinite(resource.cpuUsage)&&resource.cpuUsage>.70)){
-      state.healthySince=null;return result(resource.thermal!=='nominal'?'thermal-warm':'cpu-busy',{retryAfterMs:10000});
+    if(resource.availableMemoryBytes<Math.max((windows?3:2)*GiB,resource.totalMemoryBytes*(windows ? .2 : .15)))return unsafe('memory-pressure');
+    // Start with ample headroom. Once a job is running its own CPU cost is
+    // included in the next sample, so use a separate stop threshold. Losing
+    // headroom yields the worker without counting a recorder failure.
+    const pause=(reason,urgent=true)=>{
+      if(state.opening?.window)state.opening.window.quiet=null;
+      if(this.active?.startupTrial)urgent=true;
+      // Keep the writer's initial 30 s observation. A transient index/CPU
+      // spike asks for another 5 s of headroom, not a brand-new recording.
+      if(this.active){
+        this.active.proof=null;
+        if(urgent)this.active.pressure=true;
+      }
+      // The CPU reading averages the last 10 s and may include the job that
+      // just ended. An idle poll can still prove the writer is advancing.
+      // Keep the verified queue, never the grant. The normal pause and a
+      // fresh, stricter load check still apply before every acceleration.
+      const idleLoad=!this.active&&state.healthySince!==null&&feedback.pending>0&&
+        (reason==='cpu-busy'||reason==='thermal-warm'&&!software&&resource.cpuUsage>.4)&&
+        resource.cpuUsage<=.5&&resource.availableMemoryBytes>=3.5*GiB;
+      if(idleLoad){
+        // A ten-second CPU sample may still cover the previous encode.
+        // Wait for a new low reading. Persistent load discards the bonus.
+        if(checked-feedback.lastCompleted>12000)feedback.sustained=0;
+        feedback.indexRecheck=null;
+        feedback.observe(context,checked,resource);
+      }else if(software&&!this.active&&reason==='index-pressure')feedback.pauseIndex(context,checked);
+      else feedback.clearWork();
+      state.resumeAt=checked+5000;
+      return result(reason,{urgent:urgent&&!!this.active,retryAfterMs:5000});
+    };
+    if(this.active?.catchUp||this.active?.startupTrial){
+      const pressure=catchUpPressure(context,resource,checked,this.active);
+      if(pressure)return pause(pressure);
+    }
+    const warm=!windows&&resource.thermal==='fair';
+    if(software){
+      if(warm)return pause('thermal-warm');
+      if(resource.availableMemoryBytes<3*GiB)return pause('memory-pressure');
+      if(context.recordingWriteHealthy!==true||!Number.isFinite(context.writeLatencyMs)||context.writeLatencyMs>150)
+        return pause('recording-write-pressure');
+      if(!Number.isFinite(context.loopDelayMs)||context.loopDelayMs>200)return pause('event-loop-pressure');
+      if(!Number.isFinite(context.ingestLagMs)||context.ingestLagMs>2000)return pause('ingest-behind');
+      if(!Number.isFinite(context.indexWriteLatencyMs)||context.indexWriteLatencyMs>400)return pause('index-pressure');
+      if(resource.cpuUsage>(this.active ? .78 : small ? .25 : .35))return pause('cpu-busy');
+      // A single slow index fsync can coincide with a healthy, advancing
+      // writer. Defer new work immediately. A second slow sample stops it.
+      if(context.indexWriteLatencyMs>150||context.loopDelayMs>100){
+        state.slowSince??=checked;
+        return pause(context.indexWriteLatencyMs>150?'index-pressure':'event-loop-pressure',checked-state.slowSince>=750);
+      }
+      state.slowSince=null;
+    }else if(warm){
+      if(!this.active&&!warmHardwareRoom(resource))return pause('thermal-warm');
+      if(this.active&&(resource.cpuUsage>.78||resource.availableMemoryBytes<3*GiB))return pause('cpu-busy');
+    }else if(small&&resource.cpuUsage>(this.active ? .78 : .45)){
+      return pause('cpu-busy');
+    }else if(Number.isFinite(resource.cpuUsage)&&resource.cpuUsage>(windows ? .60 : .70)){
+      return pause('cpu-busy',false);
     }
     state.fault=null;
-    if(state.disabled)return result('disabled-for-recording',{urgent:!!this.active});
-    if(checked<state.cooldownUntil){state.healthySince=null;return result('recovery-cooldown',{retryAfterMs:state.cooldownUntil-checked});}
-    if(state.healthySince===null)state.healthySince=checked;
-    if(checked-state.healthySince<this.healthyMs)return result('health-observation',{retryAfterMs:this.healthyMs-(checked-state.healthySince)});
-    if(context.foreground)return result('foreground',{retryAfterMs:1000});
-    if(context.sourceReady!==true)return result('source-not-ready',{retryAfterMs:1000});
-    if(this.active)return result('already-processing',{retryAfterMs:1000});
-    const used=this.used(checked);
-    if(checked<this.nextStartAt||used>=this.budgetMs){
-      const windowWait=used>=this.budgetMs?Math.max(1000,(this.history[0]?.start??checked)+this.windowMs-checked+1000):0;
-      return result('work-budget',{retryAfterMs:Math.max(1000,this.nextStartAt-checked,windowWait)});
+    let restart=null;
+    if(state.disabled){
+      if(this.active?.startupTrial){
+        observeSoftwareBlock(this.active,context,resource,checked);
+        if(!this.active.proof||checked-this.active.startedAt>=20000)return pause('disabled-for-recording');
+        return result('already-processing',{retryAfterMs:1000});
+      }
+      if(!state.opening||state.failures!==3||!software)
+        return {...result('disabled-for-recording',{urgent:!!this.active}),disabledBy:state.disabledBy};
+      if(checked>=state.cooldownUntil)restart=openingTrial(state.opening,context,resource,checked,revision);
+      if(!restart)return {...result('recovery-cooldown',{retryAfterMs:Math.max(1000,state.cooldownUntil-checked)}),
+        disabledBy:state.disabledBy};
+      state.healthySince=state.opening.window.quiet;
     }
-    this.grant={identity,at:checked};return result('ready',{allowed:true,retryAfterMs:0});
+    if(checked<state.cooldownUntil){state.healthySince=null;return result('recovery-cooldown',{retryAfterMs:state.cooldownUntil-checked});}
+    if(state.healthySince===null){state.healthySince=checked;feedback.reset();}
+    if(this.active)feedback.indexRecheck=null;
+    feedback.observe(context,checked,resource);
+    if(checked-state.healthySince<this.healthyMs)return result('health-observation',{retryAfterMs:this.healthyMs-(checked-state.healthySince)});
+    if(!this.active&&checked<feedback.baseAfter)return result('recovery-cooldown',{retryAfterMs:feedback.baseAfter-checked});
+    if(!this.active&&checked<state.resumeAt)return result('health-observation',{retryAfterMs:state.resumeAt-checked});
+    if(this.active){
+      if(this.adaptive&&software)observeSoftwareBlock(this.active,context,resource,checked);
+      return result('already-processing',{retryAfterMs:1000});
+    }
+    // A single live worker reads sealed media at a bounded rate. Keep the
+    // original picture, cadence and cache profile. Large inputs can wait.
+    const pace=software?{mode:'software',readRate:small?1:resource.cores<8?1.5:2.5,
+      maxPixels:small||resource.cores<8?1280*720:1920*1080}:
+      small||warm?{mode:'hardware',readRate:small?2:4,maxPixels:1920*1080}:null;
+    // Keep the same hardware grid across cool/warm transitions. A short
+    // job can finish and publish before the recorder is stopped.
+    const blockSeconds=liveBlockSeconds(pace,60,measuredLoad(resource));
+    if(context.sourceReady!==true||context.sourceSeconds<this.tailSeconds+blockSeconds)
+      return result('source-not-ready',{retryAfterMs:1000});
+    const catchUp=!restart&&this.adaptive&&feedback.canCatchUp(context,resource,checked,{software,small});
+    // Neither the last nor the next grant can borrow a larger allowance
+    // from its neighbour. A shrinking backlog or rising load reinstates
+    // the longer rest before the next block, even after a fast success.
+    const proof=restart||(catchUp&&software?feedback.softwareTrial(context,resource,checked):null);
+    const standard=catchUp?(small?20000:software||warm?22000:24000):this.budgetMs;
+    const budgetMs=standard+(proof?.bonus||0);
+    const used=this.used(checked),last=this.history.at(-1);
+    const repay=last?.shortened?last.start+(last.end-last.start)*this.windowMs/budgetMs:0;
+    const notBefore=catchUp?Math.max(this.nextCatchUpAt,repay):this.nextStartAt;
+    if(checked<notBefore||used>=budgetMs){
+      const windowWait=used>=budgetMs?Math.max(1000,(this.history[0]?.start??checked)+this.windowMs-checked+1000):0;
+      return {...result('work-budget',{retryAfterMs:Math.max(1000,notBefore-checked,windowWait)}),budgetMs};
+    }
+    const selected=feedback.pace(pace,catchUp,!!restart);
+    const shortened=budgetMs>standard;
+    this.grant={identity,at:writerAt,writerSource:context.writerSource,notBefore,blockSeconds,budgetMs,catchUp,small,
+      thermal:resource.thermal,proof,shortened,startupTrial:!!restart};
+    return {...result('ready',{allowed:true,retryAfterMs:0}),blockSeconds,budgetMs,
+      ...(catchUp?{catchUp:true}:{}),...(selected?{pace:selected}:{})};
   }
   start(identity) {
-    const at=this.now();identity=String(identity);
-    if(this.active||!this.grant||this.grant.identity!==identity||at<this.grant.at||at-this.grant.at>1000||at<this.nextStartAt||this.used(at)>=this.budgetMs)return null;
-    const token={identity,startedAt:at};this.active=token;this.grant=null;return token;
+    const at=this.now(),grant=this.grant;identity=String(identity);
+    if(this.active||!grant||grant.identity!==identity||at<grant.at||at-grant.at>1000||
+      at<grant.notBefore||this.used(at)>=grant.budgetMs)return null;
+    if((grant.shortened||grant.startupTrial)&&
+       (at-grant.proof.writerAt>1000||at-grant.proof.indexAt>3000||at-grant.proof.cpuAt>12000))return null;
+    const state=this.state(identity);
+    state.attempted=true;state.opening=null;
+    const token={...grant,startedAt:at};this.active=token;this.grant=null;return token;
   }
-  finish(token,{outcome='success',elapsedMs}={}) {
+  finish(token,{outcome='success',elapsedMs,completedSeconds,pendingSeconds}={}) {
     if(!token||token!==this.active)return false;
     const at=this.now(),duration=Math.max(0,at-token.startedAt,Number.isFinite(elapsedMs)?elapsedMs:0);
     this.active=null;this.grant=null;
-    this.history.push({start:at-duration,end:at});
+    this.history.push({start:at-duration,end:at,shortened:token.shortened});
     // A block may exceed its allowance; charge every millisecond, including
     // cancellation, and repay the overrun through rest rather than redoing it.
-    this.nextStartAt=Math.max(at,token.startedAt+duration*this.windowMs/this.budgetMs);
-    if(outcome==='failure')this.fault(this.state(token.identity),'processing-failed',at);
+    this.nextStartAt=Math.max(this.nextStartAt,at,token.startedAt+duration*this.windowMs/this.budgetMs);
+    const state=this.state(token.identity);
+    if(token.startupTrial){
+      // The stop stays latched during the trial. Only one whole published
+      // block can retire a single opening incident. No shortened rests.
+      if(outcome==='success'&&state.disabled&&state.failures===3&&!state.fault&&
+         verifiedOpening(token,at,duration,completedSeconds,pendingSeconds)){
+        state.disabled=false;state.disabledBy=null;state.failures--;state.healthySince=null;
+        state.feedback.recoverOpening();token.recovered=true;
+      }
+      this.nextCatchUpAt=this.nextStartAt;this.used(at);return true;
+    }
+    if(outcome==='success'&&!state.disabled&&!state.fault){
+      if(state.feedback.finish(at,completedSeconds,pendingSeconds,token,duration))state.failures--;
+    }else{
+      state.feedback.clearWork();
+      if(token.pressure&&outcome==='interrupted')state.feedback.interrupted(at,token);
+    }
+    // If pressure returns, the full base rest applies even to a fast unit.
+    this.nextCatchUpAt=token.catchUp&&state.feedback.units?
+      Math.max(at,token.startedAt+duration*this.windowMs/token.budgetMs):this.nextStartAt;
+    if(outcome==='failure')this.fault(state,'processing-failed',at);
     this.used(at);return true;
   }
 }

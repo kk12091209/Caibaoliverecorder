@@ -60,7 +60,7 @@ function rebuild(reset = false) {
   if (!context) return;
   context.font = fontAt(geometry.size);
   layout = layoutDanmaku(props.messages.map(m=>({...applyMessageEdit(m,props.messageEdits),highlighted:props.highlighted?.has(m.id)===true})), {
-    width, height, clipTop:geometry.clipTop,clipBottom:geometry.clipBottom,fontSize:geometry.size,lineHeight:geometry.lineHeight,top:geometry.top,maxLanes:geometry.lanes,exportLayout:true,font:props.font,duration:danmakuDuration(props.style),previous: reset ? new Map() : layout,
+    width, height, clipTop:geometry.clipTop,clipBottom:geometry.clipBottom,fontSize:geometry.size,lineHeight:geometry.lineHeight,top:geometry.top,maxLanes:geometry.lanes,exportLayout:true,localHighlights:true,font:props.font,duration:danmakuDuration(props.style),previous: reset ? new Map() : layout,
     highlightStyle:props.highlightStyle,
     measure(text,size) {
       const key=size+':'+text,existing = measured.get(key);

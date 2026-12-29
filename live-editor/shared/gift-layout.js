@@ -249,14 +249,23 @@ export function giftOpacity(item,time) {
   return Math.max(0,Math.min(1,(time-item.start)/.12,(item.end-time)/GIFT_FADE_SECONDS));
 }
 
-export function giftTimeline(events, width, height, style, { cameraEvents = [], recordingStyle, cameraSizeAt, outlineSuperChats = true } = {}) {
+export function giftTimeline(...args) {
+  const steps=giftTimelineSteps(...args);
+  for(;;){const result=steps.next();if(result.done)return result.value;}
+}
+
+// Preview drains immediately. Server renders can yield between batches so a
+// large gift history cannot monopolize the thread that also services writers.
+export function* giftTimelineSteps(events, width, height, style, { cameraEvents = [], recordingStyle, cameraSizeAt, outlineSuperChats = true } = {}) {
   const metrics = giftMetrics(width,height,style);
   const changes = new Map();
   const add = (time, item) => {
     if (!changes.has(time)) changes.set(time,[]);
     if (item) changes.get(time).push(item);
   };
+  let scanned=0;
   for (const event of events) {
+    if(++scanned%256===0)yield;
     if (!['gift','sc','guard'].includes(event.type) || !Number.isFinite(event.time)) continue;
     const normalized = card(event, metrics, outlineSuperChats);
     const middle = event.type === 'guard' && event.platform === 'bilibili' && style.guardPosition === 'top-center';
@@ -280,6 +289,7 @@ export function giftTimeline(events, width, height, style, { cameraEvents = [], 
   const queue = {gift:[],sc:[],guard:[]}, track = [];
   const cuts = [...changes.keys()].sort((a,b)=>a-b);
   for (let index=0;index+1<cuts.length;index++) {
+    if(index&&index%256===0)yield;
     const start = cuts[index], end = cuts[index+1];
     for (const key of Object.keys(queue)) queue[key] = queue[key].filter(item=>item.end>start);
     for (const item of changes.get(start).sort((a,b)=>String(a.entry.id).localeCompare(String(b.entry.id)))) {

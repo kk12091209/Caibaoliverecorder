@@ -132,3 +132,29 @@ test('采集健康快照反映实际索引推进和写入耗时，空轮询不�
   assert.equal(idle.unreadBytes,0);assert.equal(idle.lastProgressAt,progress.lastProgressAt);assert.ok(idle.lastIngestAt>progress.lastIngestAt);
   assert.equal(ingest.healthSnapshot('unknown'),null);
 });
+
+test('one closed source audit gives the exact independent block proofs including offset cuts and preroll',async t=>{
+  const fixture=await setup(t,{seconds:25}),{store,source}=fixture;
+  const points=[[0,.6],[1.001,7.15],[7.2,13.8],[14,17.5],[18,23.2],[23.7,24.5]];
+  const children=()=>points.map(([from,to])=>({from,to}));
+  const live=children();
+  await stableSourceFingerprint(store,source,0,24.5,live);
+  assert.ok(live.every(c=>!c.fingerprint));
+  await finish(fixture);
+  const expected=await Promise.all(points.map(args=>stableSourceFingerprint(store,source,...args)));
+  for(const pass of ['chunks','direct']){
+    if(pass==='direct')await compact(fixture);
+    const jobs=children();
+    const overall=await stableSourceFingerprint(store,source,0,24.5,jobs);
+    assert.ok(overall);
+    assert.deepEqual(jobs.map(c=>c.fingerprint),expected);
+    assert.equal(overall,await stableSourceFingerprint(store,source,0,24.5));
+    const outside=children();await stableSourceFingerprint(store,source,7.2,17.5,outside);
+    assert.deepEqual(outside.map(c=>c.fingerprint),[undefined,undefined,expected[2],expected[3],undefined,undefined]);
+  }
+  const invalid=children();
+  store.run('UPDATE keyframes SET offset=offset+1 WHERE source=? AND seq=0',source.id);
+  await assert.rejects(stableSourceFingerprint(store,source,0,24.5,invalid),{code:'PREP_SOURCE_STALE'});
+  assert.ok(invalid.every(value=>!value.fingerprint));
+  assert.equal(sourceReaderCount(store,source.id),0);
+});

@@ -543,16 +543,22 @@ export class FlvRecorder {
           this.store.diagnostics?.record(this.label+'录制恢复',`房间 ${room.webRid}：${recoverable.message} ${delay/1000} 秒后重新查询直播地址。`,{level:'警告'});
         }
         clearTimeout(room.recoveryTimer);
-        const timer=setTimeout(async()=>{
-          // A concurrent scan may already have taken its snapshot of due rooms.
-          if(this.polling)await this.polling.catch(()=>{});
-          if(room.recoveryTimer!==timer)return;
-          room.recoveryTimer=null;
-          if(!this.closed&&!this.paused&&!room.active&&this.entries.get(room.webRid)===room&&this.wanted(room)){
+        const scheduleRetry=wait=>{
+          const timer=setTimeout(async()=>{
+            // A concurrent scan may already have taken its snapshot of due rooms.
+            if(this.polling)await this.polling.catch(()=>{});
+            if(room.recoveryTimer!==timer)return;
+            room.recoveryTimer=null;
+            if(this.closed||this.paused||room.active||this.entries.get(room.webRid)!==room||!this.wanted(room))return;
+            // The timer clock can fire before the wall-clock retry deadline.
+            // Keep the remaining delay without consuming another backoff step.
+            const remaining=room.retryAt-this.now();
+            if(remaining>0)return scheduleRetry(Math.min(30000,Math.ceil(remaining)));
             room.nextPoll=0;void this.poll().catch(error=>this.reportPollError(error));
-          }
-        },delay);
-        room.recoveryTimer=timer;timer.unref?.();
+          },wait);
+          room.recoveryTimer=timer;timer.unref?.();
+        };
+        scheduleRetry(delay);
       }
     }
   }

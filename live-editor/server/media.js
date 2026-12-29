@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { sourceStream } from './source-stream.js';
-import { readSeamOverlay } from './overlay-seams.js';
+import { snapshotGifts } from './gift-export.js';
 import { recordingSeamKey } from './recording-seams.js';
 import { sourceExportPlan, connectedClip, clipPreroll, exportSegments, availableSegments } from './export-plan.js';
 import { validateRanges } from './store.js';
@@ -15,7 +15,9 @@ import { outputSpan, reserveClip, reserveFull, clipFile } from './output-names.j
 import { detectExportEncoder, softwareEncoder } from './export-encoding.js';
 import { TemporaryWorkspaces } from './temp-workspaces.js';
 import { deferOrphanCleanup, temporaryCleanupOptions } from './storage-cleanup.js';
+import { runSpareCopy } from './export-overlap.js';
 import { ExportPublication } from './export-publication.js';
+import { exportMetrics } from './export-metrics.js';
 import { stopAutoPostExport } from './publication-cleanup.js';
 import { RenderCache } from './render-cache.js';
 import { RenderPipeline, presentationSegments, CPU_EXPORT_ROUTE, CPU_CHECKPOINT_SECONDS, hashRender } from './render-plan.js';
@@ -30,8 +32,7 @@ import { MediaScheduler } from './media-scheduler.js';
 import { IdleRenderPolicy } from './idle-render-policy.js';
 import { ExportCheckpoints } from './export-checkpoints.js';
 import { retryMedia as retryMediaWork, mediaFailure } from './media-retry.js';
-import { freezeGiftArt, savedAppearance } from './gift-appearance.js';
-import { giftHistoryStart, giftMessages } from './gifts.js';
+import { savedAppearance } from './gift-appearance.js';
 import { prepareSuperChats } from './super-chat-history.js';
 import { GIFT_LAYOUT_VERSION, savedGiftStyle } from '../shared/gifts.js';
 import { savedHighlightStyle } from '../shared/highlight-style.js';
@@ -78,6 +79,8 @@ export class Media {
     }});
   }
   async exportWorkspace(job,details){
+    const operation=this.exportContext?.getStore();
+    if(operation)operation.route=details.route;
     this.store.exportCheckpoints=this.checkpoints;
     const sources=this.store.sources(job.session);
     const temporary=async()=>{const directory=await this.temporaryDirectory('bili-export-',job.session);return {directory,run:(_key,work)=>this.retryMedia(work),finish:()=>this.temporaryWorkspaces.finish(directory)};};
@@ -107,7 +110,9 @@ export class Media {
     if(job.gifts?.length)snapshot.push(job.gifts,job.giftIcons);
     if(job.giftLayoutVersion)snapshot.push(job.giftLayoutVersion,job.giftStyle,job.giftCameras);
     const checkpoint=await this.checkpoints.open(job,hashRender([details.route,details.encoder,details.profile,details.comments,inputs,snapshot]));
-    job.processingRecovery.route=details.route;this.persistExportJob(job);return checkpoint;
+    job.processingRecovery.route=details.route;
+    if(details.profile?.reorderFrames)job.processingRecovery.reorderFrames=details.profile.reorderFrames;
+    this.persistExportJob(job);return checkpoint;
   }
   async cancelExport(id) {
     const row=this.store.get('SELECT * FROM jobs WHERE id=?',id);
@@ -141,16 +146,18 @@ export class Media {
     const operation={job,controller:new AbortController(),done:null,started:performance.now(),stages:{}};
     this.exportOperations.set(job.id,operation);
     operation.done=this.exportContext.run(operation,()=>Promise.resolve().then(()=>{this.assertExportActive();return this.performExportJob(job);}))
-      .catch(error=>{if(operation.yielded)error.automaticYield=true;throw error;})
+      .catch(error=>{operation.failed=true;if(operation.yielded)error.automaticYield=true;throw error;})
       .finally(async()=>{
         const handoff=this.preparationHandoffs?.get(job.id);this.preparationHandoffs?.delete(job.id);await handoff?.release(job.id);
         if(operation.controller.signal.aborted&&!operation.yielded&&!this.suspendedJobs?.has(job.id)&&job.processingRecovery)
           await this.checkpoints?.discard(job).catch(()=>{});
         this.exportOperations.delete(job.id);
-        job.performance={elapsedMs:Math.round(performance.now()-operation.started),stages:operation.stages};
         // Timing is diagnostic metadata; it must never mask an export failure
         // (including a call rejected before it has a persisted job id).
         try {
+          const {metrics,summary}=exportMetrics(job,operation);
+          job.performance=metrics;
+          this.store.diagnostics?.record?.('导出性能',summary,{important:true});
           const row=typeof job.id==='string'?this.store.get('SELECT data FROM jobs WHERE id=?',job.id):null;
           if(typeof row?.data==='string'){const saved=JSON.parse(row.data);saved.performance=job.performance;this.store.run('UPDATE jobs SET data=? WHERE id=?',JSON.stringify(saved),job.id);}
         } catch { /* Shutdown or a removed job can make diagnostics unavailable. */ }
@@ -186,10 +193,11 @@ export class Media {
   prepareNext(id,options={}){
     if(this.closed)return Promise.reject(Object.assign(new Error('后台预处理已停止。'),{name:'AbortError'}));
     if(this.preparationCalls.has(id))return this.preparationCalls.get(id);
-    const operation={started:performance.now(),stages:{},live:!!options.live,automatic:!!options.automatic};
+    const operation={started:performance.now(),stages:{},live:!!options.live,automatic:!!options.automatic,
+      onLiveFrames:options.live?options.onLiveFrames:undefined};
     const signal=options.signal?AbortSignal.any([options.signal,this.preparationShutdown.signal]):this.preparationShutdown.signal;
     const task=this.preparationContext.run(operation,()=>Promise.resolve().then(()=>this.renderer.prepareNext(id,{...options,signal})))
-      .then(result=>({...result,performance:{elapsedMs:Math.round(performance.now()-operation.started),stages:operation.stages,policy:operation.policy}}))
+      .then(result=>({...result,...(operation.patchCount?{patchCount:operation.patchCount,patchSeconds:operation.patchSeconds}:{}),performance:{elapsedMs:Math.round(performance.now()-operation.started),stages:operation.stages,policy:operation.policy}}))
       .finally(()=>{this.preparationCalls.delete(id);this.preparationMetrics.set(id,{elapsedMs:Math.round(performance.now()-operation.started),stages:operation.stages,policy:operation.policy});while(this.preparationMetrics.size>8)this.preparationMetrics.delete(this.preparationMetrics.keys().next().value);});
     this.preparationCalls.set(id,task);return task;
   }
@@ -202,14 +210,26 @@ export class Media {
   invalidatePreparation(id,options){this.renderer.invalidate(id,options);}
   discardPendingPreparation(id){return this.renderCache.dropPending(entry=>!id||entry.spec.sessionId===id);}
   async liveHardwareAvailable(){
-    if(this.closed||this.exportAcceleration==='software')return false;
-    // The tiny real encoder probe uses the same bounded, low-priority lane.
-    // Its result is shared with exports; a listed but unusable GPU is not enough.
+    return await this.liveEncoderMode({allowSoftware:false})==='hardware';
+  }
+  async liveEncoderMode({allowSoftware=true}={}){
+    if(this.closed||(!allowSoftware&&this.exportAcceleration==='software'))return null;
+    // Use the same bounded low-priority lane and the export encoder actually
+    // selected on this device. A failed GPU probe alone never grants CPU work.
+    const operation={started:performance.now(),stages:{},live:true};
     try {
-      const operation={started:performance.now(),stages:{},live:true};
-      const encoder=await this.preparationContext.run(operation,()=>this.renderer.encoder({background:true,signal:this.preparationShutdown.signal}));
-      return !this.closed&&encoder.hardware===true&&['h264_videotoolbox','h264_nvenc','h264_qsv','h264_amf'].includes(encoder.id);
-    }catch{return false;}
+      return await this.preparationContext.run(operation,async()=>{
+        const shutdown=this.preparationShutdown.signal;
+        const encoder=await this.renderer.encoder({background:true,signal:shutdown});
+        if(this.closed)return null;
+        if(encoder.hardware===true&&['h264_videotoolbox','h264_nvenc','h264_qsv','h264_amf'].includes(encoder.id))return 'hardware';
+        if(!allowSoftware||encoder.hardware!==false||encoder.id!=='libx264'||this.idlePolicy.threads>2)return null;
+        const signal=AbortSignal.any([shutdown,AbortSignal.timeout(3000)]);
+        await this.process(['-readrate','1','-f','lavfi','-i','color=c=black:size=160x90:rate=30',
+          '-frames:v','2','-an','-c:v','libx264','-threads','1','-f','null','-'],{background:true,signal});
+        return signal.aborted||this.closed?null:'software';
+      });
+    }catch{return null;}
   }
   // Preview and audio analysis can run beside preparation. Cleanup still uses
   // the default broad check, so their readers/processes remain protected.
@@ -226,8 +246,8 @@ export class Media {
   allowSession(id) {const count=this.blockedSessions.get(id)||0;if(count>1)this.blockedSessions.set(id,count-1);else this.blockedSessions.delete(id);}
   temporaryDirectory(prefix, sessionId) { return this.temporaryWorkspaces.create(prefix, sessionId); }
   cleanupStaleTemporary() { return this.temporaryWorkspaces.cleanupStale(); }
-  spawnTracked(executable,args,options,directory) {
-    return spawnTracked(this,executable,args,options,directory);
+  spawnTracked(executable,args,options,directory,registerLive) {
+    return spawnTracked(this,executable,args,options,directory,registerLive);
   }
   schedulingLane(kind) {
     const operation=this.exportContext?.getStore()||this.preparationContext?.getStore();
@@ -238,9 +258,15 @@ export class Media {
     if(this.closed)return Promise.reject(new Error('视频服务已关闭。'));
     this.scheduler??=new MediaScheduler({recording:()=>this.isRecording?.()===true,automaticAllowed:()=>this.canStartAutomaticMedia(),
       backgroundLimit:()=>Math.max(1,...[...(this.backgroundBatches||[])].map(batch=>batch.capacity)),
+      automaticLimit:()=>Math.max(1,...[...this.backgroundBatches,...this.foregroundBatches].map(batch=>batch.capacity)),
       foregroundLimit:()=>Math.max(2,...[...(this.foregroundBatches||[])].map(batch=>batch.capacity))});
     const operation=this.exportContext?.getStore()||this.preparationContext?.getStore();
-    return this.scheduler.run(this.schedulingLane(kind),signal,work,({waitMs,workMs})=>{
+    const tracked=operation&&stage==='render'?async()=>{
+      operation.rendering=(operation.rendering||0)+1;
+      operation.peak=Math.max(operation.peak||0,operation.rendering);
+      try{return await work();}finally{operation.rendering--;}
+    }:work;
+    return this.scheduler.run(this.schedulingLane(kind),signal,tracked,({waitMs,workMs})=>{
       if(!operation)return;
       const timings=operation.stages[stage]??={count:0,waitMs:0,workMs:0};
       timings.count++;timings.waitMs+=Math.round(waitMs);timings.workMs+=Math.round(workMs);
@@ -248,6 +274,8 @@ export class Media {
   }
   process(args, options={}) {
     const signal=combinedSignal(this,options.signal),{background,interactive}=options;
+    if(options.spareCopy)return runSpareCopy(this,args,{...options,signal});
+    if(interactive)this.spareCopy?.abort();
     return this.scheduled(interactive?'interactive':background?'background':'foreground',signal,
       ()=>{
         options.parallelAss?.checkStart();
@@ -268,9 +296,9 @@ export class Media {
     signal=this.exportSignal(signal);
     return this.scheduled('foreground',signal,()=>this.probeInternal(file,{signal,kind:'audio'}),'probe');
   }
-  async probePackets(file,{signal}={}) {
+  async probePackets(file,{signal,background=false}={}) {
     signal=this.exportSignal(signal);
-    return this.scheduled('foreground',signal,()=>this.probeInternal(file,{signal,kind:'packets'}),'probe');
+    return this.scheduled(background?'background':'foreground',signal,()=>this.probeInternal(file,{signal,background,kind:'packets'}),'probe');
   }
   probeInternal(file,options) {
     return probeInternal(this,file,options);
@@ -362,7 +390,7 @@ export class Media {
     const operation={sessionId:id,done:this.enqueueInternal(id,input,options)};this.enqueues.add(operation);
     try{return await operation.done;}finally{this.enqueues.delete(operation);}
   }
-  async enqueueInternal(id, input, {autoPost} = {}) {
+  async enqueueInternal(id, input, {autoPost,overlapUpload=false} = {}) {
     this.assertSessionAvailable(id);
     const session=this.store.session(id); if(!session) throw new Error('找不到录像。');
     const appearance=savedAppearance(this.store);
@@ -388,6 +416,7 @@ export class Media {
     const batchId=randomUUID(),jobs=(scope==='full'?[ranges]:ranges.map(range=>[range])).map((part,index)=>({id:randomUUID(),session:id,ranges:part,excluded:[...edit.excluded],highlighted:[...(edit.highlighted||[])],highlightStyle:savedHighlightStyle(this.store),messageEdits:edit.messageEdits||{},...(mode!=='clean'&&edit.customMessages?.length?{customMessages:edit.customMessages}:{}),filterLottery:edit.filterLottery!==false,revision:edit.revision,font:this.fonts.selected(),danmakuStyle:savedDanmakuStyle(this.store),danmakuPerSecond:chatRate(this.store),mode,scope,batchId,clipIndex:index+1,clipCount:scope==='full'?1:ranges.length}));
     for(const job of jobs) {
       if(autoPost)job.autoPost=autoPost;
+      if(job.highlighted?.length||job.customMessages?.length||Object.keys(job.messageEdits).length)job.localCommentPlacement=1;
       // Saved wall-clock positions in an overlapping tail can select pictures
       // from the next file. Freeze each clip's overlays on those pictures.
       const segments=job.ranges.flatMap(range=>availableSegments(sources,range));
@@ -401,20 +430,8 @@ export class Media {
       job.recordingStyle=savedRecordingStyle(this.store);
       const readCameras=(from,to)=>this.store.linkmic?.cameraEvents?.(id,from,to);
       job.cameraEvents=eventsFor(readCameras);
-      if(giftsEnabled || superChatEnabled){
-        job.giftStyle={...giftStyle,export:giftsEnabled,scExport:superChatEnabled};
-        job.giftLayoutVersion=GIFT_LAYOUT_VERSION;
-        const from=giftHistoryStart(this.store,id,Math.min(job.ranges[0].start,...segments.map(s=>s.from)));
-        const to=Math.max(job.ranges.at(-1).end,...segments.map(s=>s.to));
-        const excluded=new Set(job.excluded);
-        job.gifts=readSeamOverlay(sources,from,to,(start,end)=>giftMessages(this.store,id,{from:start,to:end,maxUpdateTime:to,limit:-1,style:giftStyle,overlay:true,
-          includeGifts:giftsEnabled,includeSuperChat:superChatEnabled})).filter(g=>!excluded.has(g.id));
-        // Keep the submitted text style and render checkpoints for older jobs.
-        if(job.gifts.some(gift=>gift.type==='sc'))job.giftStyle.outlineSuperChats=true;
-        job.giftCameras=(readCameras(from,to)||[]).filter(event=>event.time<to&&event.end>from);
-        const artwork=job.gifts.filter(g=>g.type!=='sc'&&g.time<to).sort((a,b)=>Number(a.time<job.ranges[0].start)-Number(b.time<job.ranges[0].start));
-        await freezeGiftArt(this.store,job,artwork,appearance);
-      }
+      if(giftsEnabled||superChatEnabled)await snapshotGifts(this.store,job,sources,segments,
+        {...giftStyle,export:giftsEnabled,scExport:superChatEnabled},appearance);
     }
     try {
       const handoff=this.preparation?.yieldForExport?await this.preparation.yieldForExport(id,jobs):await this.preparation?.yieldForForeground();
@@ -427,6 +444,22 @@ export class Media {
         Object.assign(job.output,{namingVersion:2,sidecars:false});
         if(mode!=='clean')job.output.danmakuFile=clipFile(job.output.file,'danmaku');
       }
+      // Only an explicitly authorized automatic pair may expose a finished
+      // P2 before P1. Both rows and snapshots are inserted in one transaction.
+      // Retain the normal dual route when a clean remux is not possible.
+      if(overlapUpload&&autoPost===id&&scope==='full'&&mode==='dual'&&session.duration>=60&&!handoff){
+        const main=jobs[0];
+        const plan=await sourceExportPlan(this,main,sources);
+        if(plan.canCopyOriginal){
+          const clean={...main,id:randomUUID(),mode:'clean',pairedDanmakuId:main.id,output:{...main.output}};
+          delete clean.output.danmakuFile;
+          delete clean.output.reservation; // Owned by the main job through the second save.
+          for(const key of ['gifts','giftStyle','giftLayoutVersion','giftIcons','giftCameras'])delete clean[key];
+          main.mode='danmaku';
+          main.pairedCleanId=clean.id;
+          jobs.unshift(clean);
+        }
+      }
       this.assertSessionAvailable(id);
       if(!this.store.session(id))throw new Error('素材不存在，无法导出。');
       const created=new Date().toISOString();
@@ -434,14 +467,15 @@ export class Media {
         // Art preparation and output reservations can yield to another edit.
         // Reject the entire batch before the first insert, releasing reservations below.
         if(expectedRevision!==undefined)checkExportRevision(expectedRevision,this.store.get('SELECT revision FROM edits WHERE session=?',id)?.revision??0);
-        for(const job of jobs)this.store.run('INSERT INTO jobs(id,session,created,status,data,file,mode) VALUES(?,?,?,?,?,?,?)',job.id,id,created,'queued',JSON.stringify(job),mode==='danmaku'?clipFile(job.output.file,'danmaku'):job.output.file,job.mode);
+        for(const job of jobs)this.store.run('INSERT INTO jobs(id,session,created,status,data,file,mode) VALUES(?,?,?,?,?,?,?)',job.id,id,created,'queued',JSON.stringify(job),job.mode==='danmaku'?clipFile(job.output.file,'danmaku'):job.output.file,job.mode);
       });
-      void this.work(); return jobs.length===1?jobs[0]:{jobs};
+      void this.work();
+      return jobs.at(-1).pairedCleanId?jobs.at(-1):jobs.length===1?jobs[0]:{jobs};
     }catch(error){
       for(const job of jobs){
         const handoff=this.preparationHandoffs?.get(job.id);this.preparationHandoffs?.delete(job.id);await handoff?.release(job.id);
         if(job.output?.reservation)await fs.rmdir(job.output.reservation).catch(()=>{});
-        else if(job.output?.dir)await fs.rmdir(job.output.dir).catch(()=>{});
+        else if(job.scope==='clips'&&job.output?.dir)await fs.rmdir(job.output.dir).catch(()=>{});
       }
       throw error;
     }
@@ -766,6 +800,8 @@ export class Media {
   }
   async publishFiles(job,workDir,results) {
     this.assertExportActive();
+    const operation=this.exportContext?.getStore();
+    if(operation)operation.output={reused:job.reusedVideoSeconds,rendered:job.renderedVideoSeconds??operation.duration};
     await this.temporaryWorkspaces.retain(workDir,job.id);
     job.pendingPublication={directory:workDir,jobId:job.id,state:'staging'};job.canRetrySave=true;
     this.persistExportJob(job);
@@ -784,7 +820,7 @@ export class Media {
     // in another export's async context, so keep the probe owner's cancellation.
     const run=AsyncLocalStorage.bind(()=>{
       probe.started=true;
-      return detectExportEncoder((args,options)=>this.processInternal(args,{...options,background}),{signal});
+      return detectExportEncoder((args,options)=>this.processInternal(args,{...options,background}),{signal,allowSingle:process.platform==='win32'||process.platform==='darwin'});
     });
     probe.done=this.scheduled(background?'background':'foreground',signal,run,'media').then(encoder=>{
       if(!signal.aborted&&!this.closed&&this.encoderProbe===probe)this.exportEncoder??=Promise.resolve(encoder);
@@ -824,7 +860,7 @@ export class Media {
   selectedExportPreparation(job) {
     const preparation = this.preparation;
     if (!preparation?.enabled || this.isRecording?.() || job.autoPost || job.processingRecovery ||
-        job.scope !== 'clips' || job.mode === 'clean' || job.gifts?.length) return null;
+        job.scope !== 'clips' || job.mode === 'clean' || (job.gifts?.length&&job.giftLayoutVersion!==GIFT_LAYOUT_VERSION)) return null;
     const target = preparation.row(job.session);
     if (target?.scope !== 'selection' || target.paused) return null;
     const edit = this.store.edit(job.session);
@@ -890,7 +926,9 @@ export class Media {
     } else info=await this.probeSource(first,firstSegment.from);
     const sourcePlan=await sourceExportPlan(this,job,sources,info);
     const copyClean=sourcePlan.canCopyOriginal;
-    if(job.scope==='full'&&job.mode==='clean'){
+    const operation=this.exportContext?.getStore();
+    if(operation){operation.duration=sourcePlan.duration;operation.hasAudio=sourcePlan.entries.some(e=>e.info.audioStreams>0);}
+    if(job.scope==='full'&&job.mode!=='danmaku'){
       job.cleanStreamCopy=false;
       job.cleanStreamCopyEligible=copyClean;
       if(!copyClean)job.cleanEncodingReason=sourcePlan.reason;
@@ -908,29 +946,24 @@ export class Media {
     const recordEncoder=()=>{job.encoder=encoder.id;job.encoderLabel=encoder.label;this.store.run('UPDATE jobs SET data=? WHERE id=?',JSON.stringify(job),job.id);};
     recordEncoder();
     let file;
-    if(job.gifts?.length){
-      // Gift exports use their frozen event/artwork snapshot. Existing prepared
-      // chat-only blocks remain available and cannot hide an opted-in gift.
-      try{return await this.encodeJob(job,encoder,{first,info,copyClean,sourcePlan});}
-      catch(error){if(!encoder.hardware||!error.hardwareEncoderFailure||error.savePending)throw error;
-        encoder=softwareEncoder();recordEncoder();return await this.encodeJob(job,encoder,{first,info,copyClean,sourcePlan});}
-    }
+    // Historical jobs retain their original renderer and snapshot semantics.
+    const legacyGifts=job.gifts?.length&&job.giftLayoutVersion!==GIFT_LAYOUT_VERSION;
     const selectedDuration=sourcePlan.segments.reduce((sum,segment)=>sum+segment.to-segment.from,0);
     const finished=this.store.session(job.session)?.status==='finished'&&sources.every(source=>source.closed===2);
-    const cpuCheckpointed=()=>!legacyRecovery&&!encoder.hardware&&finished&&(selectedDuration>=CPU_CHECKPOINT_SECONDS||job.processingRecovery?.route===CPU_EXPORT_ROUTE);
+    const cpuCheckpointed=()=>!legacyGifts&&!legacyRecovery&&!encoder.hardware&&finished&&(selectedDuration>=CPU_CHECKPOINT_SECONDS||job.processingRecovery?.route===CPU_EXPORT_ROUTE);
     const exportCpu=async(plan=sourcePlan)=>{
       job.output??=await this.reserveOutput(job,this.store.session(job.session),sources);
       Object.assign(job.output,{namingVersion:2,sidecars:false});
       try {return await this.renderer.exportJob(job,encoder,plan,{cpuCheckpoints:true});}
       catch(error) {
-        if(error.code!==avatarBudgetExceeded)throw error;
+        if(![avatarBudgetExceeded,'EXPORT_OVERLAY_EXPRESSION','CAMERA_LAYOUT_COMPLEX'].includes(error.code))throw error;
         this.assertExportActive();
         return this.encodeJob(job,encoder,{first,info,copyClean,sourcePlan:plan});
       }
     };
-    const immediateParallel=encoder.hardware&&selectedDuration>=60;
+    const immediateParallel=encoder.hardware&&(selectedDuration>=60||encoder.maxSessions===1&&job.mode==='dual'&&!copyClean);
     const prepareSelected = finished && this.selectedExportPreparation(job);
-    const prepared=!legacyRecovery&&!cleanOnly&&finished&&(prepareSelected||immediateParallel||job.processingRecovery?.route==='prepared-v9'||await this.renderCache.hasReady(job.session));
+    const prepared=!legacyGifts&&!legacyRecovery&&!cleanOnly&&finished&&(prepareSelected||immediateParallel||job.processingRecovery?.route==='prepared-v9'||await this.renderCache.hasReady(job.session));
     // Keep existing prepared blocks when available. A cold CPU export gets its
     // regular foreground budget and persists each minute independently instead
     // of silently returning to a whole-source encode after a failed block.
@@ -942,7 +975,9 @@ export class Media {
         return await this.renderer.exportJob(job,encoder,sourcePlan,{prepareSelected});
       }catch(error) {
         this.assertExportActive();
-        if(error.savePending||this.closed||['action','temporary'].includes(mediaFailure(error)))throw error;
+        // A stalled process says nothing about block compatibility. Keep its
+        // verified checkpoints for retry instead of re-encoding both versions.
+        if(error.savePending||this.closed||error.code==='MEDIA_STALLED'||['action','temporary'].includes(mediaFailure(error)))throw error;
         // Missing, changed or incompatible cache is only an optimization miss.
         // A publication failure must keep its finished video and never re-encode.
         job.preparationFallback=error.message;

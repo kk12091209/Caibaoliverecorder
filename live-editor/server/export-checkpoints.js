@@ -112,7 +112,7 @@ export class ExportCheckpoints {
         await write(NAME,text);lastGood=text;
       });writing=next;return next;
     };
-    const checkpoint={directory,resumed:0,async run(key,work,files=[]){
+    const checkpoint={directory,resumed:0,hasStep:key=>Object.hasOwn(records,key),async run(key,work,files=[]){
       m.assertExportActive();
       const prior=Object.hasOwn(records,key)?records[key]:null;
       if(prior&&Array.isArray(prior.files)&&prior.files.every(f=>basename(f.name))){

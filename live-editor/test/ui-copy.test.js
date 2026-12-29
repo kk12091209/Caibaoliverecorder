@@ -88,3 +88,14 @@ test('local connection fallback and server error details remain visible',async t
   globalThis.fetch=async()=>new Response(JSON.stringify({error:'磁盘空间不足：可用 2 GiB'}),{status:400});
   await assert.rejects(api('settings'),{message:'磁盘空间不足：可用 2 GiB'});
 });
+
+test('导出详情区分全部复用、部分复用、重新绘制和直接封装',()=>{
+  const summary=ui.workbench.本次导出详情;
+  assert.equal(summary({elapsedMs:72100,cacheRatio:.821,cleanCopy:true}),'本次用时 1 分 12 秒 · 弹幕画面复用 82% · 纯净版直接封装');
+  assert.equal(summary({elapsedMs:1200,cacheRatio:7192/7200,renderedSeconds:8}),'本次用时 1 秒 · 弹幕画面复用 99.89% · 重画 8 秒');
+  assert.equal(summary({elapsedMs:700,cacheRatio:1}),'本次用时不到 1 秒 · 弹幕画面全部复用');
+  assert.doesNotMatch(summary({elapsedMs:2000,cacheRatio:null,cleanCopy:true}),/弹幕/);
+  assert.match(summary({elapsedMs:2000,cacheRatio:0}),/未复用弹幕缓存/);
+  assert.match(summary({elapsedMs:300000,assistedSeconds:960,cacheRatio:0}),/硬件与 CPU 协同编码/);
+  assert.doesNotMatch(summary({elapsedMs:300000,assistedSeconds:0,cacheRatio:0}),/协同编码/);
+});

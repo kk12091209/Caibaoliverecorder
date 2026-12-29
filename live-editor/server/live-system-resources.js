@@ -20,10 +20,41 @@ export function cpuTotals(cpus=os.cpus()) {
   return {total,idle};
 }
 
-// Both commands are fixed, local, read-only, time-bounded and coalesced. A failed
+// The Windows desktop host reports the real AC and battery-saver flags.
+// There is no portable Windows temperature reading. Require a measured CPU
+// interval and more memory headroom instead of manufacturing a thermal state.
+export function measuredLoad(sample) {
+  return ['windows-native','macos-native'].includes(sample?.source)&&Number.isInteger(sample.cores)&&sample.cores>=4&&
+    Number.isFinite(sample.cpuUsage)&&sample.cpuUsage>=0&&sample.cpuUsage<=1;
+}
+
+// Evaluate reported memory, with an extra GiB of free-space headroom on
+// Windows. Include machines reporting slightly less than eight GiB. They
+// must still clear the full live write, CPU, memory and power checks.
+export function smallLiveDevice(sample) {
+  return (Number.isInteger(sample?.cores)&&sample.cores<4)||
+    !Number.isFinite(sample?.totalMemoryBytes)||sample.totalMemoryBytes<(sample.source==='windows-native'?7:8)*1024**3;
+}
+export function limitedLiveDevice(sample) {
+  return sample.cores<6||sample.totalMemoryBytes<=8*1024**3;
+}
+
+export function windowsLoadReady(sample) {
+  return sample?.source==='windows-native'&&measuredLoad(sample);
+}
+
+// Only the hardware route can start on a warm Mac. Unknown counters and
+// memory pressure never qualify, even if a hardware encoder was found.
+export function warmHardwareRoom(sample) {
+  return sample?.source==='macos-native'&&sample.thermal==='fair'&&measuredLoad(sample)&&
+    sample.cpuUsage<=.4&&sample.availableMemoryBytes>=3*1024**3;
+}
+
+// Commands are fixed, local, read-only, time-bounded and coalesced. A failed
 // refresh replaces an old healthy result: stale safety signals cannot enable work.
 export function liveSystemResources({platform=process.platform,now=Date.now,intervalMs=10000,
-  helper=liveResourceHelperPath(),query=(file,args)=>execute(file,args,{timeout:1500,maxBuffer:4096,windowsHide:true}),
+  helper=liveResourceHelperPath(),windowsHelper=process.env.CAIBO_WIN_POWER_HELPER,
+  freeMemory=()=>os.freemem(),cores=()=>os.availableParallelism(),query=(file,args)=>execute(file,args,{timeout:1500,maxBuffer:4096,windowsHide:true}),
   totalMemory=()=>os.totalmem(),cpus=()=>os.cpus()}={}) {
   let cached,pending,checked=-Infinity,previousCpu;
   return async()=>{
@@ -31,6 +62,23 @@ export function liveSystemResources({platform=process.platform,now=Date.now,inte
     if(cached&&current>=checked&&current-checked<intervalMs)return cached;
     if(pending)return pending;
     pending=(async()=>{
+      if(platform==='win32'&&windowsHelper&&path.win32.isAbsolute(windowsHelper)){
+        try {
+          const {stdout}=await query(windowsHelper,['--live-power']);
+          const power=JSON.parse(stdout),at=now(),total=totalMemory(),free=freeMemory(),count=cores();
+          if(power.version!==1||!Number.isFinite(power.sampledAt)||power.sampledAt>at+1000||at-power.sampledAt>5000||
+             typeof power.acPower!=='boolean'||typeof power.lowPowerMode!=='boolean'||
+             !Number.isFinite(total)||!Number.isFinite(free)||free<0||free>total||!Number.isInteger(count))throw Error('Invalid Windows sample');
+          const current=cpuTotals(cpus()),elapsed=previousCpu?current.total-previousCpu.total:0;
+          const usage=elapsed>0&&at>previousCpu.at&&at-previousCpu.at<=30000?1-(current.idle-previousCpu.idle)/elapsed:null;
+          previousCpu={...current,at};
+          return cached={supported:true,source:'windows-native',sampledAt:at,acPower:power.acPower,lowPowerMode:power.lowPowerMode,
+            totalMemoryBytes:total,availableMemoryBytes:free,cores:count,cpuUsage:usage};
+        } catch {
+          previousCpu=undefined;
+          return cached={supported:false,reason:'resources-unavailable',sampledAt:now()};
+        }
+      }
       if(platform!=='darwin')return cached={supported:false,reason:'platform-unavailable',sampledAt:now()};
       try {
         const [native,memory]=await Promise.all([query(helper,[]),query('/usr/bin/memory_pressure',['-Q'])]);
@@ -41,11 +89,12 @@ export function liveSystemResources({platform=process.platform,now=Date.now,inte
           !['nominal','fair','serious','critical'].includes(sample.thermal)||!percent||Number(percent[1])>100)
           throw new Error('Untrusted resource sample');
         const total=totalMemory(),cpu=cpuTotals(cpus()),elapsed=previousCpu?cpu.total-previousCpu.total:0;
-        const usage=elapsed>0?1-(cpu.idle-previousCpu.idle)/elapsed:null;previousCpu=cpu;
-        return cached={supported:true,source:'macos-native',sampledAt:at,acPower:sample.acPower,
+        const usage=elapsed>0&&at>previousCpu.at&&at-previousCpu.at<=30000?1-(cpu.idle-previousCpu.idle)/elapsed:null;
+        previousCpu={...cpu,at};
+        return cached={supported:true,source:'macos-native',sampledAt:at,acPower:sample.acPower,cores:cores(),
           lowPowerMode:sample.lowPowerMode,thermal:sample.thermal,totalMemoryBytes:total,
           availableMemoryBytes:total*Number(percent[1])/100,cpuUsage:usage===null?null:Math.max(0,Math.min(1,usage))};
-      } catch { return cached={supported:false,reason:'resources-unavailable',sampledAt:now()}; }
+      } catch { previousCpu=undefined;return cached={supported:false,reason:'resources-unavailable',sampledAt:now()}; }
     })().finally(()=>{checked=now();pending=null;});
     return pending;
   };

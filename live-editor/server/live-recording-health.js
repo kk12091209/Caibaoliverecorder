@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { limitedLiveDevice, measuredLoad, smallLiveDevice, warmHardwareRoom, windowsLoadReady } from './live-system-resources.js';
 import {monitorEventLoopDelay} from 'node:perf_hooks';
 
 const MiB=1024**2;
@@ -66,8 +67,18 @@ export class LiveRecordingHealth {
       (!writer||(finite(writer.writeLatencyMs)&&writer.writeLatencyMs<=500&&
         (!finite(writer.inFlightWriteSince)||at-writer.inFlightWriteSince<=500)));
     let header;try{header=JSON.parse(source.header);}catch{}
-    return {recordingState,recordingHealthy:recordingState==='healthy',recordingWriteHealthy,ingestLagMs,
-      sourceReady:source.duration>=150&&!!header?.video&&!!header?.audio};
+    const latency=sample=>Math.max(sample.writeLatencyMs,finite(sample.inFlightWriteSince)?at-sample.inFlightWriteSince:0);
+    // Original media is the priority. Some recorder integrations only expose
+    // index writes, in which case they keep the more conservative limit.
+    const writeLatencyMs=latency(writer||ingest),indexWriteLatencyMs=latency(ingest);
+    // Use the same session clock as the render window. A reconnect must
+    // re-establish progress, but previously sealed media is still eligible.
+    const sourceSeconds=(source.start??0)+source.duration;
+    // The progress stamp advances only when both media time and byte
+    // count advance. Index-only platforms cannot supply this evidence.
+    const writerAdvancedAt=writer?this.progress.get(room.platform+':'+room.roomId)?.advanced:undefined;
+    return {writerSource:source.id,writerCheckedAt:at,writerAdvancedAt,recordingState,recordingHealthy:recordingState==='healthy',recordingWriteHealthy,ingestLagMs,writeLatencyMs,indexWriteLatencyMs,
+      sourceSeconds,sourceReady:finite(sourceSeconds)&&sourceSeconds>=102&&!!header?.video&&!!header?.audio};
   }
   automaticWorkHealthy(evidence=this.publicationState()) {
     return evidence.state==='healthy' && os.availableParallelism()>=4;
@@ -128,8 +139,9 @@ export class LiveRecordingHealth {
   }
 
   async context() {
+    const known=this.encoderSource===this.media.exportEncoder;
     const at=this.now(),base={recordingCount:0,recordingState:'observing',recordingHealthy:false,
-      recordingWriteHealthy:false,hardwareAvailable:this.hardwareAvailable===true,sourceReady:false,foreground:this.closed||!!this.blocked()};
+      recordingWriteHealthy:false,hardwareAvailable:known&&this.hardwareAvailable===true,softwareAvailable:known&&this.softwareAvailable===true,sourceReady:false,foreground:this.closed||!!this.blocked()};
     if(this.closed)return base;
     base.loopDelayMs=this.loopDelay();
     const sessions=this.store.all(liveSessions),rooms=this.recorder.rooms.filter(room=>room.recording);
@@ -139,16 +151,39 @@ export class LiveRecordingHealth {
     if(!this.matches(session,room))return base;
     base.sessionId=session.id;base.recordingIdentity=session.id;
     Object.assign(base,this.writer(session,room,at));
-    if(!base.recordingHealthy||!base.recordingWriteHealthy||base.foreground||base.ingestLagMs>15000||base.loopDelayMs>250||this.platform!=='darwin')return base;
-    if(this.hardwareAvailable!==undefined)return base;
+    if(!base.recordingHealthy||!base.recordingWriteHealthy||base.foreground||base.ingestLagMs>15000||base.loopDelayMs>250||!['darwin','win32'].includes(this.platform))return base;
+    if(base.hardwareAvailable||base.softwareAvailable||known&&this.probeSession===session.id)return base;
     // Probe hardware only on a healthy, powered device. The shared resource
     // sampler and Media cache bound the cost, including unavailable hardware.
     const resource=await this.resources();
-    if(!resource?.supported||resource.acPower!==true||resource.lowPowerMode!==false||resource.thermal!=='nominal'||
-      !finite(resource.sampledAt)||this.now()-resource.sampledAt>30000||resource.sampledAt>this.now()+1000||
-      !finite(resource.totalMemoryBytes)||resource.totalMemoryBytes<8*1024**3||
-      !finite(resource.availableMemoryBytes)||resource.availableMemoryBytes<Math.max(2*1024**3,resource.totalMemoryBytes*.15))return base;
-    this.hardwareAvailable=await this.media.liveHardwareAvailable?.()===true;
+    const windows=this.platform==='win32';
+    const wait=reason=>({...base,resourceWait:reason});
+    if(!resource?.supported)return wait(resource?.reason||'resources-unavailable');
+    if(!finite(resource.sampledAt)||this.now()-resource.sampledAt>30000||resource.sampledAt>this.now()+1000)return wait('resources-stale');
+    if(resource.acPower!==true||resource.lowPowerMode!==false)return wait('power-saving');
+    if(smallLiveDevice(resource))return wait('small-device');
+    if(limitedLiveDevice(resource)&&resource.cpuUsage>.45)return wait('cpu-busy');
+    if(windows){
+      if(!windowsLoadReady(resource))return wait('cpu-observation');
+      if(resource.cpuUsage>.6||base.ingestLagMs>5000)return wait('cpu-busy');
+    }else{
+      if(resource.source==='macos-native'&&!measuredLoad(resource))return wait('cpu-observation');
+      if(resource.thermal!=='nominal'&&!warmHardwareRoom(resource))return wait('thermal-warm');
+      if(resource.cpuUsage>.7)return wait('cpu-busy');
+    }
+    if(!finite(resource.availableMemoryBytes)||resource.availableMemoryBytes<Math.max((windows?3:2)*1024**3,
+      resource.totalMemoryBytes*(windows ? .2 : .15)))return wait('memory-pressure');
+    // An absent GPU does not prove that the bundled software encoder works.
+    // Coalesce simultaneous polls, including the tiny one-thread CPU trial.
+    this.probing??=Promise.resolve().then(async()=>{
+      const mode=this.media.liveEncoderMode?await this.media.liveEncoderMode():
+        await this.media.liveHardwareAvailable?.()===true?'hardware':null;
+      this.hardwareAvailable=mode==='hardware';
+      this.softwareAvailable=mode==='software';
+      this.encoderSource=this.media.exportEncoder;
+      this.probeSession=session.id;
+    }).finally(()=>{this.probing=null;});
+    await this.probing;
     // Native sampling and the first tiny encoder probe may take time. Admission
     // must use the writer/index state after those awaits, never the old snapshot.
     const fresh=await this.context();

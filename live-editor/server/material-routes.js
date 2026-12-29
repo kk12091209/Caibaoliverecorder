@@ -80,7 +80,7 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
       if(added)store.setting('custom-nickname',added.user);
     }
     const visibility=edit=>JSON.stringify([edit.filterLottery!==false,[...edit.excluded].sort(),[...(edit.highlighted||[])].sort(),messageEditsKey(edit.messageEdits),edit.customMessages||[]]);
-    if(visibility(previous)!==visibility(saved))await preparation.invalidate(id,{keepLayout:true});
+    if(visibility(previous)!==visibility(saved))await preparation.invalidate(id,{keepLayout:true,previous,saved});
     else if(selectedIntervals(previous)!==selectedIntervals(saved))await preparation.selectionChanged(id);
     return json(res,saved);
   }

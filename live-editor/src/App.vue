@@ -171,7 +171,7 @@ const dismissedCookieWarnings=new Map();
 const cookieWarning=computed(()=>state.value.credentialWarnings?.find(warning=>dismissedCookieWarnings.get(warning.platform)!==warning.generation));
 const cookieWarningVisible=computed(()=>connected.value&&!!cookieWarning.value&&!cacheWarningVisible.value&&!modal.value&&!sessionMenu.value&&!jobMenu.value&&!messageMenu.value&&!anchorMenu.value&&!timelineDragging.value&&!scrubbing.value);
 watch(()=>cookieWarning.value?.generation,()=>{cookieWarningError.value='';});
-const preparationBusyIds=ref([]),preparationErrors=ref({}),preparationSettingsBusy=ref(false),preparationSettingsError=ref(''),preparationEnabledDraft=ref(null),livePreparationEnabledDraft=ref(null);
+const preparationBusyIds=ref([]),preparationErrors=ref({}),preparationSettingsBusy=ref(false),preparationSettingsError=ref(''),preparationEnabledDraft=ref(null),livePreparationEnabledDraft=ref(null),liveFullDraft=ref(null);
 const closeActionBusy=ref(false),closeActionError=ref(''),closeActionDraft=ref(null);
 const danmakuPreference=ref(true),bottomTab=ref('clips');
 const {enlarged,fullscreen,fullPanel,idle,mode:previewMode,stage,stageSize,resizing,wake,toggleFull,exitView,
@@ -402,13 +402,14 @@ function closeModal(){if(modalBusy.value)return;if(['danmaku-style','recording-s
 function dismissModalFromBackdrop(event){if(modalBackdropClick.click(event))closeModal();}
 function preparationFor(id){return state.value.preparation?.items?.find(item=>item.session===id);}
 function preparationActionLabel(entry,context=false){
+  if(preparationAction(entry)==='full')return ui.workbench.更新预处理缓存;
   if(preparationAction(entry)==='pause')return context?ui.workbench.暂停后台预处理:ui.workbench.暂停;
   if(entry?.status==='error')return context?ui.workbench.重试后台预处理:ui.workbench.重试;
   return context?ui.workbench.继续后台预处理:ui.workbench.继续;
 }
 function preparationProgress(entry){const total=Number(entry?.totalSeconds)||0;return total>0?Math.max(0,Math.min(1,(Number(entry?.preparedSeconds)||0)/total)):entry?.status==='ready'?1:0;}
 function preparationReason(entry){
-  if(entry?.status==='exported')return ui.workbench.整场已导出说明;
+  if(entry?.status==='exported')return entry.reason==='edited'?ui.workbench.已保留旧成片:ui.workbench.整场已导出说明;
   if(entry?.status==='ready')return '';
   if(!preparationEnabled.value)return ui.workbench.自动预处理已关闭请在设置中开启;
   if(['space','disk','capacity','space-check'].includes(entry?.reason))return entry.error||ui.workbench.预处理空间检查未通过可重试;
@@ -429,10 +430,10 @@ function preparationActionBlock(session,action=preparationAction(preparationFor(
 }
 function applyPreparation(value){if(value&&typeof value.enabled==='boolean'&&Array.isArray(value.items))state.value.preparation=value;}
 async function updatePreparationSettings(values){
-  if(preparationSettingsBusy.value)return;preparationSettingsBusy.value=true;preparationEnabledDraft.value=values.enabled??null;livePreparationEnabledDraft.value=values.liveEnabled??null;preparationSettingsError.value='';
+  if(preparationSettingsBusy.value)return;preparationSettingsBusy.value=true;preparationEnabledDraft.value=values.enabled??null;livePreparationEnabledDraft.value=values.liveEnabled??null;liveFullDraft.value=values.liveFullWhenEmpty??null;preparationSettingsError.value='';
   try{const result=await api('preparation/settings',values);if(disposing)return;applyPreparation(result);if(values.cacheWarningEnabled===true)cacheWarningDismissed.value='';await refresh();}
   catch(e){if(!disposing)preparationSettingsError.value=e.message;}
-  finally{preparationSettingsBusy.value=false;preparationEnabledDraft.value=null;livePreparationEnabledDraft.value=null;}
+  finally{preparationSettingsBusy.value=false;preparationEnabledDraft.value=null;livePreparationEnabledDraft.value=null;liveFullDraft.value=null;}
 }
 async function saveCacheWarningGB(input) {
   const value = input.valueAsNumber;
@@ -1400,6 +1401,7 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
               <progress v-if="job.status==='running'" :value="job.progress" max="1"/><p v-if="job.status==='running'" class="job-progress-text">{{ ui.workbench.处理进度 }} {{ Math.round(job.progress*100) }}%</p>
               <p v-if="job.status==='saving'" class="job-save-hint">{{ ui.workbench.成片已编码正在写入目标文件夹 }}</p><p v-else-if="job.status==='save_failed'&&job.canRetrySave" class="job-save-hint">{{ ui.workbench.成片已暂存重试保存无需重新编码 }}</p>
               <p v-if="job.error" class="job-error">{{ job.error }}</p><p v-if="jobRetryErrors[job.id]&&jobRetryErrors[job.id]!==job.error&&job.status==='save_failed'" class="job-error" role="alert">{{ jobRetryErrors[job.id] }}</p>
+              <p v-if="job.status==='done'&&job.timing" class="job-save-hint">{{ ui.workbench.本次导出详情(job.timing) }}</p>
               <p v-if="job.file" class="output-path" :title="job.file">{{ job.mode==='danmaku'?ui.workbench.弹幕版弹幕版:ui.workbench.纯净版纯净版 }}{{ job.file }}</p><p v-if="job.mode==='dual'" class="output-path" :title="job.danmaku_file">{{ ui.workbench.弹幕版弹幕版 }}{{ job.danmaku_file }}</p>
               <div v-if="job.status==='save_failed'" class="job-save-actions" @keydown.stop><button class="text-button" :disabled="!!retrySaveReason(job)" @click="retryJobSave(job)"><LoaderCircle v-if="retrySavingIds.includes(job.id)" class="spin" :size="14"/><RotateCcw v-else :size="14"/>{{ ui.workbench.重试保存 }}</button><button class="text-button" :disabled="!!retrySaveReason(job)" @click="openRetrySave(job)"><FolderOpen :size="14"/>{{ ui.workbench.更换保存位置更换保存位置 }}</button></div>
               <button v-if="job.status==='save_failed'" type="button" class="text-button" :disabled="retryExportIds.includes(job.id)||retrySavingIds.includes(job.id)" @click="abandonExport(job)">{{ ui.workbench.放弃这次导出 }}</button>
@@ -1438,9 +1440,11 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
         </section>
         <div v-if="activeSession" class="archive-line"><button class="text-button" :title="ui.workbench.打开完整素材导出目录" @click="openFolder({kind:'full'})"><FolderOpen :size="16"/>{{ ui.workbench.完整素材 }}</button></div>
         <section v-if="activeSession&&(hasPreparationWork(selectedPreparation)||preparationErrors[activeSession.id])" class="preparation-panel" :class="{'is-expanded':preparationExpanded}" :aria-label="ui.workbench.后台预处理" :data-preparation-status="selectedPreparation?.status||'none'">
-          <div class="preparation-summary"><span class="preparation-state" role="status"><LoaderCircle v-if="selectedLivePreparation?.active||activeSession.status==='finished'&&selectedPreparation?.status==='preparing'" class="spin" :size="14"/><Check v-else-if="selectedPreparation?.status==='ready'" :size="14"/><span>{{ selectedLivePreparation?.label||(activeSession.status==='finished'?preparationStatus(selectedPreparation):ui.workbench.录制完成后可预处理) }}</span></span><span v-if="preparationExpanded&&selectedPreparation?.totalSeconds>0&&selectedPreparation?.status!=='exported'" class="preparation-duration">{{ format(Math.min(selectedPreparation.preparedSeconds||0,selectedPreparation.totalSeconds)) }} / {{ format(selectedPreparation.totalSeconds) }}</span><span v-if="preparationExpanded&&selectedPreparation?.bytes>0" class="preparation-space">{{ ui.workbench.缓存 }} {{ formatBytes(selectedPreparation.bytes) }}</span><div v-if="preparationExpanded&&selectedPreparationAction&&activeSession.status==='finished'" class="preparation-actions" @keydown.stop><button class="text-button" :disabled="!!selectedPreparationBlock" :title="selectedPreparationBlock" @click="actPreparation(activeSession)"><LoaderCircle v-if="preparationBusyIds.includes(activeSession.id)" class="spin" :size="14"/><Pause v-else-if="selectedPreparationAction==='pause'" :size="14"/><RotateCcw v-else-if="selectedPreparation?.status==='error'" :size="14"/><Play v-else :size="14"/>{{ preparationActionLabel(selectedPreparation) }}</button></div></div>
+          <div class="preparation-summary"><span class="preparation-state" role="status" :title="selectedLivePreparation?.note"><LoaderCircle v-if="selectedLivePreparation?.active||activeSession.status==='finished'&&selectedPreparation?.status==='preparing'" class="spin" :size="14"/><Check v-else-if="selectedPreparation?.status==='ready'" :size="14"/><span>{{ selectedLivePreparation?.label||(activeSession.status==='finished'?preparationStatus(selectedPreparation):ui.workbench.录制完成后可预处理) }}</span></span><span v-if="preparationExpanded&&selectedPreparation?.totalSeconds>0&&selectedPreparation?.status!=='exported'" class="preparation-duration">{{ format(Math.min(selectedPreparation.preparedSeconds||0,selectedPreparation.totalSeconds)) }} / {{ format(selectedPreparation.totalSeconds) }}</span><span v-if="preparationExpanded&&selectedPreparation?.bytes>0" class="preparation-space">{{ ui.workbench.缓存 }} {{ formatBytes(selectedPreparation.bytes) }}</span><div v-if="preparationExpanded&&selectedPreparationAction&&activeSession.status==='finished'" class="preparation-actions" @keydown.stop><button class="text-button" :disabled="!!selectedPreparationBlock" :title="selectedPreparationBlock" @click="actPreparation(activeSession)"><LoaderCircle v-if="preparationBusyIds.includes(activeSession.id)" class="spin" :size="14"/><Pause v-else-if="selectedPreparationAction==='pause'" :size="14"/><RotateCcw v-else-if="selectedPreparation?.status==='error'" :size="14"/><Play v-else :size="14"/>{{ preparationActionLabel(selectedPreparation) }}</button></div></div>
           <progress v-if="preparationExpanded&&selectedPreparation&&selectedPreparation.totalSeconds>0&&!['ready','exported'].includes(selectedPreparation.status)" :aria-label="ui.workbench.后台预处理进度" :value="preparationProgress(selectedPreparation)" max="1"/>
-          <p v-if="preparationErrors[activeSession.id]||selectedPreparation?.error" class="preparation-note preparation-error" role="alert">{{ preparationErrors[activeSession.id]||selectedPreparation.error }}</p><p v-else-if="preparationExpanded&&activeSession.status==='finished'&&preparationReason(selectedPreparation)" class="preparation-note" :class="{'preparation-error':selectedPreparation?.status==='error'}">{{ preparationReason(selectedPreparation) }}</p>
+          <p v-if="preparationErrors[activeSession.id]||selectedPreparation?.error" class="preparation-note preparation-error" role="alert">{{ preparationErrors[activeSession.id]||selectedPreparation.error }}</p>
+          <p v-else-if="selectedLivePreparation?.waitingNotice" class="preparation-note">{{ selectedLivePreparation.note }}</p>
+          <p v-else-if="preparationExpanded&&activeSession.status==='finished'&&preparationReason(selectedPreparation)" class="preparation-note" :class="{'preparation-error':selectedPreparation?.status==='error'}">{{ preparationReason(selectedPreparation) }}</p>
         </section>
         </div>
       </main>
@@ -1738,6 +1742,10 @@ onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTi
               <label class="checkbox"><input type="checkbox" :checked="livePreparationEnabledDraft??livePreparationEnabled" :disabled="!preparationEnabled||preparationSettingsBusy||modalBusy" @change="setLivePreparationEnabled($event.target.checked)"/>{{ ui.workbench.录制时自动提前处理 }}</label>
               <p class="muted">{{ ui.workbench.录制预处理说明 }}</p>
               <p v-if="!preparationEnabled" class="muted">{{ ui.workbench.请先开启录制完成后的自动预处理 }}</p>
+              </div>
+              <div v-if="preparationEnabled&&livePreparationEnabled" class="preparation-option">
+                <label class="checkbox"><input type="checkbox" :checked="liveFullDraft??state.preparation?.liveFullWhenEmpty===true" :disabled="preparationSettingsBusy||modalBusy" @change="updatePreparationSettings({liveFullWhenEmpty:$event.target.checked})"/>{{ ui.workbench.未选片段时也提前处理整场 }}</label>
+                <p class="muted">{{ ui.workbench.录制整场说明 }}</p>
               </div>
               <div v-if="state.preparation?.cache" class="cache-settings">
                 <p>{{ ui.workbench.预处理缓存 }}{{ formatBytes(state.preparation.cache.usedBytes,1000) }}<span v-if="state.preparation.cache.reservedBytes"> {{ ui.workbench.正在使用 }} {{ formatBytes(state.preparation.cache.reservedBytes,1000) }}</span></p>

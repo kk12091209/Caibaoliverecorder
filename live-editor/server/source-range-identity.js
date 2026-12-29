@@ -64,19 +64,44 @@ function range(store,source,from,to) {
   return {current,key,chunks,header,signature,codecStable,ready:guarded&&codecStable&&!current.error,reason:current.error?'source-error':!codecStable?'codec-change':!guarded?'tail':''};
 }
 
-export function stableSourceRangeStatus(store,source,from,to) {
+export function stableSourceRangeStatus(store,source,from,to,{progress=false}={}) {
   const result=range(store,source,from,to);
-  return {ready:!!result.ready,codecStable:!!result.codecStable,reason:result.reason||'',header:result.header||null,base:result.key?.time??null};
+  const status={ready:!!result.ready,codecStable:!!result.codecStable,reason:result.reason||'',header:result.header||null,base:result.key?.time??null};
+  // In-memory progress only. This is a database change detector, never a
+  // source fingerprint, a read lease or permission to publish an MP4.
+  if(progress&&result.ready){
+    const {current,key,chunks,signature}=result;
+    status.progressStamp=digest(JSON.stringify([current.id,current.start,key.time,key.seq,key.offset,signature,
+      chunks.map(c=>[c.seq,c.start,c.end,c.bytes,c.sha256,c.keys_hash,c.path,c.fingerprint])]));
+  }
+  return status;
 }
 
 // Identities bind immutable sealed media, per-chunk codec headers and keyframe
 // indexes. The original file's growing length/mtime and storage mode are not
 // content identity. No full recording is read on this path.
-export async function stableSourceFingerprint(store,source,from,to) {
+export async function stableSourceFingerprint(store,source,from,to,subranges) {
   const reader=acquireReader(store,source.id);
   try {
     const result=range(store,source,from,to),{current,chunks,key}=result;
     if(!chunks?.length||result.reason==='legacy'||result.reason==='range'||result.reason==='keyframe')return null;
+    // Closed whole-recording inventory: derive each enclosed block from
+    // this one verified read lease. Capture every seek origin before yielding.
+    // Partial, live and unstable ranges keep the ordinary independent check.
+    const children=[];
+    if(subranges?.length&&current.closed===2&&result.ready&&
+      chunks.every((chunk,i)=>!i||chunk.start>=chunks[i-1].start)){
+      const query=store.db.prepare('SELECT time,seq,offset FROM keyframes WHERE source=? AND time<=? ORDER BY time DESC LIMIT 1');
+      for(const child of subranges){
+        if(!(child.from>=from&&child.to>child.from&&child.to<=to))continue;
+        const origin=query.get(current.id,Math.max(current.start,child.from-6))??key;
+        const first=origin.seq-key.seq;
+        if(first<0||first>=chunks.length)continue;
+        let end=first;
+        while(end<chunks.length&&chunks[end].start<=child.to+.1)end++;
+        if(end>first)children.push({child,first,end,origin});
+      }
+    }
     let recoverDirect=false;
     if(reader.mode==='direct') {
       const stat=await checkedFile(path.join(store.root,'originals'),current.path);
@@ -118,7 +143,9 @@ export async function stableSourceFingerprint(store,source,from,to) {
       const verification=verifiedDirectChunks(store,current,key.seq,chunks.at(-1).seq);
       while (!(await verification.next()).done) { /* Validate each sealed chunk. */ }
     }
-    return digest(JSON.stringify(['sealed-range-v1',current.id,current.start,key.time,key.seq,key.offset,rows]));
+    const identity=(origin,records)=>digest(JSON.stringify(['sealed-range-v1',current.id,current.start,origin.time,origin.seq,origin.offset,records]));
+    for(const {child,first,end,origin} of children)child.fingerprint=identity(origin,rows.slice(first,end));
+    return identity(key,rows);
   } finally {reader.release();}
 }
 

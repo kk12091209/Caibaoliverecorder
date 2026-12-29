@@ -81,8 +81,22 @@ function cover(w,h,radius,header,frame){
     `geq=r='r(X,Y)*${gain}':g='g(X,Y)*${gain}':b='b(X,Y)*${gain}':a='255*clip(${r+.5}-${mask},0,1)':interpolation=nearest`;
 }
 
-export async function giftArtwork(track,icons,width,height,style,workDir,{base=0,from=0,to=Infinity}={}) {
-  const m=giftMetrics(width,height,style),entries=new Map();
+// Motion changes the coordinates, not the bitmap. Share a decoded image
+// across disjoint positions. Simultaneous copies occupy separate lanes.
+// A balanced expression keeps FFmpeg's parser depth logarithmic.
+function coordinate(points,key){
+  const changes=[];
+  for(const p of points)if(changes.at(-1)?.[key]!==p[key])changes.push(p);
+  function expr(a,b){
+    if(b-a===1)return changes[a][key];
+    const m=(a+b)>>1;
+    return 'if(lt(t,'+changes[m].at.toFixed(4)+'),'+expr(a,m)+','+expr(m,b)+')';
+  }
+  return changes.length===1?String(changes[0][key]):"'"+expr(0,changes.length)+"'";
+}
+
+export async function giftArtwork(track,icons,width,height,style,workDir,{base=0,from=0,to=Infinity,fps}={}) {
+  const m=giftMetrics(width,height,style),entries=new Map(),lanes=[];
   const headers=new Map();
   for (const segment of giftRange(track,from,to)) for (const item of segment.items) {
     const sc=item.entry.type==='sc';
@@ -96,35 +110,103 @@ export async function giftArtwork(track,icons,width,height,style,workDir,{base=0
     const x=sc?item.x:item.x+m.pad,y=sc?item.y:item.y+Math.floor((item.h-m.icon)/2);
     if(sc&&!headers.has(key))headers.set(key,Buffer.from(icons[key].slice(0,32),'base64'));
     const geometry=sc?cover(item.w,item.h,m.radius,headers.get(key),choice?.frame??style.backgroundFrame):`scale=${m.icon}:${m.icon}`;
-    const start=Math.max(segment.start,from),end=Math.min(segment.end,to);
+    // Quantize a fade on the original event clock; clipping the midpoint
+    // first would change its alpha when a different block boundary is chosen.
+    const {start,end}=segment;
     if(end<=start)continue;
     const middle=(start+end)/2;
     const interval=(a,b)=>{
       const opacity=Math.round(giftOpacity(item,(a+b)/2)*4)/4;
-      if(!opacity)return;
-      const slot=key+':'+x+':'+y+':'+opacity+':'+geometry;
-      if(!entries.has(slot))entries.set(slot,{key,x,y,geometry,opacity,intervals:[]});
-      entries.get(slot).intervals.push([a-base,b-base]);
+      a=Math.max(a,from);b=Math.min(b,to);
+      if(!opacity||a>=b)return;
+      const slot=key+':'+opacity+':'+geometry;
+      if(!entries.has(slot))entries.set(slot,[]);
+      const pool=entries.get(slot);
+      let lane=pool.find(item=>item.until<=a);
+      if(!lane){
+        lane={key,geometry,opacity,points:[],intervals:[]};
+        lanes.push(lane);pool.push(lane);
+      }
+      lane.until=b;
+      lane.points.push({at:a-base,x,y});
+      lane.intervals.push([a-base,b-base]);
     };
     if (Math.abs(giftOpacity(item,start)-giftOpacity(item,end))>.3) {
       interval(start,middle);interval(middle,end);
     } else interval(start,end);
   }
+  // Only use the strip on an exact, bounded grid. Chroma in odd-sized
+  // icons and image-backed SC cards must keep their separate filter paths.
+  if((fps===30||fps===60)&&base===0&&to-from<=60.001&&to-from>=2&&m.icon%2===0&&
+    lanes.length>=64&&lanes.every(l=>l.geometry.startsWith('scale='))){
+    const atlas=await drawAtlas(lanes,icons,m.icon,workDir,from,to,fps);
+    if(atlas)return atlas;
+  }
   // Split unusually dense graphs using the existing video-only checkpoint
   // path. Audio is encoded once for the entire parent segment.
-  if (entries.size>90 && to-from>2) {
+  if (lanes.length>90 && to-from>2) {
     throw Object.assign(new Error('礼物图标较密集，分段渲染录像。'),{code:'EXPORT_OVERLAY_EXPRESSION',filter:'礼物图标'});
   }
   const filters=[],written=new Set();
-  for (const {key,x,y,geometry,opacity,intervals} of entries.values()) {
+  for (const {key,geometry,opacity,intervals,points} of lanes) {
+    const x=coordinate(points,'x'),y=coordinate(points,'y');
     const file='gift-'+key+'.png',name='giftart'+filters.length;
     const bitmap=icons?.[key]||fallbackGiftArtwork(key==='default-guard'?'guard':'gift');
     if(!written.has(file))await writeFile(path.join(workDir,file),Buffer.from(bitmap,'base64'));
     written.add(file);
     const enable=overlayTimeExpression(intervals,4);
     const faded=opacity<1?',format=rgba,colorchannelmixer=aa='+opacity:'';
-    filters.push('null['+name+'v];movie='+file+','+geometry+faded+'['+name+'i];['+name+'v]['+name+
+    filters.push('null['+name+'v];movie='+file+':dec_threads=1,'+geometry+faded+'['+name+'i];['+name+'v]['+name+
       "i]overlay=x="+x+':y='+y+":eof_action=repeat:enable='"+enable+"'");
   }
   return filters.join(',');
+}
+
+// Decode each icon once, pack the opacity variants into a single YUVA strip
+// and resample that immutable strip at presentation frame times. One crop
+// follows each simultaneously visible item. No full-size transparent movie.
+async function drawAtlas(lanes,icons,size,dir,from,to,fps){
+  const positions=[],tiles=new Map(),spans=[];
+  const stride=size;
+  for(const lane of lanes){
+    const key=lane.key+':'+lane.opacity;
+    if(!tiles.has(key))tiles.set(key,{index:tiles.size,key:lane.key,alpha:lane.opacity});
+    const offset=tiles.get(key).index*stride;
+    for(const [i,[a,b]] of lane.intervals.entries()){
+      const {x,y}=lane.points[i];
+      if(Number(b.toFixed(4))>Number(a.toFixed(4)))spans.push({x,y,at:a,until:b,offset});
+    }
+  }
+  if(!spans.length||tiles.size<2||tiles.size*stride>12000)return null;
+  for(const p of spans.sort((a,b)=>a.at-b.at)){
+    let slot=positions.find(item=>item.until<=p.at);
+    if(!slot){slot={points:[],intervals:[]};positions.push(slot);}
+    slot.until=p.until;
+    slot.points.push(p);slot.intervals.push([p.at,p.until]);
+  }
+  if(positions.length>16||positions.length*3>lanes.length)return null;
+  const graph=['null[base0]'];
+  const assets=Map.groupBy(tiles.values(),tile=>tile.key);
+  if(assets.size>64)return null;
+  for(const [key,list] of assets){
+    const file='gift-'+key+'.png';
+    const bitmap=icons?.[key]||fallbackGiftArtwork(key==='default-guard'?'guard':'gift');
+    await writeFile(path.join(dir,file),Buffer.from(bitmap,'base64'));
+    const split=list.length>1?',split='+list.length:'';
+    graph.push('movie='+file+':dec_threads=1'+split+list.map(({index})=>'[bitmap'+index+']').join(''));
+  }
+  for(const {index,alpha} of tiles.values()){
+    const fade=alpha<1?',format=rgba,colorchannelmixer=aa='+alpha:'';
+    graph.push('[bitmap'+index+']scale='+size+':'+size+fade+',format=yuva420p[tile'+index+']');
+  }
+  const start=Math.round(from*fps),end=Math.round(to*fps);
+  const split=positions.length===1?'':',split='+positions.length;
+  graph.push([...tiles.values()].map(t=>'[tile'+t.index+']').join('')+'hstack=inputs='+tiles.size+':shortest=1,loop=loop='+(end-start-1)+':size=1:start=0,settb=expr=1/'+fps+',setpts=N+'+start+split+
+    positions.map((_,i)=>'[strip'+i+']').join(''));
+  for(const [i,{intervals,points}] of positions.entries()){
+    graph.push('[strip'+i+']crop=w='+size+':h='+size+':x='+coordinate(points,'offset')+':y=0:exact=1[piece'+i+']');
+    graph.push('[base'+i+'][piece'+i+']overlay=x='+coordinate(points,'x')+':y='+coordinate(points,'y')+
+      ":eof_action=repeat:enable='"+overlayTimeExpression(intervals,4)+"'"+(i+1<positions.length?'[base'+(i+1)+']':''));
+  }
+  return graph.join(';');
 }
