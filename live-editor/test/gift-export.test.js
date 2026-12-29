@@ -12,7 +12,7 @@ import {GiftIcons,giftIconKey} from '../server/gift-icons.js';
 import {overlayTimeExpression} from '../server/overlay-time.js';
 import {DEFAULT_GIFT_STYLE} from '../shared/gifts.js';
 const ffmpeg=process.env.FFMPEG_PATH||'ffmpeg',ffprobe=process.env.FFPROBE_PATH||'ffprobe';
-test('real dual export keeps clean output pure, burns optional gift artwork at the right time and freezes the submitted events',async t=>{
+test('real dual export keeps clean output pure, burns optional gift artwork at the right time and freezes the submitted events',{timeout:90000},async t=>{
  const root=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'gift-export-')),video=path.join(root,'fixture.flv');
  execFileSync(ffmpeg,['-v','error','-f','lavfi','-i','color=c=0x101820:size=320x180:rate=15','-f','lavfi','-i','sine=frequency=440:sample_rate=48000','-t','7','-c:v','libx264','-preset','ultrafast','-g','15','-pix_fmt','yuv420p','-c:a','aac','-f','flv','-y',video]);
  const store=new Store(path.join(root,'data')),session=store.createSession({status:'finished',title:'gift-export'}),source=store.addSource(session.id,video,0,'2026-10-30T00:00:00Z',true),ingest=new Ingestor(store);
@@ -29,7 +29,7 @@ test('real dual export keeps clean output pure, burns optional gift artwork at t
  const submitted=JSON.parse(store.get('SELECT data FROM jobs WHERE id=?',id).data);assert.equal(submitted.gifts.length,1);assert.equal(submitted.gifts[0].name,'PAID GIFT');assert.ok(submitted.giftIcons[giftIconKey(icon)]);
  store.run("UPDATE gift_events SET name='AFTER SUBMISSION',total_price=1 WHERE id=?",gift.id);
  store.setting('gift-style',{...DEFAULT_GIFT_STYLE,preview:true,minBilibili:1000});
- media.work=run;await media.work();
+ await run();
  const job=store.get('SELECT * FROM jobs WHERE id=?',id);assert.equal(job.status,'done',job.error);
  const details=JSON.parse(job.data),clean=job.file,baked=details.output.danmakuFile;
  const frame=(file,time)=>execFileSync(ffmpeg,['-v','error','-ss',String(time),'-i',file,'-frames:v','1','-vf','crop=90:55:225:119','-pix_fmt','rgb24','-f','rawvideo','pipe:1']);
@@ -39,17 +39,28 @@ test('real dual export keeps clean output pure, burns optional gift artwork at t
  const colors=frame(baked,3);assert.ok(Array.from({length:colors.length/3},(_,i)=>[colors[i*3],colors[i*3+1],colors[i*3+2]]).some(([r,g,b])=>r>150&&r>g*2&&r>b*2),'actual red gift artwork is in the encoded frame');
  const probe=JSON.parse(execFileSync(ffprobe,['-v','error','-show_entries','stream=codec_type','-of','json',baked]));assert.ok(probe.streams.some(s=>s.codec_type==='audio'));
  // Preview is deliberately enabled; an omitted export switch still stays off.
- const off=await media.enqueue(session.id,{scope:'full',mode:'danmaku',exportDirectory:path.join(root,'out')});
- const offId=off.id||off.jobs[0].id;for(let n=0;n<300;n++){if(store.get('SELECT status FROM jobs WHERE id=?',offId).status!=='queued'&&!media.processing)break;await new Promise(r=>setTimeout(r,20));}
+ // The queue starts a worker without returning it to the caller. Await that
+ // worker before inspecting output or letting test teardown close SQLite.
+ const exportAndWait=async options=>{
+   let worker;
+   media.work=()=>worker=run();
+   const start=performance.now();
+   try{
+     const submission=await media.enqueue(session.id,options);
+     assert.ok(worker,'submission dispatched the export worker');
+     await worker;
+     t.diagnostic(options.scope+' export settled after '+Math.round(performance.now()-start)+' ms');
+     return submission.id||submission.jobs[0].id;
+   }finally{media.work=run;}
+ };
+ const offId=await exportAndWait({scope:'full',mode:'danmaku',exportDirectory:path.join(root,'out')});
  const offJob=store.get('SELECT * FROM jobs WHERE id=?',offId);assert.equal(offJob.status,'done',offJob.error);assert.equal(JSON.parse(offJob.data).gifts,undefined);
  assert.ok(difference(frame(clean,3),frame(offJob.file,3))<shown/4);
 
  const marker=giftFromXml('sc',{ts:'1.2',user:'观众',price:'100',time:'8',bodycolor:'#eec44f'},source,2,'这张留言需要跨选段保留。');
  saveGift(store,marker);
- const chat=await media.enqueue(session.id,{scope:'clips',ranges:[{start:3,end:5}],mode:'danmaku',
+ const chatId=await exportAndWait({scope:'clips',ranges:[{start:3,end:5}],mode:'danmaku',
    giftsEnabled:false,superChatEnabled:true,exportDirectory:path.join(root,'out')});
- const chatId=chat.id||chat.jobs[0].id;
- for(let n=0;n<300;n++){if(store.get('SELECT status FROM jobs WHERE id=?',chatId).status!=='queued'&&!media.processing)break;await new Promise(r=>setTimeout(r,20));}
  const chatJob=store.get('SELECT * FROM jobs WHERE id=?',chatId);
  assert.equal(chatJob.status,'done',chatJob.error);
  assert.deepEqual(JSON.parse(chatJob.data).gifts.map(event=>event.type),['sc']);
