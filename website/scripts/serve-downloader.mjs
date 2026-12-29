@@ -5,6 +5,9 @@ import { createDownloaderApi } from '../server/downloader/api.mjs'
 
 const publicOrigin = process.env.DOWNLOADER_PUBLIC_ORIGIN
 if (!publicOrigin) throw new Error('DOWNLOADER_PUBLIC_ORIGIN is required for the public server.')
+const galleryMode = process.env.DOWNLOADER_GALLERY_MODE || 'complete'
+if (!['complete', 'images'].includes(galleryMode))
+  throw new Error('DOWNLOADER_GALLERY_MODE must be complete or images.')
 const tempDir = process.env.DOWNLOADER_TEMP_DIR
 if (tempDir) {
   await mkdir(tempDir, { recursive: true, mode: 0o700 })
@@ -16,7 +19,7 @@ if (tempDir) {
 }
 const api = createDownloaderApi({
   publicOrigins: [publicOrigin],
-  galleryMode: 'images',
+  galleryMode,
   trustProxy: process.env.DOWNLOADER_TRUST_PROXY === 'true',
   cookieName: process.env.DOWNLOADER_COOKIE_NAME,
   apiBase: process.env.DOWNLOADER_API_BASE,

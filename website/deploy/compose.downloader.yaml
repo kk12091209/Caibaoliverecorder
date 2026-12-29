@@ -15,8 +15,8 @@ x-downloader: &downloader
     DOWNLOADER_TRUST_PROXY: "true"
     DOWNLOADER_TEMP_DIR: /work
     DOWNLOADER_FILE_SERVER: "true"
+    DOWNLOADER_GALLERY_MODE: ${DOWNLOADER_GALLERY_MODE:-complete}
     DOWNLOADER_BUILD: ${DOWNLOADER_BUILD}
-    DOWNLOADER_COOKIE_NAME: __Host-caibao-download
     XDG_CONFIG_HOME: /tmp/chrome-config
     XDG_CACHE_HOME: /tmp/chrome-cache
   read_only: true

@@ -1,6 +1,6 @@
 import { Readable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
-import { openRemote } from '../infrastructure/network.mjs'
+import { openMediaResponse, openRemote } from '../infrastructure/network.mjs'
 import { WorkPool } from '../infrastructure/cache.mjs'
 import { sizeLimitError } from '../infrastructure/limits.mjs'
 import { upstreamError } from '../infrastructure/remote-body.mjs'
@@ -17,6 +17,7 @@ export async function mediaSource(
     referer,
     maxBytes,
     open = openRemote,
+    retryWithRange = false,
     owner = '',
     onRecovery = () => {},
     onActivity = () => {},
@@ -31,10 +32,15 @@ export async function mediaSource(
   for (const url of urls) {
     signal?.throwIfAborted()
     try {
-      const response = await open(url, { signal, headers: { Referer: referer }, timeout: 60000 })
-      const total = Number(response.headers['content-length']) || 0
+      const response = await openMediaResponse(open, url, {
+        signal,
+        headers: { Referer: referer },
+        timeout: 60000,
+        retryWithRange,
+      })
+      const total = response.total ?? (Number(response.headers['content-length']) || 0)
       if (
-        response.status !== 200 ||
+        (response.status !== 200 && response.total === undefined) ||
         /text\/|application\/(?:json|xml)/i.test(response.headers['content-type'] || '')
       ) {
         response.stream.destroy()

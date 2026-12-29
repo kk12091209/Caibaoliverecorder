@@ -125,6 +125,7 @@ export const SourceText = memo(function SourceText({
   )
   return (
     <div
+      data-no-back
       className="tp-original"
       ref={sourceRef}
       tabIndex={0}

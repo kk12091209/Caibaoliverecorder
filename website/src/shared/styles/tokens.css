@@ -1,0 +1,73 @@
+/* Global defaults. Product-specific overrides stay scoped to their tools. */
+:root {
+  --color-page: #fbf6ec;
+  --color-surface: #fffefa;
+  --color-soft: #fff0ca;
+  --color-panel: #f3ead8;
+  --color-selected: #ffe39d;
+  --color-border: #e0d4bf;
+  --color-nav: #103331;
+  --color-ink: #241b14;
+  --color-ink-hover: #184845;
+  --color-heading: #2b1b11;
+  --color-text: #645443;
+  --color-action: #145551;
+  --color-action-hover: #0b3e3b;
+  --color-accent: #a34b09;
+  --color-accent-strong: #873909;
+  --color-rose: #e8b15e;
+  --color-muted-surface: #f0e7d8;
+  --color-on-dark: var(--color-surface);
+  --color-on-dark-muted: var(--color-panel);
+  --color-cue-surface: #f0e6d5;
+  --color-cue-text: #80603e;
+  --color-cue-accent: #c6a471;
+  --color-cue-on-dark: #e5c797;
+  --color-error: #b1392e;
+
+  --tone: #924307;
+  --bright: #df9114;
+  --tint: #ffedbc;
+  --shadow: 0 14px 34px #57381415;
+  --paper-shadow: 0 2px 0 #f8f0df, 0 3px 0 #d8c5a6, 0 12px 27px #5c3b1710;
+  --accent-paper: #ffcb52;
+  --sans: system-ui, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --nav: 78px;
+  --page: min(1840px, calc(100% - 80px));
+  --serif: var(--sans);
+  --display: var(--sans);
+
+  /* Dark media controls remain separate from the light preview stage. */
+  --color-preview-bg: var(--color-panel);
+  --color-reader-bg: #35232e;
+  --color-reader-text: #fbf1ef;
+  --color-reader-unread: #fff5f1;
+  --color-reader-read: #e8a9c5;
+  --color-reader-overlay: #251720;
+  --color-media-black: #000;
+  --color-picker-white: #fff;
+  --color-picker-black: #000;
+  --color-picker-spectrum: linear-gradient(90deg, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);
+
+  /* Existing component names share the same palette. */
+  --paper: var(--color-page);
+  --paper-2: var(--color-surface);
+  --ink: var(--color-text);
+  --muted: var(--color-text);
+  --line: color-mix(in srgb, var(--color-ink) 16%, transparent);
+  --rose: var(--color-rose);
+  --rose-soft: var(--color-soft);
+  --berry: var(--color-accent-strong);
+  --berry-deep: var(--color-accent-strong);
+  --plum: var(--color-ink);
+  --gold: var(--color-cue-text);
+  --card: var(--color-surface);
+}
+
+@media (max-width: 900px) {
+  :root { --page: calc(100% - 40px); }
+}
+
+@media (max-width: 640px) {
+  :root { --page: calc(100% - 28px); }
+}

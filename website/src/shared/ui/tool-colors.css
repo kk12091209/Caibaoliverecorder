@@ -1,0 +1,15 @@
+/* Match the two workspaces even when their lazy tool-header stylesheet
+   loads later and supplies its own button and selection colors. */
+#root :is(.md-app.media-downloader, .tp-app.teleprompter) {
+  --tone: #904405;
+  --tint: #ffedbc;
+  --bright: #df9114;
+  --color-action: #145551;
+  --color-action-hover: #0b3e3b;
+  --color-accent: #98440a;
+  --color-accent-strong: #843a06;
+  --color-selected: #ffe39d;
+  --color-soft: #fff2d4;
+  --line: #e0d4bf;
+  background: var(--color-page);
+}

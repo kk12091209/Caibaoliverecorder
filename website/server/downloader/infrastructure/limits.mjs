@@ -17,3 +17,19 @@ export function diskSpaceError() {
     code: 'DOWNLOAD_SPACE_LOW',
   })
 }
+
+export const resourceError = (error) =>
+  [
+    'DOWNLOAD_TOO_LARGE',
+    'DOWNLOAD_SPACE_LOW',
+    'DOWNLOAD_STORAGE_FULL',
+    'ENOSPC',
+    'EDQUOT',
+    'EFBIG',
+    'EMFILE',
+    'ENFILE',
+    'ENOMEM',
+    'EIO',
+    'EROFS',
+    'EACCES',
+  ].includes(error?.code)

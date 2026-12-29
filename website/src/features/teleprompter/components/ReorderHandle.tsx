@@ -40,6 +40,7 @@ export function ReorderHandle({
   return (
     <button
       type="button"
+      data-no-back
       className="tp-reorder-handle"
       aria-label={label}
       aria-pressed={active}

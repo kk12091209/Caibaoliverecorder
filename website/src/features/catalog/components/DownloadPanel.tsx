@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { CheckIcon, DownloadIcon } from '@radix-ui/react-icons'
 import type { DownloadFile, PlatformId, Work } from '../data/works'
 import { startBrowserDownload } from '../lib/download'
 import { loadCatalog, useCatalog } from '../lib/catalog'
@@ -76,6 +77,11 @@ export function DownloadPanel({ work, platform }: { work: Work; platform: Platfo
         <div className="file-side">
           <strong>{primary.size}</strong>
           <button type="button" className="btn btn-primary" onClick={() => onDownload(primary)}>
+            {phase === 'started' && activeId === primary.id ? (
+              <CheckIcon aria-hidden="true" />
+            ) : (
+              <DownloadIcon aria-hidden="true" />
+            )}
             {labelFor(primary, `下载 ${current.label} 版`)}
           </button>
         </div>

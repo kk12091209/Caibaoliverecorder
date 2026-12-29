@@ -8,7 +8,7 @@ import {
 } from '../model/recording'
 import type { ExportedRecording } from '../model/recording-export'
 import { formatTime } from '../model/teleprompter'
-import { Modal } from './Dialogs'
+import { Modal } from './Modal'
 
 type File = ExportedRecording & { name: string }
 function useBlobUrl(blob?: Blob) {
@@ -198,11 +198,11 @@ export function SaveRecording({
           </p>
         )}
         <label className="tp-save-name">
-          保存文件名
+          文件名
           <input
             aria-label="录制文件名"
             autoComplete="off"
-            placeholder="请输入你希望保存的名称"
+            placeholder="无需填写扩展名"
             required
             disabled={busy}
             value={name}
@@ -212,7 +212,6 @@ export function SaveRecording({
               reset()
             }}
           />
-          <small className="tp-muted">文件格式会自动补上。</small>
           {name && nameIssue && (
             <small className="tp-error" role="alert">
               {nameIssue}
@@ -303,7 +302,7 @@ export function SaveRecording({
         {files.length > 0 && (
           <p className="tp-muted">
             {zip ? 'ZIP 中包含独立的视频和音频，也可分别下载。' : ''}
-            下载后请确认文件已保存，再点击“保存完成”。
+            确认文件已保存后，再点“保存完成”。
           </p>
         )}
         {separate && !nameIssue && (

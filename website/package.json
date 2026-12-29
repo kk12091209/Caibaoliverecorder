@@ -4,6 +4,13 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "fitness:build": "node scripts/import-fitness.mjs",
+    "fitness:check": "node scripts/import-fitness.mjs --check",
+    "fitness:offline": "python3 -B ../fitness/src/build.py",
+    "fitness:offline:check": "python3 -B ../fitness/src/build.py --check",
+    "predev": "npm run fitness:build",
+    "prebuild": "npm run fitness:build",
+    "prebuild:tutorial": "npm run fitness:build",
     "dev": "vite",
     "dev:downloader": "node scripts/dev-downloader.mjs",
     "build": "tsc --noEmit && vite build",
@@ -17,7 +24,8 @@
     "package:deploy:tutorial": "npm run build:tutorial && node scripts/package-deploy.mjs",
     "format": "prettier --write \"src/**/*.{ts,tsx}\" \"server/**/*.mjs\" \"scripts/**/*.mjs\"",
     "format:check": "prettier --check \"src/**/*.{ts,tsx}\" \"server/**/*.mjs\" \"scripts/**/*.mjs\"",
-    "check": "npm run format:check && node scripts/sync-auto-sender.mjs --check && node scripts/check-product-versions.mjs && npm test && npm run build"
+    "check": "npm run format:check && node scripts/sync-auto-sender.mjs --check && node scripts/check-product-versions.mjs && npm test && npm run build && npm run fitness:check",
+    "check:browser": "node scripts/smoke-studio.mjs && node scripts/smoke-fitness.mjs"
   },
   "dependencies": {
     "@radix-ui/react-icons": "^1.3.2",
@@ -28,13 +36,11 @@
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-router-dom": "^7.6.2",
-    "sharp": "0.35.5",
-    "three": "^0.186.1"
+    "sharp": "0.35.5"
   },
   "devDependencies": {
     "@types/react": "^19.1.6",
     "@types/react-dom": "^19.1.5",
-    "@types/three": "^0.186.0",
     "@vitejs/plugin-react": "^4.5.2",
     "prettier": "3.9.10",
     "typescript": "^5.8.3",

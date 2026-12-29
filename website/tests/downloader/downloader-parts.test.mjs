@@ -440,3 +440,57 @@ test('cancelling separately downloaded parts breaks their pending attachments', 
     await app.close()
   }
 })
+
+test('a growing part can reconnect with its authenticated output version and exact offset', async () => {
+  const app = await fixture({ dash: true })
+  const continuation = (version, offset) => ({
+    'X-Caibao-Stream-Version': version,
+    'X-Caibao-Stream-Offset': String(offset),
+  })
+  try {
+    const { url } = app.job.downloads[0]
+    const initial = await app.request(url)
+    const version = initial.headers.get('X-Caibao-Stream-Version')
+    assert.equal(initial.headers.get('X-Caibao-Stream-Offset'), '0')
+    assert.equal(initial.headers.get('Accept-Ranges'), null)
+    const reader = initial.body.getReader()
+    app.gates[0].resolve()
+    const prefix = Buffer.from((await reader.read()).value)
+    assert.ok(prefix.length > 0)
+    await reader.cancel()
+    assert.equal((await app.state()).files.length, 0)
+
+    const unauthorized = await app.request(url, {
+      headers: { ...continuation(version, prefix.length), cookie: '' },
+    })
+    assert.equal(unauthorized.status, 401)
+    const wrong = await app.request(url, { headers: continuation('wrong', prefix.length) })
+    assert.equal(wrong.status, 412)
+    const beyond = await app.request(url, { headers: continuation(version, 2 ** 32) })
+    assert.equal(beyond.status, 416)
+
+    const resumed = await app.request(url, { headers: continuation(version, prefix.length) })
+    assert.equal(resumed.status, 200)
+    assert.equal(resumed.headers.get('X-Caibao-Stream-Version'), version)
+    assert.equal(resumed.headers.get('X-Caibao-Stream-Offset'), String(prefix.length))
+    assert.equal(resumed.headers.get('Content-Length'), null)
+    const remainder = resumed.arrayBuffer()
+    app.tails[0].resolve()
+    const reconstructed = Buffer.concat([prefix, Buffer.from(await remainder)])
+    const ready = await app.request(url)
+    const etag = ready.headers.get('ETag')
+    assert.match(etag, /^"[a-f0-9]{36}"$/)
+    assert.deepEqual(Buffer.from(await ready.arrayBuffer()), reconstructed)
+
+    const accepted = await app.request(url, { headers: { Range: 'bytes=3-6', 'If-Range': etag } })
+    assert.equal(accepted.status, 206)
+    assert.deepEqual(Buffer.from(await accepted.arrayBuffer()), reconstructed.subarray(3, 7))
+    const rejected = await app.request(url, {
+      headers: { Range: 'bytes=3-6', 'If-Range': '"another-file"' },
+    })
+    assert.equal(rejected.status, 200)
+    assert.deepEqual(Buffer.from(await rejected.arrayBuffer()), reconstructed)
+  } finally {
+    await app.close()
+  }
+})

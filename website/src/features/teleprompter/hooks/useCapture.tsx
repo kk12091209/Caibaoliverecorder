@@ -39,7 +39,16 @@ export function useCapture(hasScript = false) {
   const mounted = useRef(true)
   const autoOpened = useRef(false)
   const active = ['requesting', 'recording', 'paused', 'stopping'].includes(status)
-  const blocker = useBlocker(active || unsaved || hasScript)
+  const blocker = useBlocker(({ currentLocation, nextLocation }) => {
+    if (!active && !unsaved && !hasScript) return false
+    // Same-document sheet / workspace history never tears down the session.
+    const layerChange =
+      currentLocation.pathname === nextLocation.pathname &&
+      currentLocation.search === nextLocation.search &&
+      currentLocation.hash === nextLocation.hash &&
+      (currentLocation.state?.__cbBack != null || nextLocation.state?.__cbBack != null)
+    return !layerChange
+  })
   useEffect(() => {
     if (blocker.state !== 'blocked') return
     if (acquiring.current) cancelStart()

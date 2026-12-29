@@ -128,6 +128,7 @@ export function PromptOverlay({
   return (
     <div
       ref={element}
+      data-no-back={editing || undefined}
       className={`tp-overlay${narrow ? ' is-narrow' : ''}${editing ? ' is-adjusting' : ''}`}
       style={
         {

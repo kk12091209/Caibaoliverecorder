@@ -288,3 +288,9 @@ private-credentials/
 *.sealed
 
 /录播机.previous.exe
+
+# Fitness source inputs and generated standalone pages
+!/model-inputs/base.obj
+/fitness/src/__pycache__/
+/fitness/index.html
+/fitness/器材总览.html

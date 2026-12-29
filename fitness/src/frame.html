@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#fffaf3">
+<link rel="icon" href="data:,">
+<title>@@TITLE@@</title>
+<!--STYLE-->
+</head>
+<body>
+<header>
+  <h1>
+    <svg viewBox="0 0 36 36" aria-hidden="true"><path d="M18 1.9 23 12l11.3 1.6-8.2 7.9 2 11.2L18 27.4 7.9 32.7l2-11.2-8.2-7.9L13 12Z" stroke="#ffd453" stroke-linejoin="round" stroke-width="1.4"/></svg>
+    菜包健身助手
+  </h1>
+  <button type="button" id="labelToggle" aria-label="显示肌群名称" title="显示或隐藏肌群名称" aria-pressed="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12Q12 -3 22 12 12 27 2 12Z"/><circle cx="12" cy="12" r="3.5"/></svg><span>肌群名称</span>
+  </button>
+  <button id="openGuide" type="button" aria-controls="training" aria-expanded="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6q-5-3-10-1v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"/></svg>器械图鉴
+  </button>
+  <button type="button" id="reset" aria-label="复位" title="复位">
+    <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 3.3v5.2h5.1M3.6 8.2a9.3 9.3 0 1 1-.7 6.9"/></svg>
+    <span>复位</span>
+  </button>
+</header>
+<div id="workbench">
+<main id="stage" aria-label="肌群模型" aria-describedby="tips">
+  <svg class="terrain" viewBox="0 0 1536 957" preserveAspectRatio="none" fill="none" aria-hidden="true" stroke-width=".75">
+    <defs>
+      <linearGradient id="sand"><stop stop-color="#d79536" stop-opacity=".6"/><stop offset="1" stop-color="#d79536" stop-opacity="0"/></linearGradient>
+      <path id="ripple" d="M-20 479C115 507 61 611 176 624S262 720 447 750"/>
+      <path id="swell" d="M-20 677C55 648 150 697 198 758S300 819 354 826Q431 834 517 894"/>
+      <path id="ridge" d="M-20 234C45 253 32 315 116 344S167 479 282 514S338 634 485 654"/>
+      <path id="drift" d="M-20 547C133 563 118 665 237 714S343 740 487 803"/>
+    </defs>
+    <g stroke="url(#sand)">
+      <use href="#ripple"/><use href="#ripple" transform="translate(-8 27) scale(1 .97)"/>
+      <use href="#ripple" transform="translate(-18 64) scale(1 .93)"/><use href="#ripple" transform="translate(-27 95) scale(1 .9)"/>
+      <use href="#ripple" transform="translate(-34 139) scale(1 .85)"/><use href="#ripple" transform="translate(-49 176) scale(1 .81)"/>
+      <use href="#ripple" transform="translate(-60 223) scale(1 .75)"/><use href="#ripple" transform="translate(-72 265) scale(1 .7)"/>
+      <use href="#swell"/><use href="#swell" transform="translate(-7 13)"/><use href="#swell" transform="translate(-15 24)"/>
+      <use href="#swell" transform="translate(-20 33)"/><use href="#swell" transform="translate(-26 43)"/>
+      <use href="#swell" transform="translate(-36 55)"/><use href="#swell" transform="translate(-42 71)"/>
+      <g transform="translate(1536 0) scale(-1 1)">
+        <use href="#ridge"/><use href="#ridge" transform="translate(-8 35) scale(1 .96)"/><use href="#ridge" transform="translate(-16 70) scale(1 .92)"/>
+        <use href="#ridge" transform="translate(-24 106) scale(1 .88)"/><use href="#ridge" transform="translate(-35 139) scale(1 .84)"/>
+        <use href="#ridge" transform="translate(-46 172) scale(1 .8)"/><use href="#ridge" transform="translate(-60 204) scale(1 .76)"/>
+        <use href="#ridge" transform="translate(-77 239) scale(1 .72)"/><use href="#ridge" transform="translate(-100 270) scale(1 .69)"/>
+        <use href="#drift"/><use href="#drift" transform="translate(-14 43) scale(1 .94)"/>
+        <use href="#drift" transform="translate(-25 89) scale(1 .89)"/><use href="#drift" transform="translate(-38 146) scale(1 .82)"/>
+        <use href="#drift" transform="translate(-53 193) scale(1 .77)"/><use href="#drift" transform="translate(-66 233) scale(1 .73)"/>
+        <use href="#drift" transform="translate(-76 279) scale(1 .68)"/>
+      </g>
+    </g>
+  </svg>
+  <div id="customize" role="group" aria-label="调整人物">
+    <div class="sex" role="group" aria-label="性别">
+      <button type="button" id="male" aria-pressed="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="9.5" cy="14.5" r="6.5"/><path d="M14.1 9.9 21 3m-6.5 0H21v6.5"/>
+        </svg>
+        男性
+      </button>
+      <button type="button" id="female" aria-pressed="false">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="8.5" r="6.25"/><path d="M12 14.75V22m-4.25-3.75h8.5"/>
+        </svg>
+        女性
+      </button>
+    </div>
+    <div class="physique">
+      <span aria-hidden="true">纤细</span>
+      <input id="shape" type="range" min="0" max="100" step="0.1" value="40" aria-label="体型，从纤细到健壮">
+      <span aria-hidden="true">健壮</span>
+    </div>
+  </div>
+  <div id="bodyBox">
+    <svg class="orbit" viewBox="0 0 480 83" fill="none" aria-hidden="true">
+      <g stroke="#a66a09" stroke-width=".95" stroke-linejoin="round">
+        <path d="M216 71C115 71 5 62 5 37Q5 20 69 11M264 71C365 71 475 62 475 37Q475 20 411 11"/>
+        <path fill="#b47a10" d="M70 10.7 62 8l2.2 3.3-1.3 4.1ZM410 10.7 418 8l-2.2 3.3 1.3 4.1Z"/>
+        <path fill="#ba8416" d="m240 62 2.35 6 6.45.35-5 4.15 1.67 6.15L240 75.2l-5.47 3.45 1.67-6.15-5-4.15 6.45-.35Z"/>
+      </g>
+    </svg>
+  </div>
+  <div class="hints" id="tips">
+    <span class="tip">
+      <svg viewBox="0 0 36 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h32M8.4 5.7 2 12l6.4 6.3M27.6 5.7 34 12l-6.4 6.3"/></svg>
+      <span>@@ROTATE_LABEL@@<span class="tip-mobile"> · 点击肌群</span></span>
+    </span>
+    <span class="tip tip-pick">
+      <svg viewBox="0 0 24 28" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2.2 19 16l-7 .9 4.1 7.5-3.9 1.7-4-7.6L4 22Z"/></svg>
+      点击分区选择肌群
+    </span>
+    <button id="openFamilies" type="button" aria-controls="training"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 2 8l10 5 10-5-10-5ZM2 12l10 5 10-5M2 16l10 5 10-5"/></svg>动作库</button>
+  </div>
+</main>
+<div hidden id="sheetShade" aria-hidden="true"></div>
+<!--TRAINING-->
+</div>
+<!--SCRIPT-->
+</body>
+</html>

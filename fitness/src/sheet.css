@@ -1,0 +1,603 @@
+/* Site paper, mint tool accents and the same amber primary-action treatment. */
+:root {
+  --paper: #fffaf3;
+  --mint: #08715b;
+  --line-light: #e1e8e1;
+  --button: #ffcb52;
+  --pine: #073d36;
+  --cream: #fffbf4;
+}
+header {
+  background: var(--paper);
+  color: #083d36;
+  border-bottom: 1px solid #eadfcd;
+  z-index: 5;
+}
+h1 svg {
+  fill: #ffbd23;
+  filter: drop-shadow(0 1px 0 #db9714);
+}
+#openGuide svg,
+#labelToggle svg {
+  color: var(--pine);
+}
+#openGuide[aria-expanded='true'],
+#openGuide:hover,
+#labelToggle:hover,
+#reset:hover,
+#labelToggle[aria-pressed='true'] {
+  color: #986000;
+}
+#openGuide[aria-expanded='true'] svg,
+#labelToggle[aria-pressed='true'] svg {
+  color: #a76700;
+}
+#stage {
+  background-image: radial-gradient(circle, #b183452a 0.82px, transparent 0.95px);
+  background-size: 22px 22px;
+}
+#openFamilies {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  pointer-events: auto;
+  min-height: 40px;
+  padding: 0 15px;
+  background: var(--button);
+  border: 1px solid #e5a327;
+  box-shadow:
+    inset 0 1px 1px #ffedac,
+    0 2px 0 #c78825,
+    0 4px 9px #663f0b15;
+  border-radius: 14px;
+  color: #39260b;
+  font-weight: 730;
+  font-size: 15px;
+}
+#openFamilies svg {
+  width: 19px;
+  height: 19px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+  stroke-width: 1.9;
+}
+#openFamilies:hover {
+  background: #ffdb79;
+}
+#trainingTabs button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+#trainingTabs button small {
+  margin: 0 0 0 1px;
+  font-variant-numeric: tabular-nums;
+}
+#training #trainingTabs svg {
+  width: 1.17em;
+  height: 1.17em;
+}
+#headerCrop {
+  flex: none;
+  height: 64px;
+  width: 82px;
+  display: grid;
+  place-items: center;
+  background: #fff1dd;
+  border-radius: 13px;
+}
+#headerCrop canvas {
+  height: 100%;
+  width: 100%;
+  object-fit: cover;
+}
+#trainingTitle small {
+  font-size: 14px;
+  font-weight: 610;
+  display: block;
+  color: var(--muted);
+  margin-top: 4px;
+}
+#stage[data-portrait] #bodyBox {
+  inset: calc(var(--toolbar-height) + var(--toolbar-inset) + 8px) 0 auto;
+  width: calc(var(--focus-height) * 0.53);
+  height: var(--focus-height);
+}
+#sheetShade {
+  position: fixed;
+  inset: 0;
+  z-index: 6;
+  background: rgba(19, 30, 27, 0.49);
+  touch-action: none;
+  overscroll-behavior: none;
+}
+#training .device-modes {
+  gap: 2px;
+}
+#training .device-modes button {
+  padding-inline: 3px;
+}
+#training .panel-title h2 {
+  overflow-wrap: anywhere;
+}
+#training #toList {
+  min-width: 0;
+  overflow: hidden;
+  text-align: left;
+}
+#toList span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+#training .prep p,
+#training .equipment-copy p,
+#training #stepText {
+  text-wrap: pretty;
+}
+@media (min-width: 921px) and (aspect-ratio>1/1) {
+  .hints {
+    gap: 1.3em;
+  }
+  .training-open .hints {
+    bottom: 16px;
+  }
+  #training .sheet-head {
+    padding-top: 1em;
+  }
+  #training #closeTraining {
+    background: #f3f6f0;
+  }
+  #training .sheet-head:has(#toList:not([hidden])) {
+    padding-top: 7px;
+  }
+  #training #trainingTabs button {
+    padding-inline: 3px;
+  }
+}
+@media (max-width: 920px), (max-aspect-ratio: 1/1) {
+  :root {
+    --base: clamp(76px, 10.5dvh, 106px);
+  }
+  .hints {
+    display: flex;
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+    height: 43px;
+    gap: 1.15em;
+    align-items: center;
+  }
+  .hints .tip {
+    font-size: 14px;
+    gap: 0.38em;
+  }
+  .tip-pick {
+    display: none;
+  }
+  #openFamilies {
+    padding: 0 17px;
+    min-height: 42px;
+    font-size: 15px;
+  }
+  .training-open #stage[inert] .muscle-labels {
+    display: block;
+  }
+  .training-open #stage[inert] #muscleLabels[hidden] {
+    display: none;
+  }
+  .training-open #stage[inert] #muscleLabels button {
+    pointer-events: none;
+  }
+  #training,
+  #training.tall {
+    --safe-gap: max(8px, env(safe-area-inset-bottom, 0px));
+    --panel-height: var(--visible-screen, 100dvh);
+    --max-height: calc(var(--panel-height) - var(--safe-gap) - max(58px, env(safe-area-inset-top, 0px)));
+    --gap: clamp(14px, 4.5vw, 22px);
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: calc(var(--safe-gap) + var(--keyboard-height, 0px));
+    width: min(calc(100% - 16px), 610px);
+    height: min(calc(var(--panel-height) * 0.64), 720px, var(--max-height));
+    max-height: none;
+    max-width: none;
+    border: 1px solid #dce1d9;
+    border-radius: 25px;
+    overflow: hidden;
+    margin: 0 auto;
+    box-shadow:
+      0 -4px 24px #16282118,
+      0 14px 48px #152c2840;
+    z-index: 7;
+    isolation: isolate;
+    background: white;
+  }
+  #training.tall {
+    height: min(calc(var(--panel-height) * 0.9), 942px, var(--max-height));
+  }
+  #training .sheet-head {
+    padding: 0 var(--gap) 0;
+  }
+  #training #sheetGrip {
+    margin: 0;
+    min-height: 23px;
+    height: 23px;
+    position: relative;
+  }
+  #sheetGrip span {
+    width: 51px;
+    height: 5px;
+    background: #cdd7cf;
+  }
+  #training .sheet-head:has(#toList:not([hidden])) {
+    padding-block: 0 5px;
+  }
+  #training .sheet-head:has(#sheetGrip[hidden]) {
+    padding-top: 8px;
+  }
+  #training .panel-title {
+    min-height: 45px;
+    gap: 10px;
+  }
+  #training #closeTraining {
+    width: 40px;
+    height: 40px;
+    margin-left: auto;
+    margin-right: 0;
+    background: #f0f4ed;
+  }
+  #training #closeTraining svg {
+    height: 23px;
+    width: 23px;
+    stroke-width: 2.2;
+  }
+  #training #toList {
+    font-size: 15px;
+    font-weight: 660;
+  }
+  #training[data-page='muscle'] #trainingTitle {
+    font-size: 25px;
+    letter-spacing: 0.01em;
+    line-height: 1.15;
+    font-weight: 790;
+  }
+  #training[data-page='muscle'] #trainingTitle small {
+    font-size: 15px;
+    margin-top: 5px;
+  }
+  #training[data-page='muscle'] .panel-title {
+    gap: 13px;
+  }
+  #training[data-page='muscle'] .sheet-head {
+    padding: 0 var(--gap) 9px;
+    box-shadow: 0 8px 9px -10px #164b382b;
+  }
+  #training #trainingTabs {
+    display: flex;
+    gap: 0;
+    border: 0;
+    overflow: hidden;
+    border-radius: 18px;
+    background: #eaf3ec;
+    margin: 12px 0 0;
+  }
+  #training #trainingTabs button {
+    border: 0;
+    padding: 0 4px;
+    min-height: 44px;
+    flex: 1;
+    white-space: nowrap;
+    border-radius: 18px;
+    color: #27584c;
+    font-size: 16px;
+    font-weight: 690;
+  }
+  #training #trainingTabs button small {
+    font-size: 0.91em;
+    color: inherit;
+  }
+  #training #trainingTabs button::after {
+    display: none;
+  }
+  #training #trainingTabs button[aria-selected='true'] {
+    background: #00483e;
+    color: white;
+    box-shadow: inset 0 -3px #ffbf28;
+  }
+  #training #trainingTabs button:focus-visible {
+    outline-offset: -3px;
+  }
+  #training #switchRow {
+    display: none;
+  }
+  #training #catalog,
+  #training #lessonContent {
+    scroll-padding: 8px 0;
+    scrollbar-width: thin;
+  }
+  #training .lesson-foot {
+    padding-bottom: 11px;
+  }
+  #training[data-page='muscle'] #catalog .region-intro,
+  #training[data-page='muscle'] #catalog > .intro,
+  #training[data-page='muscle'] .leg-hint .intro {
+    display: none;
+  }
+  #training[data-page='muscle'] #catalog .machine-list:not(.single-machine) {
+    display: block;
+    flex: 0 0 auto;
+    max-height: none;
+  }
+  #training[data-page='muscle'] #catalog .machine-list .machine-row:not(.featured) {
+    display: grid;
+    grid-template-columns: minmax(94px, 36%) minmax(0, 1fr) 16px;
+    grid-template-rows: auto;
+    gap: 12px;
+    position: relative;
+    min-height: 108px;
+    padding: 9px 0;
+    text-align: left;
+    width: 100%;
+    min-width: 0;
+    border-bottom: 1px solid var(--line-light);
+  }
+  #training[data-page='muscle'] #catalog .machine-row:not(.featured) .apparatus {
+    grid-column: auto;
+    grid-row: auto;
+    height: clamp(92px, 11.7dvh, 126px);
+    width: 100%;
+    min-height: 0;
+    aspect-ratio: auto;
+  }
+  #training[data-page='muscle'] #catalog .machine-row .machine-info {
+    display: grid;
+    gap: 5px;
+  }
+  #training[data-page='muscle'] #catalog .machine-row .machine-info b {
+    font-size: 18px;
+    font-weight: 750;
+    line-height: 1.32;
+    text-wrap: pretty;
+  }
+  #training[data-page='muscle'] #catalog .machine-row .machine-info span {
+    display: block;
+    color: #60766f;
+    font-size: 14px;
+    line-height: 1.45;
+    font-weight: 510;
+  }
+  #training[data-page='muscle'] #catalog .machine-row .machine-info strong {
+    display: none;
+  }
+  #training[data-page='muscle'] #catalog .machine-row.has-many .machine-info strong {
+    display: block;
+    margin: 0;
+    font-size: 13px;
+    font-weight: 580;
+    line-height: 1.4;
+  }
+  #training[data-page='muscle'] #catalog .machine-row .ti {
+    align-self: center;
+    width: 18px;
+    height: 18px;
+  }
+  #training[data-page='muscle'] #catalog .choices.free {
+    margin-top: 0;
+    gap: 3px 12px;
+    flex: 0 0 auto;
+    padding: 0 0 9px;
+  }
+  #training[data-page='muscle'] #catalog .choices.free .visual {
+    flex-basis: clamp(84px, 25vw, 172px);
+    border-radius: 13px;
+    background: #fdf7ef;
+    margin-bottom: 5px;
+  }
+  #training[data-page='muscle'] #catalog .choices.single .visual {
+    flex-basis: clamp(130px, 40vw, 225px);
+  }
+  #training[data-page='muscle'] #catalog .choices.free .caption {
+    font-size: 15px;
+  }
+  #training #catalog .choices button {
+    padding-top: 10px;
+  }
+  #training #catalog .choices .clue {
+    line-height: 1.44;
+  }
+  #training[data-page='guide'] #trainingTitle {
+    margin-right: 0;
+  }
+  #training .panel-title #searchBox {
+    max-width: none;
+    margin: 0;
+  }
+  #training .panel-title #searchBox:focus-within {
+    box-shadow: 0 0 0 2px #08715b28;
+  }
+  #training .panel-title #guideSearch {
+    font-family: inherit;
+  }
+  #training .panel-title #guideSearch::placeholder {
+    font-size: 14px;
+  }
+  #training .panel-title #headerCrop {
+    height: 64px;
+    width: 78px;
+  }
+  #training[data-page='muscle'] #catalog .leg-hint {
+    margin: 0;
+    border-bottom: 1px solid var(--rule);
+  }
+}
+@media (max-width: 365px) {
+  #training[data-page='muscle'] #trainingTitle {
+    font-size: 22px;
+  }
+  #training[data-page='muscle'] #trainingTitle small {
+    font-size: 13px;
+  }
+  #training .panel-title #headerCrop {
+    width: 66px;
+    height: 55px;
+  }
+  #training .panel-title {
+    gap: 6px;
+  }
+  #training #trainingTabs button {
+    gap: 3px;
+    font-size: 14px;
+  }
+  #training[data-page='muscle'] #catalog .machine-row .machine-info b {
+    font-size: 16px;
+  }
+  #training[data-page='muscle'] #catalog .machine-row .machine-info span {
+    font-size: 13px;
+  }
+  #training[data-page='muscle'] #catalog .machine-list .machine-row:not(.featured) {
+    min-height: 92px;
+    gap: 8px;
+  }
+  #training .type-row {
+    gap: 4px;
+  }
+  #training[data-page='guide'] #trainingTitle {
+    font-size: 20px;
+  }
+  #training .panel-title #searchBox {
+    padding: 0 6px;
+  }
+}
+@media (max-height: 550px) and (max-width: 920px) {
+  #training,
+  #training.tall {
+    height: calc(100dvh - 18px);
+    width: min(82vw, 650px);
+    bottom: 9px;
+    --gap: 17px;
+    border-radius: 19px;
+  }
+  #training .sheet-head:has(#sheetGrip[hidden]) {
+    padding-top: 4px;
+  }
+  #training .panel-title #headerCrop {
+    width: 64px;
+    height: 42px;
+  }
+  #training[data-page='muscle'] #trainingTitle {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 20px;
+  }
+  #training[data-page='muscle'] #trainingTitle small {
+    margin: 0;
+    font-size: 13px;
+  }
+  #training #trainingTabs {
+    margin-top: 4px;
+  }
+  #training #trainingTabs button {
+    min-height: 38px;
+    font-size: 15px;
+  }
+  #training #closeTraining {
+    width: 36px;
+    height: 36px;
+  }
+  #training .panel-title {
+    min-height: 42px;
+  }
+  #training #catalog .machine-row:not(.featured) .apparatus {
+    height: 85px;
+  }
+  .hints {
+    height: 34px;
+    bottom: 6px;
+    gap: 10px;
+  }
+  .hints .tip {
+    font-size: 12px;
+  }
+  #openFamilies {
+    font-size: 13px;
+    min-height: 32px;
+    padding-inline: 10px;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  #sheetShade {
+    animation: shadeIn 0.18s ease;
+  }
+  #training[role='dialog'] {
+    animation: floatUp 0.22s cubic-bezier(0.22, 0.75, 0.31, 1) both;
+  }
+  @keyframes shadeIn {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+  @keyframes floatUp {
+    from {
+      opacity: 0.45;
+      transform: translateY(20px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+}
+
+#training[data-page='families'] #toList {
+  order: -1;
+  flex-shrink: 0;
+}
+#training[data-page='families'] #searchBox {
+  margin-left: 14px;
+}
+#training[data-page='families'] #trainingTitle {
+  white-space: nowrap;
+}
+#training[data-page='families'] #guideSearch::placeholder {
+  font-size: 14px;
+}
+.tip-mobile {
+  display: none;
+}
+@media (max-width: 920px), (max-aspect-ratio: 1/1) {
+  .tip-mobile {
+    display: inline;
+  }
+  #training[data-page='families'] #searchBox {
+    margin: 0;
+  }
+  .hints .tip {
+    font-size: clamp(12px, 3.45vw, 14px);
+  }
+}
+@media (max-width: 360px) {
+  #training[data-page='families'] #toList span {
+    max-width: 5em;
+    text-overflow: ellipsis;
+  }
+  #training[data-page='families'] #guideSearch::placeholder {
+    font-size: 13px;
+  }
+  .hints {
+    gap: 9px;
+  }
+  #openFamilies {
+    padding-inline: 10px;
+    font-size: 14px;
+  }
+}

@@ -1,0 +1,38 @@
+.fitness-app {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  background: #fffaf3;
+  height: 100vh;
+  height: 100dvh;
+  width: 100%;
+}
+.fitness-app iframe {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  border: 0;
+}
+#root .fitness-app .tool-header nav {
+  width: min(1528px, 94%);
+  height: clamp(46px, 7dvh, 68px);
+}
+.fitness-app .tool-header .studio-buddy {
+  height: 100%;
+  width: auto;
+  align-self: end;
+  margin-inline: auto;
+  transform: scale(1.12);
+  transform-origin: center 83%;
+}
+#root .fitness-app .tool-logo {
+  margin-right: 0;
+}
+@media (max-width: 390px) {
+  #root .fitness-app .tool-header nav {
+    gap: 5px;
+  }
+  #root .fitness-app .tool-return svg {
+    display: none;
+  }
+}

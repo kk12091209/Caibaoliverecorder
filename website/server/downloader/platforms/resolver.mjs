@@ -9,15 +9,18 @@ import {
 } from '../infrastructure/network.mjs'
 import { ExpiringCache, SharedWork, WorkPool } from '../infrastructure/cache.mjs'
 import { withDeadline } from '../infrastructure/deadline.mjs'
-import { douyinScriptItem } from './douyin.mjs'
+import { douyinImages, douyinScriptItem } from './douyin.mjs'
+import { galleryResult, liveAsset, mergeGallery, needsDetail, stillAsset } from './gallery.mjs'
 import { bilibiliMetadata } from './bilibili.mjs'
-import { xhsHosts, xhsShortHosts, resolveXiaohongshu } from './xiaohongshu.mjs'
+import { bilibiliGallery, bilibiliPostId } from './bilibili-gallery.mjs'
+import { xhsHosts, xhsShortHosts, resolveXiaohongshu, xiaohongshuResult } from './xiaohongshu.mjs'
 
 const inputHosts = new Set([
   'b23.tv',
   'www.bilibili.com',
   'bilibili.com',
   'm.bilibili.com',
+  't.bilibili.com',
   'v.douyin.com',
   'www.douyin.com',
   'douyin.com',
@@ -41,10 +44,13 @@ export function shareUrl(text) {
 }
 export function canonicalShareUrl(input) {
   const url = shareUrl(input)
+  const post = bilibiliPostId(url)
+  if (post) return 'https://www.bilibili.com/opus/' + post
   const bvid = url.pathname.match(/\/(BV[0-9A-Za-z]{10})(?:\/|$)/)?.[1]
   if (url.hostname.endsWith('bilibili.com') && bvid) {
-    const current = Math.max(1, Math.floor(Number(url.searchParams.get('p')) || 1))
-    return `https://www.bilibili.com/video/${bvid}/?p=${current}`
+    const current = Math.floor(Number(url.searchParams.get('p')))
+    const part = Number.isSafeInteger(current) && current > 0 ? `?p=${current}` : ''
+    return `https://www.bilibili.com/video/${bvid}/${part}`
   }
   const id =
     url.pathname.match(/\/(?:video|note|slides)\/(\d{10,25})/)?.[1] ||
@@ -53,8 +59,18 @@ export function canonicalShareUrl(input) {
     return `https://www.douyin.com/${/\/(?:note|slides)\//.test(url.pathname) ? 'note' : 'video'}/${id}`
   return url.href
 }
-const listUrls = (value) =>
-  safeUrls(Array.isArray(value) ? value : value?.url_list || value?.urlList || [])
+function listUrls(value) {
+  const entries = value?.url_list ?? value?.urlList ?? value
+  const urls = []
+  for (const entry of Array.isArray(entries) ? entries : [entries]) {
+    const url = typeof entry === 'string' ? entry : (entry?.src ?? entry?.url)
+    if (typeof url !== 'string') continue
+    try {
+      urls.push(approvedUrl(url).href)
+    } catch {}
+  }
+  return urls
+}
 export function routerItem(html, id) {
   return douyinScriptItem(
     [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map((match) => match[1]),
@@ -73,14 +89,37 @@ function safeUrls(values) {
       }
     })
 }
+// Douyin CDN paths can be extensionless. Use explicit media hints to reject
+// incompatible sources, without requiring every signed movie URL to end in .mp4.
+function sourceKind(value) {
+  const { pathname, searchParams } = new URL(value)
+  const hint =
+    searchParams.get('mime_type') || searchParams.get('mimeType') || searchParams.get('mime') || ''
+  if (/\.(?:mp3|aac|m4a|flac|ogg|opus|wav|amr)$/i.test(pathname)) return 'audio'
+  if (/\.(?:jpe?g|png|webp|gif|avif|heic|heif|bmp)$/i.test(pathname)) return 'image'
+  const kind = hint.match(/^(audio|image|video)(?:[\/_-]|$)/i)?.[1]
+  if (kind) return kind.toLowerCase()
+  if (/\.(?:mp4|mov|m4v|webm)$/i.test(pathname)) return 'video'
+}
 const cleanImageUrls = (values) =>
-  safeUrls(values).filter((u) => !/(?:watermark|\/playwm\/|tplv[^?]*water)/i.test(u))
-function douyinVideo(video = {}) {
+  values.filter(
+    (u) =>
+      !/(?:watermark|\/playwm\/|tplv[^?]*water)/i.test(u) &&
+      !['video', 'audio'].includes(sourceKind(u)),
+  )
+function douyinMusicUrls(item) {
+  const music = item.music
+  const urls = [...listUrls(music?.play_url), ...listUrls(music?.playUrl)]
+  return [...new Set(urls)].filter((u) => !['image', 'video'].includes(sourceKind(u)))
+}
+function douyinVideo(video = {}, excluded = []) {
   if (!video || typeof video !== 'object') return null
-  const rates = video.bit_rate || video.bitRate || video.bitRateList
-  const variants = (Array.isArray(rates) ? rates : []).map((v) => ({
-    width: v.width || v.play_addr?.width || video.width || 0,
-    height: v.height || v.play_addr?.height || video.height || 0,
+  const rates = [video.bit_rate, video.bitRate, video.bit_rate_list, video.bitRateList]
+    .filter(Array.isArray)
+    .flat()
+  const variants = rates.filter(Boolean).map((v) => ({
+    width: v.width || v.play_addr?.width || v.playAddr?.width || video.width || 0,
+    height: v.height || v.play_addr?.height || v.playAddr?.height || video.height || 0,
     bitrate: v.bit_rate || v.bitRate || 0,
     urls: listUrls(v.play_addr || v.playAddr),
   }))
@@ -101,20 +140,55 @@ function douyinVideo(video = {}) {
         }
         return url.href
       })
-      .filter((u) => !/(?:watermark|\/playwm\/|\.(?:mp3|m4a|aac)(?:\?|$)|mime_type=audio)/i.test(u))
+      .filter(
+        (u) =>
+          !/(?:watermark|\/playwm\/)/i.test(u) &&
+          !['audio', 'image'].includes(sourceKind(u)) &&
+          !excluded.includes(u),
+      )
   }
   return variants
     .filter((v) => v.urls.length)
     .sort((a, b) => b.width * b.height - a.width * a.height || b.bitrate - a.bitrate)[0]
 }
+function douyinImage(image, i, musicUrls, galleryMode, desktopDetail = false) {
+  image ??= {}
+  const original = image.origin_image || image.originImage
+  const photos = cleanImageUrls([
+    ...listUrls(original),
+    ...listUrls(image.display_image || image.displayImage),
+    ...listUrls(image.url_list || image.urlList),
+  ])
+  // Mobile shares can list a 1440px preview before the full-size photo.
+  // Keep that preview for the grid and as a last-resort download source.
+  const reduced = (url) => Number(/~tplv-dy-shrink:/i.test(url))
+  const urls = [...new Set(photos)].sort((a, b) => reduced(a) - reduced(b))
+  const base = {
+    index: i + 1,
+    type: 'image',
+    title: `图片 ${i + 1}`,
+    width: image.width || original?.width || 0,
+    height: image.height || original?.height || 0,
+    urls,
+    thumbnail: cleanImageUrls(listUrls(image.thumbnail))[0] || photos[0] || '',
+  }
+  if (galleryMode === 'images') return stillAsset(base)
+  const motion = douyinVideo(image.video, [...musicUrls, ...urls, base.thumbnail])
+  if (motion) return liveAsset(base, { ...motion, duration: (image.video.duration || 0) / 1000 })
+  const live = image.live_photo_type ?? image.livePhotoType
+  const clip = image.clip_type ?? image.clipType
+  if (Number(live) > 0 || Number(clip) === 5) return stillAsset(base, 'missing')
+  // Mobile shares can omit all motion data. A matched desktop detail may
+  // identify a still by an explicit null video instead of a numeric type.
+  const knownStill =
+    (live == null || [0, '0', false].includes(live)) &&
+    (clip == null || [0, 2, '0', '2'].includes(clip)) &&
+    (live != null || clip != null || (desktopDetail && image.video === null))
+  return stillAsset(base, knownStill ? undefined : 'unknown')
+}
 export function needsGalleryHydration(item) {
-  const images = item?.images || item?.image_post_info?.images || []
-  return images.some(
-    (image) =>
-      !['video', 'clip_type', 'clipType', 'live_photo_type', 'livePhotoType'].some((key) =>
-        Object.hasOwn(image, key),
-      ),
-  )
+  const musicUrls = douyinMusicUrls(item)
+  return douyinImages(item).some((image, i) => needsDetail(douyinImage(image, i, musicUrls)))
 }
 export function rankBilibiliVideo(videos) {
   return videos
@@ -127,8 +201,8 @@ export function rankBilibiliVideo(videos) {
         b.bandwidth - a.bandwidth,
     )
 }
-export function douyinResult(item) {
-  const images = item.images || item.image_post_info?.images || []
+export function douyinResult(item, { galleryMode = 'complete', desktopDetail = false } = {}) {
+  const images = douyinImages(item)
   const id = String(item.aweme_id || item.awemeId),
     author = item.author?.nickname || item.authorInfo?.nickname || '抖音作者'
   const common = {
@@ -141,47 +215,17 @@ export function douyinResult(item) {
     cover: listUrls(item.video?.cover || item.video?.coverUrlList)[0] || '',
     notice: '下载平台提供的无水印媒体；保持原始画质，不放大转码。',
   }
+  const musicUrls = douyinMusicUrls(item)
   if (images.length) {
-    const assets = images.map((image, index) => {
-      const sources = cleanImageUrls([
-        ...listUrls(image.origin_image),
-        ...listUrls(image.display_image),
-        ...listUrls(image.url_list || image.urlList),
-      ])
-      if (!sources.length) throw new Error(`第 ${index + 1} 张图片没有返回无水印原图地址，请重试。`)
-      const base = {
-        index: index + 1,
-        type: 'image',
-        title: `图片 ${index + 1}`,
-        width: image.width || image.origin_image?.width || 0,
-        height: image.height || image.origin_image?.height || 0,
-        urls: sources,
-        thumbnail: cleanImageUrls(listUrls(image.thumbnail))[0] || sources[0],
-      }
-      const motion = douyinVideo(image.video)
-      if (motion)
-        return {
-          ...base,
-          type: 'livePhoto',
-          title: `实况 ${index + 1}`,
-          photoUrls: sources,
-          urls: motion.urls,
-          duration: (image.video.duration || 0) / 1000,
-          motionWidth: motion.width,
-          motionHeight: motion.height,
-          quality: `${motion.width} × ${motion.height}`,
-        }
-      if (
-        Number(image.live_photo_type || image.livePhotoType) > 0 ||
-        Number(image.clip_type || image.clipType) === 5
-      )
-        throw new Error(`第 ${index + 1} 张是实况，但平台暂未返回动态片段，请稍后重试。`)
-      return base
-    })
-    return { ...common, kind: 'images', cover: assets[0].thumbnail, assets }
+    const assets = images.map((image, i) =>
+      douyinImage(image, i, musicUrls, galleryMode, desktopDetail),
+    )
+    if (musicUrls.length && assets.some((asset) => asset.type === 'livePhoto'))
+      common.douyinMusicUrls = musicUrls
+    return galleryResult(common, assets)
   }
   const video = item.video || {}
-  const chosen = douyinVideo(video)
+  const chosen = douyinVideo(video, musicUrls)
   if (!chosen) throw new Error('作品没有返回可下载的视频。')
   const urls = chosen.urls
   if (!urls.length) throw new Error('未获取到无水印视频源，请重试。')
@@ -205,6 +249,10 @@ export function douyinResult(item) {
 }
 
 export class PlatformResolver {
+  // A mobile share may supply the soundtrack but no clips. Retain it only
+  // while that particular preview is pending, outside serializable responses.
+  #pendingMusic = new WeakMap()
+
   constructor({
     browserResolve,
     browserResolveXhs,
@@ -256,7 +304,7 @@ export class PlatformResolver {
       signal,
     )
   }
-  async resolve(input, { signal, onTiming } = {}) {
+  async resolve(input, { signal, onTiming, deferGallery = false } = {}) {
     const started = performance.now(),
       stages = {}
     const measure = async (name, work) => {
@@ -267,32 +315,99 @@ export class PlatformResolver {
         stages[name] = (stages[name] || 0) + Math.round(performance.now() - began)
       }
     }
-    const key = canonicalShareUrl(input),
-      cached = this.cache.get(key)
+    const key = canonicalShareUrl(input)
+    const previewKey = 'preview:' + key
+    const initial = this.cache.get(key) || this.cache.get(previewKey)
+    const cached = initial?.canHydrate ? this.cache.get(initial.url) || initial : initial
     signal?.throwIfAborted()
-    if (cached) {
+    if (cached && (deferGallery || !cached.canHydrate)) {
       onTiming?.({ elapsedMs: Math.round(performance.now() - started), cached: true, stages })
       return cached
     }
     try {
-      return await this.shared.run(
-        key,
-        (active) =>
-          withDeadline(
-            active,
-            this.budgets.total,
-            async (bounded) => {
-              const result = await this.resolveFresh(key, { signal: bounded, measure })
-              active.throwIfAborted()
-              bounded.throwIfAborted()
-              return this.cache.set(key, result)
-            },
-            '解析平台超时，请稍后重试。',
-          ),
+      // Both modes share the fast anonymous page read, but a pending desktop
+      // lookup must never block a preview or turn a preview into a final result.
+      return await withDeadline(
         signal,
+        this.budgets.total,
+        async (bounded) => {
+          const preview =
+            cached ||
+            (await this.shared.run(
+              previewKey,
+              async (active) => {
+                const result = await this.resolveFresh(key, { signal: active, measure })
+                active.throwIfAborted()
+                // A fallback response may omit a Bilibili live clip. Allow
+                // an immediate retry through both the short and canonical URL.
+                if (
+                  result.platform === 'bilibili' &&
+                  result.kind === 'images' &&
+                  result.assets.some(needsDetail)
+                )
+                  return result
+                return this.cache.set(result.canHydrate ? previewKey : key, result)
+              },
+              bounded,
+            ))
+          if (!preview.canHydrate || deferGallery) return preview
+          const detail =
+            this.cache.get(preview.url) ||
+            (await this.shared.run(
+              'hydrate:' + preview.url,
+              (active) => this.hydrateGallery(preview, active, measure),
+              bounded,
+            ))
+          bounded.throwIfAborted()
+          // A failed lookup may be retried without waiting for the cache TTL.
+          if (!detail.assets.some(needsDetail)) {
+            this.cache.set(preview.url, detail)
+            this.cache.set(key, detail)
+            this.cache.delete(previewKey)
+          }
+          return detail
+        },
+        '解析平台超时，请稍后重试。',
       )
     } finally {
       onTiming?.({ elapsedMs: Math.round(performance.now() - started), cached: false, stages })
+    }
+  }
+  async hydrateGallery(pending, signal, measure) {
+    const { canHydrate: _pending, ...preview } = pending
+    try {
+      const xhs = preview.platform === 'xiaohongshu'
+      const item = await measure('browser', () =>
+        withDeadline(signal, this.budgets.browser, (active) =>
+          xhs
+            ? this.browserResolveXhs(preview.url, active)
+            : this.browserResolve(preview.id, 'note', active, { galleryMode: this.galleryMode }),
+        ),
+      )
+      signal.throwIfAborted()
+      if (!item) return preview
+      if (
+        xhs &&
+        (item.noteId || item.id) &&
+        String(item.noteId || item.id).toLowerCase() !== preview.id
+      )
+        return preview
+      const fallbackMusic = this.#pendingMusic.get(pending) || preview.douyinMusicUrls
+      const detail =
+        !xhs && fallbackMusic && !douyinMusicUrls(item).length
+          ? { ...item, music: { play_url: fallbackMusic } }
+          : item
+      return mergeGallery(
+        preview,
+        xhs
+          ? xiaohongshuResult(item, preview.id, preview.url)
+          : douyinResult(detail, { desktopDetail: true }),
+      )
+    } catch {
+      signal.throwIfAborted()
+      // Missing detail, timeouts and anonymous visitor challenges do not
+      // invalidate the already verified stills. Keep their explicit status.
+      return preview
     }
   }
   async close() {
@@ -336,12 +451,13 @@ export class PlatformResolver {
         throw new Error('分享短链没有返回作品地址，请使用完整链接。')
       if (fromXhs && !xhsHosts.has(url.hostname))
         throw new Error('小红书短链没有返回笔记地址，请重新复制完整分享内容。')
-      return measure('detail', () => this.resolve(url.href, { signal }))
+      return measure('detail', () => this.resolve(url.href, { signal, deferGallery: true }))
     }
     if (xhsHosts.has(url.hostname))
       return measure('share', () =>
         resolveXiaohongshu(url, {
           requestText: this.requestText,
+          galleryMode: this.galleryMode,
           browserResolve: this.browserResolveXhs
             ? (input, active) =>
                 measure('browser', () =>
@@ -357,11 +473,23 @@ export class PlatformResolver {
           timeout: this.budgets.page,
         }),
       )
+    const post = bilibiliPostId(url)
+    if (post)
+      return measure('metadata', () =>
+        bilibiliGallery(post, {
+          requestText: this.requestText,
+          requestJson: this.requestJson,
+          signal,
+          budgets: this.budgets,
+        }),
+      )
     const bvid = url.pathname.match(/\/(BV[0-9A-Za-z]{10})(?:\/|$)/)?.[1]
     if (url.hostname.endsWith('bilibili.com') && bvid)
       return measure('metadata', () =>
-        this.bilibili(bvid, Number(url.searchParams.get('p')) || 1, signal),
+        this.bilibili(bvid, Number(url.searchParams.get('p')), signal),
       )
+    if (url.hostname.endsWith('bilibili.com'))
+      throw new Error('请使用 B 站图文动态或 BV 视频的分享链接。')
     const id =
       url.pathname.match(/\/(?:video|note|slides)\/(\d{10,25})/)?.[1] ||
       url.searchParams.get('modal_id')
@@ -395,40 +523,32 @@ export class PlatformResolver {
       if (item) break
     }
     signal?.throwIfAborted()
-    // Mobile share pages omit all motion fields, even for genuine Live Photos.
-    // Confirm these galleries against desktop detail data before classifying.
-    if (
-      (!item || (this.galleryMode !== 'images' && needsGalleryHydration(item))) &&
-      this.browserResolve
-    )
+    // Only block on the browser here if the mobile page had no usable item.
+    // Partial galleries carry their own explicit per-image status.
+    const fromShare = Boolean(item)
+    if (!item && this.browserResolve)
       item = await measure('browser', () =>
         withDeadline(signal, this.budgets.browser, (bounded) =>
-          this.browserResolve(id, isGallery || item?.images?.length ? 'note' : 'video', bounded, {
+          this.browserResolve(id, isGallery ? 'note' : 'video', bounded, {
             galleryMode: this.galleryMode,
           }),
         ),
       )
-    if (item && this.galleryMode !== 'images' && needsGalleryHydration(item))
-      throw new Error('暂未获取到完整图文信息，无法确认是否包含实况，请稍后重试。')
     if (!item) throw new Error('抖音暂时没有返回作品内容，请稍后重试。')
-    // Incremental website releases can retain the existing static-gallery
-    // contract while the complete Live Photo interface is still local-only.
-    if (this.galleryMode === 'images') {
-      const images = item.images || item.image_post_info?.images
-      if (images?.length)
-        item = {
-          ...item,
-          images: images.map((image) => ({
-            ...image,
-            video: undefined,
-            clip_type: 0,
-            clipType: 0,
-            live_photo_type: 0,
-            livePhotoType: 0,
-          })),
-        }
+    const result = douyinResult(item, { galleryMode: this.galleryMode, desktopDetail: !fromShare })
+    if (
+      fromShare &&
+      this.galleryMode !== 'images' &&
+      this.browserResolve &&
+      result.assets.some(needsDetail)
+    ) {
+      result.canHydrate = true
+      if (!result.douyinMusicUrls) {
+        const music = douyinMusicUrls(item)
+        if (music.length) this.#pendingMusic.set(result, music)
+      }
     }
-    return douyinResult(item)
+    return result
   }
   async bilibili(bvid, current, signal) {
     const data = await bilibiliMetadata(bvid, {
@@ -450,6 +570,7 @@ export class PlatformResolver {
       notice:
         '免登录优先获取 1080P，自动选择平台实际提供的最高可用画质；原视频清晰度较低时使用对应画质。',
       current: Math.min(Math.max(1, current), data.pages.length),
+      ...(current >= 1 && current <= data.pages.length ? { linkedPart: current } : {}),
       assets: data.pages.map((p) => ({
         index: p.page,
         type: 'video',
@@ -479,7 +600,12 @@ export class PlatformResolver {
     )
   }
   prefetch(result) {
-    if (result.platform !== 'bilibili' || this.prefetchController.signal.aborted) return
+    if (
+      result.platform !== 'bilibili' ||
+      result.kind === 'images' ||
+      this.prefetchController.signal.aborted
+    )
+      return
     const asset = result.assets.find((a) => a.index === result.current) || result.assets[0]
     if (!asset) return
     void this.prefetchPool

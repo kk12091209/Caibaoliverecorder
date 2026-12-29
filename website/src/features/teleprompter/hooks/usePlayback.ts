@@ -164,3 +164,5 @@ export function usePlayback(cues: Cue[], recording = false) {
     dismissNotice: () => setNotice(''),
   }
 }
+
+export type Playback = ReturnType<typeof usePlayback>

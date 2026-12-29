@@ -1,0 +1,189 @@
+.md-gallery-options {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 6px;
+  padding: 12px 24px;
+  border-top: 1px solid var(--color-border);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.md-gallery-options p {
+  margin: 0;
+  font-size: 12px;
+}
+.md-lightbox .md-gallery-options {
+  max-height: 39dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.md-live-options,
+.md-image-options label,
+.md-gallery-issues {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+.md-live-options strong,
+.md-gallery-options .md-gallery-estimate {
+  color: var(--color-heading);
+  font-size: 13px;
+  font-weight: 600;
+}
+.md-live-choices {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding: 3px;
+  border-radius: 12px;
+  background: var(--color-soft);
+}
+.md-live-choices span {
+  display: grid;
+  place-items: center;
+  min-height: 36px;
+  padding: 0 10px;
+  border-radius: 9px;
+  cursor: pointer;
+}
+.md-live-choices input:checked + span {
+  font-weight: 650;
+  color: var(--tone);
+  background: var(--color-surface);
+  box-shadow: 0 1px 5px #6421391a;
+}
+.md-live-choices input:focus-visible + span {
+  outline: 2px solid var(--tone);
+}
+.md-live-choices input:disabled + span {
+  opacity: 0.6;
+  cursor: default;
+}
+.md-image-options summary {
+  width: fit-content;
+  padding: 5px 0;
+  color: var(--tone);
+  cursor: pointer;
+}
+.md-image-options label {
+  padding: 4px 0;
+  font-size: 12px;
+}
+.md-image-options select {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  padding: 8px;
+  color: var(--color-heading);
+  font-size: 14px;
+}
+.md-gallery-issues {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--color-soft);
+}
+.md-gallery-issues > span {
+  flex: 1 1 155px;
+}
+.md-app .md-gallery-issues button,
+.md-app .md-lightbox .md-gallery-issues button:not(.md-primary) {
+  min-height: 36px;
+  padding: 6px 10px;
+  gap: 5px;
+  color: var(--tone);
+  background: var(--color-surface);
+  border-color: var(--color-border);
+  font-size: 12px;
+}
+.md-gallery-issues label {
+  display: flex;
+  align-items: center;
+  flex-basis: 100%;
+  gap: 8px;
+  padding: 5px 0;
+  color: var(--color-heading);
+  cursor: pointer;
+}
+.md-gallery-issues input {
+  margin: 0;
+}
+@media (max-width: 600px) {
+  .md-gallery-options {
+    padding: 10px 14px;
+  }
+  .md-live-choices span {
+    padding: 0 4px;
+    min-height: 40px;
+  }
+  .md-image-options select {
+    font-size: 16px;
+  }
+}
+.md-pair-choices {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+@media (max-width: 680px) {
+  .md-live-choices {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+  }
+  .md-pair-choices {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .md-pair-choices label {
+    grid-column: span 2;
+  }
+  .md-pair-choices label:nth-last-child(-n + 2) {
+    grid-column: span 3;
+  }
+}
+.md-live-choices.md-douyin-choices {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  text-align: center;
+}
+.md-live-choices.md-extra-choices {
+  grid-template-columns: repeat(auto-fit, minmax(105px, 1fr));
+  min-width: 125px;
+}
+.md-extra-choices label {
+  display: grid;
+  padding: 0;
+}
+.md-live-guide {
+  margin: 0 clamp(12px, 3vw, 24px) 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: var(--color-soft);
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.md-selecting + .md-live-guide {
+  order: 2;
+}
+.md-live-guide strong,
+.md-live-guide b {
+  color: var(--color-heading);
+  font-weight: 600;
+}
+.md-live-guide ol {
+  margin: 8px 0;
+  padding-left: 1.5em;
+}
+.md-live-guide li::marker {
+  color: var(--tone);
+  font-weight: 600;
+}
+.md-live-guide p {
+  margin: 0;
+  font-size: 12px;
+}
+@media (max-width: 375px) {
+  .md-douyin-choices span {
+    padding: 0 1px;
+    font-size: 12px;
+  }
+}

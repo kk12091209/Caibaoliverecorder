@@ -1,0 +1,212 @@
+#root .tp-main:has(.tp-start),
+#root .md-main {
+  width: min(940px, 92%);
+  max-width: none;
+  padding: 0;
+  margin: 32px auto 0;
+}
+#root :is(.studio-heading, .showcase, .plugin-detail-intro, .shelf-cover) {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  color: var(--color-heading);
+  border: 1px solid #e5c99c;
+  background-color: #ffebd0;
+  background-image: url('../../../assets/studio/studio.webp');
+  background-size: 135% 610%;
+  background-position: 47% 23.6%;
+  box-shadow: var(--paper-shadow);
+  border-radius: 22px;
+}
+#root .studio-heading {
+  display: flex;
+  gap: 20px;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0;
+  min-height: 165px;
+  padding: 28px clamp(20px, 4%, 42px);
+  border-radius: 21px 21px 0 0;
+  box-shadow: none;
+  border-bottom: 1px solid #ddc3a1;
+}
+#root .studio-heading:before {
+  display: none;
+}
+#root .studio-heading > div:first-child {
+  display: block;
+  max-width: 69%;
+}
+#root .studio-heading .studio-buddy {
+  position: absolute;
+  right: clamp(10px, 5%, 62px);
+  bottom: -12px;
+  width: 188px;
+  display: block;
+}
+#root .tp-heading.studio-heading .studio-buddy {
+  width: 169px;
+  bottom: -8px;
+}
+#root .studio-index,
+.shelf-overline {
+  display: block;
+  letter-spacing: 0.21em;
+  font:
+    italic 780 12px/1.3 system-ui,
+    sans-serif;
+  color: #87410c;
+}
+#root .studio-heading h1 {
+  margin: 6px 0 7px;
+  line-height: 1.32;
+  color: var(--color-heading);
+  font-weight: 850;
+  letter-spacing: 0.005em;
+  font-size: clamp(28px, 3.2vw, 39px);
+}
+#root .studio-heading h1 span {
+  color: inherit;
+}
+#root .studio-heading p {
+  font-size: 14px;
+  color: #604329;
+  line-height: 1.6;
+  margin: 0;
+  text-wrap: pretty;
+}
+#root :is(.md-form, .tp-start) {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: 0 0 21px 21px;
+  border-top: 0;
+  box-shadow: var(--paper-shadow);
+  padding: clamp(21px, 3vw, 34px);
+}
+#root .md-form textarea,
+#root .tp-start textarea {
+  background: #fbf9f3;
+  border: 1px solid #dcceb7;
+  border-radius: 12px;
+  line-height: 1.8;
+  font-size: 16px;
+  transition:
+    border-color 0.18s,
+    box-shadow 0.18s,
+    background-color 0.22s;
+}
+#root .md-form textarea {
+  min-height: 124px;
+}
+#root .tp-start textarea {
+  height: clamp(155px, 23dvh, 315px);
+  min-height: 155px;
+}
+#root
+  :is(.md-app, .tp-app, .plugin-page)
+  :is(textarea, input[type='number'], input[type='text'], select):hover:enabled {
+  border-color: #d19429;
+  background-color: #fffaf1;
+  box-shadow: 0 0 0 3px #efb74a25;
+}
+#root :is(.md-form, .tp-start, .tp-modal, .plugin-page) textarea:focus {
+  border-color: #996408;
+  background: #fffefa;
+  outline: 3px solid #fdc33c66;
+}
+#root .md-form .md-field-head button,
+#root .tp-start-row:first-child button {
+  color: #174e4b;
+  background: #e3f1e6;
+  border-color: #c8ddd3;
+  min-height: 36px;
+}
+#root .md-examples summary,
+#root .md-empty p,
+#root .tp-start-privacy {
+  color: #655239;
+}
+#root .md-empty svg {
+  background-color: #ffe6a0;
+  color: #81420c;
+}
+#root .md-empty p {
+  transition: color 0.24s;
+}
+#root .md-empty p:hover {
+  color: var(--color-heading);
+}
+#root
+  :is(
+    .md-result,
+    .md-recent,
+    .tp-panel,
+    .md-album-dialog,
+    .plugin-card,
+    .plugin-source-dialog,
+    .detail-feature,
+    .detail-download .panel,
+    .tp-modal
+  ) {
+  border-color: var(--color-border);
+  background-color: var(--color-surface);
+  box-shadow: var(--paper-shadow);
+}
+#root .tp-panel:not(.tp-start) {
+  box-shadow: 0 3px 0 #5134090d;
+  border-radius: 16px;
+}
+#root .tp-app .tp-heading:not(.studio-heading) {
+  margin-bottom: 19px;
+}
+#root .tp-app .tp-heading:not(.studio-heading) h1 {
+  color: var(--color-heading);
+}
+#root .tp-tabs button:is(.is-active, .is-on, [aria-pressed='true']),
+#root .tp-app .tp-segment.is-selected {
+  border-color: #e2ad4f;
+  background-color: #fff2cd;
+  color: #623104;
+}
+#root .tp-app .tp-segment.is-playing {
+  border-color: #1d7974;
+}
+#root .tp-app .tp-timeline {
+  height: 10px;
+}
+#root .tp-app .tp-timeline button {
+  position: relative;
+  transition:
+    background 0.15s,
+    transform 0.18s;
+}
+#root .tp-app .tp-timeline button:is(:hover, :focus-visible):enabled {
+  background: #20635e;
+  transform: scaleY(1.55);
+  box-shadow: 0 0 0 2px #1d5c5720;
+}
+#root .tp-app .tp-timeline .is-current {
+  background: #8e480a;
+}
+#root :is(.md-app, .tp-app) input[type='range'] {
+  accent-color: var(--color-action);
+}
+#root
+  :is(
+    .tp-check,
+    .md-check,
+    .md-save-mode label,
+    .tp-setting,
+    .tp-record-options label,
+    .md-part,
+    .tp-draft-import,
+    .tp-draft-list li,
+    .tp-segment:not(.is-selected),
+    .md-recent li
+  ):is(:hover, :focus-within) {
+  color: var(--color-action);
+  background-color: #ffedbd73;
+}
+#root .md-gallery .md-selecting {
+  background: #fffcf4f2;
+}

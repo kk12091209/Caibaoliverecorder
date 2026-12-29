@@ -1,6 +1,6 @@
 # 网站模块与边界
 
-网站是一个独立的 React / Vite 应用，下载 API 是独立 Node.js 服务。它们与录包机共享仓库，不共享业务状态、依赖安装、版本号或发布生命周期。
+网站是一个独立的 React / Vite 应用，下载 API 是独立 Node.js 服务。网站与录包机共用仓库，各自管理依赖和发布流程。
 
 ```text
 website/
@@ -11,6 +11,7 @@ website/
 │   │   ├── catalog/             首页、关于、产品页、产品目录和安装包入口
 │   │   ├── downloader/          解析、选择、预览、浏览器下载与 iOS 保存
 │   │   ├── teleprompter/        文稿、播放、相机、录制和导出
+│   │   ├── fitness/             图谱容器、网页主题与手势适配
 │   │   └── plugins/             浏览器插件列表、详情与源码弹窗
 │   ├── shared/                  通用 UI 与跨产品只读元数据
 │   └── assets/                  原有图片资源
@@ -27,16 +28,37 @@ website/
 └── tests/                       按产品分组，另有 releases/ 与 architecture/
 ```
 
-## 前端约束
+## 产品与样式
 
-- `app` 负责组合产品，产品模块互不导入内部实现。只有确实被多个产品使用的 UI 或只读元数据才进入 `shared`；插件简介由 `shared/data/browser-plugins.ts` 同时提供给产品卡片和插件详情。
-- `catalog` 管理官网和产品元数据。新增产品首先修改 `features/catalog/data/works.ts`；首页展示由 `showcase.ts` 派生。安装包入口读取公开 catalog，不能从浏览器连接云存储写入接口。
-- `downloader/MediaDownloader.tsx` 负责页面渲染，`useMediaDownloader.ts` 负责解析、选择、取消、缓存与下载状态；`AlbumSaveDialog` 处理 iOS 系统分享，`lib` 保留 API 类型和传输逻辑。
-- `teleprompter/components` 负责控件，`hooks` 负责播放与采集生命周期，`model` 负责文稿、分段、颜色、录制格式等可独立测试的逻辑。
-- `App` 仅分流入口；`CatalogApp` 按需加载官网页面和安装包清单。直接打开下载助手或口播助手不应请求官网代码、产品图或安装包清单。保持插件和 3D 首页背景的延迟加载，避免聚合导出重新引入提前加载。
-- 前端禁止导入 `server`、`scripts` 和 Node 内置模块。边界测试随 `npm test` 执行。
+- `shared/data/products.ts` 提供有序产品清单。每项定义标识、名称和角色姿势，有 `home` 的项目出现在首页，有 `appPath` 的项目使用在线工具路由。展示顺序与角色姿势编号相互独立。
+- 新增产品时，在 `features/catalog/data/works.ts` 补齐详情，在 `lib/tool-search.ts` 添加搜索词。新增在线工具时在 `app/App.tsx` 注册延迟加载组件。`Record<ProductSlug, …>` 和 `Record<ToolSlug, …>` 在编译时检查遗漏。
+- 详情、图片和工具实现留在各自模块。直接打开在线工具时，首页图片、安装包清单和其他工具无需随之加载。产品模块不导入其他产品内部实现，浏览器代码禁止直接导入服务端或 Node 内置模块。
+- `src/styles.css` 和 `shared/ui/studio/pages.css` 只组织加载次序。通用变量位于 `shared/styles/tokens.css`，导航、页脚、响应式和产品交互分别维护。保留原有层叠顺序，局部样式留在产品内。
 
-清理仅移除已经没有调用方的组件和对应样式。现用 CSS 类名、资源、路由、public URL、HTML 结构、视觉参数及业务策略保持兼容。
+## 模块分工
+
+| 模块 | 组合入口 | 可独立维护的部分 |
+| --- | --- | --- |
+| 下载助手 | `MediaDownloader.tsx`、`useMediaDownloader.ts` | 表单、预览、图集、历史、传输状态，以及媒体会话、下载计划、传输与离开保护 |
+| 下载服务 | `api.mjs`、`jobs/manager.mjs` | 任务查询、排队、取消与回收由管理器协调，输出规划、图像、视频与归档在各自的模块内 |
+| 口播助手 | `Teleprompter.tsx` | 控件与弹窗在 `components`，编辑、预览、播放、采集与录制控制在 `hooks`，工作区及分段规则在 `model` |
+| 健身助手 | `Fitness.tsx` | 网站负责导航和手势适配，图谱在同源 iframe 内维护绘制、命中区域和详情页层级 |
+
+## 健身助手的构建
+
+`fitness/src/build.py` 从同一套数据、模板、动作脚本和素材生成离线文件，或用 `--web-source` 提供带版本号的结构化输入。网站的 `scripts/import-fitness.mjs` 和 `scripts/lib/fitness-build.mjs` 直接消费后者。官网可从没有离线页面的检出目录构建。
+
+网页脚本、样式、缩略图和大图分别按内容命名。只改动作数据不会让原图地址失效。离线 HTML、`src/features/fitness/fitness.html` 及 `public/assets/fitness-generated/` 可重新生成。统计清单随源文件提交，便于类型检查和发现失效数据。详细命令见 [健身助手说明](../../fitness/README.md)。
+
+## 手机返回
+
+- `shared/mobile/back.ts` 维护历史与返回层级。产品通过 `useBackLayer` 声明当前深度和返回动作。弹窗优先处理，随后才切换路由。
+- `swipe.ts` 识别手势，`surfaces.ts` 决定移动的界面，`snapshots.ts` 保留返回预览。优先识别已打开的原生对话框。自定义层用 `data-back-surface` 标记，交互区域用 `data-no-back` 保护，临时元素用 `data-skip-snapshot` 排除。
+- 健身助手通过 `useSwipeFrame` 注册自己的同源页面，由页面决定哪些位置可滑动返回。模型旋转、体型滑杆、滚动列表和多层弹窗各自处理手势。通用代码不查询具体工具的内部类名。
+
+## 验收
+
+`npm run check` 包含依赖边界、产品入口、合成媒体、接口、健身构建与类型检查。`tests/contracts/downloader.test.mjs` 将本地 HTTP 往返得到的 JSON 交给 TypeScript 检查，覆盖约定的请求与响应。构建完成后执行 `npm run check:browser` 检查鼠标、键盘、触屏、四个入口的返回位置和男女健身模型。测试不触发真实录制、安装或发布。
 
 ## 下载链路
 
@@ -68,12 +90,16 @@ website/
 
 口播助手的 `recording-export-client.ts` 为音画分离或 ZIP 单独创建 Worker，结束及取消均终止 Worker。处理沿用编码包复制；原始录制留在页面，失败后仍可保存。视频、音频各自完成即可下载，ZIP 由用户按需生成。
 
+## 录制策略
+
+`server/recording-policy.mjs` 和桌面端都读取仓库根目录的 `shared/recording-policy.mjs`。网站独立归档把该文件放在与 `server/` 同级的 `shared/`，部署时保持这个相对位置。网站侧的策略测试随 `npm test` 一起执行。管理服务部署见 [部署说明](../DEPLOYMENT.md)。
+
 ## 发布同步
 
 `scripts/sync-releases.mjs` 从 `deploy/products.json` 获取录包机仓库和附件规则，验证文件及签名后发布安装包目录。相关实现独立于网页和下载 API。只有录包机注册二进制分发，在线工具不产生桌面安装包。
 
 保持 `scripts/` 入口与 `deploy/` 相对路径兼容，使打包后可以脱离整个 monorepo 运行。部署归档不含其他产品依赖或录包机源码。生产清单、密钥、缓存和持久数据位于版本目录外。
 
-## 原目录迁移
+## 历史代码
 
-旧网站 `src/pages`、`src/components`、`src/lib` 中的代码已按产品归入 `src/features`；测试同样按产品归类。录包机没有移动。原独立网站目录保留启动入口和源码快捷方式，完整迁移前副本在本地 artifacts/local-consolidation 中归档，后续开发以仓库内 `website/` 为唯一源码入口，避免继续维护两份版本。
+整理前的组件和样式可通过网站的 Git 历史查看。不参与运行但仍由原有测试覆盖的 `features/catalog/lib/carousel-gesture.ts` 暂时保留。

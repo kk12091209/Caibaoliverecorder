@@ -6,6 +6,7 @@ export function MediaImage({
   ...props
 }: ImgHTMLAttributes<HTMLImageElement> & { fallback: string }) {
   const [failed, setFailed] = useState(false)
+  if (!src && !fallback) return null
   return (
     <img
       {...props}

@@ -85,9 +85,15 @@ test('tracking variants and a resolved short link reuse a canonical result while
     assert.equal(a.current, 2)
     assert.equal(b.current, 2)
     assert.equal(c.current, 2)
+    assert.equal(c.linkedPart, 2)
     assert.equal(calls, 1)
     assert.equal(redirects, 1)
-    assert.equal((await resolver.resolve(`https://www.bilibili.com/video/${bv}/?p=1`)).current, 1)
+    const explicitFirst = await resolver.resolve(`https://www.bilibili.com/video/${bv}/?p=1`)
+    const implicitFirst = await resolver.resolve(`https://www.bilibili.com/video/${bv}/`)
+    assert.equal(explicitFirst.current, 1)
+    assert.equal(explicitFirst.linkedPart, 1)
+    assert.equal(implicitFirst.current, 1)
+    assert.equal(implicitFirst.linkedPart, undefined)
   } finally {
     await resolver.close()
   }

@@ -1,0 +1,88 @@
+#stage .muscle-labels,
+#muscleTip {
+  position: absolute;
+  z-index: 3;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+}
+#stage .muscle-labels[hidden],
+#stage .muscle-labels button[hidden],
+#muscleTip[hidden] {
+  display: none;
+}
+#stage .muscle-labels {
+  inset: 0;
+}
+.muscle-labels svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  color: #487d6d;
+}
+.muscle-labels path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.15;
+  stroke-opacity: 0.64;
+  stroke-linejoin: round;
+}
+.muscle-labels circle {
+  fill: currentColor;
+  stroke: #fffaf1;
+  stroke-width: 1.5;
+}
+.muscle-labels .active {
+  color: #df8800;
+}
+.muscle-labels .active path {
+  stroke-width: 1.8;
+  stroke-opacity: 1;
+}
+#stage .muscle-labels button {
+  position: absolute;
+  transform: translateY(-50%);
+  padding: 0;
+  border: 0;
+  background: none;
+  color: #255b50;
+  text-shadow:
+    0 1px 3px #fff8f0,
+    0 -1px 3px #fff8f0;
+  font: inherit;
+  font-weight: 700;
+  height: var(--hit);
+  white-space: nowrap;
+  letter-spacing: 0;
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: manipulation;
+}
+#stage .muscle-labels.moving button {
+  pointer-events: none;
+}
+#stage .muscle-labels button:is(.pointed, [aria-pressed='true'], :focus-visible) {
+  color: #ad5800;
+}
+@media (hover: hover) {
+  #stage .muscle-labels button:hover {
+    color: #ad5800;
+  }
+}
+#muscleTip {
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: #063e37;
+  color: #fffdf7;
+  font-size: 14px;
+  line-height: 18px;
+  font-weight: 700;
+  white-space: nowrap;
+  box-shadow: 0 2px 8px #073c3320;
+}
+@media (max-width: 920px), (max-aspect-ratio: 1/1) {
+  .training-open #stage[inert] .muscle-labels,
+  .training-open #stage[inert] #muscleTip {
+    display: none;
+  }
+}

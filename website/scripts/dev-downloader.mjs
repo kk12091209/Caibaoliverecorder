@@ -1,3 +1,5 @@
+// The Finder launcher runs this file directly and bypasses npm's predev hook.
+import './import-fitness.mjs'
 import { createServer } from 'vite'
 import { createDownloaderApi } from '../server/downloader/api.mjs'
 

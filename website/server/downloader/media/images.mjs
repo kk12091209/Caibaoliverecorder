@@ -1,38 +1,64 @@
 import sharp from 'sharp'
 import { openRemote } from '../infrastructure/network.mjs'
 import { ExpiringCache, WorkPool, SharedWork } from '../infrastructure/cache.mjs'
+import { animationDuration, convertAnimation } from './animations.mjs'
 
 sharp.concurrency(1)
 sharp.cache({ memory: 16, files: 0, items: 32 })
 const maxInputBytes = 40 * 1024 ** 2
-const inputOptions = { limitInputPixels: 40000000, failOn: 'error' }
+const inputOptions = { limitInputPixels: 40_000_000, failOn: 'error' }
+const imageFormats = new Set(['auto', 'original', 'gif', 'mp4'])
+const extensions = new Map([
+  ['image/jpeg', 'jpg'],
+  ['image/png', 'png'],
+  ['image/webp', 'webp'],
+  ['image/gif', 'gif'],
+  ['image/avif', 'avif'],
+  ['image/heic', 'heic'],
+  ['image/heif', 'heif'],
+  ['image/bmp', 'bmp'],
+])
 
-export async function compatibleImage(input) {
-  const image = sharp(input, inputOptions),
-    metadata = await image.metadata()
-  // Existing JPEG/PNG files can keep their original bytes and resolution.
-  if (metadata.format === 'jpeg')
+function imageTooLarge() {
+  return Object.assign(new Error('图片文件或分辨率过大。'), { code: 'DOWNLOAD_TOO_LARGE' })
+}
+
+export async function compatibleImage(input, { imageFormat = 'auto', signal } = {}) {
+  signal?.throwIfAborted()
+  if (!imageFormats.has(imageFormat)) throw new Error('不支持的图片格式。')
+  if (input.length > maxInputBytes) throw imageTooLarge()
+  const image = sharp(input, inputOptions).timeout({ seconds: 30 })
+  const metadata = await image.metadata().catch((error) => {
+    if (/exceeds pixel limit/i.test(error.message)) throw imageTooLarge()
+    throw error
+  })
+  signal?.throwIfAborted()
+  // Identify originals from their bytes, never the remote filename or MIME
+  // header. In particular, do not pass through arbitrary formats like SVG.
+  const { mediaType: type, width, height, pages } = metadata
+  const extension = extensions.get(type)
+  if (!extension) throw new Error('不支持的图片类型。')
+  const animated = pages > 1 && (extension === 'webp' || extension === 'gif')
+  if (animated && (imageFormat === 'mp4' || (imageFormat === 'gif' && extension !== 'gif')))
+    return convertAnimation(input, metadata, imageFormat, signal)
+  if (animated || imageFormat === 'original' || ['jpg', 'png', 'gif'].includes(extension))
     return {
       data: input,
-      type: 'image/jpeg',
-      extension: 'jpg',
-      width: metadata.width,
-      height: metadata.height,
+      type,
+      extension,
+      width,
+      height,
+      ...(animated ? { animated: true, duration: animationDuration(metadata.delay ?? []) } : {}),
     }
-  if (metadata.format === 'png')
-    return {
-      data: input,
-      type: 'image/png',
-      extension: 'png',
-      width: metadata.width,
-      height: metadata.height,
-    }
+  // Still images keep the normal JPEG/PNG compatibility path even in a mixed
+  // selection where animations are being exported as video or GIF.
   const output = metadata.hasAlpha
     ? await image.rotate().png({ compressionLevel: 6 }).toBuffer({ resolveWithObject: true })
     : await image
         .rotate()
         .jpeg({ quality: 95, chromaSubsampling: '4:4:4' })
         .toBuffer({ resolveWithObject: true })
+  signal?.throwIfAborted()
   return {
     data: output.data,
     type: metadata.hasAlpha ? 'image/png' : 'image/jpeg',
@@ -88,6 +114,7 @@ export class MediaImages {
                   total > maxInputBytes
                 ) {
                   response.stream.destroy()
+                  if (total > maxInputBytes) throw imageTooLarge()
                   throw new Error('图片地址没有返回可处理的图片。')
                 }
                 const chunks = []
@@ -96,7 +123,7 @@ export class MediaImages {
                   bytes += chunk.length
                   if (bytes > maxInputBytes) {
                     response.stream.destroy()
-                    throw new Error('图片文件过大。')
+                    throw imageTooLarge()
                   }
                   chunks.push(chunk)
                 }
@@ -120,8 +147,10 @@ export class MediaImages {
   }
   async download(urls, options = {}) {
     options.signal?.throwIfAborted()
+    const { imageFormat = 'auto' } = options
+    if (!imageFormats.has(imageFormat)) throw new Error('不支持的图片格式。')
     const result = await this.cached(
-      'compatible:' + urls.join('\n'),
+      `compatible:${imageFormat}:` + urls.join('\n'),
       (active) =>
         this.tasks.run(
           async () => {
@@ -132,7 +161,7 @@ export class MediaImages {
             })
             return this.conversions.run(
               async () => ({
-                ...(await compatibleImage(original.data)),
+                ...(await compatibleImage(original.data, { imageFormat, signal: active })),
                 sourceBytes: original.data.length,
               }),
               { signal: active, owner: options.owner },
@@ -153,10 +182,7 @@ export class MediaImages {
     signal?.throwIfAborted()
     if (cached) return cached
     if (size === 'full')
-      return this.tasks.run(() => this.original([source], { referer, signal, owner }), {
-        signal,
-        owner,
-      })
+      return this.download([source], { referer, signal, owner, imageFormat: 'original' })
     return this.cached(
       key,
       (active) =>

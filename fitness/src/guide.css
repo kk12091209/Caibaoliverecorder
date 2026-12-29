@@ -1,0 +1,1048 @@
+#labelToggle {
+  margin-left: auto;
+}
+#labelToggle[aria-pressed='true'] svg {
+  fill: #ffd53d24;
+}
+#training .panel-title h2 {
+  font-size: clamp(25px, 3.6vh, 36px);
+}
+#catalog > * {
+  flex-shrink: 0;
+}
+.machine-list {
+  display: grid;
+  grid-template-rows: repeat(var(--count), minmax(142px, 1fr));
+  flex: 1 0 auto;
+  max-height: calc(var(--count) * 260px);
+}
+.machine-row {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 43% 1fr auto;
+  text-align: left;
+  gap: clamp(10px, 1.3vw, 22px);
+  padding: 10px 0;
+  border-bottom: 1px solid var(--rule);
+}
+.machine-row:last-child {
+  border: 0;
+}
+.machine-row .apparatus {
+  position: relative;
+  display: block;
+  height: 100%;
+  overflow: hidden;
+}
+.apparatus img {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  inset: 0;
+}
+.machine-info {
+  display: grid;
+  gap: 0.38em;
+}
+.machine-info b {
+  font-size: 1.37em;
+  line-height: 1.28;
+  font-weight: 770;
+}
+.machine-info span {
+  font-size: 0.93em;
+  color: var(--muted);
+  line-height: 1.48;
+}
+.machine-info strong {
+  font-size: 0.92em;
+  color: #207565;
+  margin-top: 0.32em;
+  font-weight: 640;
+}
+#training .machine-row .ti {
+  width: 1.15em;
+  stroke-width: 2.3;
+}
+#catalog .ai-note {
+  font-size: 0.8em;
+  line-height: 1.45;
+  color: var(--muted);
+  padding: 9px 0 14px;
+  text-align: center;
+}
+#training .machine-heading {
+  display: flex;
+  align-items: center;
+  gap: 1.3em;
+  padding: 0.85em 0;
+  border-bottom: 1px solid var(--rule);
+}
+#training .machine-heading h2 {
+  font-size: 1.62em;
+}
+#training .machine-heading p {
+  font-size: 0.97em;
+  line-height: 1.65;
+  color: #435f58;
+  margin-top: 0.4em;
+}
+#training .machine-heading #inspectPhoto {
+  width: 36%;
+  height: clamp(120px, 19vh, 200px);
+  border-color: transparent;
+}
+#inspectPhoto span {
+  font-size: 11px;
+  border-radius: 8px;
+  padding: 5px 6px;
+}
+#catalog .section-title {
+  margin: 1.05em 0 0.88em;
+  font-size: 1.24em;
+  font-weight: 760;
+  line-height: 1.2;
+}
+#catalog .section-title::before {
+  content: '';
+  display: inline-block;
+  vertical-align: -0.1em;
+  width: 0.24em;
+  height: 1.05em;
+  margin-right: 0.48em;
+  border-radius: 3px;
+  background: var(--gold);
+}
+.target-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.2em 1.1em;
+  padding: 0 0 calc(1.5em + env(safe-area-inset-bottom, 0px));
+}
+.target-grid.multi {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.target-grid button {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2em;
+  text-align: left;
+}
+.crop {
+  display: block;
+  width: 100%;
+  aspect-ratio: 8/5;
+  overflow: hidden;
+  border-radius: 12px;
+  isolation: isolate;
+  background: radial-gradient(ellipse at top, #fffbef, #fbefdd);
+}
+.crop canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.target-grid .caption {
+  margin-top: 0.32em;
+  font-size: 1.07em;
+  gap: 0;
+}
+#training .target-grid svg.ti,
+.other-parts .ti {
+  width: 1em;
+  height: 1em;
+  stroke-width: 2.3;
+}
+.target-grid .clue {
+  font-size: 0.88em;
+}
+#training .other-parts {
+  color: #136458;
+  display: inline-flex;
+  gap: 0.2em;
+  align-items: center;
+  text-align: left;
+  font-weight: 680;
+  font-size: 0.92em;
+  min-height: 38px;
+  margin: 3px 0 -5px;
+}
+#training .other-parts svg {
+  width: 1em;
+}
+#training .cabled {
+  flex: none;
+  column-gap: 1.4em;
+}
+#training .cabled .visual {
+  background: #fff8ef;
+  border-radius: 12px;
+  flex-basis: clamp(116px, 14vw, 240px);
+}
+#lesson .focus-strip {
+  margin: 1em 0;
+  display: flex;
+  align-items: center;
+  gap: 1.1em;
+}
+.focus-strip .crop {
+  width: 29%;
+  flex: none;
+}
+.key-parts {
+  display: flex;
+  flex-direction: column;
+  gap: 0.42em;
+}
+.key-parts strong {
+  font-weight: 750;
+}
+.key-parts .assist {
+  color: #4e655c;
+  font-size: 0.93em;
+  line-height: 1.5;
+}
+.key-parts i {
+  display: inline-block;
+  width: 0.66em;
+  height: 0.66em;
+  background: #ffab16;
+  margin-right: 0.56em;
+  border-radius: 50%;
+}
+.key-parts .assist i {
+  background: #f5dc74;
+}
+#training .equipment-intro {
+  padding-bottom: 0.88em;
+}
+@media (hover: hover) {
+  .machine-row:hover b,
+  .machine-row:hover .ti,
+  .target-grid button:hover .caption,
+  #training .other-parts:hover {
+    color: #a55a00;
+  }
+  .target-grid button:hover .crop {
+    box-shadow: 0 0 0 2px #efb027;
+  }
+  .machine-row:hover .ti,
+  .target-grid button:hover .ti {
+    transform: translateX(2px);
+  }
+}
+@media (min-width: 921px) and (max-width: 1149px) and (aspect-ratio > 1/1), (max-width: 559px) {
+  .target-grid.multi {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 920px), (max-aspect-ratio: 1/1) {
+  #training .machine-list {
+    grid-template-rows: repeat(var(--count), minmax(128px, 1fr));
+  }
+  #training .machine-row {
+    padding: 7px 0;
+  }
+  #training .machine-info b {
+    font-size: 1.2em;
+  }
+  #training .machine-info span,
+  #training .machine-info strong {
+    font-size: 0.87em;
+  }
+  #training .machine-info strong {
+    margin-top: 0;
+  }
+  #training .machine-heading {
+    gap: 0.9em;
+  }
+  #training .machine-heading h2 {
+    font-size: 1.38em;
+  }
+  #training .machine-heading p {
+    font-size: 0.91em;
+  }
+  #training .machine-heading #inspectPhoto {
+    height: clamp(106px, 15vh, 160px);
+  }
+  #training .panel-title h2 {
+    font-size: 24px;
+  }
+  #catalog .section-title {
+    font-size: 1.13em;
+  }
+  #training .target-grid {
+    column-gap: 0.92em;
+  }
+  #training .target-grid .caption {
+    font-size: 1em;
+  }
+  #training .target-grid .clue {
+    font-size: 0.84em;
+  }
+  #training .equipment-intro #inspectPhoto {
+    height: 106px;
+  }
+  .focus-strip .crop {
+    width: 32%;
+  }
+  .key-parts {
+    font-size: 0.94em;
+    gap: 4px;
+  }
+  #lesson .focus-strip {
+    gap: 0.82em;
+  }
+}
+@media (max-width: 600px) {
+  header {
+    --edge: 14px;
+    white-space: nowrap;
+  }
+  #labelToggle,
+  #openGuide {
+    font-size: 14px;
+    margin-right: 14px;
+    gap: 4px;
+  }
+  #reset span {
+    display: none;
+  }
+  #reset {
+    justify-content: center;
+    min-width: 36px;
+  }
+  .machine-info {
+    gap: 0.3em;
+  }
+}
+@media (max-width: 465px) {
+  header {
+    --edge: 11px;
+  }
+  h1 {
+    font-size: 17px;
+    gap: 5px;
+  }
+  #labelToggle,
+  #openGuide {
+    font-size: 13px;
+    margin-right: 10px;
+  }
+  #labelToggle svg,
+  #openGuide svg {
+    width: 1.12em;
+  }
+}
+@media (max-width: 370px) {
+  header {
+    --edge: 9px;
+  }
+  #labelToggle svg,
+  #openGuide svg {
+    display: none;
+  }
+  h1 {
+    font-size: 16px;
+  }
+  #training .machine-row {
+    grid-template-columns: 40% 1fr auto;
+    gap: 6px;
+  }
+  #training .machine-heading h2 {
+    font-size: 1.17em;
+  }
+  #training .machine-info b {
+    font-size: 1.12em;
+  }
+  #training .machine-info span,
+  #training .machine-info strong {
+    font-size: 12px;
+  }
+  #training .cabled {
+    column-gap: 10px;
+  }
+  .key-parts {
+    font-size: 13px;
+  }
+}
+@media (max-height: 550px) {
+  #training .machine-list {
+    grid-template-rows: repeat(var(--count), minmax(118px, 1fr));
+  }
+}
+
+/* Keep the identification image, training target, and explanation together. */
+#training .equipment-intro {
+  display: grid;
+  grid-template-columns: 26% 1fr;
+  align-items: center;
+  gap: 0.68em 1.1em;
+  padding: 0.1em 0 1em;
+}
+#training .equipment-intro #inspectPhoto {
+  width: 100%;
+  height: 100%;
+  min-height: 105px;
+  grid-row: 1/3;
+  grid-column: 1;
+}
+#lesson .equipment-intro .focus-strip {
+  margin: 0;
+  gap: 0.9em;
+}
+#lesson .equipment-intro .crop {
+  width: min(36%, 155px);
+}
+#training .equipment-intro .other-parts {
+  min-height: 32px;
+  margin: 0 0 -4px;
+}
+#training .equipment-copy p {
+  font-size: 0.93em;
+  line-height: 1.58;
+}
+#training .equipment-intro .key-parts {
+  font-size: 0.96em;
+}
+#training .equipment-intro .key-parts i {
+  margin-right: 0.44em;
+}
+@media (min-width: 921px) and (aspect-ratio > 1/1) and (max-height: 820px) {
+  #training .sheet-head:has(#toList:not([hidden])) {
+    padding-block: 2px;
+  }
+  #training #lessonContent {
+    padding-top: 0.78em;
+  }
+  #motion {
+    height: clamp(133px, 20.4vh, 167px);
+  }
+  #lesson .prep {
+    margin: 0.7em 0;
+  }
+  #lesson .equipment-intro .crop {
+    max-width: 122px;
+  }
+  #training .equipment-intro {
+    padding-bottom: 0.65em;
+  }
+}
+@media (max-width: 1010px) and (aspect-ratio > 1/1), (max-width: 470px) {
+  #training .equipment-intro {
+    grid-template-columns: 30% 1fr;
+    gap: 0.78em 0.9em;
+    padding-bottom: 0;
+    border: 0;
+  }
+  #training .equipment-intro #inspectPhoto {
+    grid-row: 1;
+    min-height: 92px;
+    max-height: 118px;
+  }
+  #training .equipment-intro .equipment-copy {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  #lesson .equipment-intro .focus-strip {
+    grid-column: 1/-1;
+    padding-top: 0.78em;
+    border-top: 1px solid var(--rule);
+  }
+  #lesson .equipment-intro .crop {
+    width: 30%;
+  }
+  #training .equipment-intro .key-parts {
+    font-size: 0.92em;
+  }
+  #training .equipment-intro .other-parts {
+    min-height: 34px;
+    font-size: 0.88em;
+  }
+}
+@media (max-width: 920px), (max-aspect-ratio: 1/1) {
+  #training[data-page='muscle']:not(.tall) #switchRow,
+  #training[data-page='muscle']:not(.tall) #catalog .intro {
+    display: none;
+  }
+  #training[data-page='muscle']:not(.tall) .machine-list {
+    grid-template-rows: repeat(var(--count), minmax(105px, 1fr));
+    max-height: calc(var(--count) * 184px);
+  }
+  #training[data-page='muscle']:not(.tall) .machine-row {
+    grid-template-columns: 37% 1fr auto;
+  }
+  #training[data-page='muscle']:not(.tall) .machine-info {
+    gap: 3px;
+  }
+  #training[data-page='muscle']:not(.tall) .ai-note {
+    padding: 3px 0 calc(6px + env(safe-area-inset-bottom, 0px));
+  }
+  #training[data-page='muscle']:not(.tall) .choices.body .visual {
+    flex-basis: clamp(80px, 11.5vh, 140px);
+  }
+  #training[data-page='muscle']:not(.tall) .choices.body .clue {
+    min-height: 0;
+  }
+  #training[data-page='muscle']:not(.tall) .choices.body button {
+    padding-block: 0.48em;
+  }
+  #training[data-page='parts'] .target-grid.multi {
+    padding-bottom: calc(0.6em + env(safe-area-inset-bottom, 0px));
+  }
+}
+@media (max-width: 430px) {
+  #training .equipment-copy p {
+    font-size: 14px;
+  }
+  #training #lessonContent {
+    padding-top: 0.75em;
+  }
+  #training .equipment-intro #inspectPhoto {
+    max-height: 105px;
+  }
+  #lesson .prep {
+    margin: 0.72em 0;
+  }
+  #training #motion {
+    height: clamp(138px, 20.2vh, 192px);
+  }
+  #training .ai-note {
+    font-size: 11px;
+  }
+}
+
+#trainingTabs small {
+  display: none;
+  font-size: 0.8em;
+  margin-left: 0.45em;
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 920px), (max-aspect-ratio: 1/1) {
+  #training:not(.tall) #trainingTabs small {
+    display: inline;
+  }
+}
+/* Use a two-column index for long
+   lists, retaining larger product rows on short filtered lists. */
+#training #catalog .machine-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(var(--rows), minmax(124px, 1fr));
+  max-height: calc(var(--rows) * 220px);
+  gap: 0 clamp(16px, 1.9vw, 32px);
+}
+#training #catalog .machine-grid .machine-row {
+  display: grid;
+  grid-template-columns: minmax(0, 45%) minmax(0, 1fr) 14px;
+  gap: 8px;
+  padding: 9px 0;
+  min-width: 0;
+  position: relative;
+}
+#training #catalog .machine-grid .machine-row:nth-last-child(-n + 2):nth-child(odd) {
+  border: 0;
+}
+#training .machine-grid .machine-info b {
+  font-size: clamp(15px, 1.27vw, 19px);
+}
+#training .machine-grid .machine-info span,
+#training .machine-grid .machine-info strong {
+  font-size: clamp(12px, 0.96vw, 15px);
+}
+#training .machine-grid .machine-info {
+  gap: 5px;
+}
+#training .machine-grid .machine-info strong {
+  margin: 0;
+}
+#training .machine-grid .ti {
+  width: 14px;
+}
+@media (max-width: 1200px) and (min-width: 921px) and (aspect-ratio > 1/1), (max-width: 589px) {
+  #training #catalog .machine-grid {
+    grid-template-rows: repeat(var(--rows), minmax(150px, 1fr));
+    gap: 0 16px;
+  }
+  #training #catalog .machine-grid .machine-row {
+    grid-template-columns: 1fr 14px;
+    grid-template-rows: minmax(86px, 1fr) auto;
+    padding: 8px 0 10px;
+    gap: 4px 2px;
+  }
+  #training .machine-grid .apparatus {
+    grid-column: 1/-1;
+    height: 100%;
+    min-height: 0;
+  }
+  #training .machine-grid .machine-info {
+    gap: 3px;
+  }
+  #training .machine-grid .machine-info span {
+    display: none;
+  }
+  #training .machine-grid .ti {
+    align-self: start;
+    height: 20px;
+    width: 14px;
+  }
+  #training .machine-grid .machine-info strong {
+    font-size: 12px;
+  }
+}
+@media (max-width: 375px) {
+  #training #catalog .machine-grid {
+    column-gap: 10px;
+  }
+  #training .machine-grid .machine-info strong {
+    font-size: 11.5px;
+  }
+  #training .machine-grid .machine-info b {
+    font-size: 14px;
+  }
+}
+@media (min-width: 590px) and (max-width: 920px) {
+  #training .machine-grid .machine-info b {
+    font-size: 18px;
+  }
+  #training .machine-grid .machine-info span,
+  #training .machine-grid .machine-info strong {
+    font-size: 13px;
+  }
+}
+
+/* A short landscape display can show the diagram beside the setup notes. */
+@media (min-width: 650px) and (max-width: 920px) and (max-height: 500px) {
+  #training {
+    --gap: 16px;
+  }
+  #training #lessonContent {
+    display: grid;
+    grid-template-columns: minmax(0, 0.87fr) minmax(0, 1.13fr);
+    align-content: start;
+    column-gap: 18px;
+    padding-top: 9px;
+  }
+  .how-to,
+  .watch {
+    min-width: 0;
+  }
+  .alternatives,
+  .sources {
+    grid-column: 1/-1;
+  }
+  #training #lesson h2 {
+    font-size: 19px;
+  }
+  #training #lesson p {
+    font-size: 13px;
+    line-height: 1.54;
+  }
+  #training .equipment-intro {
+    grid-template-columns: 25% 1fr;
+    gap: 6px 10px;
+  }
+  #training .equipment-intro #inspectPhoto {
+    min-height: 68px;
+    max-height: 89px;
+  }
+  #lesson .equipment-intro .focus-strip {
+    padding-top: 6px;
+    gap: 10px;
+  }
+  #lesson .equipment-intro .crop,
+  #lesson .focus-strip .crop {
+    width: 25%;
+  }
+  #training .other-parts {
+    font-size: 12px;
+    min-height: 27px;
+  }
+  #training .equipment-intro .key-parts {
+    font-size: 13px;
+    gap: 3px;
+  }
+  #lesson .prep {
+    margin: 0.5em 0 0.88em;
+  }
+  #lesson .walkthrough {
+    grid-template-columns: 1fr 117px;
+    column-gap: 4px;
+    padding: 2px 8px 8px;
+  }
+  #lesson .walkthrough #motion {
+    height: clamp(103px, 30vh, 146px);
+  }
+  #lesson .walkthrough .phases button {
+    min-height: 32px;
+    font-size: 12px !important;
+    gap: 3px;
+  }
+  #training:is([data-page='parts'], [data-page='actions']) #catalog {
+    display: grid;
+    grid-template-columns: 26% minmax(0, 1fr);
+    align-content: start;
+    column-gap: 20px;
+    grid-template-rows: auto 1fr;
+    padding-bottom: 8px;
+  }
+  #training #catalog .machine-heading {
+    grid-column: 1;
+    grid-row: 1/3;
+    flex-direction: column;
+    justify-content: flex-start;
+    align-items: stretch;
+    padding: 8px 14px 0 0;
+    gap: 5px;
+    border: 0;
+    border-right: 1px solid var(--rule);
+  }
+  #training #catalog .machine-heading #inspectPhoto {
+    width: 100%;
+    height: clamp(92px, 29vh, 142px);
+  }
+  #training #catalog .machine-heading h2 {
+    font-size: 17px;
+  }
+  #training #catalog .machine-heading p {
+    line-height: 1.52;
+    font-size: 13px;
+  }
+  #catalog .section-title {
+    margin: 8px 0;
+    font-size: 16px;
+  }
+  #training #catalog .target-grid.multi {
+    gap: 10px 12px;
+    padding-bottom: 0;
+    align-content: start;
+  }
+  #training #catalog .multi button {
+    align-items: center;
+    gap: 0;
+  }
+  #training #catalog .multi .crop {
+    width: min(100%, clamp(98px, calc((100dvh - 233px) * 0.8), 180px));
+  }
+  #training #catalog .multi .caption {
+    margin-top: 3px;
+    justify-content: center;
+    gap: 4px;
+  }
+  #training #catalog .multi .clue {
+    text-align: center;
+  }
+}
+
+/* The guide and the muscle picker share the same visual vocabulary. */
+#equipmentFilter {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 4px;
+  margin-top: 0.55em;
+  border-bottom: 1px solid #c5ceca;
+}
+#equipmentFilter button {
+  flex: 1 1 0;
+  min-height: 44px;
+  padding: 5px 0 10px;
+  font-size: 1.04em;
+  font-weight: 630;
+  position: relative;
+  color: var(--muted);
+}
+#equipmentFilter button[aria-pressed='true'] {
+  color: var(--pine);
+  font-weight: 780;
+}
+#equipmentFilter button[aria-pressed='true']::after {
+  content: '';
+  position: absolute;
+  height: 4px;
+  inset: auto 6% -1px;
+  background: #ffbf1b;
+  border-radius: 4px;
+}
+#training[data-page='muscle'] #catalog .machine-grid .machine-info strong {
+  line-height: 1.48;
+}
+#training .region-intro {
+  display: flex;
+  align-items: center;
+  gap: 1.18em;
+  padding: 1em 0;
+  border-bottom: 1px solid var(--rule);
+  margin-bottom: 0.42em;
+}
+.region-intro .crop {
+  flex: none;
+  width: 32%;
+  max-width: 185px;
+}
+.region-intro b {
+  font-size: 1.12em;
+  line-height: 1.35;
+}
+#training .region-intro p {
+  color: #4c645f;
+  font-weight: 475;
+  font-size: 0.96em;
+  line-height: 1.62;
+  margin: 0.33em 0 0;
+}
+#training .region-intro + .choices.free {
+  flex: 0 0 auto;
+  gap: 1.2em;
+  padding: 0.4em 0 calc(12px + env(safe-area-inset-bottom, 0px));
+}
+#training .region-intro + .choices .visual {
+  flex-basis: clamp(124px, 18vh, 218px);
+  background: #fdf7ef;
+  border-radius: 12px;
+  margin-bottom: 0.42em;
+}
+#training .choices.single {
+  grid-template-columns: minmax(0, 1fr);
+}
+#training .choices.single .visual {
+  flex-basis: clamp(165px, 26vh, 310px);
+}
+#training .region-intro + .choices .caption {
+  font-size: 1.06em;
+}
+#training .region-intro + .choices .clue {
+  line-height: 1.45;
+}
+#training .target-grid button {
+  min-width: 0;
+}
+#training .target-grid .clue {
+  overflow-wrap: anywhere;
+}
+@media (hover: hover) {
+  #equipmentFilter button:hover {
+    color: #9c5400;
+  }
+}
+@media (max-width: 600px) {
+  #equipmentFilter {
+    margin-top: 0;
+    gap: 0;
+  }
+  #equipmentFilter button {
+    font-size: 15px;
+  }
+  #training .region-intro {
+    gap: 12px;
+    padding: 12px 0;
+    margin-bottom: 2px;
+  }
+  #training .region-intro p {
+    font-size: 13px;
+    line-height: 1.52;
+    margin-top: 3px;
+  }
+  #training .region-intro b {
+    font-size: 15px;
+  }
+  #training .region-intro + .choices.free {
+    gap: 12px;
+    padding-top: 0;
+  }
+  #training .region-intro + .choices .caption {
+    font-size: 15px;
+  }
+  #training[data-page='muscle']:not(.tall) .region-intro + .choices.single .visual {
+    flex-basis: clamp(112px, 18vh, 190px);
+  }
+  #training .target-grid .caption {
+    line-height: 1.3;
+  }
+}
+@media (min-width: 650px) and (max-width: 920px) and (max-height: 500px) {
+  #training .region-intro {
+    padding: 6px 0;
+    gap: 14px;
+  }
+  .region-intro .crop {
+    width: 104px;
+  }
+  #equipmentFilter {
+    margin: 0;
+    justify-content: start;
+    gap: 16px;
+  }
+  #equipmentFilter button {
+    font-size: 14px;
+    min-height: 33px;
+    flex: 0 1 66px;
+    padding: 2px 0 6px;
+  }
+  #training #catalog .intro {
+    font-size: 13px;
+    margin-top: 6px;
+  }
+  #training .region-intro + .choices .visual {
+    flex-basis: 144px;
+  }
+}
+@media (max-width: 365px) {
+  #training .region-intro + .choices .caption {
+    font-size: 14px;
+  }
+  #equipmentFilter button {
+    font-size: 14px;
+  }
+  #training .panel-title h2 {
+    font-size: 21px;
+  }
+  #training .target-grid .caption {
+    font-size: 0.95em;
+  }
+}
+#stage[data-lift] #bodyBox {
+  transform: translateY(calc(-1 * var(--lift)));
+  mask-image: linear-gradient(to bottom, transparent var(--cut), black calc(var(--cut) + 15px));
+  -webkit-mask-image: linear-gradient(to bottom, transparent var(--cut), black calc(var(--cut) + 15px));
+}
+#training #catalog .single-machine {
+  display: block;
+  flex: none;
+  max-height: none;
+}
+#training #catalog .machine-row.featured {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  width: 100%;
+  gap: 6px;
+  padding: 0.75em 0 1em;
+}
+.feature-visual {
+  display: grid;
+  grid-template-columns: 39% minmax(0, 1fr);
+  gap: 1.2em;
+  height: clamp(156px, 25vh, 265px);
+  margin-bottom: 0.65em;
+}
+.feature-visual .apparatus,
+.motion-sample {
+  position: relative;
+  min-width: 0;
+}
+.motion-sample {
+  border-radius: 12px;
+  background: #fdf7ef;
+  overflow: hidden;
+}
+.motion-sample .diagram {
+  position: absolute;
+  inset: 0;
+}
+#training .machine-row.featured .caption {
+  font-size: 1.18em;
+}
+#training .machine-row.featured .clue {
+  font-size: 0.96em;
+}
+@media (min-width: 1150px) and (aspect-ratio > 1/1) {
+  #training[data-page='parts'] #catalog:has(.extended) .machine-heading {
+    padding: 0.48em 0;
+    gap: 1em;
+  }
+  #training #catalog:has(.extended) .machine-heading #inspectPhoto {
+    height: clamp(98px, 14vh, 150px);
+    width: 30%;
+  }
+  #training #catalog:has(.extended) .section-title {
+    margin: 0.75em 0;
+  }
+  #training #catalog .target-grid.extended {
+    row-gap: 1em;
+    padding-bottom: 1em;
+  }
+}
+@media (max-width: 600px), (max-height: 550px) {
+  #training #catalog .machine-row.featured {
+    gap: 4px;
+    padding: 0.55em 0;
+  }
+  #training .feature-visual {
+    height: clamp(93px, 16.5vh, 148px);
+    margin-bottom: 0.42em;
+    gap: 12px;
+  }
+  #training .machine-row.featured .caption {
+    font-size: 16px;
+  }
+  #training .machine-row.featured .clue {
+    font-size: 13px;
+  }
+}
+/* Arm lists have only a few entries. Let the user compare their shapes
+   without scrolling, and leave the movement name next to the equipment. */
+
+#training .machine-row[data-machine='ez'] .apparatus img {
+  width: 100%;
+  height: 200%;
+  top: 50%;
+  transform: translateY(-50%);
+  object-fit: contain;
+}
+#catalog .machine-grid .machine-info {
+  text-wrap: pretty;
+}
+#catalog .machine-grid .machine-info strong {
+  text-wrap: balance;
+}
+@media (min-width: 921px) and (aspect-ratio > 1/1) and (min-height: 725px) {
+  #training:is([data-group='5'], [data-group='6'], [data-group='7']) #catalog .machine-grid .machine-row {
+    grid-template-columns: 1fr auto;
+    grid-template-rows: minmax(80px, 1fr) auto;
+    gap: 5px 6px;
+    padding: 10px 0 12px;
+  }
+  #training:is([data-group='5'], [data-group='6'], [data-group='7']) #catalog .machine-grid .apparatus {
+    grid-column: 1/-1;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    aspect-ratio: auto;
+  }
+  #training:is([data-group='5'], [data-group='6'], [data-group='7']) .machine-info {
+    gap: 2px;
+  }
+  #training:is([data-group='5'], [data-group='6'], [data-group='7']) .machine-info span {
+    display: none;
+  }
+  #training:is([data-group='5'], [data-group='6'], [data-group='7']) .machine-info strong {
+    font-size: 0.94em;
+  }
+  #training:is([data-group='5'], [data-group='6'], [data-group='7']) .machine-info b {
+    font-size: 1.12em;
+  }
+  #training:is([data-group='5'], [data-group='6'], [data-group='7']) .machine-grid .ti {
+    align-self: center;
+    width: 18px;
+  }
+  #training:is([data-group='5'], [data-group='6'], [data-group='7']) #catalog .machine-grid {
+    max-height: calc(var(--rows) * 255px);
+  }
+}
+@media (max-width: 589px) {
+  #training:is([data-group='5'], [data-group='6'], [data-group='7']):not(.tall) #catalog .intro {
+    display: block;
+    margin: 0.2em 0;
+    font-size: 13px;
+  }
+  #training:is([data-group='5'], [data-group='6'], [data-group='7']):not(.tall) #catalog .machine-grid {
+    grid-template-rows: repeat(var(--rows), minmax(120px, 1fr));
+  }
+  #training:is([data-group='5'], [data-group='6'], [data-group='7']):not(.tall) #catalog .machine-row {
+    grid-template-rows: minmax(60px, 1fr) auto;
+    gap: 2px;
+    padding: 4px 0 6px;
+  }
+}

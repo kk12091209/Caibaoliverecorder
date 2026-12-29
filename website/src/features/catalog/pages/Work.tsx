@@ -1,7 +1,9 @@
 import { useEffect, useId, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { DownloadPanel } from '../components/DownloadPanel'
-import { ProductImage, DETAIL_IMAGE_SIZES } from '../components/ProductImage'
+import { ArrowRightIcon, DownloadIcon } from '@radix-ui/react-icons'
+import { usePageChoice } from '../../../shared/mobile/back'
+import { Showcase } from '../../../shared/ui/Showcase'
 import { useWorks } from '../lib/catalog'
 import type { PlatformId } from '../data/works'
 import { NotFoundPage } from '../../../shared/ui/NotFound'
@@ -9,7 +11,8 @@ import './work.css'
 
 export function WorkPage() {
   const works = useWorks()
-  const [downloadPlatform, setDownloadPlatform] = useState<PlatformId | null>(null)
+  const [downloadPlatform, setDownloadPlatform] = usePageChoice<PlatformId | null>('platform', null)
+  const [hint, setHint] = useState<PlatformId | null>(null)
   const downloadOptionsId = useId()
   const { slug } = useParams()
   const work = works.find((entry) => entry.slug === slug)
@@ -20,6 +23,8 @@ export function WorkPage() {
   }, [work])
 
   if (!work) return <NotFoundPage />
+  const previewFiles = work.downloads.filter((file) => file.platform === (hint ?? downloadPlatform))
+  const mainFile = previewFiles.find((file) => file.primary) ?? previewFiles[0]
 
   return (
     <article className="work-page product-detail">
@@ -28,48 +33,31 @@ export function WorkPage() {
         <span>/</span>
         <em>{work.name}</em>
       </div>
-      <header className="shell detail-intro">
-        <div>
-          <p className="detail-eyebrow">{work.nameEn}</p>
-          <h1>{work.name}</h1>
-          <div className="detail-meta">
-            <span>{work.category}</span>
-            {work.platforms.map((platform) => (
-              <span key={platform.id}>{platform.label}</span>
-            ))}
-          </div>
-        </div>
-        <div className="detail-intro-copy">
-          <p className="detail-tagline">{work.tagline}</p>
-          <p className="detail-summary">{work.summary}</p>
-        </div>
-      </header>
-
-      {work.screenshots?.length ? (
-        <div className="shell detail-gallery">
-          {work.screenshots.map((image, index) => (
-            <figure key={image.src}>
-              <div className="detail-screenshot" onDragStart={(event) => event.preventDefault()}>
-                <ProductImage image={image} sizes={DETAIL_IMAGE_SIZES} priority={index === 0} />
-              </div>
-              <figcaption>
-                <span>{String(index + 1).padStart(2, '0')} / 操作界面</span>
-                <p>{image.caption}</p>
-              </figcaption>
-            </figure>
-          ))}
-        </div>
-      ) : null}
+      <Showcase slug={work.slug}>
+        <small>
+          {[work.category, ...work.platforms.map((platform) => platform.label)].join(' · ')}
+        </small>
+        <h1>{work.name}</h1>
+        <p>{work.summary}</p>
+        {work.appPath ? (
+          <Link to={work.appPath}>
+            立即使用 <ArrowRightIcon />
+          </Link>
+        ) : (
+          <Link to="#download">
+            <DownloadIcon /> 下载安装包
+          </Link>
+        )}
+      </Showcase>
 
       {work.highlights.length > 0 && (
         <section className="shell detail-section" aria-labelledby="features-title">
           <div className="detail-section-heading">
-            <p className="detail-eyebrow">FEATURES</p>
             <h2 id="features-title">主要功能</h2>
           </div>
           <div className="detail-features">
             {work.highlights.map((feature) => (
-              <div key={feature.index} className="detail-feature">
+              <div key={feature.index} className="detail-feature" data-response="feature">
                 <span>{feature.index}</span>
                 <div>
                   <h3>{feature.title}</h3>
@@ -84,12 +72,11 @@ export function WorkPage() {
       {work.steps.length > 0 && (
         <section className="shell detail-section" aria-labelledby="steps-title">
           <div className="detail-section-heading">
-            <p className="detail-eyebrow">GET STARTED</p>
-            <h2 id="steps-title">从这里开始</h2>
+            <h2 id="steps-title">使用步骤</h2>
           </div>
           <ol className="detail-steps">
             {work.steps.map((step, index) => (
-              <li key={step.title}>
+              <li key={step.title} data-response="step">
                 <span>{String(index + 1).padStart(2, '0')}</span>
                 <h3>{step.title}</h3>
                 <p>{step.body}</p>
@@ -105,7 +92,7 @@ export function WorkPage() {
           aria-labelledby="notes-title"
         >
           <div className="detail-section-heading">
-            <h2 id="notes-title">使用前了解</h2>
+            <h2 id="notes-title">常见问题</h2>
           </div>
           <div className="detail-notes">
             {work.notes.map((note) => (
@@ -122,20 +109,14 @@ export function WorkPage() {
       )}
 
       {work.appPath ? (
-        <section className="shell detail-download" id="use" aria-labelledby="use-title">
-          <div className="detail-section-heading">
-            <p className="detail-eyebrow">OPEN IN YOUR BROWSER</p>
-            <h2 id="use-title">{work.useTitle || '现在，让台本跟上你。'}</h2>
-          </div>
-          <p className="detail-summary">{work.useSummary || '无需安装，电脑和手机都能使用。'}</p>
+        <section className="shell detail-download" id="use" aria-label="在线使用">
           <Link className="btn btn-primary" to={work.appPath}>
-            立即使用{work.name}
+            打开{work.name} <ArrowRightIcon />
           </Link>
         </section>
       ) : (
         <section className="shell detail-download" id="download" aria-labelledby="download-title">
           <div className="detail-section-heading">
-            <p className="detail-eyebrow">DOWNLOAD</p>
             <div className="detail-download-heading">
               <h2 id="download-title">下载{work.name}</h2>
               <div className="detail-platforms" role="group" aria-label="选择下载系统">
@@ -146,6 +127,12 @@ export function WorkPage() {
                     className={downloadPlatform === platform.id ? 'tab is-on' : 'tab'}
                     aria-pressed={downloadPlatform === platform.id}
                     aria-controls={downloadOptionsId}
+                    onPointerEnter={(e) => {
+                      if (e.pointerType !== 'touch') setHint(platform.id)
+                    }}
+                    onPointerLeave={() => setHint(null)}
+                    onFocus={() => setHint(platform.id)}
+                    onBlur={() => setHint(null)}
                     onClick={() => setDownloadPlatform(platform.id)}
                   >
                     {platform.label}
@@ -154,6 +141,11 @@ export function WorkPage() {
               </div>
             </div>
           </div>
+          <p className="platform-hint">
+            {mainFile
+              ? [mainFile.label, mainFile.format, mainFile.size].filter(Boolean).join(' · ')
+              : '选择系统，查看对应的安装包和运行要求。'}
+          </p>
           <div id={downloadOptionsId}>
             {downloadPlatform && (
               <DownloadPanel

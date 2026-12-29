@@ -1,0 +1,83 @@
+/* Do not let hash scrolling or the shrinking header displace a restored page. */
+html.cb-restoring {
+  scroll-behavior: auto;
+  overflow-anchor: none;
+}
+html.cb-restoring #root .nav {
+  transition: none;
+}
+.cb-behind {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  background: var(--color-page, #fffbef);
+  pointer-events: none;
+  will-change: transform;
+}
+.cb-behind > span {
+  position: absolute;
+  top: 48%;
+  left: 48%;
+  color: #f7b52b;
+  font-size: 2.4rem;
+}
+.cb-behind::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: rgb(14 47 41 / 0.1);
+  transition: opacity 140ms ease;
+}
+.cb-behind.cb-settled::after {
+  opacity: 0;
+}
+.cb-page-copy {
+  min-height: 100svh;
+}
+.cb-page-copy *,
+.cb-page-copy {
+  animation: none !important;
+  transition: none !important;
+}
+#root.cb-sliding {
+  isolation: isolate;
+  background-color: var(--color-page, #fffbef);
+  box-shadow: -5px 0 19px #123b3533;
+  will-change: translate;
+}
+/* Clip the document as well as its body. Otherwise a translated root can
+   temporarily enlarge the layout viewport on a mobile history traversal. */
+html:has(.cb-sliding),
+body:has(.cb-sliding) {
+  overflow-x: clip;
+}
+.cb-back-indicator {
+  position: fixed;
+  z-index: 2147483646;
+  width: 38px;
+  height: 38px;
+  left: 12px;
+  display: grid;
+  place-items: center;
+  border: 1px solid #123b3529;
+  border-radius: 50%;
+  background: #fffaf0;
+  color: #16423b;
+  font: bold 32px/30px system-ui;
+  padding-bottom: 5px;
+  pointer-events: none;
+  box-shadow: 0 4px 12px #123b3522;
+}
+/* Keep the return cue legible through modal backdrops while moving. */
+body:has(.cb-back-indicator) dialog[open]::backdrop {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+.cb-back-indicator.cb-armed {
+  background: #ffcf50;
+  color: #342009;
+}

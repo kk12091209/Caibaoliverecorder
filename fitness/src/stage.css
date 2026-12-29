@@ -1,0 +1,70 @@
+.shadow {
+  position: absolute;
+  bottom: -0.2%;
+  left: 2%;
+  width: 96%;
+  height: 5.2%;
+  background: radial-gradient(ellipse, #5b503f4a, transparent 68%);
+  pointer-events: none;
+}
+.foot {
+  position: absolute;
+  height: 2.2%;
+  width: 26%;
+  background: radial-gradient(ellipse, #39322888, transparent 70%);
+  pointer-events: none;
+}
+#lead,
+#annotation,
+#spark {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+#lead {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+#annotation {
+  inset: auto;
+  white-space: nowrap;
+  line-height: 1.22;
+  color: #053b36;
+  font-size: clamp(18px, min(3vh, 2.2vw), 32px);
+  font-weight: 750;
+  letter-spacing: 0.035em;
+  text-shadow:
+    0 0 6px #fff9f0,
+    0 0 9px #fff9f0;
+}
+#bodyBox:focus-visible {
+  outline: 1px dashed #af812f;
+  outline-offset: 5px;
+  border-radius: 16px;
+}
+#spark i {
+  position: absolute;
+  background: #ffbf22;
+  box-shadow: 0 0 5px #ffca31;
+  border-radius: 50%;
+  animation: scatter 0.52s ease-out both;
+}
+@keyframes scatter {
+  0% {
+    opacity: 0.3;
+    transform: scale(0.25);
+  }
+  18% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(var(--dx), var(--dy)) scale(0.25);
+  }
+}
+@media (max-width: 540px) {
+  #annotation {
+    font-size: clamp(14px, 4.2vw, 18px);
+  }
+}

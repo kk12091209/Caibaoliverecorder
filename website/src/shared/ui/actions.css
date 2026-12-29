@@ -1,0 +1,138 @@
+/* Primary controls read like the amber paper tab on the desk. */
+#root
+  :is(
+    .nav-cta,
+    .btn-primary,
+    .showcase-copy > a,
+    .md-primary,
+    .tp-play,
+    .tp-primary,
+    .detail-platforms .tab.is-on
+  ) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-weight: 700;
+  color: #321f07;
+  background: #ffcb52;
+  border: 1px solid #e5a327;
+  text-shadow: none;
+  box-shadow:
+    inset 0 1px 1px #ffedac,
+    0 2px 0 #c78825,
+    0 5px 12px #663f0b16;
+}
+#root
+  :is(
+    .nav-cta,
+    .btn-primary,
+    .showcase-copy > a,
+    .md-primary,
+    .tp-play,
+    .tp-primary,
+    .detail-platforms .tab.is-on
+  ):is(:hover, :focus-visible):not(:disabled) {
+  background: #ffdb79;
+  color: #221806;
+  border-color: #bf8215;
+  box-shadow:
+    inset 0 1px #fff2c1,
+    0 3px 0 #c78825,
+    0 6px 16px #5e370c24;
+}
+#root :is(.md-primary, .tp-play, .tp-primary):disabled {
+  background: #f8e6bb;
+  border-color: #e5d1a9;
+  box-shadow: none;
+  color: #766346;
+}
+#root
+  :is(
+    .detail-platforms .tab:not(.is-on),
+    .plugin-primary-actions .btn:not(.btn-primary),
+    .md-input-foot button:not(.md-primary),
+    .tool-return,
+    .md-samples button,
+    .switcher-button
+  ) {
+  background: #fffbf1;
+  color: #46331b;
+  border: 1px solid #d9c9ab;
+  box-shadow: 0 2px 0 #52361614;
+}
+#root
+  :is(
+    .detail-platforms .tab:not(.is-on),
+    .plugin-primary-actions .btn:not(.btn-primary),
+    .md-input-foot button:not(.md-primary),
+    .tool-return,
+    .md-samples button,
+    .switcher-button
+  ):is(:hover, :focus-visible):not(:disabled) {
+  background: #fff0c8;
+  color: #4a2b06;
+  border-color: #d59722;
+}
+#root .tp-record-start {
+  color: white;
+  background: #b23b27;
+  border-color: #982b1c;
+}
+#root .tp-record-start:hover:enabled {
+  background: #923222;
+  color: white;
+}
+@media (prefers-reduced-motion: no-preference) {
+  #root
+    :is(
+      .nav-cta,
+      .btn-primary,
+      .showcase-copy > a,
+      .md-primary,
+      .tp-play,
+      .tp-primary,
+      .tp-record-start,
+      .detail-platforms .tab,
+      .tool-return,
+      .md-samples button,
+      .switcher-button
+    ) {
+    transition:
+      box-shadow 0.19s,
+      transform 0.19s,
+      background-color 0.19s,
+      border-color 0.19s;
+  }
+  #root
+    :is(
+      .nav-cta,
+      .btn-primary,
+      .showcase-copy > a,
+      .md-primary,
+      .tp-play,
+      .tp-primary,
+      .tp-record-start,
+      .detail-platforms .tab,
+      .md-samples button
+    ):is(:hover, :focus-visible):not(:disabled) {
+    transform: translateY(-2px);
+  }
+  #root
+    :is(
+      .nav-cta,
+      .btn-primary,
+      .showcase-copy > a,
+      .md-primary,
+      .tp-play,
+      .tp-primary,
+      .tp-record-start,
+      .detail-platforms .tab,
+      .tool-return,
+      .md-samples button,
+      .switcher-button
+    ):active:not(:disabled) {
+    transform: translateY(1px);
+    box-shadow: none;
+  }
+}

@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
+import { useBackLayer } from '../../shared/mobile/back'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import {
   ArrowRightIcon,
@@ -10,12 +11,49 @@ import {
 } from '@radix-ui/react-icons'
 import { browserPlugins, type BrowserPlugin } from '../../shared/data/browser-plugins'
 import { NotFoundPage } from '../../shared/ui/NotFound'
+import { Showcase } from '../../shared/ui/Showcase'
+import { StudioBuddy } from '../../shared/ui/studio/StudioBuddy'
+import { matchesPluginSource } from './plugin-source'
 import './browser-plugins.css'
 
 const collectionPath = '/works/browser-plugins'
 const pluginPath = (plugin: BrowserPlugin) => `${collectionPath}/${plugin.slug}`
+const notices: Record<string, string> = {
+  'caibao-live-translator':
+    '适用于桌面浏览器的 B 站直播间。需自备有语音识别权限和可用额度的 ElevenLabs API Key。直播音频会发送给 ElevenLabs 识别。若需共享，请只选直播标签页，避免发送其他系统声音。',
+  'bili-comment-blindbox':
+    '适用于 B 站网页，直播自动跟车需浏览器支持 Web Locks。使用本站调整版，请点「查看源码」复制到脚本管理器。',
+}
+const noticeId = (plugin: BrowserPlugin) =>
+  notices[plugin.slug] ? `${plugin.slug}-notice` : undefined
 
-function PluginMark() {
+function InstallNotice({ plugin }: { plugin: BrowserPlugin }) {
+  const id = noticeId(plugin)
+  if (!id) return null
+  return (
+    <p className="plugin-install-notice" id={id}>
+      {notices[plugin.slug]}
+    </p>
+  )
+}
+
+function PluginMark({ slug }: { slug: string }) {
+  if (slug === 'caibao-live-translator')
+    return (
+      <span className="plugin-mark" aria-hidden="true">
+        <svg
+          viewBox="0 0 40 40"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.4"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <path d="M10 6h20q6 0 6 6v12q0 6-6 6H19l-9 6v-6q-6 0-6-6V12q0-6 6-6Z" />
+          <path d="M11 17v3m6-7v11m6-9v7m6-5v3" />
+        </svg>
+      </span>
+    )
   return (
     <span className="plugin-mark" aria-hidden="true">
       <svg viewBox="0 0 40 40" fill="none">
@@ -47,27 +85,20 @@ export function BrowserPluginsPage() {
         <span>/</span>
         <em>浏览器插件合集</em>
       </div>
-      <header className="shell plugin-intro">
-        <div>
-          <p className="plugin-eyebrow">BROWSER TOOLS</p>
-          <h1>浏览器插件合集</h1>
-        </div>
-        <div>
-          <p className="plugin-tagline">给浏览器，加一点顺手的功能。</p>
-          <p className="plugin-summary">
-            一些在浏览器里使用的小工具。逐个了解功能，前往插件主页，或查看并复制完整源码。
-          </p>
-        </div>
-      </header>
+      <Showcase slug="browser-plugins">
+        <small>浏览器扩展 · 用户脚本</small>
+        <h1>浏览器插件合集</h1>
+        <p>安装前，请先添加 Tampermonkey 等脚本管理器。</p>
+      </Showcase>
       <section className="shell plugin-list" id="plugins" aria-labelledby="plugin-list-title">
         <div className="plugin-list-heading">
-          <h2 id="plugin-list-title">插件</h2>
-          <span>{browserPlugins.length} 个</span>
+          <h2 id="plugin-list-title">全部插件</h2>
+          <span>{browserPlugins.length} 款</span>
         </div>
         {browserPlugins.map((plugin) => (
-          <article className="plugin-card" key={plugin.slug}>
+          <article className="plugin-card" key={plugin.slug} data-response="plugin">
             <Link className="plugin-card-main" to={pluginPath(plugin)}>
-              <PluginMark />
+              <PluginMark slug={plugin.slug} />
               <div>
                 <p className="plugin-meta">
                   用户脚本{' '}
@@ -86,26 +117,30 @@ export function BrowserPluginsPage() {
               <ArrowRightIcon className="plugin-card-arrow" />
             </Link>
             <div className="plugin-card-actions">
+              <InstallNotice plugin={plugin} />
               <Link to={pluginPath(plugin)} className="plugin-text-link">
                 了解插件 <ArrowRightIcon />
               </Link>
               <a
                 href={plugin.install || plugin.homepage}
+                aria-describedby={noticeId(plugin)}
                 target="_blank"
                 rel="noreferrer"
-                className="plugin-text-link"
+                className={plugin.install ? 'plugin-text-link btn-primary' : 'plugin-text-link'}
               >
-                {plugin.install ? '安装用户脚本' : '插件主页'} <ArrowTopRightIcon />
+                {plugin.install ? '安装用户脚本' : '原版主页'} <ArrowTopRightIcon />
               </a>
-              <Link to={`${pluginPath(plugin)}#source`} className="plugin-source-link">
+              <Link
+                to={`${pluginPath(plugin)}#source`}
+                data-script={plugin.source.split('/').at(-1)}
+                className={plugin.install ? 'plugin-source-link' : 'plugin-source-link btn-primary'}
+                aria-describedby={noticeId(plugin)}
+              >
                 <CodeIcon /> 查看源码
               </Link>
             </div>
           </article>
         ))}
-        <p className="plugin-install-note">
-          当前提供用户脚本，需在 Tampermonkey 等脚本管理器中使用。
-        </p>
       </section>
     </article>
   )
@@ -116,16 +151,24 @@ export function BrowserPluginPage() {
   const plugin = browserPlugins.find((item) => item.slug === pluginSlug)
   const location = useLocation()
   const navigate = useNavigate()
-  const [sourceOpen, setSourceOpen] = useState(location.hash === '#source')
+  const sourceLink = location.hash === '#source'
+  const [sourceOpen, setSourceOpen] = useState(sourceLink)
+  useBackLayer(plugin && sourceOpen && !sourceLink ? 1 : 0, closeSource, 30)
   useEffect(() => {
     if (plugin) document.title = `${plugin.name} · 浏览器插件合集 · 菜包宇宙`
   }, [plugin])
   useEffect(() => {
-    if (location.hash === '#source') setSourceOpen(true)
-  }, [location.hash, location.key])
+    // Consume the link before adding an overlay entry. Going back should land
+    // on the plugin details, without immediately opening the source again.
+    if (!plugin || !sourceLink) return
+    setSourceOpen(true)
+    void navigate(
+      { pathname: location.pathname, search: location.search },
+      { replace: true, state: location.state },
+    )
+  }, [plugin, sourceLink, location.pathname, location.search, location.state, navigate])
   function closeSource() {
     setSourceOpen(false)
-    if (location.hash === '#source') navigate(location.pathname, { replace: true })
   }
   if (!plugin) return <NotFoundPage />
   return (
@@ -137,8 +180,9 @@ export function BrowserPluginPage() {
         <span>/</span>
         <em>{plugin.name}</em>
       </div>
-      <header className="shell plugin-detail-intro">
-        <PluginMark />
+      <header className="shell plugin-detail-intro" data-response="plugin">
+        <StudioBuddy slug="browser-plugins" />
+        <PluginMark slug={plugin.slug} />
         <p className="plugin-meta">
           用户脚本{' '}
           <span>
@@ -153,22 +197,30 @@ export function BrowserPluginPage() {
           ))}
         </div>
         <div className="plugin-primary-actions">
+          <InstallNotice plugin={plugin} />
           <a
-            className="btn btn-primary"
+            className={plugin.install ? 'btn btn-primary' : 'btn'}
             href={plugin.install || plugin.homepage}
+            aria-describedby={noticeId(plugin)}
             target="_blank"
             rel="noreferrer"
           >
-            {plugin.install ? '安装用户脚本' : '前往插件主页'} <ArrowTopRightIcon />
+            {plugin.install ? '安装用户脚本' : '前往原版主页'} <ArrowTopRightIcon />
           </a>
-          <button type="button" className="btn" onClick={() => setSourceOpen(true)}>
+          <button
+            type="button"
+            className={plugin.install ? 'btn' : 'btn btn-primary'}
+            aria-describedby={noticeId(plugin)}
+            onClick={() => setSourceOpen(true)}
+            data-script={plugin.source.split('/').at(-1)}
+          >
             <CodeIcon /> 查看源码
           </button>
         </div>
       </header>
       <section className="shell plugin-features" aria-label="插件功能">
         {plugin.features.map((feature, index) => (
-          <div key={feature.title}>
+          <div key={feature.title} data-response="feature">
             <span className="plugin-eyebrow">0{index + 1}</span>
             <h2>{feature.title}</h2>
             <p>{feature.body}</p>
@@ -180,6 +232,11 @@ export function BrowserPluginPage() {
           <p className="plugin-eyebrow">GET STARTED</p>
           <h2>选择适合你的方式</h2>
           <p className="plugin-summary">{plugin.setupSummary}</p>
+          <p className="plugin-summary">
+            两款插件自动发送弹幕都需要浏览器支持 Web Locks
+            和本地存储。同一浏览器内，同账号在同一直播间只能由一个标签页自动发送，跨直播间也需至少间隔
+            5 秒。
+          </p>
         </div>
         <ol>
           {plugin.steps.map((step) => (
@@ -190,7 +247,7 @@ export function BrowserPluginPage() {
           ))}
         </ol>
       </section>
-      {sourceOpen && <PluginSource plugin={plugin} close={closeSource} />}
+      {sourceOpen && <PluginSource key={plugin.slug} plugin={plugin} close={closeSource} />}
     </article>
   )
 }
@@ -225,18 +282,15 @@ function PluginSource({ plugin, close }: { plugin: BrowserPlugin; close: () => v
         })
         if (!response.ok) throw new Error('源码暂时无法加载。')
         const text = await response.text()
-        if (
-          !text.startsWith('// ==UserScript==') ||
-          !text.includes(`// @version      ${plugin.version}`)
-        )
-          throw new Error('源码内容与当前版本不一致。')
+        if (!matchesPluginSource(text, plugin))
+          throw new Error('源码不完整或与当前版本不一致，请重新加载。')
         if (!controller.signal.aborted) setSource(text)
       } catch (problem) {
         if (!controller.signal.aborted) setError((problem as Error).message)
       }
     })()
     return () => controller.abort()
-  }, [plugin.source, plugin.version, attempt])
+  }, [plugin, attempt])
   async function copy() {
     if (!source || copyState === 'copying') return
     setCopyState('copying')
@@ -318,6 +372,7 @@ function PluginSource({ plugin, close }: { plugin: BrowserPlugin; close: () => v
         <textarea
           ref={editor}
           className="plugin-source-code"
+          data-no-back=""
           aria-label="插件完整源码"
           value={source}
           readOnly

@@ -23,12 +23,13 @@ export async function muxRemoteMp4(
     idleMs = 120000,
     owner,
     onRecovery,
+    onSourceTiming,
     sourceOptions = {},
   },
 ) {
   const abort = new AbortController(),
     combined = AbortSignal.any([signal, abort.signal])
-  const responses = []
+  const responses = [null, null]
   let child,
     output,
     idleTimer,
@@ -52,21 +53,31 @@ export async function muxRemoteMp4(
   const tasks = []
   try {
     touch()
-    for (const [index, urls] of [sources.video, sources.audio].entries()) {
-      responses.push(
-        await mediaSource(urls, {
-          ...sourceOptions,
-          signal: combined,
-          referer: sources.referer,
-          maxBytes,
-          onActivity: touch,
-          open: openSource,
-          owner,
-          onRecovery: (state) => onRecovery?.(String(index), state),
-        }),
-      )
+    const started = performance.now()
+    const opening = [sources.video, sources.audio].map(async (urls, index) => {
+      responses[index] = await mediaSource(urls, {
+        ...sourceOptions,
+        signal: combined,
+        referer: sources.referer,
+        maxBytes,
+        onActivity: touch,
+        open: openSource,
+        owner,
+        onRecovery: (state) => onRecovery?.(String(index), state),
+      })
+    })
+    let failed = false
+    try {
+      await Promise.all(opening)
+      combined.throwIfAborted()
+    } catch (error) {
+      failed = true
+      abort.abort(error)
+      await Promise.allSettled(opening)
+      throw error
+    } finally {
+      onSourceTiming?.(performance.now() - started, failed)
     }
-    if (responses.length !== 2) throw new Error('没有完整的视频音画源。')
     child = spawn(
       command,
       [
@@ -189,7 +200,7 @@ export async function muxRemoteMp4(
     if (!written) throw new Error('视频源没有返回有效内容。')
   } finally {
     abort.abort()
-    for (const response of responses) response.stream.destroy()
+    for (const response of responses) response?.stream.destroy()
     stop()
     output?.destroy()
     await Promise.allSettled(tasks)
@@ -201,9 +212,9 @@ export async function muxRemoteMp4(
 
 // A bounded disk tail lets slow browsers apply backpressure without keeping an
 // entire movie in Node memory. Failed/cancelled jobs terminate the response.
-export async function* growingFile(job, signal, { stream = job.stream } = {}) {
+export async function* growingFile(job, signal, { stream = job.stream, start = 0 } = {}) {
   const file = await open(stream.path, 'r')
-  let position = 0
+  let position = start
   try {
     for (;;) {
       signal.throwIfAborted()

@@ -1,0 +1,158 @@
+@media (max-width: 900px) {
+  #root .nav-inner {
+    width: 94%;
+  }
+  #root .showcase {
+    gap: 18px;
+  }
+  #root .mobile-panel {
+    max-height: calc(100svh - var(--nav));
+    overflow: auto;
+  }
+  #root .mobile-panel a {
+    font-size: 22px;
+  }
+}
+@media (max-width: 760px) {
+  #root :is(.nav .brand, .tool-logo) {
+    gap: 5px;
+    font-size: 16px;
+  }
+  #root :is(.nav .brand, .tool-logo) > svg {
+    width: 24px;
+    height: 24px;
+  }
+  #root .tool-header nav {
+    height: 58px;
+  }
+  #root .tool-header .tool-return {
+    padding: 7px;
+  }
+  #root .md-main,
+  #root .tp-main:has(.tp-start) {
+    margin-top: 18px;
+  }
+  #root .studio-heading {
+    min-height: 128px;
+    padding: 16px;
+  }
+  #root .studio-heading h1 {
+    font-size: clamp(19px, 5.5vw, 28px);
+    margin: 5px 0;
+  }
+  #root .studio-index {
+    font-size: 10px;
+  }
+  #root .studio-heading p {
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  #root .studio-heading > div:first-child {
+    max-width: 66%;
+  }
+  #root .studio-heading .studio-buddy,
+  #root .tp-heading.studio-heading .studio-buddy {
+    width: min(34%, 126px);
+    bottom: -5px;
+    right: 0;
+  }
+  #root .studio-heading,
+  .plugin-detail-intro {
+    background-size: 150% 600%;
+  }
+  #root :is(.md-form, .tp-start) {
+    padding: 17px;
+  }
+  #root .showcase {
+    padding: 22px 18px;
+    display: block;
+  }
+  #root .showcase .showcase-art {
+    position: static;
+    display: block;
+  }
+  #root .showcase .studio-buddy,
+  #root .showcase-art:has(.clip-demo) .studio-buddy {
+    position: absolute;
+    right: 6px;
+    top: 7px;
+    width: min(24%, 90px);
+    margin: 0;
+  }
+  #root .showcase h1 {
+    font-size: clamp(19px, 5.6vw, 30px);
+    margin: 9px 22% 0 0;
+  }
+  #root .showcase-copy > p {
+    margin-top: 22px;
+  }
+  #root .showcase-copy > small {
+    display: block;
+    max-width: 79%;
+    font-size: 12px;
+  }
+  #root .clip-demo {
+    margin-top: 20px;
+    width: 100%;
+  }
+  #root .plugin-page .plugin-detail-intro {
+    margin-top: 18px;
+    padding: 21px 18px;
+  }
+  #root .plugin-page .plugin-detail-intro .studio-buddy {
+    width: 92px;
+    float: right;
+    margin-left: 10px;
+  }
+  #root .plugin-detail-intro h1 {
+    font-size: clamp(23px, 6.6vw, 32px);
+  }
+  #root .plugin-detail-intro .plugin-tagline {
+    font-size: 15px;
+  }
+  #root .detail-section-heading h2,
+  #root .plugin-list-heading h2 {
+    font-size: 21px;
+  }
+  #root .tp-start-actions button {
+    min-width: 0;
+    flex: 1;
+    font-size: 14px;
+  }
+  #root .tp-start-privacy {
+    font-size: 11px;
+  }
+  #root .tp-heading:not(.studio-heading) {
+    margin-bottom: 14px;
+  }
+}
+@media (max-width: 370px) {
+  #root .tool-header nav {
+    width: 95%;
+    gap: 7px;
+  }
+  #root :is(.nav .brand, .tool-logo) {
+    font-size: 15px;
+  }
+  #root .tool-header .tool-return svg {
+    display: none;
+  }
+  #root .detail-download-heading h2 {
+    font-size: 18px;
+  }
+  #root :is(.md-form, .tp-start) {
+    padding: 14px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #root :is(.nav, .tool-header, .tp-app, .md-app, .plugin-page, .product-detail, .shelf) *,
+  #root :is(.nav, .tool-header) {
+    transition: none !important;
+    animation: none !important;
+  }
+  #root
+    :is(.nav, .tool-header, .tp-app, .md-app, .plugin-page, .product-detail)
+    :is(a, button):hover {
+    transform: none;
+  }
+}

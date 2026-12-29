@@ -1,0 +1,79 @@
+.footer {
+  width: 100%;
+  margin-top: auto;
+  border-top: 1px solid var(--color-border);
+  background: var(--color-page);
+  color: var(--color-text);
+  font-size: 13px;
+  line-height: 1.5;
+  padding: 12px 0 calc(12px + env(safe-area-inset-bottom));
+}
+.footer nav, .footer-credit, .footer-support, .footer a {
+  display: flex;
+  align-items: center;
+}
+.footer nav {
+  width: min(1120px, 92%);
+  margin-inline: auto;
+  justify-content: space-between;
+  gap: 0 20px;
+}
+.footer-credit, .footer-support {
+  gap: 9px;
+  white-space: nowrap;
+}
+.footer a {
+  position: relative;
+  gap: 5px;
+  min-height: 44px;
+  padding-inline: 3px;
+  color: var(--color-action);
+  text-decoration: none;
+  font-weight: 650;
+  border-radius: 4px;
+}
+.footer .footer-home { color: var(--color-heading); font-weight: 730; }
+.footer .footer-home svg {
+  width: 21px;
+  height: 21px;
+  stroke: currentColor;
+  stroke-width: 0.52;
+  color: #b96906;
+  transform: rotate(-12deg);
+}
+.footer .footer-github { margin-left: 15px; gap: 7px; }
+.footer .footer-github::before {
+  position: absolute;
+  left: -14px;
+  height: 14px;
+  width: 1px;
+  content: '';
+  background: #cdbda3;
+  pointer-events: none;
+}
+.footer a::after {
+  content: '';
+  position: absolute;
+  inset: auto 3px 8px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--bright);
+  transform: scaleX(0);
+  transform-origin: left;
+}
+.footer a:is(:hover, :focus-visible, :active) { color: var(--tone); }
+.footer a:is(:hover, :focus-visible, :active)::after { transform: scaleX(1); }
+@media (prefers-reduced-motion: no-preference) {
+  .footer a::after, .footer a svg { transition: transform .22s ease; }
+  .footer a { transition: color .18s; }
+  .footer .footer-home:is(:hover,:focus-visible) svg { transform: rotate(12deg); }
+  .footer-support a:first-of-type:is(:hover,:focus-visible) svg { transform: translate(2px,-2px); }
+  .footer-github:is(:hover,:focus-visible) svg { transform: translateY(-2px); }
+}
+@media (max-width: 560px) {
+  .footer nav { flex-direction: column; }
+  .footer { padding: 6px 0 calc(6px + env(safe-area-inset-bottom)); }
+  .footer-credit, .footer-support { gap: 7px; }
+  .footer .footer-github { margin-left: 11px; }
+  .footer .footer-github::before { left: -10px; }
+}

@@ -2,9 +2,9 @@ name: Website checks
 on:
   push:
     branches: [main]
-    paths: ['website/**', '.github/workflows/website.yml']
+    paths: ['website/**', 'fitness/**', 'shared/**', '.github/workflows/website.yml']
   pull_request:
-    paths: ['website/**', '.github/workflows/website.yml']
+    paths: ['website/**', 'fitness/**', 'shared/**', '.github/workflows/website.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -27,9 +27,24 @@ jobs:
           node-version: 24.12.0
           cache: npm
           cache-dependency-path: website/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Install media test tools
         run: sudo apt-get update -qq && sudo apt-get install -y ffmpeg
       - run: npm ci
       - run: npm run check
+      - run: git diff --exit-code -- src/shared/data/fitness-stats.generated.ts
+      - run: npm run fitness:offline && npm run fitness:offline:check
+      - name: Check local browser interactions
+        run: |
+          export DOWNLOADER_CHROME="$(command -v google-chrome)"
+          npm run check:browser
       - name: Check standalone deployment package
-        run: node scripts/package-deploy.mjs
+        run: |
+          archive="$(node scripts/package-deploy.mjs)"
+          stage="$(mktemp -d)"
+          tar -xzf "$archive" -C "$stage"
+          cmp ../shared/recording-policy.mjs "$stage/shared/recording-policy.mjs"
+          cd "$stage"
+          node --input-type=module -e "import { createPolicyServer } from './server/recording-policy.mjs'"

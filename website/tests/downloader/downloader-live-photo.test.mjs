@@ -28,9 +28,14 @@ test('a single snake-case Live Photo remains a gallery with one MP4 source and n
   const r=douyinResult({aweme_id:'7662598135126167473',images:[{width:2160,height:2880,url_list:[imageURL],live_photo_type:1,clip_type:5,video:{duration:2834,width:720,height:960,play_addr:{url_list:[motionURL]}}}]});
   assert.equal(r.assets.length,1);assert.equal(r.assets[0].type,'livePhoto');assert.equal(r.assets[0].duration,2.834);
 });
-test('missing motion is not silently converted into a still and incomplete mobile galleries require hydration',()=>{
-  assert.throws(()=>douyinResult({...item,images:[{...live,video:null}]}),/未返回动态片段/);
-  assert.throws(()=>douyinResult({...item,images:[{...live,video:{playAddr:[{src:'https://aweme.snssdk.com/music.mp3'}]}}]}),/未返回动态片段/);
+test('missing motion keeps the still with a warning and incomplete mobile galleries require hydration',()=>{
+  for(const video of [null,{playAddr:[{src:'https://aweme.snssdk.com/music.mp3'}]}]){
+    const partial={...item,images:[{...live,video}]};
+    const [slot]=douyinResult(partial).assets;
+    assert.equal(slot.type,'image');assert.equal(slot.motionStatus,'missing');
+    assert.match(slot.issue,/动态片段/);assert.deepEqual(slot.urls,[imageURL]);
+    assert.equal(needsGalleryHydration(partial),true);
+  }
   assert.equal(needsGalleryHydration({images:[{url_list:[imageURL]}]}),true);
   assert.equal(needsGalleryHydration({video:{}}),false);
   assert.equal(douyinResult({...item,images:[still]}).assets[0].type,'image');

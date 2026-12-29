@@ -1,0 +1,43 @@
+[data-reveal] {
+  opacity: 0;
+  transform: translateY(16px);
+  transition: opacity 0.7s ease, transform 0.7s ease;
+}
+[data-reveal].is-in { opacity: 1; transform: none; }
+
+@keyframes rise {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (max-width: 900px) {
+  .letter { grid-template-columns: 1fr; }
+  .nav-links { display: none; }
+  .nav-actions { display: flex; align-items: center; gap: 10px; }
+  .nav-actions .nav-cta { font-size: 13px; min-height: 44px; padding-inline: 17px; }
+  .menu-button { display: inline-flex; min-height: 44px; padding: 10px 16px; }
+  .btn, .tab, .alt-link { min-height: 48px; }
+  .mobile-panel a { padding: 6px 0; }
+  .file-main, .file-side { flex-direction: column; align-items: flex-start; }
+  h1 { font-size: 58px; }
+}
+
+@media (max-width: 640px) {
+  .alt-link { flex-direction: column; align-items: flex-start; }
+  h1 { font-size: 48px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .page, [data-reveal] { animation: none; transition: none; opacity: 1; transform: none; }
+}
+
+@media (max-width: 380px) {
+  .nav-inner { gap: 10px; }
+  .nav-actions { gap: 7px; }
+  .nav-actions .nav-cta { padding-inline: 12px; }
+  .nav-actions .menu-button { padding-inline: 12px; }
+  .brand { gap: 7px; }
+  .brand-mark { width: 27px; height: 27px; }
+  .brand strong { font-size: 16px; }
+}

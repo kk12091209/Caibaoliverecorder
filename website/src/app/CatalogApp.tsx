@@ -1,13 +1,14 @@
-import { lazy, Suspense, useEffect } from 'react'
+import { restorePage } from '../shared/mobile/back'
+import { lazy, Suspense, useEffect, useLayoutEffect } from 'react'
 import { Route, Routes, useLocation } from 'react-router-dom'
 import { loadCatalog } from '../features/catalog/lib/catalog'
 import { Frame } from '../features/catalog/components/Frame'
-import { AboutPage } from '../features/catalog/pages/About'
 import { HomePage } from '../features/catalog/pages/Home'
 import { NotFoundPage } from '../shared/ui/NotFound'
 import { WorkPage } from '../features/catalog/pages/Work'
 import { WorksPage } from '../features/catalog/pages/Works'
 
+const AboutPage = lazy(() => import('../features/catalog/pages/About'))
 const BrowserPluginsPage = lazy(() =>
   import('../features/plugins/BrowserPlugins').then((module) => ({
     default: module.BrowserPluginsPage,
@@ -25,7 +26,8 @@ void loadCatalog()
 export default function CatalogApp() {
   const location = useLocation()
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (restorePage(location)) return
     if (location.hash) {
       let id = ''
       try {
@@ -39,8 +41,8 @@ export default function CatalogApp() {
         return
       }
     }
-    window.scrollTo(0, 0)
-  }, [location.pathname, location.hash, location.key])
+    window.scrollTo({ top: 0, behavior: 'instant' })
+  }, [location.pathname, location.hash])
 
   useEffect(() => {
     const nodes = document.querySelectorAll('[data-reveal]')
@@ -98,7 +100,20 @@ export default function CatalogApp() {
             }
           />
           <Route path="/works/:slug" element={<WorkPage />} />
-          <Route path="/about" element={<AboutPage />} />
+          <Route
+            path="/about"
+            element={
+              <Suspense
+                fallback={
+                  <p className="shell" role="status">
+                    正在翻开菜包的手账…
+                  </p>
+                }
+              >
+                <AboutPage />
+              </Suspense>
+            }
+          />
           <Route path="*" element={<NotFoundPage />} />
         </Routes>
       </div>

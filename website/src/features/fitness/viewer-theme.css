@@ -1,0 +1,16 @@
+/* prettier-ignore */
+:root { --cream:#fbf6ec; --paper:#fbf6ec; --pine:#103532; --gold:#ffcb52 }
+body > header {
+  border-bottom-color: #e0d4bf;
+  color: #103532;
+}
+body > header h1 {
+  letter-spacing: normal;
+  font-weight: 800;
+}
+@media (max-height: 620px) and (max-width: 920px) {
+  #tips {
+    flex-direction: row;
+    white-space: nowrap;
+  }
+}

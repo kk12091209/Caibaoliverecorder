@@ -1,8 +1,14 @@
 import { approvedUrl, DESKTOP_UA, MOBILE_UA } from '../infrastructure/network.mjs'
 import { withDeadline } from '../infrastructure/deadline.mjs'
+import { galleryResult, liveAsset, needsDetail, stillAsset } from './gallery.mjs'
 
 const noteId = /^[\da-f]{24}$/i
-export const xhsHosts = new Set(['xiaohongshu.com', 'www.xiaohongshu.com'])
+export const xhsHosts = new Set([
+  'xiaohongshu.com',
+  'www.xiaohongshu.com',
+  'rednote.com',
+  'www.rednote.com',
+])
 export const xhsShortHosts = new Set([
   'xhslink.com',
   'www.xhslink.com',
@@ -54,7 +60,7 @@ function mediaUrl(value) {
   try {
     const url = approvedUrl(value.replace(/\\u002[fF]/g, '/'))
     if (
-      !['xhscdn.com', 'xiaohongshu.com'].some(
+      !['xhscdn.com', 'rednotecdn.com', 'xiaohongshu.com'].some(
         (root) => url.hostname === root || url.hostname.endsWith('.' + root),
       )
     )
@@ -75,6 +81,7 @@ const validKey = (value) =>
     : ''
 
 export function xiaohongshuImages(image = {}) {
+  image ??= {}
   const info = Array.isArray(image.infoList) ? image.infoList : []
   const previews = unique(
     [image.urlDefault, image.url, ...info.map((v) => v?.url), image.urlPre].map(mediaUrl),
@@ -83,22 +90,22 @@ export function xiaohongshuImages(image = {}) {
   if (!key)
     for (const value of previews) {
       const url = new URL(value)
-      if (/^sns-webpic-[\w-]+\.xhscdn\.com$/.test(url.hostname)) {
-        key = validKey(url.pathname.match(/^\/\d+\/[\da-z]+\/(.+?)(?:!|$)/i)?.[1])
+      if (/^sns-web(?:pic)?-[\w-]+\.(?:xhscdn|rednotecdn)\.com$/.test(url.hostname)) {
+        key = validKey(url.pathname.match(/^\/[\da-z]+\/[\da-z]+\/(.+?)(?:!|$)/i)?.[1])
       } else if (
-        /^sns-img-[\w-]+\.xhscdn\.com$/.test(url.hostname) ||
+        /^sns-img-[\w-]+\.(?:xhscdn|rednotecdn)\.com$/.test(url.hostname) ||
         url.hostname === 'ci.xiaohongshu.com'
       ) {
         key = validKey(url.pathname.slice(1).split('!')[0])
       }
       if (key) break
     }
-  // No resize directive: never download a card/preview as an original image.
+  // Try both untransformed originals before a JPEG fallback can flatten animation.
   const urls = key
     ? [
         `https://sns-img-bd.xhscdn.com/${key}`,
-        `https://ci.xiaohongshu.com/${key}?imageView2/format/jpg`,
         `https://sns-img-qc.xhscdn.com/${key}`,
+        `https://ci.xiaohongshu.com/${key}?imageView2/format/jpg`,
       ]
     : []
   return { urls, thumbnail: previews[0] || urls[0] || '' }
@@ -139,6 +146,9 @@ export function xiaohongshuVideo(video = {}, { allowSilent = false } = {}) {
           Number(item.avgBitrate || item.avg_bitrate || item.videoBitrate || item.video_bitrate) ||
           0,
         codec: codec === 'EF4' ? 'h264' : codec,
+        hasAudio:
+          Number(item.audioChannels ?? item.audio_channels) > 0 ||
+          Boolean(item.audioCodec || item.audio_codec),
         videoOnly:
           Number(item.audioChannels ?? item.audio_channels) === 0 &&
           !(item.audioCodec || item.audio_codec),
@@ -150,7 +160,13 @@ export function xiaohongshuVideo(video = {}, { allowSilent = false } = {}) {
       Number(b.codec === 'h264') - Number(a.codec === 'h264') ||
       b.bitrate - a.bitrate,
   )
-  const audio = Object.values(mediaV2?.audio_stream || video.media?.audioStream || {})
+  const audio = Object.values(
+    mediaV2?.audio_stream ||
+      video.media?.audioStream ||
+      video.audioStream ||
+      video.audio_stream ||
+      {},
+  )
     .flatMap((entries) => (Array.isArray(entries) ? entries : []))
     .filter((entry) => entry && typeof entry === 'object')
     .map((entry) => {
@@ -169,7 +185,14 @@ export function xiaohongshuVideo(video = {}, { allowSilent = false } = {}) {
     })
     .filter((entry) => entry.urls.length)
     .sort((a, b) => b.bitrate - a.bitrate)[0]
-  let best = variants.find((entry) => !entry.videoOnly || audio || allowSilent)
+  // A high-resolution silent motion stream is a last resort, not a reason
+  // to discard another variant with recorded sound. Never use note-level BGM.
+  const pick = (separateAudio) =>
+    (allowSilent &&
+      variants.find((entry) => entry.hasAudio || (entry.videoOnly && separateAudio))) ||
+    variants.find((entry) => !entry.videoOnly || separateAudio) ||
+    (allowSilent ? variants[0] : undefined)
+  let best = pick(audio)
   const origin =
     video.consumer?.originVideoKey ||
     video.originVideoKey ||
@@ -185,7 +208,7 @@ export function xiaohongshuVideo(video = {}, { allowSilent = false } = {}) {
   ])
   // An original MP4 and a separate video-only stream cannot share one audio
   // contract. Only append complete MP4 alternatives to an original source.
-  if (originals.length) best = variants.find((entry) => !entry.videoOnly || allowSilent)
+  if (originals.length) best = pick(false)
   const urls = unique([...originals, ...(best?.urls || [])])
   if (!urls.length) return null
   return {
@@ -197,7 +220,7 @@ export function xiaohongshuVideo(video = {}, { allowSilent = false } = {}) {
   }
 }
 
-export function xiaohongshuResult(note, id, url) {
+export function xiaohongshuResult(note, id, url, { galleryMode = 'complete' } = {}) {
   const images = Array.isArray(note.imageList) ? note.imageList : []
   const common = {
     platform: 'xiaohongshu',
@@ -230,8 +253,8 @@ export function xiaohongshuResult(note, id, url) {
   }
   if (!images.length) throw new Error('小红书没有返回可下载的图片，请重新复制完整分享链接后重试。')
   const assets = images.map((image, i) => {
+    image ??= {}
     const sources = xiaohongshuImages(image)
-    if (!sources.urls.length) throw new Error(`第 ${i + 1} 张图片没有返回原图地址，请稍后重试。`)
     const base = {
       index: i + 1,
       type: 'image',
@@ -240,27 +263,26 @@ export function xiaohongshuResult(note, id, url) {
       height: Number(image.height) || 0,
       ...sources,
     }
-    if (!image.livePhoto) return base
-    const motion = xiaohongshuVideo({ stream: image.stream }, { allowSilent: true })
-    if (!motion) throw new Error(`第 ${i + 1} 张是实况，但平台没有返回动态片段，请稍后重试。`)
-    return {
-      ...base,
-      type: 'livePhoto',
-      title: `实况 ${i + 1}`,
-      photoUrls: sources.urls,
-      urls: motion.urls,
-      ...(motion.audioUrls ? { audioUrls: motion.audioUrls } : {}),
-      duration: motion.duration,
-      motionWidth: motion.width,
-      motionHeight: motion.height,
-    }
+    if (galleryMode === 'images') return stillAsset(base)
+    const live = image.livePhoto ?? image.live_photo
+    if ([false, 0, '0', 'false'].includes(live)) return stillAsset(base)
+    if (!live && !image.stream && !image.mediaV2) return stillAsset(base)
+    const motion = xiaohongshuVideo(
+      {
+        stream: image.stream,
+        mediaV2: image.mediaV2,
+        audioStream: image.audioStream || image.audio_stream,
+      },
+      { allowSilent: true },
+    )
+    return motion ? liveAsset(base, motion) : stillAsset(base, live ? 'missing' : 'unknown')
   })
-  return { ...common, kind: 'images', assets }
+  return galleryResult(common, assets)
 }
 
 export async function resolveXiaohongshu(
   url,
-  { requestText, browserResolve, signal, timeout = 7000 } = {},
+  { requestText, browserResolve, signal, timeout = 7000, galleryMode = 'complete' } = {},
 ) {
   const id = xiaohongshuId(url)
   if (!id) throw new Error('请使用小红书单篇笔记的完整分享链接，暂不支持主页或合集。')
@@ -302,12 +324,17 @@ export async function resolveXiaohongshu(
       if (error.code === 'XHS_UNAVAILABLE') throw error
       failure = error
     }
-    if (note) return xiaohongshuResult(note, id, url.href)
+    if (note) {
+      const result = xiaohongshuResult(note, id, url.href, { galleryMode })
+      if (galleryMode !== 'images' && browserResolve && result.assets.some(needsDetail))
+        result.canHydrate = true
+      return result
+    }
   }
   if (browserResolve) {
     const note = await browserResolve(url.href, signal)
     signal?.throwIfAborted()
-    if (note) return xiaohongshuResult(note, id, url.href)
+    if (note) return xiaohongshuResult(note, id, url.href, { galleryMode })
   }
   // Never expose signed URLs or read a user's browser cookies to work around
   // a login/verification response. A new full share link may still work.

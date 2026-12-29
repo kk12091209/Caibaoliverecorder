@@ -17,3 +17,7 @@ artifacts
 !public/releases/catalog.json
 !tests/releases/
 !tests/releases/**
+
+# Website builds consume ../fitness/src
+/public/assets/fitness-generated/
+/src/features/fitness/fitness.html

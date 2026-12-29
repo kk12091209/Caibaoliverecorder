@@ -1,0 +1,139 @@
+#root .showcase {
+  padding: 28px clamp(24px, 4vw, 58px);
+  gap: 4%;
+}
+#root .showcase h1,
+#root .plugin-detail-intro h1 {
+  letter-spacing: -0.02em;
+}
+#root .showcase .showcase-copy p {
+  color: #56402b;
+}
+#root .showcase-art {
+  background: none;
+}
+#root .showcase .studio-buddy {
+  width: clamp(195px, 23vw, 268px);
+}
+#root .showcase-art:has(.clip-demo) .studio-buddy {
+  margin-bottom: -20px;
+  width: clamp(170px, 19vw, 224px);
+}
+#root .clip-demo {
+  position: relative;
+  background: #fffcf2;
+  color: #654427;
+  box-shadow: 0 5px 16px #583c1c17;
+  border: 1px solid #dfc9ad;
+  border-radius: 14px;
+}
+#root .clip-track i {
+  background: #e2d1b9;
+  transition: background-color 0.12s;
+}
+#root .clip-track .in-clip {
+  background: #18706a;
+}
+#root .clip-track input::-webkit-slider-thumb {
+  border-color: #87410c;
+  background: #ffba342e;
+}
+#root .clip-track input::-moz-range-thumb {
+  border-color: #87410c;
+  background: #ffba342e;
+}
+#root .detail-section-heading h2,
+#root .plugin-list-heading h2 {
+  font-weight: 800;
+  letter-spacing: 0.01em;
+  font-size: 24px;
+}
+#root .detail-section-heading h2:before,
+#root .plugin-list-heading h2:before {
+  content: '';
+  border-left: 5px solid #e79b24;
+  margin-right: 12px;
+}
+#root :is(.plugin-features > div, .detail-steps li) {
+  border-color: #d7c29e;
+}
+#root .plugin-page .plugin-detail-intro {
+  margin-block: 24px 44px;
+  padding: 28px clamp(22px, 4vw, 48px);
+}
+#root .plugin-detail-intro .studio-buddy {
+  float: right;
+  width: clamp(180px, 27%, 260px);
+  margin-left: 4%;
+}
+#root .plugin-detail-intro .plugin-mark {
+  margin-bottom: 12px;
+  background: #fff9ec;
+  color: #155f57;
+}
+#root .plugin-detail-intro h1 {
+  margin-top: 10px;
+}
+#root .plugin-detail-intro .plugin-tagline {
+  margin-top: 15px;
+  font-size: 18px;
+  max-width: 680px;
+}
+#root .plugin-primary-actions {
+  clear: both;
+}
+#root .plugin-features > div,
+#root .plugin-setup li {
+  transition:
+    border-color 0.2s,
+    background-color 0.2s;
+}
+#root .plugin-source-toolbar,
+.plugin-source-dialog footer {
+  background: var(--color-page);
+}
+#root .plugin-card .plugin-mark {
+  color: #145551;
+  background: #f8e8c5;
+}
+#root .plugin-card-main:is(:hover, :focus-visible) .plugin-mark {
+  background: #154d49;
+  color: #fff1c2;
+}
+#root .platform-hint {
+  margin: 0 0 20px;
+  min-height: 22px;
+  color: var(--tone);
+  font-size: 14px;
+}
+#root .product-detail .detail-notes summary:is(:hover, :focus-visible),
+#root .plugin-text-link:not(.btn-primary):is(:hover, :focus-visible),
+#root .plugin-source-link:not(.btn-primary):is(:hover, :focus-visible) {
+  color: var(--color-action);
+  text-decoration: underline;
+  text-decoration-color: var(--bright);
+  text-underline-offset: 5px;
+}
+#root .detail-steps li:hover,
+#root .plugin-features > div:hover {
+  border-color: var(--bright);
+}
+#root .detail-feature:hover > span,
+#root .detail-steps li:hover > span {
+  background: var(--accent-paper);
+  color: #341c06;
+}
+#root .clip-demo:has(input:hover) {
+  border-color: #bf7f12;
+  background: #fff6d8;
+}
+#root .detail-download .file-main h3 {
+  font-size: clamp(18px, 2.2vw, 25px);
+}
+#root .detail-download .alt-link:hover {
+  background: var(--color-soft);
+}
+#root .detail-platforms button:focus-visible {
+  outline: 2px solid var(--color-action);
+  outline-offset: 5px;
+}

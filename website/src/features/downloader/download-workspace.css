@@ -1,0 +1,284 @@
+/* Limit gallery swipes to the image itself; the letterbox stays a back target. */
+@media (any-pointer: coarse) {
+  .md-app .md-lightbox-image img[data-no-back] {
+    width: auto;
+    height: auto;
+    max-height: 100%;
+    touch-action: pan-y pinch-zoom;
+  }
+}
+.md-field-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.md-form .md-field-head button {
+  margin-left: auto;
+  padding: 8px 12px;
+  font-size: 13px;
+  color: var(--tone);
+  border-radius: 12px;
+  background: var(--color-soft);
+  border-color: transparent;
+}
+.md-field-head span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--tone);
+  background: var(--tint);
+  padding: 4px 8px;
+  font-size: 12px;
+  border-radius: 14px;
+}
+.md-paste-hint {
+  color: var(--color-error);
+  margin: 0;
+  font-size: 13px;
+}
+.md-form textarea {
+  resize: vertical;
+  transition:
+    border-color 0.2s,
+    box-shadow 0.2s;
+}
+.md-form textarea:focus {
+  box-shadow: 0 0 22px #f460911c;
+}
+.md-examples {
+  margin: 16px 0 24px;
+  font-size: 13px;
+}
+.md-examples summary,
+.md-transfer-status summary {
+  cursor: pointer;
+  width: fit-content;
+  color: var(--tone);
+  padding: 8px 3px;
+}
+.md-examples .md-samples {
+  margin: 6px 0;
+}
+.md-result {
+  overflow: clip;
+  box-shadow: 0 9px 32px #4422320a;
+}
+.md-gallery {
+  display: flex;
+  flex-direction: column;
+}
+.md-gallery .md-image-grid {
+  padding-top: 14px;
+}
+.md-gallery .md-selecting {
+  order: 1;
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+  padding-bottom: calc(14px + env(safe-area-inset-bottom));
+  background: #fffafbf2;
+  backdrop-filter: blur(16px);
+  box-shadow: 0 -8px 22px #4d173010;
+}
+.md-toolbar:not(.md-selecting) > .md-primary:disabled {
+  display: none;
+}
+.md-gallery .md-tile-check span {
+  border-radius: 50%;
+  height: 25px;
+  width: 25px;
+  font-size: 12px;
+  font-weight: 700;
+}
+.md-gallery .md-tile-check {
+  width: 25px;
+  height: 25px;
+}
+.md-image-tile.is-selected .md-thumbnail img {
+  transform: scale(0.94);
+  border-radius: 8px;
+}
+.md-transfer-status {
+  background: var(--color-soft);
+  border: 0;
+  border-radius: 14px;
+  line-height: 1.7;
+}
+.md-transfer-status strong {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-heading);
+  font-weight: 650;
+}
+.md-transfer-status strong svg {
+  color: var(--tone);
+}
+.md-app .md-mascot {
+  width: 68px;
+  height: auto;
+}
+.md-loading .md-mascot {
+  width: 110px;
+}
+.md-loading:has(.md-mascot) .md-loader {
+  display: none;
+}
+.md-error span {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.md-result .md-part.is-selected {
+  background: var(--color-soft);
+}
+.md-result .md-video-cover img {
+  object-fit: contain;
+}
+.md-recent {
+  padding: 18px 22px;
+}
+.md-recent li {
+  padding: 12px 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .md-loading .md-mascot {
+    animation: md-float 1.25s ease-in-out infinite;
+  }
+  .md-result,
+  .md-album-dialog[open] {
+    animation: md-reveal 0.25s ease-out;
+  }
+  @keyframes md-float {
+    50% {
+      transform: translateY(-8px) rotate(-6deg);
+    }
+  }
+  @keyframes md-reveal {
+    from {
+      opacity: 0;
+      transform: translateY(7px);
+    }
+  }
+}
+@media (max-width: 640px) {
+  .md-main .md-heading {
+    padding: 20px 0;
+  }
+  .md-main .md-heading p {
+    font-size: 12px;
+  }
+  .md-examples {
+    margin: 10px 0 14px;
+  }
+  .md-input-foot button {
+    font-size: 13px;
+    gap: 5px;
+  }
+  .md-gallery .md-selecting > div {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .md-album-dialog {
+    margin: auto 0 0;
+    width: 100%;
+    border-radius: 22px 22px 0 0;
+    padding-bottom: calc(20px + env(safe-area-inset-bottom));
+  }
+}
+
+.md-form .md-field-head button + button {
+  margin-left: 0;
+}
+.md-form .md-field-head {
+  flex-wrap: wrap;
+}
+.md-form .md-save-mode {
+  margin: 0;
+  border: none;
+  padding: 0;
+  gap: 6px 18px;
+  min-inline-size: 0;
+}
+.md-form .md-save-mode legend {
+  padding: 0;
+}
+.md-form .md-save-mode label {
+  min-height: 36px;
+  font-size: 14px;
+  font-weight: 500;
+}
+.md-form .md-save-mode input {
+  accent-color: var(--tone);
+  margin: 0;
+  width: 16px;
+  height: 16px;
+}
+.md-lightbox[open] {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+.md-lightbox .md-lightbox-image {
+  flex: 1 0 120px;
+  height: auto;
+  min-height: 0;
+}
+.md-lightbox-top,
+.md-lightbox-foot {
+  flex-shrink: 0;
+}
+.md-placeholder {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  font-size: 13px;
+}
+.md-main > .md-transfer-status {
+  margin: 16px 0;
+  background: var(--color-surface);
+}
+.md-recover {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  max-height: 230px;
+  overflow: auto;
+  margin-top: 10px;
+}
+.md-recover a {
+  color: var(--tone);
+  text-decoration: underline;
+}
+.md-recover button {
+  padding: 8px;
+}
+@media (max-width: 440px) {
+  .md-form .md-field-head {
+    gap: 6px;
+  }
+  .md-form .md-field-head button {
+    padding: 8px 6px;
+    font-size: 12px;
+  }
+  .md-form .md-field-head span {
+    padding: 3px 5px;
+    font-size: 10px;
+  }
+}
+
+@media (max-width: 365px) {
+  .md-form .md-field-head span {
+    display: none;
+  }
+  .md-form .md-field-head label {
+    font-size: 15px;
+  }
+  .md-form .md-field-head button {
+    gap: 3px;
+  }
+}
+.md-gallery .md-thumbnail:disabled .md-image-open {
+  display: none;
+}

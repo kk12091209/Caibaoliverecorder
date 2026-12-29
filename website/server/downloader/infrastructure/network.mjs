@@ -80,10 +80,13 @@ const roots = [
   'xhslink.com',
   'xhslink.cn',
   'xhscdn.com',
+  'rednotecdn.com',
 ]
 // Akamai is shared with other customers. Only Bilibili's known video host is
 // allowed; neither its children nor the whole akamaized.net domain are trusted.
-const mediaHosts = new Set(['upos-hz-mirrorakam.akamaized.net'])
+// XHS note pages can redirect to rednote. Only its public page hosts are
+// needed; this does not grant access to arbitrary rednote subdomains.
+const exactHosts = new Set(['upos-hz-mirrorakam.akamaized.net', 'rednote.com', 'www.rednote.com'])
 const dnsCache = new ExpiringCache({ maxEntries: 256, ttl: 30000 })
 const agents = {
   http: new http.Agent({ keepAlive: true, maxSockets: 8, maxTotalSockets: 32 }),
@@ -106,7 +109,7 @@ export function approvedUrl(input) {
   )
     throw new Error('不支持这个媒体地址。')
   if (
-    !mediaHosts.has(u.hostname) &&
+    !exactHosts.has(u.hostname) &&
     !roots.some((root) => u.hostname === root || u.hostname.endsWith('.' + root))
   )
     // Name only the host: signed paths, query tokens and credentials must not
@@ -116,6 +119,32 @@ export function approvedUrl(input) {
       mediaHost: u.hostname,
     })
   return u
+}
+
+// XHS/rednote share the original asset keys, but their CDNs reject the other
+// site's Referer. Adjust only cross-site media requests, including redirects;
+// keep note URLs, signatures and unrelated platform headers unchanged.
+export function mediaRequestHeaders(url, headers = {}) {
+  const key = Object.keys(headers).find((name) => name.toLowerCase() === 'referer')
+  if (!key || typeof headers[key] !== 'string') return headers
+  let referer
+  try {
+    referer = new URL(headers[key])
+  } catch {
+    return headers
+  }
+  const fromXhs = ['xiaohongshu.com', 'www.xiaohongshu.com'].includes(referer.hostname)
+  const fromRednote = ['rednote.com', 'www.rednote.com'].includes(referer.hostname)
+  if (
+    fromRednote &&
+    (url.hostname === 'xhscdn.com' ||
+      url.hostname.endsWith('.xhscdn.com') ||
+      url.hostname === 'ci.xiaohongshu.com')
+  )
+    return { ...headers, [key]: 'https://www.xiaohongshu.com/' }
+  if (fromXhs && (url.hostname === 'rednotecdn.com' || url.hostname.endsWith('.rednotecdn.com')))
+    return { ...headers, [key]: 'https://www.rednote.com/' }
+  return headers
 }
 
 export async function openRemote(
@@ -145,7 +174,7 @@ export async function openRemote(
         url,
         {
           agent: url.protocol === 'https:' ? agents.https : agents.http,
-          headers: { 'User-Agent': DESKTOP_UA, ...headers },
+          headers: { 'User-Agent': DESKTOP_UA, ...mediaRequestHeaders(url, headers) },
           signal,
           lookup: (_hostname, options, callback) =>
             options?.all
@@ -328,6 +357,39 @@ async function saveRanges(
   }
 }
 
+export async function openMediaResponse(
+  open,
+  url,
+  { headers, signal, timeout, retryWithRange = false },
+) {
+  let response = await open(url, { headers, signal, timeout })
+  if (!retryWithRange || response.status !== 567) return response
+
+  response.stream.destroy()
+  signal?.throwIfAborted()
+  // Some Bilibili CDN nodes require Range even for reading the entire file.
+  response = await open(url, { headers: { ...headers, Range: 'bytes=0-' }, signal, timeout })
+  if (response.status !== 206) return response
+
+  const range = /^bytes 0-(\d+)\/(\d+)$/.exec(response.headers['content-range'] || '')
+  const total = Number(range?.[2])
+  const length = response.headers['content-length']
+  if (
+    !Number.isSafeInteger(total) ||
+    total <= 0 ||
+    Number(range[1]) !== total - 1 ||
+    (length !== undefined && Number(length) !== total)
+  ) {
+    response.stream.destroy()
+    throw upstreamError(
+      '视频源没有返回完整文件范围，请重试。',
+      'UPSTREAM_PARTIAL',
+      response.url || url,
+    )
+  }
+  return { ...response, total }
+}
+
 export async function saveRemote(
   urls,
   target,
@@ -337,6 +399,7 @@ export async function saveRemote(
     onProgress,
     maxBytes = 8 * 1024 ** 3,
     parallel = true,
+    retryWithRange = false,
     open = openRemote,
     retryDelayMs,
   } = {},
@@ -345,8 +408,10 @@ export async function saveRemote(
   for (const url of urls) {
     try {
       const headers = { Referer: referer || 'https://www.douyin.com/' }
-      let response = await open(url, { headers, signal, timeout: 60000 })
-      if (response.status !== 200) {
+      const openFull = () =>
+        openMediaResponse(open, url, { headers, signal, timeout: 60000, retryWithRange })
+      let response = await openFull()
+      if (response.status !== 200 && response.total === undefined) {
         response.stream.destroy()
         throw new Error(`媒体下载失败（${response.status}）。`)
       }
@@ -355,7 +420,7 @@ export async function saveRemote(
         response.stream.destroy()
         throw new Error('媒体地址返回了错误页面，请重新解析链接。')
       }
-      const total = Number(response.headers['content-length']) || 0
+      const total = response.total ?? (Number(response.headers['content-length']) || 0)
       if (total > maxBytes) {
         response.stream.destroy()
         throw sizeLimitError(maxBytes, '文件')
@@ -380,8 +445,12 @@ export async function saveRemote(
           }
         } catch (error) {
           if (signal?.aborted || error.progressFailure) throw error
-          response = await open(url, { headers, signal, timeout: 60000 })
-          if (response.status !== 200 || Number(response.headers['content-length']) !== total) {
+          response = await openFull()
+          if (
+            (response.status !== 200 && response.total === undefined) ||
+            (response.total ?? Number(response.headers['content-length'])) !== total ||
+            /text\/|application\/(?:json|xml)/i.test(response.headers['content-type'] || '')
+          ) {
             response.stream.destroy()
             throw new Error('媒体源发生变化，请重新解析。')
           }

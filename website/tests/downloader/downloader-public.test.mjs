@@ -165,10 +165,35 @@ test('album image jobs keep individual JPG files and do not package them into ZI
   try{
     const a=await call(api,'config'),owner={cookie:a.headers['set-cookie'].split(';')[0],'x-downloader-token':a.body.token};
     const session=await call(api,'resolve',{method:'POST',headers:owner,body:{text:'x'}}),job=await call(api,'jobs',{method:'POST',headers:owner,body:{sessionId:session.body.sessionId,indices:[1,2],delivery:'album'}});
-    await call(api,job.body.downloadUrl.replace('/api/downloader/',''),{headers:owner});
+    assert.equal(job.body.downloadUrl, '')
+    await api.idle()
+    assert.equal((await call(api, `jobs/${job.body.id}/download`, { headers: owner })).status, 400)
     const done=await call(api,`jobs/${job.body.id}`,{headers:owner});assert.equal(done.body.status,'done');assert.equal(done.body.archive,null);assert.equal(done.body.files.length,2);assert.ok(done.body.files.every(file=>file.type==='image/jpeg'&&file.name.endsWith('.jpg')));
   }finally{await api.close();}
 });
+
+test('Douyin music is signalled without exposing signed audio URLs on any public media response', async () => {
+  const music = 'https://p3.douyinpic.com/private-music.mp3?signature=secret'
+  const api = createDownloaderApi({
+    resolver: { resolve: async () => ({ ...await resolver.resolve(), douyinMusicUrls: [music] }) },
+    publicOrigins: ['https://caibao.media'],
+  })
+  try {
+    const config = await call(api, 'config')
+    const headers = { cookie: config.headers['set-cookie'].split(';')[0], 'x-downloader-token': config.body.token }
+    const body = { text: 'sample', requestId: 'a'.repeat(36) }
+    const resolve = await call(api, 'resolve', { method: 'POST', headers, body })
+    const start = await call(api, 'start', { method: 'POST', headers, body })
+    const session = await call(api, 'sessions/' + resolve.body.sessionId, { headers })
+    for (const response of [resolve, start, session]) {
+      assert.equal(response.status, 200)
+      assert.equal((response.body.media || response.body).hasDouyinMusic, true)
+      assert.doesNotMatch(JSON.stringify(response.body), /douyinMusicUrls|private-music|signature=secret/)
+    }
+  } finally {
+    await api.close()
+  }
+})
 
 test('live gallery responses expose the full photo for preview while keeping motion sources on the server',async()=>{
   const photo='https://p11-sign.douyinpic.com/original.jpg',thumbnail='https://p11-sign.douyinpic.com/thumbnail.jpg';
@@ -181,3 +206,75 @@ test('live gallery responses expose the full photo for preview while keeping mot
     assert.equal(asset.photoUrls,undefined);assert.equal(asset.urls,undefined);assert.match(asset.preview,/size=full$/);
   }finally{await api.close();}
 });
+
+test('gallery previews, selection recovery, partial files and targeted retry stay with the same visitor', async t => {
+  const attempts = []
+  const gallery = {
+    async resolve(text, { deferGallery }) {
+      const result = await resolver.resolve()
+      result.assets = [1, 2].map(index => ({
+        ...result.assets[0], index, urls: ['source-' + index],
+        ...(deferGallery ? { motionStatus: 'unknown', issue: '待确认' } : {}),
+      }))
+      if (deferGallery) result.canHydrate = true
+      return result
+    },
+  }
+  const images = {
+    async download([source], { imageFormat, onProgress }) {
+      attempts.push([source, imageFormat])
+      if (source === 'source-2' && attempts.filter(([key]) => key === source).length === 1)
+        throw new Error('临时失败')
+      const data = Buffer.from('GIF89a')
+      onProgress(data.length, data.length)
+      return { data, extension: 'gif', type: 'image/gif', animated: true }
+    },
+  }
+  const api = createDownloaderApi({
+    resolver: gallery, publicOrigins: ['https://caibao.media'], jobOptions: { images, logFailure() {} },
+  })
+  t.after(() => api.close())
+  async function visitor() {
+    const config = await call(api, 'config')
+    const headers = { cookie: config.headers['set-cookie'].split(';')[0], 'x-downloader-token': config.body.token }
+    return (path, body) => call(api, path, { method: body ? 'POST' : 'GET', headers, body })
+  }
+  const owner = await visitor(), stranger = await visitor()
+  const request = { requestId: 'd'.repeat(36), text: 'test', deferGallery: true }
+  const start = (await owner('start', request)).body
+  assert.equal(start.state, 'selection')
+  assert.equal(start.media.canHydrate, true)
+  assert.equal(start.media.assets[0].motionStatus, 'unknown')
+  assert.equal((await owner('start', { ...request, deferGallery: false })).status, 409)
+  const sessionPath = 'sessions/' + start.media.sessionId
+  assert.equal((await stranger(sessionPath)).status, 404)
+  assert.deepEqual((await owner(sessionPath)).body, start.media)
+  const pending = { sessionId: start.media.sessionId, indices: [1] }
+  assert.equal((await owner('jobs', pending)).status, 400)
+  assert.equal((await owner('jobs', { ...pending, acceptStill: 'false' })).status, 400)
+  const full = (await owner('resolve', { text: 'test' })).body
+  assert.equal(full.assets[0].motionStatus, undefined)
+  const created = await owner('jobs', { sessionId: full.sessionId, indices: [1, 2], imageFormat: 'gif', delivery: 'stream' })
+  assert.equal(created.status, 201)
+  await api.idle()
+  const path = 'jobs/' + created.body.id
+  const state = (await owner(path)).body
+  assert.equal(state.status, 'failed')
+  assert.deepEqual(state.failedIndices, [2])
+  assert.equal(state.downloadUrl, '')
+  assert.equal((await owner(path + '/download')).status, 409)
+  const file = state.files[0].url.replace('/api/downloader/', '')
+  assert.equal((await stranger(file)).status, 404)
+  const saved = await owner(file)
+  assert.equal(saved.status, 200)
+  assert.equal(saved.headers['content-type'], 'image/gif')
+  assert.match(saved.headers['content-disposition'], /download\.gif/)
+  assert.equal((await stranger(path + '/retry', {})).status, 404)
+  const retry = await owner(path + '/retry', {})
+  assert.equal(retry.status, 201)
+  await api.idle()
+  const completed = 'jobs/' + retry.body.id
+  assert.equal((await owner(completed)).body.status, 'done')
+  assert.equal((await owner(completed + '/retry', {})).status, 409)
+  assert.deepEqual(attempts.sort(), [['source-1', 'gif'], ['source-2', 'gif'], ['source-2', 'gif']])
+})

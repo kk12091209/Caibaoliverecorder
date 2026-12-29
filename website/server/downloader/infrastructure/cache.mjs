@@ -163,10 +163,19 @@ export class StageTimings {
   ready() {
     this.firstReadyMs ??= Math.round(performance.now() - this.started)
   }
+  stage(name) {
+    return (this.stages[name] ??= { count: 0, waitMs: 0, workMs: 0, failures: 0 })
+  }
+  record(name, workMs, failed) {
+    const stage = this.stage(name)
+    stage.count++
+    stage.workMs += workMs
+    if (failed) stage.failures++
+  }
   async run(name, pool, work, options = {}) {
     const queued = performance.now()
     let began
-    const stage = (this.stages[name] ??= { count: 0, waitMs: 0, workMs: 0, failures: 0 })
+    const stage = this.stage(name)
     try {
       return await pool.run(work, {
         ...options,

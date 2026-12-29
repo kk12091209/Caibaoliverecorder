@@ -322,6 +322,29 @@ export function importScript(input: string): { source: string; segments: Segment
   return { source: source.trimEnd(), segments }
 }
 
+// Quick reading keeps source offsets intact so the normal segment editor can reuse them.
+export function quickScript(input: string, rate: number) {
+  const script = importScript(input)
+  if (script.segments.length) return script
+  let start = 0
+  for (const block of script.source.matchAll(/[^\n]+/g)) {
+    if (!countCharacters(block[0])) continue
+    const end = start + Math.max(1, readingSeconds(block[0], rate))
+    script.segments.push({
+      kind: 'speech',
+      id: `quick-${block.index}`,
+      from: block.index,
+      to: block.index + block[0].length,
+      start,
+      end,
+    })
+    start = end
+  }
+  if (!start) throw new Error('请至少输入一个汉字、字母或数字。')
+  if (script.segments.length > 2000) throw new Error('段落过多，请合并部分换行后再试。')
+  return script
+}
+
 export function parseDraft(raw: string, options: { allowLegacyLength?: boolean } = {}): Draft {
   const value = JSON.parse(raw) as Draft
   if (

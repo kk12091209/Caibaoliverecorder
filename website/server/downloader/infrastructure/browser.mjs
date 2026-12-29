@@ -3,7 +3,8 @@ import { chromium } from 'playwright-core'
 import { access } from 'node:fs/promises'
 import { DESKTOP_UA, approvedUrl } from './network.mjs'
 import { findDouyinItem, douyinScriptItem } from '../platforms/douyin.mjs'
-import { needsGalleryHydration } from '../platforms/resolver.mjs'
+import { douyinResult } from '../platforms/resolver.mjs'
+import { needsDetail } from '../platforms/gallery.mjs'
 import { xiaohongshuId, xiaohongshuNote, xhsHosts } from '../platforms/xiaohongshu.mjs'
 import { setTimeout as delay } from 'node:timers/promises'
 
@@ -83,11 +84,37 @@ export async function browserResolve(
     viewport: { width: 1280, height: 900 },
   })
   const page = await context.newPage()
-  let timer, found, settle, navigation
+  let timer, partialTimer, partial, found, settle, navigation
+  let bestScore = -1
   const waiting = new Promise((resolve) => {
     settle = resolve
-    timer = setTimeout(() => resolve(null), timeout)
+    timer = setTimeout(() => resolve(partial), timeout)
   })
+  function consider(item) {
+    if (!item || found || signal?.aborted) return
+    const result = douyinResult(item, { galleryMode })
+    if (galleryMode === 'images' || !result.assets.some(needsDetail)) {
+      found = item
+      settle(item)
+      return
+    }
+    // Let a richer detail response win over a simplified page. If neither
+    // representation is complete, keep the usable resources instead of losing
+    // every live clip just because one slot lacks its original or motion.
+    const score = result.assets.reduce(
+      (sum, asset) =>
+        sum +
+        Number(!asset.unavailable) +
+        Number(!needsDetail(asset)) +
+        Number(asset.type === 'livePhoto'),
+      0,
+    )
+    if (score > bestScore) {
+      partial = item
+      bestScore = score
+    }
+    partialTimer ??= setTimeout(() => settle(partial), Math.min(1500, timeout * 0.8))
+  }
   const abort = () => {
     settle(null)
     void context.close().catch(() => {})
@@ -102,11 +129,7 @@ export async function browserResolve(
     )
       return
     try {
-      const item = findDouyinItem(await response.json(), id)
-      if (item && (galleryMode === 'images' || !needsGalleryHydration(item))) {
-        found = item
-        settle(item)
-      }
+      consider(findDouyinItem(await response.json(), id))
     } catch {
       /* Some platform responses are not JSON. */
     }
@@ -131,11 +154,7 @@ export async function browserResolve(
         timeout,
       })
       if (found) return
-      const hydrated = douyinScriptItem(await page.locator('script').allTextContents(), id)
-      if (hydrated && (galleryMode === 'images' || !needsGalleryHydration(hydrated))) {
-        found = hydrated
-        settle(hydrated)
-      }
+      consider(douyinScriptItem(await page.locator('script').allTextContents(), id))
     })().catch(() => {
       /* A detail response can still arrive after navigation fails. */
     })
@@ -153,6 +172,8 @@ export async function browserResolve(
     return item
   } finally {
     clearTimeout(timer)
+    clearTimeout(partialTimer)
+    found = true
     signal?.removeEventListener('abort', abort)
     await context.close().catch(() => {})
     await navigation
@@ -212,17 +233,16 @@ export async function browserResolveXiaohongshu(
     // Initialize only this disposable anonymous visitor before opening a
     // signed note. A fresh note navigation can otherwise land on /login and
     // stay there even after the site's guest initialization has completed.
+    const visitorUrl = new URL('/', url).href
     await page
-      .goto('https://www.xiaohongshu.com/', {
+      .goto(visitorUrl, {
         waitUntil: 'domcontentloaded',
         timeout: Math.min(timeout, 7000),
       })
       .catch(() => {})
     const visitorUntil = Date.now() + 3000
     while (Date.now() < visitorUntil && !active.aborted) {
-      const guestReady = (await context.cookies('https://www.xiaohongshu.com/')).some(
-        (item) => item.name === 'a1',
-      )
+      const guestReady = (await context.cookies(visitorUrl)).some((item) => item.name === 'a1')
       if (guestReady) break
       await delay(200, undefined, { signal: active })
     }

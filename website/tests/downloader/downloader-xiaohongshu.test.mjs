@@ -114,7 +114,11 @@ test('XHS galleries keep order and full-resolution sources independent of card t
   const result = xiaohongshuResult({ noteId: id, type: 'normal', imageList: images }, id, url)
   assert.equal(result.assets.length, 30)
   assert.equal(result.assets[29].index, 30)
-  assert.equal(result.assets[29].urls[0], 'https://sns-img-bd.xhscdn.com/notes_pre_post/key-30')
+  assert.deepEqual(result.assets[29].urls, [
+    'https://sns-img-bd.xhscdn.com/notes_pre_post/key-30',
+    'https://sns-img-qc.xhscdn.com/notes_pre_post/key-30',
+    'https://ci.xiaohongshu.com/notes_pre_post/key-30?imageView2/format/jpg',
+  ])
   assert.equal(result.assets[0].width, 2400)
   assert.ok(result.assets.every((a) => a.urls.every((u) => !/!|\/w\/\d+/.test(u))))
   const derived = xiaohongshuImages({ ...photo(), fileId: '' })
@@ -129,6 +133,41 @@ test('XHS galleries keep order and full-resolution sources independent of card t
     /原图/,
   )
   assert.equal(xiaohongshuImages({ fileId: '../private?token=secret' }).urls.length, 0)
+})
+
+test('rednotecdn sources retain video metadata, backups and original image keys', () => {
+  const master = 'https://sns-video-v6.rednotecdn.com/1080.mp4'
+  const backup = 'https://sns-bak-v1.rednotecdn.com/1080.mp4'
+  const selected = xiaohongshuVideo({
+    media: { stream: { h264: [stream(1080, { masterUrl: master, backupUrls: [backup] })] } },
+  })
+  assert.deepEqual(selected.urls, [master, backup])
+  assert.equal(selected.width, 1920)
+  assert.equal(selected.height, 1080)
+  assert.equal(selected.duration, 12)
+  for (const value of [
+    photo().urlDefault.replace('xhscdn.com', 'rednotecdn.com'),
+    'https://sns-img-bd.rednotecdn.com/notes_pre_post/key-1!small-preview',
+  ]) {
+    const image = xiaohongshuImages({ ...photo(), fileId: '', urlDefault: value })
+    assert.equal(image.thumbnail, value.replace(/^http:/, 'https:'))
+    assert.deepEqual(image.urls, xiaohongshuImages(photo()).urls)
+    assert.ok(image.urls.every((item) => !item.includes('!')))
+  }
+  assert.equal(
+    xiaohongshuVideo({
+      media: {
+        stream: {
+          h264: [
+            stream(1080, {
+              masterUrl: master.replace('rednotecdn.com', 'rednotecdn.com.evil.example'),
+            }),
+          ],
+        },
+      },
+    }),
+    null,
+  )
 })
 
 test('XHS selects the best actual video and never falls back to a known watermarked stream', () => {
@@ -171,11 +210,46 @@ test('XHS Live Photos retain their motion stream or report missing motion explic
   assert.equal(result.assets[0].type, 'livePhoto')
   assert.equal(result.assets[0].photoUrls[0], xiaohongshuImages(photo()).urls[0])
   assert.equal(result.assets[0].urls[0], stream().masterUrl)
-  assert.throws(
-    () =>
-      xiaohongshuResult({ type: 'normal', imageList: [{ ...photo(), livePhoto: true }] }, id, url),
-    /动态片段/,
+  const partial = xiaohongshuResult(
+    { type: 'normal', imageList: [photo(), { ...photo(2), livePhoto: true }] },
+    id,
+    url,
   )
+  assert.equal(partial.assets[0].motionStatus, undefined)
+  assert.equal(partial.assets[1].motionStatus, 'missing')
+  assert.match(partial.assets[1].issue, /动态片段/)
+  assert.equal(partial.assets[1].urls[0], xiaohongshuImages(photo(2)).urls[0])
+})
+
+test('XHS motion prefers sound but keeps silent clips, separate per-image audio and unavailable slots', () => {
+  const silent = stream(1080, { audioChannels: 0 })
+  const audible = stream(720, { audioChannels: 2 })
+  const audio = 'https://sns-audio.xhscdn.com/clip.m4a'
+  const { assets } = xiaohongshuResult(
+    {
+      type: 'normal',
+      imageList: [
+        { ...photo(), livePhoto: true, stream: { h264: [silent, audible] } },
+        { ...photo(2), stream: { h264: [silent] } },
+        { fileId: '../invalid' },
+        {
+          live_photo: true,
+          stream: { h264: [silent] },
+          audio_stream: { aac: [{ master_url: audio }] },
+        },
+      ],
+    },
+    id,
+    url,
+  )
+  assert.equal(assets[0].urls[0], audible.masterUrl)
+  assert.equal(assets[1].type, 'livePhoto')
+  assert.equal(assets[1].urls[0], silent.masterUrl)
+  assert.equal(assets[1].audioUrls, undefined)
+  assert.equal(assets[2].unavailable, true)
+  assert.equal(assets[2].index, 3)
+  assert.equal(assets[3].photoUnavailable, true)
+  assert.deepEqual(assets[3].audioUrls, [audio])
 })
 
 test('new EF codec names select 1080P video with a separate AAC stream instead of a silent file', () => {
@@ -243,6 +317,91 @@ test('short links resolve without stripping signatures and XHS never calls Douyi
   } finally {
     await resolver.close()
   }
+})
+
+test('XHS short links may finish on rednote without losing the note or its signed parameters', async () => {
+  const redirected = url.replace('www.xiaohongshu.com/explore/', 'www.rednote.com/discovery/item/')
+  const reads = []
+  const resolver = new PlatformResolver({
+    open: async (input) => {
+      assert.equal(new URL(input).hostname, 'xhslink.cn')
+      approvedUrl(redirected)
+      return { url: redirected, stream: Readable.from([]) }
+    },
+    requestText: async (input, options) => {
+      reads.push(input)
+      assert.equal(input, redirected)
+      assert.equal(options.headers.Cookie, undefined)
+      return { url: redirected, text: html(video()) }
+    },
+    requestJson: () => assert.fail('rednote remains an XHS note, not another platform'),
+    browserResolveXhs: () => assert.fail('serialized note does not need a browser'),
+  })
+  try {
+    const result = await resolver.resolve(String.raw`分享 https\://xhslink.cn/o/example 小红书`)
+    assert.equal(result.platform, 'xiaohongshu')
+    assert.equal(result.id, id)
+    assert.equal(result.url, redirected)
+    assert.equal(result.assets[0].urls[0], stream().masterUrl)
+    assert.equal(result.assets[0].duration, 12)
+    await resolver.resolve(redirected)
+    assert.deepEqual(reads, [redirected])
+  } finally {
+    await resolver.close()
+  }
+})
+
+test('direct rednote videos and galleries use the XHS parser and retain signature cache identity', async () => {
+  for (const [host, note, kind] of [
+    ['www.rednote.com', video(), 'video'],
+    ['rednote.com', { noteId: id, type: 'normal', imageList: [photo(1), photo(2)] }, 'images'],
+  ]) {
+    const input = url.replace('www.xiaohongshu.com', host)
+    assert.equal(shareUrl(`分享 ${input}，打开小红书`).href, input)
+    assert.equal(canonicalShareUrl(input), input)
+    assert.notEqual(canonicalShareUrl(input.replace('test-signed-value', 'another')), input)
+    const resolver = new PlatformResolver({
+      requestText: async (actual) => {
+        assert.equal(actual, input)
+        return { url: input, text: html(note) }
+      },
+      browserResolveXhs: () => assert.fail('no browser needed'),
+      requestJson: () => assert.fail('no unrelated platform APIs'),
+    })
+    try {
+      const result = await resolver.resolve(input)
+      assert.equal(result.platform, 'xiaohongshu')
+      assert.equal(result.kind, kind)
+      assert.equal(result.id, id)
+      assert.equal(result.url, input)
+      assert.equal(result.assets.length, kind === 'video' ? 1 : 2)
+    } finally {
+      await resolver.close()
+    }
+  }
+})
+
+test('XHS page requests may redirect to rednote but must still return the requested note', async () => {
+  const redirected = url.replace('www.xiaohongshu.com', 'www.rednote.com')
+  for (const [note, valid] of [
+    [video(), true],
+    [video({ noteId: other }), false],
+  ]) {
+    const resolver = new PlatformResolver({
+      requestText: async () => ({ url: redirected, text: html(note) }),
+    })
+    try {
+      if (valid) assert.equal((await resolver.resolve(url)).id, id)
+      else await assert.rejects(resolver.resolve(url), /完整分享内容/)
+    } finally {
+      await resolver.close()
+    }
+  }
+  assert.equal(
+    xiaohongshuVideo({ consumer: { originVideoKey: 'https://www.rednote.com/unverified.mp4' } }),
+    null,
+    'recognizing a note domain does not expand the media-source allowlist',
+  )
 })
 
 test('anonymous browser fallback receives the exact signed URL and only follows a missing note', async () => {
@@ -333,6 +492,40 @@ test('XHS browser fallback has a fresh anonymous context, blocks unknown request
   }
   await assert.rejects(browserResolveXiaohongshu(url, controller.signal, { getBrowser }), /stopped/)
   assert.ok(closed >= 3)
+})
+
+test('rednote browser fallback initializes only its own disposable anonymous visitor', async () => {
+  const input = url.replace('www.xiaohongshu.com', 'www.rednote.com')
+  const visits = []
+  const cookieReads = []
+  let options,
+    closed = 0
+  const getBrowser = async () => ({
+    newContext: async (value) => {
+      options = value
+      return {
+        newPage: async () => ({
+          route: async () => {},
+          goto: async (target) => {
+            visits.push(target)
+          },
+          locator: () => ({ allTextContents: async () => [html(video()).slice(8, -9)] }),
+        }),
+        cookies: async (target) => {
+          cookieReads.push(target)
+          return [{ name: 'a1', value: 'anonymous-test-only' }]
+        },
+        close: async () => {
+          closed++
+        },
+      }
+    },
+  })
+  assert.equal((await browserResolveXiaohongshu(input, undefined, { getBrowser })).noteId, id)
+  assert.deepEqual(visits, ['https://www.rednote.com/', input])
+  assert.deepEqual(cookieReads, ['https://www.rednote.com/'])
+  assert.equal(options.storageState, undefined)
+  assert.equal(closed, 1)
 })
 
 test('UA fallback, cancellation, unsupported pages and access failures have bounded safe behavior', async () => {

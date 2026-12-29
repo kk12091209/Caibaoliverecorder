@@ -539,3 +539,227 @@ test('running jobs and in-flight file reads retain their owner past idle expiry'
     await api.close()
   }
 })
+
+const requestId = (i = 1) => i.toString(16).padStart(36, '0')
+const video = (text, count = 1, linkedPart) => ({
+  platform: 'bilibili',
+  kind: 'video',
+  title: text,
+  url: 'https://www.bilibili.com/video/BVtest/',
+  assets: Array.from({ length: count }, (_, i) => ({
+    index: i + 1,
+    type: 'video',
+    title: String(i + 1),
+  })),
+  ...(linkedPart === undefined ? {} : { linkedPart }),
+})
+
+test('accepted one-click work survives losing the POST before the parser responds and is replay-safe', async () => {
+  const parsing = gate(),
+    finishParse = gate(),
+    download = gate(),
+    streams = []
+  let calls = 0
+  const api = createDownloaderApi({
+    publicOrigins: ['https://caibao.media'],
+    resolver: {
+      async resolve(text, { signal }) {
+        calls++
+        parsing.release()
+        await finishParse.promise
+        signal.throwIfAborted()
+        return video(text, 3, 2)
+      },
+      async bilibiliStreams(_media, asset) {
+        streams.push(asset.index)
+        await download.promise
+        throw Error('fixture stopped')
+      },
+    },
+    jobOptions: { logFailure: () => {} },
+  })
+  async function identity() {
+    const res = await call(
+      api,
+      request('config', { method: 'GET', headers: { host: 'caibao.media' } }),
+    )
+    return {
+      token: res.value().token,
+      headers: { host: 'caibao.media', cookie: res.headers['set-cookie'].split(';')[0] },
+    }
+  }
+  try {
+    const owner = await identity(),
+      other = await identity()
+    const input = { text: 'p2', requestId: requestId() }
+    const start = (auth, payload = input) => request('start', { ...auth, input: payload })
+    const recover = (auth) =>
+      call(api, request('starts/' + input.requestId, { ...auth, method: 'GET' }))
+    assert.equal((await call(api, start({ ...owner, token: 'bogus' }))).statusCode, 403)
+    assert.equal(
+      (
+        await call(
+          api,
+          start({ ...owner, headers: { ...owner.headers, origin: 'https://elsewhere.invalid' } }),
+        )
+      ).statusCode,
+      403,
+    )
+    assert.equal(
+      (await call(api, start(owner, { ...input, requestId: 'invalid' }))).statusCode,
+      400,
+    )
+    const firstResponse = new Response()
+    const original = api.handler(start(owner), firstResponse, () => assert.fail('unhandled'))
+    await parsing.promise
+    firstResponse.destroy()
+    const pending = await recover(owner)
+    assert.equal(pending.statusCode, 202)
+    assert.deepEqual(pending.value(), { state: 'pending', job: null })
+    assert.equal((await recover(other)).statusCode, 404)
+    const duplicate = call(api, start(owner))
+    assert.equal((await call(api, start(owner, { ...input, text: 'another' }))).statusCode, 409)
+    finishParse.release()
+    await original
+    const submitted = (await duplicate).value()
+    const restored = (await recover(owner)).value()
+    assert.equal(calls, 1)
+    assert.equal(restored.state, 'ready')
+    assert.equal(restored.media.sessionId, submitted.media.sessionId)
+    assert.equal(restored.job.id, submitted.job.id)
+    assert.match(restored.job.downloadUrl, /\/stream$/)
+    assert.equal((await call(api, start(owner))).value().job.id, restored.job.id)
+    assert.equal((await recover(other)).statusCode, 404)
+    download.release()
+    await api.idle()
+    assert.deepEqual(streams, [2])
+  } finally {
+    finishParse.release()
+    download.release()
+    await api.close()
+  }
+})
+
+test('one-click returns recoverable choices for galleries and unspecified multipart links, but starts a single video', async () => {
+  let now = 0
+  const api = createDownloaderApi({
+    resolver: {
+      async resolve(text) {
+        return text === 'multi' ? video(text, 2) : text === 'single' ? video(text) : result(text)
+      },
+      async bilibiliStreams() {
+        throw Error('fixture stopped')
+      },
+    },
+    jobOptions: { now: () => now, logFailure: () => {} },
+  })
+  try {
+    const csrf = await token(api)
+    for (const [n, text] of ['multi', 'gallery', 'single'].entries()) {
+      const input = { requestId: requestId(n), text }
+      const reply = await call(api, request('start', { token: csrf, input }))
+      assert.equal(reply.statusCode, 200)
+      assert.equal(reply.value().state, text === 'single' ? 'ready' : 'selection')
+      if (text !== 'single') {
+        assert.equal(reply.value().job, null)
+        const recovered = await call(api, request('starts/' + input.requestId, { method: 'GET' }))
+        assert.deepEqual(recovered.value(), reply.value())
+      }
+    }
+    now += 2 * 3600000 + 1
+    assert.equal(
+      (await call(api, request('starts/' + requestId(0), { method: 'GET' }))).statusCode,
+      404,
+    )
+  } finally {
+    await api.close()
+  }
+})
+
+test('starts and ordinary resolves share parser admission, and failed starts can be inspected without repeating work', async () => {
+  const hold = gate()
+  let count = 0
+  const api = createDownloaderApi({
+    resolver: {
+      async resolve(text) {
+        count++
+        await hold.promise
+        if (text === 'bad') throw new Error('fixture unavailable')
+        return result(text)
+      },
+    },
+  })
+  try {
+    const csrf = await token(api)
+    const run = (id, text) =>
+      call(api, request('start', { token: csrf, input: { requestId: requestId(id), text } }))
+    const pending = [
+      run(1, 'bad'),
+      call(api, request('resolve', { token: csrf, input: { text: 'second' } })),
+    ]
+    await tick()
+    assert.equal((await run(3, 'over')).statusCode, 429)
+    hold.release()
+    assert.equal((await Promise.all(pending))[0].statusCode, 400)
+    const stored = await call(api, request('starts/' + requestId(1), { method: 'GET' }))
+    assert.deepEqual(stored.value(), { state: 'failed', job: null, error: 'fixture unavailable' })
+    assert.equal((await run(1, 'bad')).statusCode, 400)
+    assert.equal(count, 2)
+    api.beginDrain()
+    assert.equal((await run(4, 'later')).statusCode, 503)
+  } finally {
+    hold.release()
+    await api.close()
+  }
+})
+
+test('the isolated downloader returns its own namespace for one-click recovery and enforces shared admission budgets', async () => {
+  const apiBase = '/api/downloader-xhs-v2'
+  const api = createDownloaderApi({
+    apiBase,
+    cookieName: '__Host-other-downloader',
+    publicOrigins: ['https://caibao.media'],
+    resolver: {
+      async resolve(text) {
+        return { ...video(text), platform: 'xiaohongshu' }
+      },
+    },
+    jobOptions: {
+      async saveMedia() {
+        throw Error('fixture stopped')
+      },
+      logFailure: () => {},
+    },
+  })
+  const callService = (path, options) => {
+    const req = request(path, options)
+    req.url = apiBase + req.url.slice('/api/downloader'.length)
+    return call(api, req)
+  }
+  try {
+    const cfg = await callService('config', { method: 'GET', headers: { host: 'caibao.media' } })
+    const cookie = cfg.headers['set-cookie'].split(';')[0],
+      auth = { headers: { host: 'caibao.media', cookie }, token: cfg.value().token }
+    assert.match(cookie, /^__Host-other-downloader=/)
+    const start = (n) =>
+      callService('start', { ...auth, input: { text: 'same', requestId: requestId(n) } })
+    const first = await start(0)
+    assert.equal(first.statusCode, 200)
+    const restored = await callService('starts/' + requestId(0), {
+      headers: auth.headers,
+      method: 'GET',
+    })
+    assert.equal(restored.value().job.id, first.value().job.id)
+    assert.ok(restored.value().job.downloadUrl.startsWith(apiBase + '/jobs/'))
+    // Replays cost no second parser/producer slot; new requests share the
+    // established /jobs budget, even when the underlying content is the same.
+    for (let i = 0; i < 16; i++) assert.equal((await start(0)).statusCode, 200)
+    for (let i = 1; i < 12; i++) {
+      await api.idle()
+      assert.equal((await start(i)).statusCode, 200)
+    }
+    assert.equal((await start(12)).statusCode, 429)
+  } finally {
+    await api.close()
+  }
+})

@@ -8,7 +8,8 @@ import {
   saturationValueAt,
   type HSV,
 } from '../model/prompt-color'
-import { BoundedNumber, Modal } from './Dialogs'
+import { BoundedNumber } from './NumberFields'
+import { Modal } from './Modal'
 
 export function ColorPicker({
   title,
@@ -60,6 +61,7 @@ export function ColorPicker({
     <Modal title={title} close={cancel}>
       <div className="tp-modal-content tp-color-picker">
         <div
+          data-no-back
           className="tp-color-square"
           style={{ '--tp-picker-hue': `hsl(${hsv.h} 100% 50%)` } as CSSProperties}
           tabIndex={0}
@@ -138,7 +140,7 @@ export function ColorPicker({
         <span className="tp-sr-only" id={hint}>
           左右方向键调整饱和度，上下方向键调整明度，按住 Shift 加大步长。
         </span>
-        <label className="tp-color-hue">
+        <label data-no-back className="tp-color-hue">
           色相{' '}
           <input
             type="range"

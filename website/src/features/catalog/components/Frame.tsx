@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
-import { NavLink, Link, useLocation } from 'react-router-dom'
-import { studio } from '../data/works'
-import { useWorks } from '../lib/catalog'
-import { Mark } from '../../../shared/ui/Mark'
+import { NavLink, Link, useLocation, useMatch } from 'react-router-dom'
+import { inQuickAccess, useWorks } from '../lib/catalog'
+import { StarIcon } from '@radix-ui/react-icons'
+import { useBackLayer } from '../../../shared/mobile/back'
 import { WorkSwitcher } from './WorkSwitcher'
 
 export function Frame({ children }: { children: React.ReactNode }) {
@@ -10,6 +10,8 @@ export function Frame({ children }: { children: React.ReactNode }) {
   const [open, setOpen] = useState(false)
   const [compact, setCompact] = useState(false)
   const location = useLocation()
+  useBackLayer(open ? 1 : 0, () => setOpen(false), 20)
+  const about = useMatch('/about')
   const currentWork = works.find(
     (entry) => entry.slug === location.pathname.match(/^\/works\/([^/]+)/)?.[1],
   )
@@ -42,22 +44,31 @@ export function Frame({ children }: { children: React.ReactNode }) {
     return () => document.body.classList.remove('menu-open')
   }, [open])
 
+  if (location.pathname === '/') return <>{children}</>
+
   return (
     <>
-      <a className="skip" href="#content">
+      <Link
+        className="skip"
+        to="#content"
+        onClick={() => document.getElementById('content')?.focus({ preventScroll: true })}
+      >
         跳到正文
-      </a>
+      </Link>
       <header className={compact ? 'nav is-compact' : 'nav'}>
         <div className="nav-inner">
           <Link to="/" className="brand" aria-label="菜包宇宙，回到首页">
-            <Mark className="brand-mark" />
-            <span>
-              <strong>菜包宇宙</strong>
-              <small>Caibao Universe</small>
-            </span>
+            <StarIcon className="brand-mark" aria-hidden="true" />
+            <strong>菜包宇宙</strong>
           </Link>
           <nav className="nav-links" aria-label="主导航">
-            <WorkSwitcher />
+            {about ? (
+              <NavLink to="/works" end>
+                全部产品
+              </NavLink>
+            ) : (
+              <WorkSwitcher />
+            )}
             <NavLink to="/about">关于</NavLink>
             {action ? (
               <Link to={action.to} className="nav-cta">
@@ -84,50 +95,24 @@ export function Frame({ children }: { children: React.ReactNode }) {
         </div>
       </header>
       {open && (
-        <div className="mobile-panel" id="mobile-nav">
+        <div className="mobile-panel" id="mobile-nav" data-skip-snapshot="" data-back-surface="">
           <p className="mobile-label">产品</p>
           <NavLink to="/works" end onClick={() => setOpen(false)}>
             全部产品
           </NavLink>
-          {works.map((work) => (
+          {works.filter(inQuickAccess).map((work) => (
             <NavLink key={work.slug} to={`/works/${work.slug}`} onClick={() => setOpen(false)}>
               {work.name}
             </NavLink>
           ))}
-          <NavLink to="/about">关于</NavLink>
+          <NavLink to="/about" onClick={() => setOpen(false)}>
+            关于
+          </NavLink>
         </div>
       )}
-      <main id="content">{children}</main>
-      <footer className="footer">
-        <div className="footer-grid">
-          <div>
-            <p className="footer-label">浏览</p>
-            <Link to="/">首页</Link>
-            <Link to="/works">产品</Link>
-            <Link to="/about">关于</Link>
-          </div>
-          <div>
-            <p className="footer-label">产品</p>
-            {works.map((work) => (
-              <Link key={work.slug} to={`/works/${work.slug}`}>
-                {work.name}
-              </Link>
-            ))}
-          </div>
-          <div>
-            <p className="footer-label">联系我们</p>
-            <a href={studio.bilibili} target="_blank" rel="noreferrer">
-              B 站主页
-            </a>
-            <a href={studio.github} target="_blank" rel="noreferrer">
-              GitHub 主页
-            </a>
-          </div>
-        </div>
-        <p className="footer-meta">
-          作者：{studio.author}，技术支持：{studio.support}
-        </p>
-      </footer>
+      <main id="content" tabIndex={-1}>
+        {children}
+      </main>
     </>
   )
 }

@@ -3,6 +3,10 @@ import assert from 'node:assert/strict'
 import { Readable, PassThrough, Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { setTimeout as delay } from 'node:timers/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { saveRemote } from '../../server/downloader/infrastructure/network.mjs'
 import { remoteBody } from '../../server/downloader/infrastructure/remote-body.mjs'
 import { mediaSource } from '../../server/downloader/media/source.mjs'
 
@@ -11,6 +15,87 @@ const collect = async (stream) => {
   for await (const chunk of stream) chunks.push(chunk)
   return Buffer.concat(chunks)
 }
+
+test('Bilibili streaming and file downloads retry HTTP 567 with a full Range request', async () => {
+  const url = 'https://a.bilivideo.com/video'
+  const referer = 'https://www.bilibili.com/video/BV191tJ6nEg4/'
+  const payload = Buffer.from('media')
+  const requests = []
+  const open = async (_url, { headers }) => {
+    assert.equal(_url, url)
+    assert.equal(headers.Referer, referer)
+    requests.push(headers.Range)
+    return headers.Range
+      ? {
+          status: 206,
+          headers: { 'content-type': 'video/mp4', 'content-range': 'bytes 0-4/5' },
+          stream: Readable.from([payload]),
+        }
+      : { status: 567, headers: { 'content-type': 'text/html' }, stream: Readable.from([]) }
+  }
+  const options = { open, referer, maxBytes: payload.length, retryWithRange: true }
+  const source = await mediaSource([url], options)
+  assert.equal(source.total, payload.length)
+  assert.deepEqual(await collect(source.stream), payload)
+
+  const dir = await mkdtemp(join(tmpdir(), 'downloader-567-'))
+  try {
+    const target = join(dir, 'test.mp4')
+    const saved = await saveRemote([url], target, options)
+    assert.equal(saved.bytes, payload.length)
+    assert.deepEqual(await readFile(target), payload)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+  await assert.rejects(mediaSource([url], { ...options, retryWithRange: false }), /567/)
+  assert.deepEqual(requests, [undefined, 'bytes=0-', undefined, 'bytes=0-', undefined])
+})
+
+test('a truncated or inconsistent 206 response is discarded before trying the next Bilibili source', async () => {
+  const partials = [
+    ['bytes 1-4/5', '4'],
+    ['bytes 0-3/5', '4'],
+    ['bytes 0-4/5', '4'],
+    ['bytes 0-4/*', '5'],
+  ]
+  const urls = partials.map((_, index) => `https://a.bilivideo.com/${index}`)
+  const backup = 'https://b.bilivideo.com/video'
+  const requests = []
+  const rejected = []
+  const open = async (url, { headers }) => {
+    requests.push([url, headers.Range])
+    if (url === backup)
+      return {
+        status: 200,
+        headers: { 'content-length': '5' },
+        stream: Readable.from([Buffer.from('media')]),
+      }
+    if (!headers.Range) return { status: 567, headers: {}, stream: Readable.from([]) }
+    const [range, length] = partials[urls.indexOf(url)]
+    const stream = Readable.from([Buffer.from('bad')])
+    rejected.push(stream)
+    return {
+      status: 206,
+      headers: { 'content-range': range, 'content-length': length },
+      stream,
+    }
+  }
+  const source = await mediaSource([...urls, backup], {
+    open,
+    maxBytes: 5,
+    retryWithRange: true,
+  })
+  assert.deepEqual(await collect(source.stream), Buffer.from('media'))
+  assert.ok(rejected.every((stream) => stream.destroyed))
+  assert.deepEqual(requests, [
+    ...urls.flatMap((url) => [
+      [url, undefined],
+      [url, 'bytes=0-'],
+    ]),
+    [backup, undefined],
+  ])
+})
+
 function fixture({ fail, changed, validator = true, pause = 0 } = {}) {
   const data = Buffer.alloc(256 * 1024 + 17)
   for (let i = 0; i < data.length; i++) data[i] = i % 251

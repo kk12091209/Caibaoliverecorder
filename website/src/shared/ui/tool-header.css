@@ -1,0 +1,101 @@
+.md-app.media-downloader,
+.tp-app.teleprompter {
+  --color-action: var(--tone);
+  --color-action-hover: color-mix(in srgb, var(--tone) 83%, black);
+  --color-accent: var(--tone);
+  --color-accent-strong: var(--tone);
+  --color-selected: var(--tint);
+  --color-soft: color-mix(in srgb, var(--tint) 52%, white);
+  --berry: var(--tone);
+  --berry-deep: var(--tone);
+  --line: var(--color-border);
+  background:
+    radial-gradient(ellipse 75% 430px at 75% 90px, var(--color-soft), transparent),
+    var(--color-page);
+}
+.tool-header {
+  background: var(--color-nav);
+  border-bottom: 1px solid #f0e6ec;
+}
+.tool-header nav,
+.tool-header a {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  text-decoration: none;
+}
+.tool-header nav {
+  width: min(1110px, 92%);
+  margin: auto;
+  height: 72px;
+  font-size: 14px;
+  font-weight: 550;
+}
+.tp-app .tool-header nav {
+  width: min(1528px, calc(100% - 72px));
+}
+.tool-header a:hover {
+  color: var(--tone);
+}
+.tool-header .tool-logo {
+  margin-right: auto;
+  gap: 0;
+  color: var(--color-heading);
+  font-size: 21px;
+  font-weight: 800;
+}
+.tool-header .tool-logo svg {
+  width: 66px;
+  height: auto;
+  margin-left: -11px;
+  stroke-width: 6;
+}
+.tool-logo .orbit-stars {
+  display: none;
+}
+.tool-header .tool-return {
+  gap: 6px;
+  padding: 8px 14px;
+  background: var(--color-soft);
+  color: var(--tone);
+  border-radius: 22px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .tool-header svg,
+  .md-app button,
+  .tp-app button {
+    transition:
+      transform 0.22s,
+      background-color 0.22s,
+      border-color 0.22s;
+  }
+  .tool-logo:hover svg {
+    transform: rotate(-12deg) translateY(-3px);
+  }
+  .tool-return:hover svg {
+    transform: translateX(-3px);
+  }
+  .md-app .md-primary:hover:not(:disabled),
+  .tp-app .tp-play:hover:not(:disabled) {
+    transform: translateY(-2px);
+  }
+}
+@media (max-width: 740px) {
+  .tool-header nav,
+  .tp-app .tool-header nav {
+    width: 92%;
+    height: 60px;
+    gap: 12px;
+    font-size: 12px;
+  }
+  .tool-header .tool-logo {
+    font-size: 17px;
+  }
+  .tool-header .tool-logo svg {
+    width: 50px;
+  }
+  .tool-header .tool-return {
+    padding: 7px 9px;
+    gap: 3px;
+  }
+}

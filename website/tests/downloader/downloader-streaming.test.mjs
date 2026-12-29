@@ -26,7 +26,13 @@ test('streaming mux emits MP4 before upstream EOF, retains audio and video, and 
   try{
     execFileSync(ffmpeg,['-v','error','-f','lavfi','-i','testsrc2=size=320x180:rate=25','-f','lavfi','-i','sine=frequency=440:sample_rate=44100','-t','24','-map','0:v','-c:v','libx264','-preset','ultrafast','-movflags','+faststart',path.join(dir,'v.mp4'),'-t','24','-map','1:a','-c:a','aac','-movflags','+faststart',path.join(dir,'a.mp4')]);
     const data={video:await readFile(path.join(dir,'v.mp4')),audio:await readFile(path.join(dir,'a.mp4'))};let emitted=false,completeSources=0;
-    const openSource=async name=>({status:200,headers:{'content-length':data[name].length,'content-type':'video/mp4'},stream:Readable.from((async function*(){const split=Math.floor(data[name].length*.8);yield data[name].subarray(0,split);await gate;yield data[name].subarray(split);completeSources++;})())});
+    let openCount=0;
+    const openSource=async name=>{
+      openCount++;
+      await new Promise(resolve=>setImmediate(resolve));
+      assert.ok(openCount>=2,'both tracks start before either connection resolves');
+      return {status:200,headers:{'content-length':data[name].length,'content-type':'video/mp4'},stream:Readable.from((async function*(){const split=Math.floor(data[name].length*.8);yield data[name].subarray(0,split);await gate;yield data[name].subarray(split);completeSources++;})())};
+    };
     const sources={video:['video'],audio:['audio'],referer:'https://www.bilibili.com/'},target=path.join(dir,'out.mp4');
     await muxRemoteMp4(sources,target,{command:ffmpeg,signal:AbortSignal.timeout(5000),maxBytes:20*1024**2,onProgress:()=>()=>{},openSource,onOutput:()=>{if(!emitted){assert.equal(completeSources,0);emitted=true;release();}}});
     assert.equal(emitted,true);assert.equal(completeSources,2);

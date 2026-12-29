@@ -1,0 +1,114 @@
+@media (hover: hover) and (pointer: fine) {
+  #root
+    :is(.md-app, .tp-app, .plugin-source-dialog)
+    button:enabled:hover:not(
+      .tp-segment-main,
+      .tp-timeline button,
+      .md-thumbnail,
+      .tp-icon,
+      .tp-stage button,
+      .tp-color-button,
+      .tp-play,
+      .tp-primary,
+      .md-primary,
+      .tp-record-start
+    ) {
+    background-color: var(--color-soft);
+    border-color: var(--bright);
+    color: var(--color-heading);
+  }
+  #root
+    :is(
+      .detail-feature,
+      .plugin-card,
+      .tp-panel,
+      .md-form,
+      .md-result,
+      .md-recent,
+      .tp-start,
+      .md-empty p,
+      .tp-recording,
+      .md-link-queue
+    ) {
+    transition:
+      border-color 0.21s,
+      box-shadow 0.21s,
+      transform 0.21s;
+  }
+  #root
+    :is(
+      .detail-feature,
+      .plugin-card,
+      .md-form,
+      .tp-start,
+      .tp-recording,
+      .md-recent,
+      .md-link-queue
+    ):is(:hover, :focus-within) {
+    border-color: #daa451;
+  }
+  #root
+    :is(
+      .detail-feature,
+      .plugin-card,
+      .md-empty p,
+      .tp-panel,
+      .md-recent,
+      .md-form,
+      .md-link-queue,
+      .tp-recording,
+      .plugin-features > div,
+      .detail-steps li,
+      .tp-setting,
+      .tp-segment,
+      .md-recent li,
+      .work-index-row
+    )[data-lit] {
+    background-image: radial-gradient(
+      240px circle at var(--light-x) var(--light-y),
+      #ffc94a35,
+      transparent
+    );
+  }
+  #root :is(.detail-feature, .plugin-card, .work-index-row, .detail-steps li):hover h3 {
+    color: #144d49;
+  }
+  #root .tp-app .tp-icon:is(:hover, :focus-visible):enabled {
+    background: #ffe6a0;
+    border-color: var(--bright);
+    color: #613006;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  #root .detail-feature:hover {
+    transform: translateY(-3px);
+  }
+  #root .detail-feature > span,
+  #root .detail-steps li > span,
+  .md-empty svg,
+  #root .md-field-head svg,
+  #root .plugin-source-link svg,
+  #root .plugin-text-link svg,
+  #root .detail-notes summary > span {
+    transition:
+      transform 0.24s cubic-bezier(0.22, 0.9, 0.27, 1.28),
+      background-color 0.2s;
+  }
+  #root .md-empty p:hover svg,
+  #root .detail-feature:hover > span,
+  #root .detail-steps li:hover > span {
+    transform: rotate(-7deg) scale(1.11);
+  }
+  #root .md-field-head button:hover svg,
+  #root :is(.plugin-source-link, .plugin-text-link):hover svg {
+    transform: translate(2px, -2px);
+  }
+  #root
+    :is(.md-app, .tp-start, .plugin-source-dialog, .tp-modal)
+    button:enabled:active:not(.md-thumbnail, .md-lightbox button) {
+    transform: translateY(1px);
+  }
+  #root .detail-notes details:not([open]) summary:hover > span {
+    transform: rotate(20deg);
+  }
+}

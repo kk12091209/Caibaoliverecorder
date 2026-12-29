@@ -1,5 +1,14 @@
 import { saveFile } from './media-downloader.ts'
 
+export type BrowserTransfer = {
+  state: 'running' | 'done' | 'failed' | 'cancelled'
+  bytes: number
+  firstDataMs: number | null
+  firstMiBMs: number | null
+  elapsedMs: number
+  retries: number
+}
+
 export function supportsParallelDownload(
   agent = typeof navigator === 'undefined' ? undefined : navigator,
 ) {
@@ -74,7 +83,15 @@ export function prepareParallelDownloads(): Promise<boolean> {
 export async function startBrowserDownload(
   url: string,
   name: string,
-  { parallel = true, signal }: { parallel?: boolean; signal?: AbortSignal } = {},
+  {
+    parallel = true,
+    signal,
+    onTransfer,
+  }: {
+    parallel?: boolean
+    signal?: AbortSignal
+    onTransfer?: (stats: BrowserTransfer | null) => void
+  } = {},
 ) {
   const ready = parallel && (await prepareParallelDownloads())
   signal?.throwIfAborted()
@@ -82,7 +99,7 @@ export async function startBrowserDownload(
   // Native downloads remain available while the small active-frame budget is full.
   if (!ready || activeFrames.size >= 4) {
     saveFile(url, name)
-    return
+    return false
   }
   const target = new URL(url, window.location.origin)
   if (
@@ -92,7 +109,7 @@ export async function startBrowserDownload(
     )
   ) {
     saveFile(url, name)
-    return
+    return false
   }
   // Version 1 workers only understand MP4 /stream responses. They must pass
   // new attachments through natively until the archive-aware worker activates.
@@ -111,26 +128,32 @@ export async function startBrowserDownload(
     activeFrames.delete(frame)
     frame.remove()
   }
+  const retire = () => {
+    dispose()
+    onTransfer?.(null)
+  }
   const completed = (event: MessageEvent) => {
-    if (
-      event.origin === window.location.origin &&
-      event.data?.type === 'caibao-transfer-complete' &&
-      event.data.id === transfer
-    )
+    if (event.origin !== window.location.origin || event.data?.id !== transfer) return
+    if (event.data.type === 'caibao-transfer-complete') {
       dispose()
+      onTransfer?.(event.data.stats ?? null)
+    } else if (event.data.type === 'caibao-transfer-progress' && event.data.stats) {
+      onTransfer?.(event.data.stats)
+    }
   }
   navigator.serviceWorker.addEventListener('message', completed)
   signal?.addEventListener('abort', dispose, { once: true })
-  frame.addEventListener('error', dispose, { once: true })
+  frame.addEventListener('error', retire, { once: true })
   // Non-attachment error pages finish loading in the frame. Attachments are
   // reclaimed only after the worker finishes/cancels the response stream.
   frame.addEventListener('load', () => {
     try {
-      if (frame.contentDocument?.URL !== 'about:blank') dispose()
+      if (frame.contentDocument?.URL !== 'about:blank') retire()
     } catch {
       /* Navigation is still owned by the browser. */
     }
   })
   activeFrames.add(frame)
   document.body.appendChild(frame)
+  return true
 }

@@ -1,0 +1,191 @@
+/* Preview cues stay separate from confirmation, form validation and status text. */
+.md-intent,
+.tp-intent {
+  margin-right: auto;
+  position: relative;
+  font-size: 13px;
+  display: grid;
+  align-content: center;
+  gap: 0;
+  color: #685039;
+  line-height: 1.55;
+  min-width: 0;
+}
+.md-intent span,
+.tp-intent span {
+  grid-area: 1/1;
+  visibility: hidden;
+}
+.md-intent span:first-child {
+  visibility: visible;
+}
+.md-form:has(
+    #media-link:is(:hover, :focus-visible),
+    [data-explain]:is(:hover, :focus-visible),
+    .md-parse:is(:hover, :focus-visible)
+  )
+  .md-intent
+  span:first-child {
+  visibility: hidden;
+}
+.md-form:has(#media-link:is(:hover, :focus-visible)):not(:has(button:hover))
+  .md-intent
+  span:nth-child(2),
+.md-form:has([data-explain='paste']:hover) .md-intent span:nth-child(3),
+.md-form:has([data-explain='preview']:hover) .md-intent span:nth-child(4),
+.md-form:has(.md-parse:hover) .md-intent span:nth-child(5),
+.md-form:not(:has(button:hover, #media-link:hover)):has([data-explain='paste']:focus-visible)
+  .md-intent
+  span:nth-child(3),
+.md-form:not(:has(button:hover, #media-link:hover)):has([data-explain='preview']:focus-visible)
+  .md-intent
+  span:nth-child(4),
+.md-form:not(:has(button:hover, #media-link:hover)):has(.md-parse:focus-visible)
+  .md-intent
+  span:nth-child(5),
+.tp-start-actions:has(button:first-of-type:hover) .tp-intent span:first-child,
+.tp-start-actions:has(.tp-primary:enabled:hover) .tp-intent span:nth-child(2),
+.tp-start-actions:not(:has(button:hover)):has(button:first-of-type:focus-visible)
+  .tp-intent
+  span:first-child,
+.tp-start-actions:not(:has(button:hover)):has(.tp-primary:focus-visible)
+  .tp-intent
+  span:nth-child(2) {
+  visibility: visible;
+  color: #175651;
+  font-weight: 550;
+}
+#root .tp-preview-foot {
+  min-width: 0;
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  margin-top: 5px;
+}
+#root .tp-segment-hint {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #60431d;
+  min-width: 0;
+  flex: 1;
+}
+#root .tp-preview-foot span:last-child {
+  flex-shrink: 0;
+}
+#root .tp-app .tp-timeline button[data-inspecting] {
+  background: #145551;
+  box-shadow: 0 0 0 2px #14555128;
+}
+#root .tp-app[data-reading] .tp-panel[data-lit] {
+  background-image: none;
+}
+#root .tp-app[data-reading] .tp-timeline button:is(:hover, :focus-visible):enabled {
+  transform: none;
+}
+#root .clip-track[data-previewing] input::-webkit-slider-thumb {
+  background: none;
+  border-color: transparent;
+}
+#root .clip-track[data-previewing] input::-moz-range-thumb {
+  background: none;
+  border-color: transparent;
+}
+#root .plugin-page [data-script] {
+  position: relative;
+}
+#root .plugin-page [data-script]::after {
+  content: attr(data-script);
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 7px);
+  background: #103532;
+  color: white;
+  box-shadow: 0 6px 16px #06171124;
+  border-radius: 7px;
+  font:
+    500 12px/1.5 ui-monospace,
+    monospace;
+  text-shadow: none;
+  white-space: nowrap;
+  padding: 7px 12px;
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.16s;
+}
+#root .plugin-page [data-script]:is(:hover, :focus-visible)::after {
+  opacity: 1;
+  visibility: visible;
+  transition-delay: 0.22s;
+}
+#root .plugin-primary-actions [data-script]::after {
+  right: auto;
+  left: 0;
+}
+#root .plugin-card-actions [data-script]:is(:hover, :focus-visible)::after {
+  bottom: auto;
+  top: calc(100% + 5px);
+}
+#root .plugin-card:focus-within {
+  z-index: 1;
+}
+#root .tp-app:has(.tp-start) .tp-start-row > .tp-intent {
+  margin-right: auto;
+}
+#root .md-form button:disabled,
+#root .tp-start :disabled {
+  opacity: 0.76;
+}
+#root .studio-buddy canvas {
+  image-rendering: auto;
+}
+@media (max-width: 740px) {
+  #root .md-intent,
+  #root .tp-intent {
+    display: none;
+  }
+  #root .plugin-page [data-script]::after {
+    content: none;
+  }
+  #root .tp-preview-foot span:last-child {
+    flex-shrink: 1;
+    max-width: 43%;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+}
+@media (max-width: 365px) {
+  #root .plugin-card-actions {
+    gap: 11px;
+  }
+  #root .plugin-card-main {
+    padding: 17px 13px;
+    gap: 8px;
+  }
+  #root .plugin-mark {
+    width: 36px;
+    height: 36px;
+  }
+  #root .plugin-card-main h3 {
+    font-size: 16px;
+  }
+  #root .plugin-card-main .plugin-meta span {
+    display: block;
+    margin-left: 0;
+  }
+}
+@media (hover: none) {
+  #root .plugin-page [data-script]::after {
+    content: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #root .tp-app .tp-timeline button:is(:hover, :focus-visible):enabled {
+    transform: none;
+  }
+  #root .plugin-page [data-script]::after {
+    transition: none;
+  }
+}

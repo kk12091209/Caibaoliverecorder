@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#073e37">
+<link rel="icon" href="data:,">
+<title>菜包健身助手 · 器材总览</title>
+<style>
+* {box-sizing:border-box}
+:root {font:16px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:#073e37;background:#fffaf3}
+body,h1,h2,p {margin:0}
+header {background:#073e37;color:#fffaf3}
+.wrap {width:min(1410px,94%);margin:auto}
+header .wrap,nav,h2,header .name,.stats {display:flex;align-items:center}
+header .wrap {justify-content:space-between;gap:16px;min-height:66px}
+.name {font-size:21px;font-weight:800;letter-spacing:.06em;gap:10px}
+.name b {font-size:1.3em;color:#ffca34}
+a {color:inherit;text-decoration:none}
+header a {font-size:15px;color:#ffde71;font-weight:650}
+.hero {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:24px 0 0}
+h1 {font-size:clamp(28px,3vw,40px);line-height:1.2}
+.hero p,footer {color:#4c695f;font-size:15px;margin-top:7px}
+.stats {gap:26px;font-weight:600}
+.stats b {font-size:32px;font-variant-numeric:tabular-nums;margin-right:5px;letter-spacing:-.035em}
+nav {gap:8px 12px;flex-wrap:wrap;margin:16px 0 12px}
+nav a {font-size:14px;font-weight:600;padding:8px 16px;border-radius:2em;border:1px solid #c7d9ce;background:#fff}
+nav a:hover,nav a:focus-visible {background:#0b5547;color:white;border-color:#0b5547}
+section {scroll-margin:10px;padding:14px 0 3px}
+h2 {font-size:20px;gap:10px;margin-bottom:10px}
+h2:before {content:"";width:5px;height:1.05em;border-radius:5px;background:#ffbc15}
+h2 small {font-size:14px; color:#51766a; font-weight:500}
+.grid {display:grid;grid-template-columns:repeat(8,minmax(0,1fr));background:#fff;overflow:hidden;border-radius:17px;border:1px solid #e8e9dc;box-shadow:0 3px 12px #173a301f}
+.grid a {text-align:center;padding:10px 3px 13px;display:flex;flex-direction:column;align-items:center;justify-content:space-between;gap:6px;font-size:15px;line-height:1.32;font-weight:650;transition:color .13s}
+.grid img {width:100%;height:clamp(80px,8vw,117px);object-fit:contain}
+.grid a:hover,.grid a:focus-visible {color:#955100;box-shadow:inset 0 -4px 0 #ffbf21;background:#fffcf4}
+.grid a:hover img {mix-blend-mode:multiply}
+footer {padding:14px 0 26px}
+@media(min-width:1051px) {
+  #group3 .grid {grid-template-columns:repeat(2,minmax(0,1fr))}
+  #group3 .grid a {flex-direction:row;justify-content:center;gap:10px}
+  #group3 .grid img {width:min(45%,180px)}
+  #group4 .grid {grid-template-columns:repeat(7,minmax(0,1fr))}
+}
+@media(max-width:1050px){.grid{grid-template-columns:repeat(5,minmax(0,1fr))}.stats{gap:16px}.stats b{font-size:24px}}
+@media(max-width:760px){
+  header .wrap{min-height:54px}.name{font-size:16px;gap:5px}
+  .wrap{width:93%}.hero{display:block;padding:18px 0 0}
+  .stats{font-size:13px;margin:8px 0;justify-content:space-between;gap:4px}.stats b{font-size:22px;margin-right:4px}
+  header a,.hero p,footer{font-size:13px}
+  nav{gap:6px;margin:6px 0}nav a{font-size:13px;padding:6px 10px}
+  h2{font-size:17px}
+  .grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .grid a{font-size:13px;justify-content:start}
+  .grid img{height:clamp(80px,24vw,130px)}
+}
+@media(max-width:350px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media print {nav,header a {display:none}section {break-inside:avoid}.grid{box-shadow:none}}
+</style>
+</head>
+<body>
+<header><div class="wrap"><div class="name"><b>★</b>菜包健身助手</div><a href="index.html">按肌群找动作 →</a></div></header>
+<main class="wrap">
+<div class="hero"><div><h1>器材总览</h1><p>按外观认器材，点击图片查看用法和动作图解。</p></div>
+<div class="stats"><span><b>@@COUNT@@</b>种器材</span><span><b>@@TYPES@@</b>个类别</span><span><b>@@ACTIONS@@</b>项器材动作</span></div></div>
+<nav aria-label="跳转到器材类型">@@NAV@@<a href="index.html#free">徒手动作 · @@FREE@@</a><a style="background:#0b5547;color:white" href="index.html#families">按动作找变式 →</a></nav>
+@@BODY@@
+<footer>器材图为 AI 生成的外观示意。机型及调节方式请以现场铭牌为准。</footer>
+</main>
+</body>
+</html>

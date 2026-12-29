@@ -1,31 +1,42 @@
 .plugin-page { padding-bottom: 96px; background: var(--color-page); }
 .plugin-page .shell { width: min(1120px, calc(100% - 112px)); }
 .plugin-page .crumb { padding-top: 30px; font-size: 12px; flex-wrap: wrap; }
-.plugin-intro { display: grid; grid-template-columns: 1fr 1fr; gap: 64px; align-items: center; padding-block: 64px; }
 .plugin-eyebrow { margin: 0; font: 11px var(--sans); letter-spacing: .1em; color: var(--color-text); }
-.plugin-intro h1, .plugin-detail-intro h1 { font: 500 clamp(32px, 3.6vw, 48px)/1.4 var(--serif); margin: 18px 0 0; letter-spacing: -.04em; }
+.plugin-detail-intro h1 { font: 800 clamp(32px, 3.6vw, 48px)/1.4 var(--sans); margin: 18px 0 0; letter-spacing: -.04em; }
 .plugin-tagline { font: 500 25px/1.7 var(--serif); color: var(--color-heading); margin: 0 0 16px; }
 .plugin-summary { color: var(--color-text); font-size: 14px; line-height: 1.9; margin: 0; }
-.plugin-list { scroll-margin-top: calc(var(--nav) + 28px); }
-.plugin-list-heading { display: flex; align-items: center; justify-content: space-between; padding-bottom: 20px; }
-.plugin-list-heading h2 { margin: 0; font: 500 26px var(--serif); }
-.plugin-list-heading > span { font-size: 12px; color: var(--color-text); }
-.plugin-card { border: 1px solid var(--color-border); border-radius: 20px; background: var(--color-surface); overflow: hidden; }
-.plugin-card-main { display: flex; align-items: center; gap: 28px; padding: 36px; color: inherit; text-decoration: none; }
+.plugin-list { scroll-margin-top: calc(var(--nav) + 28px); display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:20px; padding-top:40px; }
+.plugin-list-heading { grid-column:1/-1; display: flex; align-items: center; gap:12px; }
+.plugin-list-heading h2 { margin: 0; font: 750 26px var(--sans); }
+.plugin-list-heading > span { font-size: 12px; color: var(--tone); background:var(--tint); padding:4px 10px; border-radius:16px; }
+.plugin-card { display:flex; flex-direction:column; border: 1px solid var(--color-border); border-radius: 22px; background: var(--color-surface); box-shadow:0 6px 22px #30273406; }
+.plugin-card-main { flex:1; display: flex; align-items: start; gap: 18px; padding: 26px; color: inherit; text-decoration: none; border-radius:22px; }
+.plugin-card:is(:hover,:focus-within) { border-color:var(--bright); }
+@media(prefers-reduced-motion:no-preference) {
+  .plugin-card, .plugin-mark, .plugin-card-arrow { transition: transform .22s, border-color .22s; }
+  .plugin-card:hover { transform:translateY(-3px); }
+  .plugin-card:hover .plugin-mark { transform:rotate(-8deg); }
+  .plugin-card:hover .plugin-card-arrow { transform:translateX(4px); }
+}
 .plugin-card-main:hover h3 { color: var(--color-action); }
-.plugin-mark { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; width: 88px; height: 88px; border-radius: 24px; background: var(--color-page); color: var(--color-action); }
-.plugin-mark svg { width: 46px; height: 46px; }
-.plugin-card-main h3 { font: 500 29px/1.5 var(--serif); margin: 8px 0 10px; }
+.plugin-mark { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; width: 56px; height: 56px; border-radius: 17px; background: var(--color-soft); color: var(--color-action); }
+.plugin-mark svg { width: 34px; height: 34px; }
+.plugin-card-main h3 { font: 750 23px/1.5 var(--sans); margin: 6px 0 8px; }
 .plugin-card-arrow { width: 24px; height: 24px; margin-left: auto; color: var(--color-action); flex-shrink: 0; }
 .plugin-meta { color: var(--color-text); font-size: 11px; line-height: 1.8; margin: 0; }
 .plugin-meta span { margin-left: 14px; }
 .plugin-tags { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
 .plugin-tags > span { font-size: 11px; padding: 5px 10px; border-radius: 99px; color: var(--color-text); background: var(--color-soft); border: 1px solid var(--line); }
-.plugin-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 26px; padding: 18px 36px; border-top: 1px solid var(--line); }
+.plugin-card-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; padding: 16px 26px; border-top: 1px solid var(--color-border); }
+.plugin-install-notice { flex: 1 0 100%; margin: 0; color: var(--color-heading); font-size: 13px; line-height: 1.7; }
+.plugin-card-actions .btn-primary { border-radius:24px; padding:0 14px; }
+#root .plugin-card-actions a[target]:not(.btn-primary) { background:none; color:inherit; text-shadow:none; box-shadow:none; border:0; font-weight:inherit; }
+@media (max-width: 359px) {
+  .plugin-card-actions a svg { display: none; }
+}
 .plugin-text-link, .plugin-source-link { display: inline-flex; align-items: center; gap: 8px; min-height: 36px; font-size: 12px; text-decoration: none; }
 .plugin-source-link { margin-left: auto; color: var(--color-action); }
 .plugin-text-link svg, .plugin-source-link svg { width: 15px; height: 15px; }
-.plugin-install-note { font-size: 12px; line-height: 1.9; color: var(--color-text); margin-top: 24px; }
 .plugin-detail-intro { padding-block: 54px 64px; }
 .plugin-detail-intro .plugin-mark { width: 64px; height: 64px; border-radius: 18px; margin-bottom: 22px; }
 .plugin-detail-intro .plugin-mark svg { width: 34px; height: 34px; }
@@ -59,15 +70,14 @@
 .plugin-source-message { padding: 24px 28px; color: var(--color-text); }
 @media (max-width: 900px) {
   .plugin-page .shell { width: calc(100% - 64px); }
-  .plugin-intro { gap: 32px; }
+  .plugin-list { grid-template-columns:1fr; }
   .plugin-features { gap: 24px; }
 }
 @media (max-width: 640px) {
   .plugin-page { padding-bottom: 64px; }
   .plugin-page .shell { width: calc(100% - 40px); }
   .plugin-page .crumb { font-size: 10px; row-gap: 6px; }
-  .plugin-intro { grid-template-columns: 1fr; gap: 28px; padding-block: 36px 44px; }
-  .plugin-intro h1, .plugin-detail-intro h1 { font-size: 32px; }
+  .plugin-detail-intro h1 { font-size: 32px; }
   .plugin-tagline { font-size: 22px; }
   .plugin-summary { font-size: 13px; }
   .plugin-card-main { align-items: start; padding: 24px 20px; gap: 14px; }
@@ -78,7 +88,7 @@
   .plugin-meta span { display: block; margin-left: 0; }
   .plugin-tags { gap: 6px; }
   .plugin-tags > span { font-size: 10px; padding: 4px 7px; }
-  .plugin-card-actions { padding: 14px 20px; gap: 18px; }
+  .plugin-card-actions { padding: 14px 16px; gap: 10px; }
   .plugin-text-link, .plugin-source-link { font-size: 11px; min-height: 40px; }
   .plugin-detail-intro { padding-block: 36px 44px; }
   .plugin-detail-intro .plugin-tagline { font-size: 20px; }

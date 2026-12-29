@@ -1,0 +1,225 @@
+#training #catalog .family-intro {
+  font-size: 0.98em;
+  margin: 0.8em 0;
+  color: var(--muted);
+  line-height: 1.5;
+}
+#catalog .family-gallery {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.2em 1em;
+  padding: 5px 0 22px;
+}
+#training .family-gallery button {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  text-align: left;
+}
+#training .family-gallery .visual,
+#training .family-move .visual {
+  display: grid;
+  position: relative;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 360/206;
+  isolation: isolate;
+  background: #fff7ed;
+  border-radius: 14px;
+  overflow: hidden;
+  margin-bottom: 5px;
+}
+#training .family-gallery .diagram,
+#training .family-move .diagram {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  max-height: 180px;
+}
+#training .family-gallery .caption {
+  font-size: 1.09em;
+}
+#training .family-gallery svg.ti,
+#training .family-move svg.ti {
+  width: 1.03em;
+  height: 1.03em;
+}
+#training #catalog .family-heading {
+  font-size: 1.5em;
+  margin-top: 0.7em;
+}
+#training .family-bar {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 16px 0 0;
+  flex-wrap: wrap;
+}
+#training .family-bar h2 {
+  font-size: 1.52em;
+}
+#training .family-bar > span {
+  font-weight: 600;
+  color: var(--muted);
+  font-size: 0.9em;
+}
+.family-scope {
+  display: flex;
+  min-width: 185px;
+  margin-left: auto;
+  gap: 4px;
+}
+#training .family-scope button {
+  background: #f1f6f2;
+  font-size: 14px;
+  font-weight: 640;
+  padding: 7px 13px;
+  min-height: 40px;
+  border-radius: 12px;
+}
+#training .family-scope button[aria-pressed='true'] {
+  background: var(--pine);
+  color: white;
+}
+#training .family-move {
+  display: grid;
+  width: 100%;
+  grid-template-columns: 36% 1fr 18px;
+  align-items: center;
+  gap: 1em;
+  min-width: 0;
+  padding: 0.85em 0;
+  border-bottom: 1px solid var(--rule);
+  text-align: left;
+}
+#training .family-move .visual {
+  margin-bottom: 0;
+}
+.family-copy {
+  display: grid;
+  gap: 5px;
+  line-height: 1.42;
+}
+.family-copy b {
+  font-size: 1.12em;
+}
+.family-copy span {
+  font-size: 0.89em;
+  color: #08715b;
+  font-weight: 600;
+}
+.family-copy small {
+  font-size: 0.9em;
+  color: var(--muted);
+}
+#training .level-group h3.section-title {
+  margin: 18px 0 4px;
+  font-size: 1.12em;
+}
+#training .level-group h3 small {
+  font-size: 0.82em;
+  color: var(--muted);
+  margin-left: 7px;
+}
+#training .level-group:last-of-type {
+  padding-bottom: 10px;
+}
+#training .family-link,
+#training .floor-header button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 0.74em 0.9em;
+  border-radius: 13px;
+  width: 100%;
+  margin: 10px 0 4px;
+  background: #e7f5ec;
+  min-height: 44px;
+  color: #095e49;
+  font-size: 0.94em;
+}
+#training .family-link span {
+  display: flex;
+  align-items: center;
+  font-weight: 660;
+}
+#training .family-link svg,
+#training .floor-header button svg {
+  width: 16px;
+  height: 16px;
+}
+#training .floor-header button {
+  width: auto;
+  margin: 0 0 0 auto;
+  font-weight: 680;
+  padding: 5px 10px;
+}
+#training .floor-header {
+  justify-content: flex-start;
+  align-items: center;
+  gap: 9px;
+}
+#training .floor-header h2 {
+  min-width: 0;
+}
+#training .floor-header span {
+  white-space: nowrap;
+}
+#training .equipment-copy .recognize {
+  overflow-wrap: anywhere;
+}
+#training .floor-block .choices button:last-child:nth-child(odd) .visual {
+  align-self: center;
+}
+@media (max-width: 540px) {
+  #training .family-bar {
+    gap: 7px;
+  }
+  #training .family-bar h2 {
+    font-size: 22px;
+  }
+  #training .family-scope {
+    width: 100%;
+    gap: 5px;
+    margin-top: 6px;
+  }
+  #training .family-scope button {
+    flex: 1;
+  }
+  #training .family-move {
+    grid-template-columns: 38% 1fr 13px;
+    gap: 10px;
+  }
+  .family-copy {
+    gap: 3px;
+  }
+  .family-copy b {
+    font-size: 16px;
+  }
+  .family-copy small,
+  .family-copy span {
+    font-size: 13px;
+  }
+}
+@media (max-width: 365px) {
+  #training .family-link {
+    font-size: 13px;
+    padding-inline: 8px;
+  }
+  #training .floor-header h2 {
+    font-size: 19px;
+  }
+  #training .floor-header button {
+    font-size: 13px;
+    padding-inline: 7px;
+  }
+}
+@media (hover: hover) {
+  #training :is(.family-link, .floor-header button):hover {
+    background: #d5eddc;
+  }
+  #training :is(.family-move, .family-gallery button):hover b {
+    color: #a45400;
+  }
+}

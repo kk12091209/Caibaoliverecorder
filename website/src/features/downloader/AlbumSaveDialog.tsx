@@ -2,52 +2,51 @@ import { useEffect, useRef, useState } from 'react'
 import { Cross2Icon, DownloadIcon, ReloadIcon } from '@radix-ui/react-icons'
 import {
   formatBytes,
+  motionAudioSummary,
   getDownloadJob,
   type DownloadJob,
   type DownloadFile,
 } from './lib/media-downloader'
-import { ALBUM_BATCH_BYTES, albumBatch, fetchAlbumFiles } from './lib/media-save'
+import {
+  ALBUM_BATCH_BYTES,
+  albumBatch,
+  albumShareCount,
+  fetchAlbumFiles,
+  rememberAlbumGroup,
+  restoreAlbumGroup,
+} from './lib/media-save'
+import './album-save.css'
 
-export function AlbumSaveDialog({
-  job: initialJob,
-  onClose,
-}: {
+type AlbumProps = {
   job: DownloadJob
   onClose: () => void
-}) {
-  const dialog = useRef<HTMLDialogElement>(null),
-    controller = useRef<AbortController | null>(null)
+  onRetryFailed?: (indices: number[], job: DownloadJob) => void
+}
+
+export function AlbumSaveDialog(props: AlbumProps) {
+  return <AlbumSession key={props.job.id} {...props} />
+}
+
+function AlbumSession({ job: initialJob, onClose, onRetryFailed }: AlbumProps) {
+  const dialog = useRef<HTMLDialogElement>(null)
   const [job, setJob] = useState(initialJob)
-  const [batch, setBatch] = useState<DownloadFile[]>(() => albumBatch(initialJob.files, 0))
-  const [start, setStart] = useState(0),
-    [attempt, setAttempt] = useState(0),
-    [files, setFiles] = useState<File[]>([]),
-    [bytes, setBytes] = useState(0),
-    [status, setStatus] = useState(''),
-    [error, setError] = useState(''),
-    [busy, setBusy] = useState(false),
-    [returned, setReturned] = useState(false)
-  const total = batch.reduce((n, f) => n + f.bytes, 0),
-    next = start + batch.length
-  const available =
-      typeof navigator.share === 'function' && typeof navigator.canShare === 'function',
-    large = total > ALBUM_BATCH_BYTES
+  const [pollError, setPollError] = useState('')
+  const [refresh, setRefresh] = useState(0)
+  const pending = job.status === 'queued' || job.status === 'running'
+  const failed = job.failedIndices || []
   useEffect(() => {
     const previous = document.activeElement as HTMLElement
     dialog.current?.showModal()
-    return () => {
-      controller.current?.abort()
-      previous?.focus()
-    }
+    return () => previous?.focus()
   }, [])
   useEffect(() => {
-    if (!['queued', 'running'].includes(initialJob.status)) return
+    if (!pending) return
     const abort = new AbortController()
     let timer: ReturnType<typeof setTimeout>
     let failures = 0
     const poll = async () => {
       try {
-        const updated = await getDownloadJob(initialJob.id, abort.signal)
+        const updated = await getDownloadJob(job.id, abort.signal)
         if (abort.signal.aborted) return
         failures = 0
         setJob(updated)
@@ -57,7 +56,7 @@ export function AlbumSaveDialog({
         if (!abort.signal.aborted && ++failures <= 3)
           timer = setTimeout(() => void poll(), 900 * failures)
         else if (!abort.signal.aborted)
-          setError(reason instanceof Error ? reason.message : '未能更新后续文件状态。')
+          setPollError(reason instanceof Error ? reason.message : '未能更新后续文件状态。')
       }
     }
     timer = setTimeout(() => void poll(), 900)
@@ -65,58 +64,7 @@ export function AlbumSaveDialog({
       clearTimeout(timer)
       abort.abort()
     }
-  }, [initialJob.id, initialJob.status])
-  useEffect(() => {
-    const abort = new AbortController()
-    controller.current = abort
-    setFiles([])
-    setBytes(0)
-    setError('')
-    setReturned(false)
-    if (!available || large) {
-      setBusy(false)
-      setStatus('')
-      return () => abort.abort()
-    }
-    setBusy(true)
-    setStatus('正在将文件传到此设备…')
-    void fetchAlbumFiles(batch, abort.signal, (received) => {
-      if (!abort.signal.aborted) setBytes(received)
-    })
-      .then((value) => {
-        if (abort.signal.aborted) return
-        if (!navigator.canShare({ files: value }))
-          throw new Error('当前浏览器无法分享这组文件，请使用下方“下载文件”。')
-        setFiles(value)
-        setStatus('文件已就绪，点击下方按钮打开系统保存菜单。')
-      })
-      .catch((reason) => {
-        if (!abort.signal.aborted)
-          setError(reason instanceof Error ? reason.message : '文件准备失败，请重试。')
-      })
-      .finally(() => {
-        if (!abort.signal.aborted) setBusy(false)
-      })
-    return () => abort.abort()
-  }, [batch, attempt, available, large])
-  async function share() {
-    if (!files.length || busy) return
-    setError('')
-    setBusy(true)
-    try {
-      // Must run directly in this click, with no network await before share().
-      // Share completion does not tell us which destination the user selected.
-      await navigator.share({ files })
-      setReturned(true)
-      setStatus('已返回网页。请在相册确认是否保存成功；也可以再次打开保存菜单。')
-    } catch (reason) {
-      if (reason instanceof Error && reason.name === 'AbortError')
-        setStatus('已关闭系统菜单，文件仍然可用，可以再次打开。')
-      else setError('系统保存菜单未能打开，请重试，或使用“下载文件”。')
-    } finally {
-      setBusy(false)
-    }
-  }
+  }, [job.id, pending, refresh])
   return (
     <dialog
       ref={dialog}
@@ -133,75 +81,253 @@ export function AlbumSaveDialog({
           <Cross2Icon />
         </button>
       </div>
-      <p>在系统菜单中选择“存储图像”或“储存视频”，保存后可在相册查看。</p>
-      {job.count > 1 && (
-        <p>
-          本组 {start + 1}–{next}，共 {job.count} 个文件。分组保存，无需解压。
-        </p>
-      )}
-      {['queued', 'running'].includes(job.status) && (
+      {pending && !pollError && (
         <p role="status">
-          后续文件准备中 · {job.current} / {job.count}，本组已可保存。
+          服务器正在准备文件 · {job.current} / {job.count}
         </p>
       )}
-      {job.status === 'failed' && (
-        <p role="alert">{job.error} 已完成的文件仍可保存；其余文件请重新选择后重试。</p>
+      {pollError && (
+        <div className="md-album-issue">
+          <p role="alert">{pollError}</p>
+          <button
+            onClick={() => {
+              setPollError('')
+              setRefresh((n) => n + 1)
+            }}
+          >
+            重新查询进度
+          </button>
+        </div>
       )}
-      {!available ? (
-        <p className="md-album-help">
-          当前浏览器不支持文件分享。iPhone / iPad 可用 Safari
-          打开本页；也可下载后在“文件”中打开，点“共享”再保存到相册。
+      {job.files.length > 0 && <AlbumGroups job={job} />}
+      {(job.status === 'failed' || failed.length > 0) && (
+        <div className="md-album-issue">
+          <p role="alert">
+            {job.error || '部分文件准备失败。'}
+            {job.files.length > 0 && '请先保存已准备好的文件。'}
+            {(!onRetryFailed || !failed.length) && '其余文件请重新选择后重试。'}
+          </p>
+          {!!onRetryFailed && failed.length > 0 && (
+            <button onClick={() => onRetryFailed(failed, job)}>
+              只重试失败的 {failed.length} 项
+              {job.animationLimits?.length ? '（超限动图保留原件）' : ''}
+            </button>
+          )}
+        </div>
+      )}
+      {job.status === 'cancelled' && <p role="alert">任务已取消，请重新选择文件。</p>}
+    </dialog>
+  )
+}
+
+// A running job can append files while the share menu is open. Freeze the
+// current group, including its end, until the user explicitly moves on.
+function AlbumGroups({ job }: { job: DownloadJob }) {
+  const [{ start, batch }, setGroup] = useState(() => restoreAlbumGroup(job.id, job.files))
+  const cache = useRef(new Map<string, File>())
+  function move(position: number) {
+    const rest = position > start ? batch.slice(position - start) : []
+    const next = rest.length ? rest : albumBatch(job.files, position)
+    if (!next.length) return
+    if (!rest.length) cache.current.clear()
+    setGroup({ start: position, batch: next })
+  }
+  return (
+    <ShareGroup
+      key={batch[0].id}
+      job={job}
+      start={start}
+      batch={batch}
+      cache={cache.current}
+      move={move}
+    />
+  )
+}
+
+function ShareGroup({
+  job,
+  start,
+  batch,
+  cache,
+  move,
+}: {
+  job: DownloadJob
+  start: number
+  batch: DownloadFile[]
+  cache: Map<string, File>
+  move: (position: number) => void
+}) {
+  const total = batch.reduce((n, f) => n + f.bytes, 0)
+  const available =
+    typeof navigator.share === 'function' && typeof navigator.canShare === 'function'
+  const large = total > ALBUM_BATCH_BYTES
+  const [attempt, setAttempt] = useState(0)
+  const [files, setFiles] = useState<File[]>([])
+  const [bytes, setBytes] = useState(0)
+  const [unsupported, setUnsupported] = useState(false)
+  const [busy, setBusy] = useState(available && !large)
+  const [status, setStatus] = useState('')
+  const [error, setError] = useState('')
+  const count = unsupported ? 1 : files.length || batch.length
+  const visible = batch.slice(0, count)
+  const next = start + count
+  const fallback = !available || large || unsupported
+  const firstId = batch[0].id,
+    lastId = batch[count - 1].id
+  useEffect(() => {
+    rememberAlbumGroup(job.id, firstId, lastId)
+  }, [job.id, firstId, lastId])
+
+  function prepareShare(data: File[], rejected = false) {
+    const shareCount = albumShareCount(
+      data,
+      (group) => navigator.canShare({ files: group }),
+      rejected,
+    )
+    setUnsupported(!shareCount)
+    setFiles(data.slice(0, shareCount))
+    setStatus(shareCount < data.length ? '这组文件不能一起分享，已按顺序拆分。' : '文件已就绪。')
+  }
+
+  useEffect(() => {
+    if (!available || large) return
+    const abort = new AbortController()
+    setBusy(true)
+    setBytes(0)
+    setError('')
+    setStatus('正在将文件传到此设备…')
+    void fetchAlbumFiles(
+      batch,
+      abort.signal,
+      (received) => {
+        if (!abort.signal.aborted) setBytes(received)
+      },
+      cache,
+    )
+      .then((data) => {
+        if (!abort.signal.aborted) prepareShare(data)
+      })
+      .catch((reason) => {
+        if (abort.signal.aborted) return
+        setStatus('')
+        setError(reason instanceof Error ? reason.message : '文件准备失败，请重试。')
+      })
+      .finally(() => {
+        if (!abort.signal.aborted) setBusy(false)
+      })
+    return () => abort.abort()
+  }, [batch, attempt, available, large, cache])
+
+  async function share() {
+    if (!files.length || busy) return
+    setError('')
+    setBusy(true)
+    try {
+      // Keep this call within a new click. Returning from the share sheet is
+      // not proof of saving, so neither return nor cancellation advances us.
+      await navigator.share({ files })
+      setStatus('已返回网页，请到相册确认。仍可再次打开保存菜单。')
+    } catch (reason) {
+      if (reason && typeof reason === 'object' && 'name' in reason && reason.name === 'AbortError')
+        setStatus('已关闭系统菜单，文件仍然可用，可以再次打开。')
+      else if (files.length > 1) prepareShare(files, true)
+      else {
+        setStatus('')
+        setError('系统保存菜单未能打开，请重试或直接下载文件。')
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const links = (
+    <div className="md-album-files">
+      {visible.map((file) => (
+        <a key={file.id} href={file.url} download={file.name}>
+          <DownloadIcon /> 下载文件 {file.index}
+          {file.role === 'photo' ? ' 静态照片' : file.role === 'motion' ? ' 动态片段' : ''}
+          {' · '}
+          {file.name.split('.').pop()?.toUpperCase()} · {formatBytes(file.bytes)}
+        </a>
+      ))}
+    </div>
+  )
+
+  return (
+    <>
+      {job.count > 1 && (
+        <p className="md-album-progress">
+          本组 {start + 1}
+          {count > 1 && '–' + next} / {job.count} 个文件
         </p>
-      ) : large ? (
+      )}
+      {visible.some((f) => f.type === 'video/mp4') && (
+        <p className="md-album-format">
+          MP4 存为视频，不会生成 iPhone 实况照片。{motionAudioSummary(visible)}
+        </p>
+      )}
+      {fallback ? (
         <p className="md-album-help">
-          此文件为 {formatBytes(total)}
-          ，较大的视频请先下载到“文件”，打开后点“共享”→“储存视频”，避免网页占用过多内存。
+          {!available
+            ? '当前浏览器不支持文件分享，可用 Safari 打开。'
+            : large
+              ? '文件较大（' + formatBytes(total) + '）。'
+              : '系统菜单不支持分享此文件。'}
+          请先下载到“文件”，再点“共享”尝试保存到相册。
         </p>
       ) : (
         <>
           {busy && !files.length && (
             <progress value={bytes} max={total} aria-label="传到此设备的进度" />
           )}
-          <p role="status">
-            {status}
-            {busy && !files.length ? ` ${formatBytes(bytes)} / ${formatBytes(total)}` : ''}
-          </p>
-          {error && <p role="alert">{error}</p>}
-          <button
-            className="md-primary"
-            disabled={!files.length || busy}
-            onClick={() => void share()}
-          >
-            {busy ? <ReloadIcon className="md-spin" /> : <DownloadIcon />} 打开系统保存菜单
-            {batch.length > 1 ? `（${batch.length} 个）` : ''}
-          </button>
-          {error && !files.length && (
-            <button onClick={() => setAttempt((n) => n + 1)}>重新准备</button>
+          {status && (
+            <p role="status">
+              {status}
+              {busy && !files.length && ' ' + formatBytes(bytes) + ' / ' + formatBytes(total)}
+            </p>
           )}
+          {error && <p role="alert">{error}</p>}
+          {error && !files.length ? (
+            <button className="md-primary" onClick={() => setAttempt((n) => n + 1)}>
+              <ReloadIcon /> 仅重试未传完的 {batch.length - cache.size} 个文件
+            </button>
+          ) : (
+            <button
+              className="md-primary"
+              disabled={!files.length || busy}
+              onClick={() => void share()}
+            >
+              {busy ? <ReloadIcon className="md-spin" /> : <DownloadIcon />} 打开系统保存菜单
+              {count > 1 && '（' + count + ' 个）'}
+            </button>
+          )}
+          <p className="md-album-foot">
+            在系统菜单中选择“存储图像”或“储存视频”。网页无法确认相册是否保存成功。
+          </p>
         </>
       )}
-      <div className="md-album-files">
-        {batch.map((file) => (
-          <a key={file.id} href={file.url} download={file.name}>
-            下载文件{batch.length > 1 ? ` ${file.index}` : ''} · {formatBytes(file.bytes)}
-          </a>
-        ))}
-      </div>
-      {next < job.files.length && !busy && (
-        <button
-          className="md-primary"
-          onClick={() => {
-            setFiles([])
-            setStart(next)
-            setBatch(albumBatch(job.files, next))
-          }}
-        >
-          {returned ? '准备下一组' : '下一组（请先保存本组）'}
-        </button>
+      {fallback || error ? (
+        links
+      ) : (
+        <details className="md-album-other">
+          <summary>单独下载文件</summary>
+          {links}
+        </details>
       )}
-      <p className="md-album-foot">
-        网页无法确认你在系统菜单中选择的操作；没有看到保存选项时，可先下载文件再从系统中分享。
-      </p>
-    </dialog>
+      {(next < job.files.length || start > 0) && (
+        <div className="md-album-nav">
+          {start > 0 && (
+            <button disabled={busy} onClick={() => move(0)}>
+              回到首组
+            </button>
+          )}
+          {next < job.files.length && (
+            <button disabled={busy} onClick={() => move(next)}>
+              确认后到下一组
+            </button>
+          )}
+        </div>
+      )}
+    </>
   )
 }

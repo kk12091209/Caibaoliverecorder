@@ -30,8 +30,12 @@ const assets = new Map(
   ),
 )
 const timers = new Set()
+const releaseBackground = Promise.withResolvers()
+let backgroundFinished = false
+let backgroundRanges = 0
 const server = http.createServer((req, res) => {
-  const path = new URL(req.url, 'http://localhost').pathname
+  const url = new URL(req.url, 'http://localhost')
+  const path = url.pathname
   if (assets.has(path) || path === '/desktop.js') {
     res.writeHead(200, {
       'Content-Type': 'text/javascript',
@@ -42,6 +46,8 @@ const server = http.createServer((req, res) => {
   }
   if (path.startsWith('/api/downloader/jobs/')) {
     const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range || '')
+    const background = url.searchParams.has('background')
+    if (background && range) backgroundRanges++
     const start = range ? Number(range[1]) : 0,
       end = range ? Math.min(bytes.length - 1, Number(range[2])) : bytes.length - 1
     res.writeHead(range ? 206 : 200, {
@@ -53,6 +59,14 @@ const server = http.createServer((req, res) => {
       ...(range ? { 'Content-Range': `bytes ${start}-${end}/${bytes.length}` } : {}),
     })
     res.write(bytes.subarray(start, Math.min(start + 1, end + 1)))
+    if (background && end > start) {
+      void releaseBackground.promise.then(() => {
+        if (res.destroyed) return
+        backgroundFinished = true
+        res.end(bytes.subarray(start + 1, end + 1))
+      })
+      return
+    }
     const timer = setTimeout(
       () => {
         timers.delete(timer)
@@ -101,6 +115,26 @@ try {
     await page.waitForFunction(() => document.querySelectorAll('iframe').length === 0)
     downloads.push({ name: download.suggestedFilename(), bytes: bytes.length })
   }
+  const closing = await context.newPage()
+  closing.on('pageerror', (error) => errors.push(error.message))
+  await closing.goto(base)
+  assert.equal(await closing.evaluate(() => window.prepareParallelDownloads()), true)
+  await closing.evaluate(() => {
+    document.querySelector('button').onclick = () =>
+      window.startBrowserDownload(
+        '/api/downloader/jobs/' + 'a'.repeat(36) + '/download?background=1',
+        'proof.mp4',
+      )
+  })
+  const pending = closing.waitForEvent('download')
+  await closing.locator('#download').click()
+  const background = await pending
+  assert.equal(backgroundFinished, false, 'the download must still be active when the tab closes')
+  await closing.close()
+  releaseBackground.resolve()
+  assert.equal(await background.failure(), null)
+  assert.equal(hash(await readFile(await background.path())), hash(bytes))
+  assert.ok(backgroundRanges > 1, 'the worker stays on the segmented download path')
   assert.deepEqual(errors, [])
   await page.screenshot({ path: `${output}/downloads.png` })
   const report = {
@@ -108,12 +142,14 @@ try {
     url: page.url(),
     title: await page.title(),
     downloads,
+    completedAfterClosingTab: true,
     remainingFrames: await page.locator('iframe').count(),
     errors,
   }
   await writeFile(`${output}/results.json`, JSON.stringify(report, null, 2))
   console.log(JSON.stringify(report))
 } finally {
+  releaseBackground.resolve()
   await browser.close()
   for (const timer of timers) clearTimeout(timer)
   server.closeAllConnections()

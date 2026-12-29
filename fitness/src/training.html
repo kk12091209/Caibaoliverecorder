@@ -1,0 +1,39 @@
+<aside id="training" data-back-surface="" hidden aria-label="训练面板">
+  <div class="sheet-head">
+    <button type="button" id="sheetGrip" aria-label="展开面板" aria-expanded="false"><span></span></button>
+    <div class="panel-title">
+      <div id="headerCrop" class="crop" hidden></div><h2 id="trainingTitle" tabindex="-1">胸部训练</h2>
+      <label id="searchBox" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7.4"/><path d="M16 16l5 5"/></svg>
+        <input id="guideSearch" type="search" aria-label="搜索器械或动作" placeholder="搜索器械或动作" maxlength="48" autocomplete="off" spellcheck="false" enterkeyhint="search">
+      </label>
+      <button type="button" id="toList" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 5 7.5 12l7 7" /></svg><span>返回</span>
+      </button>
+      <button type="button" id="closeTraining" aria-label="关闭训练面板">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M19 5 5 19" /></svg>
+      </button>
+    </div>
+    <div id="equipmentFilter" hidden role="group" aria-label="按训练部位筛选器械"></div>
+    <div id="trainingTabs" role="tablist" aria-label="训练方式">
+      <button type="button" id="gymTab" role="tab" aria-selected="true" aria-controls="catalog">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 9v6m3-9v12m12-12v12m3-9v6M6 12h12" stroke-width="3"/></svg><span>器械训练</span><small></small>
+      </button>
+      <button type="button" id="bodyTab" role="tab" aria-selected="false" aria-controls="catalog" tabindex="-1">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="4" r="2" fill="currentColor"/><path d="m4 6 6 5h4l6-5m-8 6v2m-5 7 5-7 5 7" stroke-width="3"/></svg><span>徒手训练</span><small></small>
+      </button>
+    </div>
+  </div>
+  <div id="catalog" class="panel-scroll" role="tabpanel" aria-labelledby="gymTab"></div>
+  <div id="lesson" hidden></div>
+  <div id="switchRow"><button id="swapTraining" type="button"></button></div>
+</aside>
+<dialog id="photoZoom" data-back-surface="" aria-labelledby="photoCaption">
+  <div class="photo-title">
+    <h2 id="photoCaption"></h2>
+    <button id="closePhoto" type="button" aria-label="关闭大图">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M19 5 5 19" /></svg>
+    </button>
+  </div>
+  <div id="bigImage"></div>
+</dialog>

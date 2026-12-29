@@ -1,0 +1,180 @@
+.nav {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  overflow: visible;
+  height: var(--nav);
+  display: flex;
+  align-items: center;
+  backdrop-filter: blur(16px);
+  background: color-mix(in srgb, var(--color-nav) 86%, transparent);
+  border-bottom: 1px solid transparent;
+  transition: height 0.25s ease, border-color 0.25s ease, background 0.25s ease;
+}
+.nav.is-compact {
+  --nav: 64px;
+  border-bottom-color: var(--line);
+  background: color-mix(in srgb, var(--color-nav) 94%, transparent);
+}
+.nav-inner {
+  width: var(--page);
+  margin-inline: auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-decoration: none;
+  color: var(--plum);
+}
+.nav .brand { gap: 0; }
+.nav .brand-mark { width: clamp(50px, 6vw, 66px); height: auto; margin-left: -11px; stroke-width: 6; }
+.nav .brand strong { font-size: clamp(17px, 2vw, 21px); font-weight: 800; letter-spacing: normal; }
+.nav { border-bottom-color: var(--color-border); }
+.page :is(.detail-intro,.plugin-intro,.plugin-detail-intro) h1 { font-weight: 800; }
+.brand strong {
+  display: block;
+  font-family: var(--serif);
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+.nav-links { display: flex; align-items: center; gap: 18px; }
+.switcher { position: relative; }
+.switcher-button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 6px 12px 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--color-surface) 78%, transparent);
+  color: var(--plum);
+  font: inherit;
+  cursor: pointer;
+}
+.switcher-button small {
+  color: var(--muted);
+  font-size: 12px;
+  letter-spacing: 0.14em;
+}
+.switcher-button strong {
+  font-family: var(--serif);
+  font-size: 15px;
+  font-weight: 600;
+}
+.switcher-button svg {
+  width: 16px;
+  height: 16px;
+  transition: transform 0.2s ease;
+}
+.switcher-button.is-open svg { transform: rotate(180deg); }
+.switcher-panel {
+  position: absolute;
+  top: calc(100% + 12px);
+  right: 0;
+  z-index: 30;
+  width: min(440px, calc(100vw - 48px));
+  padding: 8px;
+  border-radius: 20px;
+  background: color-mix(in srgb, var(--color-surface) 96%, transparent);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(18px);
+}
+.switcher-item {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 2px 16px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  text-decoration: none;
+}
+.switcher-item:hover, .switcher-item.is-current { background: var(--rose-soft); }
+.switcher-item strong {
+  grid-column: 1;
+  grid-row: 1;
+  font-family: var(--serif);
+  font-size: 20px;
+  font-weight: 600;
+}
+.switcher-item em {
+  grid-column: 2;
+  grid-row: 1;
+  align-self: center;
+  color: var(--muted);
+  font-style: normal;
+  font-size: 13px;
+}
+.switcher-all {
+  display: block;
+  margin-bottom: 4px;
+  padding: 14px;
+  border-bottom: 1px solid var(--line);
+  color: var(--berry-deep);
+  font-size: 15px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.switcher-all:hover { background: var(--rose-soft); }
+.nav-links a {
+  text-decoration: none;
+  color: var(--plum);
+  font-size: 15px;
+}
+.nav-links a.active { color: var(--berry-deep); }
+.nav-cta, .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 42px;
+  padding: 0 18px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  text-decoration: none;
+  font: inherit;
+  cursor: pointer;
+  transition: transform 0.2s ease, background 0.2s ease, border-color 0.2s ease;
+}
+.nav-cta, .btn-primary {
+  background: var(--color-action);
+  color: var(--color-on-dark);
+}
+.nav-cta:hover, .btn-primary:hover { background: var(--color-action-hover); transform: translateY(-1px); }
+.nav-actions { display: none; }
+.menu-button {
+  display: none;
+  border: 1px solid var(--line);
+  background: transparent;
+  border-radius: 999px;
+  padding: 8px 14px;
+  font: inherit;
+  color: var(--plum);
+}
+.mobile-panel {
+  position: fixed;
+  z-index: 19;
+  inset: var(--nav) 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 32px 28px;
+  background: color-mix(in srgb, var(--color-page) 96%, transparent);
+  backdrop-filter: blur(18px);
+}
+.mobile-label {
+  margin: 0;
+  color: var(--gold);
+  font-size: 12px;
+  letter-spacing: 0.16em;
+}
+.mobile-panel a {
+  font-family: var(--serif);
+  font-size: 32px;
+  text-decoration: none;
+}

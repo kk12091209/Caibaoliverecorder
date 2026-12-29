@@ -13,19 +13,20 @@ const data=Uint8Array.from({length:1024*1024+173},(_,i)=>(i*17)%251);
 const hash=value=>createHash('sha256').update(value).digest('hex');
 function source(options={}){
   const calls=[],attempts=new Map();let active=0,maximum=0;
+  const payload=options.data || data;
   const fetcher=async(target,init={})=>{
     const range=new Headers(init.headers).get('range');calls.push({target,range,signal:init.signal});
-    const headers={'Content-Type':'video/mp4','Content-Disposition':'attachment; filename="proof.mp4"','Content-Length':String(data.length),'Accept-Ranges':'bytes',ETag:'"stable"'};
-    if(!range||options.ignore)return new Response(data,{headers});
+    const headers={'Content-Type':'video/mp4','Content-Disposition':'attachment; filename="proof.mp4"','Content-Length':String(payload.length),'Accept-Ranges':'bytes',ETag:'"stable"'};
+    if(!range||options.ignore)return new Response(payload,{headers});
     const match=/^bytes=(\d+)-(\d+)$/.exec(range),start=Number(match[1]),end=Number(match[2]);
     attempts.set(start,(attempts.get(start)||0)+1);
     active++;maximum=Math.max(maximum,active);
     try{
       if(end>0)await pause(options.delay??(start%3+1)*3,undefined,{signal:init.signal});
       const truncate=options.truncate&&end>0&&attempts.get(start)===1;
-      const body=data.subarray(start,end+1-(truncate?1:0));
+      const body=payload.subarray(start,end+1-(truncate?1:0));
       if(options.stall&&end>0&&attempts.get(start)===1)await pause(1000,undefined,{signal:init.signal});
-      return new Response(body,{status:206,headers:{...headers,'Content-Length':String(end-start+1),'Content-Range':`bytes ${start}-${end}/${options.wrongTotal&&end>0?data.length+1:data.length}`,ETag:options.changed&&end>0?'"changed"':'"stable"'}});
+      return new Response(body,{status:206,headers:{...headers,'Content-Length':String(end-start+1),'Content-Range':`bytes ${start}-${end}/${options.wrongTotal&&end>0?payload.length+1:payload.length}`,ETag:options.changed&&end>0?'"changed"':'"stable"'}});
     }finally{active--;}
   };
   return {fetcher,calls,attempts,get active(){return active;},get maximum(){return maximum;}};
@@ -44,7 +45,7 @@ test('worker address validation rejects external origins, arbitrary paths and ma
 });
 test('archive-aware worker accepts both protocol versions and leaves ordinary downloads untouched',()=>{
   let handler;const handled=[];
-  const source=readFileSync(new URL('../../public/downloader-transfer-worker.js',import.meta.url),'utf8').replace(/^import[^\n]+\n/,'');
+  const source=readFileSync(new URL('../../public/downloader-transfer-worker.js',import.meta.url),'utf8').replace(/^import\s+\{[^}]+\}\s+from [^\n]+\n/,'');
   runInNewContext(source,{URL,downloadAddress,acceleratedDownload:request=>{handled.push(request.url);return 'stream';},self:{location:{origin},addEventListener:(type,callback)=>{if(type==='fetch')handler=callback;else assert.equal(type,'message');}}});
   const dispatch=(target,method='GET')=>{let response;handler({request:new Request(target,{method}),respondWith:value=>{response=value;}});return response;};
   for(const version of ['1','2'])assert.equal(dispatch(`${origin}/api/downloader/jobs/${job}/stream?parallel=${version}`),'stream');
@@ -125,3 +126,58 @@ test('an early ZIP download switches to the archive, never the first MP4 in a mi
   const response=await acceleratedDownload(new Request(`${origin}/api/downloader/jobs/${job}/stream?parallel=1`),{...settings,fetcher});
   assert.equal(response.headers.get('content-type'),'application/zip');assert.equal(hash(new Uint8Array(await response.arrayBuffer())),hash(data));assert.equal(cancelled,true);
 });
+
+test('adaptive transfer delivers a small first block then expands the block and window', async () => {
+  const media = Buffer.alloc(8 * 1024 ** 2 + 63, 97)
+  const fake = source({ data: media, delay: 6 })
+  const response = await acceleratedDownload(request(), { fetcher: fake.fetcher })
+  const reader = response.body.getReader()
+  const prefix = (await reader.read()).value
+  const leadingBlock = (await reader.read()).value
+  assert.equal(leadingBlock.byteLength, 512 * 1024)
+  assert.equal(fake.calls.length, 3, 'one probe and two initial ranges')
+  const received = [prefix, leadingBlock]
+  for (;;) {
+    const item = await reader.read()
+    if (item.done) break
+    received.push(item.value)
+  }
+  assert.ok(received.some((block) => block.byteLength > leadingBlock.byteLength))
+  assert.equal(fake.maximum, 3)
+  assert.equal(hash(Buffer.concat(received)), hash(media))
+})
+
+test('an interrupted growing video reconnects at the delivered offset before the job is done', async () => {
+  const prefixLength = 8192
+  let connections = 0
+  const retries = []
+  const fetcher = async (target, init) => {
+    if (!target.endsWith('/stream')) return Response.json({ status: 'running' })
+    connections++
+    const requestHeaders = new Headers(init.headers)
+    const headers = {
+      'Content-Type': 'video/mp4',
+      'X-Caibao-Stream-Version': 'stable',
+      'X-Caibao-Stream-Offset': connections === 1 ? '0' : String(prefixLength),
+    }
+    if (connections === 2) {
+      assert.equal(requestHeaders.get('X-Caibao-Stream-Version'), 'stable')
+      assert.equal(requestHeaders.get('X-Caibao-Stream-Offset'), String(prefixLength))
+      return new Response(data.subarray(prefixLength), { headers })
+    }
+    let progressed = false
+    return new Response(new ReadableStream({
+      pull(controller) {
+        if (progressed) return controller.error(new Error('connection lost'))
+        progressed = true
+        controller.enqueue(data.subarray(0, prefixLength))
+      },
+    }), { headers })
+  }
+  const response = await acceleratedDownload(new Request(`${origin}/api/downloader/jobs/${job}/stream`), {
+    fetcher, retryDelayMs: 1, onRetry: () => retries.push('retry'),
+  })
+  assert.equal(hash(Buffer.from(await response.arrayBuffer())), hash(data))
+  assert.equal(connections, 2)
+  assert.deepEqual(retries, ['retry'])
+})

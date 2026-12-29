@@ -1,6 +1,9 @@
+import { productFor } from '../../../shared/data/products'
 import { useSyncExternalStore } from 'react'
 import { downloadUrl } from './download-url'
-import { works as definitions, type Work } from '../data/works'
+import { works, type Work } from '../data/works'
+
+const definitions = works
 
 type ReleaseFile = {
   id: string
@@ -116,4 +119,10 @@ export function useCatalog() {
 }
 export function useWorks() {
   return useCatalog().works
+}
+
+// The browser collection is listed in the full catalog, never in navigation or quick search.
+export function inQuickAccess(work: Work) {
+  const product = productFor(work.slug)
+  return !!product && 'home' in product
 }

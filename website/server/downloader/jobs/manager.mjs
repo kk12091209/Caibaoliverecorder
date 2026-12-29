@@ -3,19 +3,17 @@ import {
   chmod,
   mkdir,
   stat,
+  lstat,
+  link,
+  copyFile,
   statfs,
   rm,
-  rename,
-  writeFile,
   readdir,
 } from 'node:fs/promises'
-import { createReadStream, createWriteStream } from 'node:fs'
+import { constants } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { createHash } from 'node:crypto'
-import { runMedia } from '../media/process.mjs'
-import { once } from 'node:events'
-import { Zip, ZipPassThrough } from 'fflate'
+import { createHash, randomUUID } from 'node:crypto'
 import { newId } from '../platforms/resolver.mjs'
 import { saveRemote } from '../infrastructure/network.mjs'
 import { MediaImages } from '../media/images.mjs'
@@ -25,98 +23,61 @@ import {
   PUBLIC_STORAGE_BYTES,
   MIN_FREE_DISK_BYTES,
   sizeLimitError,
+  resourceError,
   diskSpaceError,
 } from '../infrastructure/limits.mjs'
-import { mediaTool as tool } from '../media/tools.mjs'
-import { muxRemoteMp4 } from '../media/streaming.mjs'
-import { reusableMp4 } from '../media/mp4-reuse.mjs'
+import { archive } from './archive.mjs'
+import {
+  plannedOutputs,
+  videoName,
+  pvtStem,
+  archiveName,
+  streamAttachment,
+} from './output-plan.mjs'
+import { prepareImage } from './image-output.mjs'
+import { createVideoProcessor } from './video-output.mjs'
 
-const filenameSegments = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
-export function fileStem(input) {
-  const clean = String(input)
-    .toWellFormed()
-    .normalize('NFC')
-    .replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, '_')
-  let name = ''
-  for (const { segment } of filenameSegments.segment(clean)) {
-    if (name.length + segment.length > 90) break
-    name += segment
-  }
-  return name.replace(/[. ]+$/g, '') || '作品'
-}
-function videoName(result, asset) {
-  return `${fileStem(result.title)}${asset.type === 'livePhoto' ? `_${String(asset.index).padStart(3, '0')}_实况` : result.assets.length > 1 ? `_P${asset.index}_${fileStem(asset.title)}` : ''}.mp4`
-}
-function archiveName(result, count) {
-  return `${fileStem(result.title)}_已选${count}项.zip`
-}
-async function probe(file, signal) {
-  try {
-    const raw = await runMedia(
-      await tool('ffprobe'),
-      [
-        '-v',
-        'error',
-        '-show_entries',
-        'stream=codec_type,width,height:format=duration',
-        '-of',
-        'json',
-        file,
-      ],
-      signal,
-      { idleMs: 15000 },
+export { fileStem } from './output-plan.mjs'
+
+const isProcessing = (job) => job?.status === 'queued' || job?.status === 'running'
+const outputOrder = (a, b) =>
+  a.index - b.index || Number(a.role === 'motion') - Number(b.role === 'motion')
+
+// Only a complete pair is visible, including on failed jobs. Keep any lone
+// component private until its counterpart has been prepared by a retry.
+function publishFile(job, file) {
+  if (file.pairId) {
+    const pending = job.pendingPairs.findIndex(
+      (other) =>
+        other.index === file.index && other.pairId === file.pairId && other.role !== file.role,
     )
-    const data = JSON.parse(raw),
-      v = data.streams?.find((x) => x.codec_type === 'video')
-    return {
-      width: v?.width || 0,
-      height: v?.height || 0,
-      duration: Number(data.format?.duration) || 0,
-      hasAudio: data.streams?.some((x) => x.codec_type === 'audio') || false,
-    }
-  } catch (error) {
-    if (signal.aborted) throw error
-    return {}
-  }
+    if (pending < 0) job.pendingPairs.push(file)
+    else job.files.push(...job.pendingPairs.splice(pending, 1), file)
+  } else job.files.push(file)
+  job.current++
+  job.timings.ready()
 }
-async function archive(files, target, signal) {
-  const out = createWriteStream(target)
-  let failure
-  out.on('error', (error) => {
-    failure = error
-  })
-  const zip = new Zip((error, data, final) => {
-    if (error) {
-      failure = error
-      out.destroy(error)
-      return
-    }
-    out.write(data)
-    if (final) out.end()
-  })
+
+async function retainCompletedFile(file, dir, signal) {
+  // Completed outputs are immutable. The new job gets its own directory entry
+  // and ETag, so either job can expire independently of the other.
+  const target = path.join(dir, path.basename(file.path))
   try {
-    for (const file of files) {
-      signal.throwIfAborted()
-      const entry = new ZipPassThrough(file.name)
-      zip.add(entry)
-      for await (const chunk of createReadStream(file.path)) {
-        signal.throwIfAborted()
-        if (failure) throw failure
-        entry.push(chunk)
-        if (out.writableNeedDrain) await once(out, 'drain')
-      }
-      entry.push(new Uint8Array(), true)
-    }
-    const finished = once(out, 'finish')
-    zip.end()
-    await finished
-    if (failure) throw failure
+    await link(file.path, target)
   } catch (error) {
-    zip.terminate()
-    out.destroy()
-    throw error
+    if (error.code === 'ENOENT') throw new Error('原任务的文件已过期，请重新下载。')
+    if (!['EXDEV', 'EPERM', 'EMLINK', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'].includes(error.code))
+      throw error
+    signal.throwIfAborted()
+    await copyFile(file.path, target, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE)
   }
+  const info = await lstat(target)
+  if (!info.isFile() || info.size !== file.bytes)
+    throw new Error('原任务的文件已不完整，请重新下载。')
+  return { ...file, id: newId(), path: target }
 }
+
+export const completedFileEtag = (file) => `"${file.id}"`
 
 export class DownloadJobs {
   constructor(
@@ -174,6 +135,24 @@ export class DownloadJobs {
     this.muxOptions = muxOptions
     this.logFailure = logFailure
   }
+  // Lookups never renew retention. Only the handler that admits a read
+  // may touch a job or retain it during streaming.
+  forOwner(id, owner) {
+    const job = this.jobs.get(id)
+    return job?.session.owner === owner ? job : undefined
+  }
+  has(id) {
+    return this.jobs.has(id)
+  }
+  isActive(id) {
+    return isProcessing(this.jobs.get(id))
+  }
+  retainsOwner(owner) {
+    for (const job of this.jobs.values()) {
+      if (job.session.owner === owner && (job.readers > 0 || isProcessing(job))) return true
+    }
+    return false
+  }
   touch(job) {
     job.lastAccess = this.now()
   }
@@ -190,10 +169,18 @@ export class DownloadJobs {
   }
   storageUsage() {
     let bytes = 0
-    for (const job of this.jobs.values())
-      bytes += ['queued', 'running'].includes(job.status)
-        ? Math.max(job.bytes * 3, (job.outputBytes || 0) * 2)
-        : job.files.reduce((n, f) => n + f.bytes, 0) + (job.archive?.bytes || 0)
+    for (const job of this.jobs.values()) {
+      const output = job.outputBytes || 0
+      bytes += isProcessing(job)
+        ? Math.max(
+            job.bytes * 3 + (job.rebuild?.bytes || 0) * 2,
+            output * 2,
+            output + (job.archive?.bytes || 0),
+          )
+        : job.files.reduce((n, f) => n + f.bytes, 0) +
+          (job.pendingPairs?.reduce((n, f) => n + f.bytes, 0) || 0) +
+          (job.archive?.bytes || 0)
+    }
     return bytes
   }
   async ensureCapacity() {
@@ -211,7 +198,7 @@ export class DownloadJobs {
     const now = this.now()
     for (const [id, job] of this.jobs)
       if (
-        !['running', 'queued'].includes(job.status) &&
+        !isProcessing(job) &&
         !job.readers &&
         now - Math.max(job.finishedAt || job.created, job.lastAccess || 0) > this.keepMs
       ) {
@@ -219,8 +206,7 @@ export class DownloadJobs {
         await rm(path.join(await this.root, id), { recursive: true, force: true })
       }
   }
-  create(session, indices, delivery = 'file') {
-    if (this.closed || this.draining) throw new Error('下载服务正在停止，请稍后重试。')
+  create(session, indices, delivery = 'file', options = {}) {
     if (!['file', 'stream', 'album', 'preview', 'parts'].includes(delivery))
       throw new Error('不支持的保存方式。')
     if (
@@ -236,39 +222,85 @@ export class DownloadJobs {
     )
       throw new Error('请选择要下载的图片或分 P。')
     const unique = [...new Set(indices)].sort((a, b) => a - b)
+    const outputs = plannedOutputs(session.result, unique, delivery, options)
+    return this.#schedule(session, unique, delivery, outputs)
+  }
+  retryFailed(job, { rebuild = false, keepAnimations = false } = {}) {
+    if (!job || this.jobs.get(job.id) !== job)
+      throw Object.assign(new Error('下载任务已过期。'), { status: 404 })
+    if (job.status !== 'failed' || !job.failedItems.length || job.session.result.kind !== 'images')
+      throw Object.assign(new Error('当前任务没有可重试的失败项。'), { status: 409 })
+    if (typeof rebuild !== 'boolean') throw new Error('重新打包选项无效。')
+    // Retry only the failed half of a pair and retain the original conversion
+    // choice. A client cannot supply extra sources or change the job owner.
+    if (typeof keepAnimations !== 'boolean') throw new Error('动图保存选项无效。')
+    const planned =
+      keepAnimations && job.animationLimits.length
+        ? job.outputs.map((output) =>
+            output.imageFormat && job.animationLimits.includes(output.index)
+              ? { ...output, imageFormat: 'original' }
+              : output,
+          )
+        : job.outputs
+    const outputs = planned.filter(({ index, role }) =>
+      job.failedItems.some((item) => item.index === index && item.role === role),
+    )
+    const full = rebuild && ['file', 'stream'].includes(job.delivery)
+    // Even a retry of just one component must deliver a complete pair.
+    const retained = full ? [...job.files, ...job.pendingPairs] : job.pendingPairs
+    if (retained.length) {
+      const indices = full ? job.indices : job.failedIndices
+      const selection = full ? planned : planned.filter((output) => indices.includes(output.index))
+      return this.#schedule(job.session, indices, job.delivery, selection, {
+        previous: job,
+        pending: outputs,
+        files: retained,
+      })
+    }
+    return this.#schedule(job.session, job.failedIndices, job.delivery, outputs)
+  }
+  #schedule(session, unique, delivery, outputs, rebuild) {
+    if (this.closed || this.draining) throw new Error('下载服务正在停止，请稍后重试。')
+    const { linkedPart: _linkedPart, ...media } = session.result
     const reuseKey = createHash('sha256')
-      .update(JSON.stringify([session.owner, session.result, unique]))
+      .update(JSON.stringify([session.owner, media, outputs]))
       .digest('hex')
     const ready = [...this.jobs.values()].find(
       (job) =>
         ['queued', 'running', 'done'].includes(job.status) &&
         job.reuseKey === reuseKey &&
+        !(job.status === 'done' && job.files.some((file) => file.douyinAudio === 'unavailable')) &&
         (job.delivery === delivery ||
           (delivery === 'preview' && unique.length === 1 && !job.album) ||
           (delivery === 'stream' && job.delivery === 'preview') ||
+          (delivery === 'album' &&
+            job.delivery === 'preview' &&
+            job.status === 'done' &&
+            outputs.length === 1 &&
+            outputs[0].role === 'motion') ||
           (!job.album && delivery !== 'album' && session.result.platform !== 'bilibili')) &&
         this.now() - job.created < Math.min(this.keepMs, 600000),
     )
     if (ready) {
       // A preview already preparing a standard file can also serve a native
       // download. Attach to the same producer; do not fetch the source twice.
-      if (delivery === 'stream' && !ready.attachment) {
-        const asset = session.result.assets.find((a) => a.index === unique[0])
-        ready.attachment =
-          unique.length > 1
-            ? { name: archiveName(session.result, unique.length), type: 'application/zip' }
-            : asset.type !== 'image'
-              ? { name: videoName(session.result, asset), type: 'video/mp4' }
-              : null
-      }
+      if (delivery === 'stream' && !ready.attachment)
+        ready.attachment = streamAttachment(session.result, outputs)
       return this.public(ready)
     }
+    // Allocate identifiers after the lookup so an identical active request
+    // can be reused. A retry includes the old identifiers in its reuse key.
+    const pairs = new Map()
+    outputs = outputs.map((output) => {
+      if (!output.paired || output.pairId) return output
+      if (!pairs.has(output.index)) pairs.set(output.index, randomUUID().toUpperCase())
+      return { ...output, pairId: pairs.get(output.index) }
+    })
     if (this.queue.length + this.running >= 10) throw new Error('下载任务较多，请等当前任务完成。')
     if (
       this.publicMode &&
-      [...this.jobs.values()].filter(
-        (j) => j.session.owner === session.owner && ['running', 'queued'].includes(j.status),
-      ).length >= 2
+      [...this.jobs.values()].filter((j) => j.session.owner === session.owner && isProcessing(j))
+        .length >= 2
     )
       throw new Error('已有两个下载任务正在处理，请稍后再添加。')
     const id = newId()
@@ -276,17 +308,6 @@ export class DownloadJobs {
       (delivery === 'parts' || (delivery === 'stream' && unique.length === 1)) &&
       session.result.platform === 'bilibili' &&
       session.result.kind === 'video'
-    const asset = session.result.assets.find((a) => a.index === unique[0])
-    // Videos and archives have a known final format before preparation. A single
-    // image must wait until conversion determines whether it is JPG or PNG.
-    const attachment =
-      delivery !== 'stream'
-        ? null
-        : unique.length > 1
-          ? { name: archiveName(session.result, unique.length), type: 'application/zip' }
-          : asset.type !== 'image'
-            ? { name: videoName(session.result, asset), type: 'video/mp4' }
-            : null
     const job = {
       id,
       created: this.now(),
@@ -295,8 +316,9 @@ export class DownloadJobs {
       timings: new StageTimings(),
       session,
       indices: unique,
+      outputs,
       streamMode,
-      attachment,
+      attachment: delivery === 'stream' ? streamAttachment(session.result, outputs) : null,
       album: delivery === 'album',
       parts:
         delivery === 'parts'
@@ -327,6 +349,10 @@ export class DownloadJobs {
       bytes: 0,
       total: 0,
       files: [],
+      pendingPairs: [],
+      failedIndices: [],
+      failedItems: [],
+      animationLimits: [],
       error: '',
       readers: 0,
       lastAccess: this.now(),
@@ -340,6 +366,15 @@ export class DownloadJobs {
     job.streamReady = new Promise((resolve) => {
       job.publishStream = () => resolve()
     })
+    if (rebuild) {
+      const { previous, pending, files } = rebuild
+      job.rebuild = {
+        pending,
+        files,
+        bytes: files.reduce((sum, file) => sum + file.bytes, 0),
+        release: this.retain(previous),
+      }
+    }
     this.jobs.set(id, job)
     this.queue.push(job)
     void this.drain()
@@ -347,7 +382,9 @@ export class DownloadJobs {
   }
   public(job) {
     const readyFiles = job.album
-      ? job.indices.map((index) => job.files.find((file) => file.index === index))
+      ? job.outputs.map(({ index, role }) =>
+          job.files.find((file) => file.index === index && file.role === role),
+        )
       : job.files
     // A stable prefix prevents out-of-order image workers from moving a file
     // between album batches while the user has the system share sheet open.
@@ -361,9 +398,12 @@ export class DownloadJobs {
       // Reused completed jobs must go straight to the immutable file. A fetch
       // followed through /stream's redirect is not a valid navigation response
       // for Chrome's download worker, and also adds an unnecessary round trip.
-      downloadUrl: job.parts
-        ? ''
-        : `${this.apiBase}/jobs/${job.id}/${job.attachment && job.status !== 'done' ? 'stream' : 'download'}`,
+      downloadUrl:
+        job.parts ||
+        (job.album && job.outputs.length > 1) ||
+        ['failed', 'cancelled'].includes(job.status)
+          ? ''
+          : `${this.apiBase}/jobs/${job.id}/${job.attachment && job.status !== 'done' ? 'stream' : 'download'}`,
       ...(job.parts
         ? {
             downloads: job.parts.map(({ index, name, stream }) => {
@@ -384,16 +424,22 @@ export class DownloadJobs {
       status: job.status,
       phase: job.phase,
       current: job.current,
-      count: job.indices.length,
+      count: job.outputs.length,
       bytes: job.bytes,
       total: job.total,
       error: job.error,
+      failedIndices: job.failedIndices,
+      failedItems: job.failedItems,
+      ...(job.animationLimits.length && job.failedItems.length
+        ? { animationLimits: job.animationLimits }
+        : {}),
       recovering: job.recovering.size > 0,
       retries: job.retries,
       outputBytes: job.outputBytes || 0,
       timings: job.timings.snapshot(),
-      files: files.map(({ path: _path, ...file }) => ({
+      files: files.map(({ path: _path, pairId: _pairId, ...file }) => ({
         ...file,
+        etag: completedFileEtag(file),
         url: `${this.apiBase}/jobs/${job.id}/files/${file.id}?download=1`,
         previewUrl: `${this.apiBase}/jobs/${job.id}/files/${file.id}`,
       })),
@@ -401,6 +447,7 @@ export class DownloadJobs {
         ? {
             name: job.archive.name,
             bytes: job.archive.bytes,
+            etag: completedFileEtag(job.archive),
             url: `${this.apiBase}/jobs/${job.id}/files/${job.archive.id}?download=1`,
           }
         : null,
@@ -433,6 +480,10 @@ export class DownloadJobs {
     job.status = 'cancelled'
     job.phase = '已取消'
     job.controller.abort()
+    if (this.queue.includes(job)) {
+      job.rebuild?.release()
+      delete job.rebuild
+    }
     job.finish()
   }
   async drain() {
@@ -447,6 +498,8 @@ export class DownloadJobs {
           job.phase = job.controller.signal.aborted ? '已取消' : '下载失败'
         })
         .finally(() => {
+          job.rebuild?.release()
+          delete job.rebuild
           job.finishedAt = this.now()
           job.timings.finish()
           job.finish()
@@ -464,279 +517,80 @@ export class DownloadJobs {
       dir = path.join(await this.root, job.id)
     signal.throwIfAborted()
     await this.ensureCapacity()
-    await mkdir(dir)
+    await mkdir(dir, { mode: this.fileServer ? 0o711 : 0o700 })
     let capacityFailure, capacityCheck, capacityTimer
-    const stage = (name, pool, work) =>
-      job.timings.run(name, pool, work, { signal, owner: job.session.owner })
-    const run = (command, args) =>
-      stage('mux', this.media, () => runMedia(command, args, signal, { progress: true }))
+    const stage = (name, pool, work, active = signal) =>
+      job.timings.run(name, pool, work, { signal: active, owner: job.session.owner })
     const progress = new Map()
-    job.outputBytes = 0
+    job.outputBytes = job.rebuild?.bytes || 0
+    const checkLimits = () => {
+      if (
+        job.bytes + (job.rebuild?.bytes || 0) > this.maxJobBytes ||
+        job.outputBytes > this.maxJobBytes
+      )
+        throw sizeLimitError(this.maxJobBytes)
+      if (this.storageUsage() > this.maxStorageBytes)
+        throw Object.assign(new Error('服务器临时下载空间正在使用中，请稍后重试。'), {
+          code: 'DOWNLOAD_STORAGE_FULL',
+        })
+    }
     const onProgress = (key) => (bytes, total) => {
+      if (bytes > this.maxFileBytes) throw sizeLimitError(this.maxFileBytes, '文件')
       progress.set(key, { bytes, total })
       job.bytes = [...progress.values()].reduce((n, p) => n + p.bytes, 0)
       job.total =
         result.kind === 'images' ? 0 : [...progress.values()].reduce((n, p) => n + p.total, 0)
-      if (job.bytes > this.maxJobBytes || job.outputBytes > this.maxJobBytes)
-        throw sizeLimitError(this.maxJobBytes)
-      if (this.storageUsage() > this.maxStorageBytes)
-        throw new Error('服务器临时下载空间正在使用中，请稍后重试。')
+      checkLimits()
     }
-    const download = (urls, target, referer) =>
-      stage('download', this.network, () =>
-        this.saveMedia(urls, target, {
-          referer,
-          signal,
-          maxBytes: this.maxFileBytes,
-          onProgress: onProgress(target),
-        }),
-      )
-    const processAsset = async (index) => {
-      signal.throwIfAborted()
-      const asset = result.assets.find((a) => a.index === index)
-      let target,
-        name,
-        type,
-        quality = asset.quality || '',
-        metadata = null
-      if (asset.type === 'image') {
-        job.phase = '正在下载图片并保存为 JPG / PNG'
-        const info = await stage('images', this.imageTasks, () =>
-          this.images.download(asset.urls, {
-            referer: result.url,
-            signal,
-            owner: job.session.owner,
-            onProgress: onProgress(String(index)),
+    const download = (urls, target, referer, active = signal, maxBytes = this.maxFileBytes) =>
+      stage(
+        'download',
+        this.network,
+        () =>
+          this.saveMedia(urls, target, {
+            referer,
+            signal: active,
+            retryWithRange: result.platform === 'bilibili',
+            maxBytes,
+            onProgress: onProgress(target),
           }),
-        )
-        signal.throwIfAborted()
-        name = `${fileStem(result.title)}_${String(index).padStart(3, '0')}.${info.extension}`
-        target = path.join(dir, `${index}.${info.extension}`)
-        type = info.type
-        metadata = { width: info.width, height: info.height }
-        if (info.data.length > this.maxFileBytes)
-          throw new Error('转换后的图片超过单文件大小限制。')
-        job.outputBytes += info.data.length
-        onProgress(String(index))(
-          progress.get(String(index)).bytes,
-          progress.get(String(index)).total,
-        )
-        await writeFile(target, info.data, { signal })
-      } else {
-        name = videoName(result, asset)
-        target = path.join(dir, `${index}.mp4`)
-        type = 'video/mp4'
-        if (
-          (result.platform === 'douyin' || result.platform === 'xiaohongshu') &&
-          !asset.audioUrls?.length
-        ) {
-          job.phase = '正在下载无水印视频'
-          const raw = path.join(dir, `${index}.source`)
-          await download(asset.urls, raw, result.url)
-          job.phase = '正在准备 MP4'
-          metadata = await stage('validate', this.media, () => reusableMp4(raw, signal))
-          if (metadata) {
-            signal.throwIfAborted()
-            await rename(raw, target)
-            job.originalMp4 = (job.originalMp4 || 0) + 1
-          } else {
-            await run(
-              await tool('ffmpeg'),
-              [
-                '-hide_banner',
-                '-loglevel',
-                'error',
-                '-nostdin',
-                '-y',
-                '-i',
-                raw,
-                '-map',
-                '0:v:0',
-                '-map',
-                '0:a:0?',
-                '-c',
-                'copy',
-                '-movflags',
-                '+faststart',
-                target,
-              ],
-              signal,
-            )
-            await rm(raw)
-          }
-        } else {
-          const sources =
-            result.platform === 'xiaohongshu'
-              ? {
-                  video: asset.urls,
-                  audio: asset.audioUrls,
-                  quality: asset.quality,
-                  referer: result.url,
-                }
-              : await stage('resolve', this.metadata, () =>
-                  this.resolver.bilibiliStreams(result, asset, signal),
-                )
-          quality = sources.quality
-          if (sources.video && job.streamMode) {
-            job.phase = `正在边合并边下载 · ${quality}`
-            const part = job.parts?.find((part) => part.index === index)
-            const stream = { path: target, name, type, bytes: 0, status: 'running' }
-            if (part) part.stream = stream
-            else job.stream = stream
-            await stage('stream', this.streams, () =>
-              stage('download', this.network, async () =>
-                muxRemoteMp4(sources, target, {
-                  ...this.muxOptions,
-                  command: await tool('ffmpeg'),
-                  signal,
-                  owner: job.session.owner,
-                  maxBytes: Math.min(this.maxFileBytes, this.maxJobBytes),
-                  onProgress: (key) => onProgress(`${index}:${key}`),
-                  onRecovery: (key, state) => {
-                    const id = `${index}:${key}:${state.start}`
-                    if (state.retrying) {
-                      job.recovering.add(id)
-                      job.retries++
-                    } else job.recovering.delete(id)
-                  },
-                  onOutput: (bytes) => {
-                    job.outputBytes += bytes - stream.bytes
-                    stream.bytes = bytes
-                    if (this.storageUsage() > this.maxStorageBytes)
-                      throw new Error('服务器临时下载空间正在使用中，请稍后重试。')
-                    job.timings.ready()
-                    if (part) part.publishStream()
-                    else job.publishStream()
-                  },
-                }),
-              ),
-            )
-          } else if (sources.video) {
-            job.phase = `正在下载音画 · ${quality}`
-            const video = path.join(dir, `${index}.video`),
-              audio = path.join(dir, `${index}.audio`)
-            const downloads = [
-              download(sources.video, video, sources.referer),
-              download(sources.audio, audio, sources.referer),
-            ]
-            try {
-              await Promise.all(downloads)
-            } catch (error) {
-              operation.abort()
-              await Promise.allSettled(downloads)
-              throw error
-            }
-            job.phase = '正在合并音画'
-            await run(
-              await tool('ffmpeg'),
-              [
-                '-hide_banner',
-                '-loglevel',
-                'error',
-                '-nostdin',
-                '-y',
-                '-i',
-                video,
-                '-i',
-                audio,
-                '-map',
-                '0:v:0',
-                '-map',
-                '1:a:0',
-                '-c',
-                'copy',
-                '-movflags',
-                '+faststart',
-                target,
-              ],
-              signal,
-            )
-            await Promise.all([rm(video), rm(audio)])
-          } else {
-            const segments = []
-            for (const [n, urls] of sources.segments.entries()) {
-              job.phase = `正在下载视频 · ${quality}`
-              const segment = path.join(dir, `${index}-${n}.segment`)
-              await download(urls, segment, sources.referer)
-              segments.push(segment)
-            }
-            if (segments.length === 1) {
-              await run(
-                await tool('ffmpeg'),
-                [
-                  '-hide_banner',
-                  '-loglevel',
-                  'error',
-                  '-nostdin',
-                  '-y',
-                  '-i',
-                  segments[0],
-                  '-c',
-                  'copy',
-                  '-movflags',
-                  '+faststart',
-                  target,
-                ],
-                signal,
-              )
-            } else {
-              const list = path.join(dir, `${index}.concat`)
-              await writeFile(
-                list,
-                segments.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n'),
-              )
-              await run(
-                await tool('ffmpeg'),
-                [
-                  '-hide_banner',
-                  '-loglevel',
-                  'error',
-                  '-nostdin',
-                  '-y',
-                  '-f',
-                  'concat',
-                  '-safe',
-                  '0',
-                  '-i',
-                  list,
-                  '-c',
-                  'copy',
-                  '-movflags',
-                  '+faststart',
-                  target,
-                ],
-                signal,
-              )
-              await rm(list)
-            }
-            await Promise.all(segments.map((p) => rm(p)))
-          }
-        }
-        metadata ||= await stage('probe', this.media, () => probe(target, signal))
-        const activeStream = job.parts?.find((part) => part.index === index)?.stream || job.stream
-        if (!activeStream) job.outputBytes += (await stat(target)).size
-        if (job.outputBytes > this.maxJobBytes) throw sizeLimitError(this.maxJobBytes)
-      }
+        active,
+      )
+    const context = { job, dir, signal, stage, download, onProgress, checkLimits }
+    const { prepareVideo, releaseMusic } = createVideoProcessor(this, context)
+    const processAsset = async (output) => {
+      signal.throwIfAborted()
+      const { index, role, imageFormat, pairId, pvt } = output
+      const asset = result.assets.find((a) => a.index === index)
+      const { target, name, type, quality, metadata } = imageFormat
+        ? await prepareImage(this, context, asset, output)
+        : await prepareVideo(asset, output)
       signal.throwIfAborted()
       const info = await stat(target)
-      job.files.push({
+      signal.throwIfAborted()
+      if (info.size > this.maxFileBytes) throw sizeLimitError(this.maxFileBytes, '文件')
+      const part = job.parts?.find((part) => part.index === index)
+      if (!imageFormat && !part?.stream && !job.stream) job.outputBytes += info.size
+      checkLimits()
+      publishFile(job, {
         id: newId(),
         index,
-        name,
+        ...(role ? { role } : {}),
+        ...(pairId ? { paired: true, pairId } : {}),
+        ...(pvt ? { pvt: true } : {}),
+        name: pvt ? pvtStem(result, index) + path.extname(name) : name,
         path: target,
         type,
         bytes: info.size,
         quality,
         ...metadata,
       })
-      const part = job.parts?.find((part) => part.index === index)
       if (part?.stream) part.stream.status = 'done'
       else if (job.stream) job.stream.status = 'done'
       part?.ready()
-      job.current++
-      job.timings.ready()
     }
     try {
+      signal.throwIfAborted()
       if (this.publicMode) {
         // The disk can fill after admission. Stop this producer with a clear
         // capacity error, and drain it before removing its incomplete files.
@@ -755,13 +609,43 @@ export class DownloadJobs {
       }
       job.status = 'running'
       job.phase = '正在获取最高可用画质'
-      let next = 0
+      if (job.rebuild) {
+        job.phase = '正在合并已准备好的文件'
+        checkLimits()
+        for (const file of job.rebuild.files) {
+          signal.throwIfAborted()
+          if (file.bytes > this.maxFileBytes) throw sizeLimitError(this.maxFileBytes, '文件')
+          const saved = await retainCompletedFile(file, dir, signal)
+          signal.throwIfAborted()
+          publishFile(job, saved)
+        }
+      }
+      const pending = job.rebuild?.pending || job.outputs
+      let next = 0,
+        firstFailure
+      const failed = []
       const workers = Array.from(
-        { length: result.kind === 'images' ? Math.min(4, job.indices.length) : 1 },
+        { length: result.kind === 'images' ? Math.min(4, pending.length) : 1 },
         async () => {
-          while (next < job.indices.length) {
+          while (next < pending.length) {
             signal.throwIfAborted()
-            await processAsset(job.indices[next++])
+            const output = pending[next++]
+            try {
+              await processAsset(output)
+            } catch (error) {
+              // A transcoding budget belongs to one animation. Global disk,
+              // input and job limits still stop every worker.
+              if (
+                result.kind !== 'images' ||
+                signal.aborted ||
+                (resourceError(error) && !error?.animationLimit)
+              )
+                throw error
+              if (error.animationLimit) job.animationLimits.push(output.index)
+              firstFailure ??= error
+              const { index, role } = output
+              failed.push(role ? { index, role } : { index })
+            }
           }
         },
       )
@@ -772,31 +656,61 @@ export class DownloadJobs {
         await Promise.allSettled(workers)
         throw error
       }
-      job.files.sort((a, b) => a.index - b.index)
+      signal.throwIfAborted()
+      await releaseMusic()
+      job.files.sort(outputOrder)
+      // Failed downloads remain retryable by their original gallery index.
+      // Never publish a smaller archive as if it contained the full selection.
+      if (failed.length) {
+        job.failedItems = failed.sort(outputOrder)
+        job.failedIndices = [...new Set(failed.map(({ index }) => index))]
+        throw firstFailure
+      }
+      if (job.pendingPairs.length || job.files.length !== job.outputs.length)
+        throw new Error('所选文件不完整，请重新下载。')
       if (job.files.length > 1 && !job.album && !job.parts) {
         job.phase = '正在打包所选文件'
         const target = path.join(dir, 'selected.zip')
         await stage('archive', this.media, () => archive(job.files, target, signal))
         job.archive = {
           id: newId(),
-          name: archiveName(result, job.files.length),
+          name: archiveName(result, job.outputs),
           path: target,
           type: 'application/zip',
           bytes: (await stat(target)).size,
         }
         if (job.archive.bytes > this.maxJobBytes) throw sizeLimitError(this.maxJobBytes, '打包文件')
+        if (job.archive.bytes > this.maxFileBytes)
+          throw sizeLimitError(this.maxFileBytes, '打包文件')
+        checkLimits()
       }
+      clearInterval(capacityTimer)
+      await capacityCheck
       signal.throwIfAborted()
       job.status = 'done'
       job.finishedAt = this.now()
       job.phase = '下载准备完成'
       job.total = job.bytes
     } catch (error) {
+      clearInterval(capacityTimer)
+      await capacityCheck
       const cancelled = job.controller.signal.aborted
       job.status = cancelled ? 'cancelled' : 'failed'
       job.finishedAt = this.now()
-      job.phase = cancelled ? '已取消' : '下载失败'
-      job.error = cancelled ? '' : (capacityFailure || error).message
+      if (cancelled || capacityFailure) {
+        job.failedItems = []
+        job.failedIndices = []
+      }
+      const partial = job.failedIndices.length > 0 && job.files.length > 0
+      const unpaired = job.failedIndices.length > 0 && job.pendingPairs.length > 0
+      job.phase = cancelled ? '已取消' : partial ? '部分文件准备失败' : '下载失败'
+      job.error = cancelled
+        ? ''
+        : partial
+          ? `有 ${job.failedIndices.length} 项未能完整下载，已准备的 ${job.files.length} 个文件可单独保存。`
+          : (capacityFailure || error).message
+      if (unpaired) job.error += '未配对的实况文件将在补下成功后一起打包。'
+      if (partial && job.animationLimits.length) job.error += '部分动图超出转码限制，可保留原件。'
       if (!cancelled)
         this.logFailure({
           job: job.id,
@@ -806,21 +720,21 @@ export class DownloadJobs {
           offset: error.sourceOffset,
           bytes: job.bytes,
         })
-      if ((job.album || job.parts) && !cancelled && job.files.length) {
-        const complete = new Set(job.files.map((file) => path.basename(file.path)))
+      if ((partial || unpaired || (job.parts && job.files.length)) && !cancelled) {
+        const complete = new Set(
+          [...job.files, ...job.pendingPairs].map((file) => path.basename(file.path)),
+        )
         await Promise.all(
           (await readdir(dir))
             .filter((file) => !complete.has(file))
             .map((file) => rm(path.join(dir, file), { force: true })),
         )
       } else {
-        await rm(dir, { recursive: true, force: true })
         job.files = []
+        job.pendingPairs = []
+        await rm(dir, { recursive: true, force: true })
       }
       job.archive = null
-    } finally {
-      clearInterval(capacityTimer)
-      await capacityCheck
     }
   }
   async close() {

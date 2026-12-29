@@ -1,3 +1,5 @@
+import { products, type ProductSlug } from '../../../shared/data/products'
+import { fitnessStats } from '../../../shared/data/fitness-stats.generated'
 import { recorderImage, teleprompterImage } from './product-images'
 import browserPluginsImage from '../../../assets/products/browser-plugins.svg'
 import { browserPlugins } from '../../../shared/data/browser-plugins'
@@ -27,7 +29,7 @@ export type WorkImage = {
 }
 
 export type Work = {
-  slug: string
+  slug: ProductSlug
   name: string
   nameEn: string
   tagline: string
@@ -35,8 +37,6 @@ export type Work = {
   featured?: boolean
   kind?: 'collection'
   appPath?: string
-  useTitle?: string
-  useSummary?: string
   showcase?: { description?: string; meta?: string; image?: WorkImage }
   screenshots?: (WorkImage & { caption: string })[]
   status: 'released' | 'preview'
@@ -55,23 +55,13 @@ export type Work = {
   notes: { title: string; body: string }[]
 }
 
-export const studio = {
-  name: '菜包宇宙',
-  nameEn: 'Caibao Universe',
-  author: '糊涂小菜包',
-  support: '藤椒麦旋风',
-  bilibili: 'https://space.bilibili.com/5162836',
-  github: 'https://github.com/kk12091209',
-}
+export { studio } from '../../../shared/data/studio'
 
-export const works: Work[] = [
-  {
-    slug: 'caibo-recorder',
-    name: '菜播·录包机',
-    nameEn: 'Caibo Recorder',
+type ProductDetails = Omit<Work, 'slug' | 'name' | 'nameEn' | 'appPath'>
+const details: Record<ProductSlug, ProductDetails> = {
+  'caibo-recorder': {
     tagline: '把一场直播，收成可以回看和剪辑的作品。',
-    summary:
-      '在自己的电脑上录下 B 站或抖音直播，边录边回看、按波形和弹幕选段，再导出纯净版或弹幕版。录像和剪辑数据都留在本机。',
+    summary: '录制 B 站和抖音直播，边录边剪。录像和剪辑数据都留在本机。',
     featured: true,
     showcase: {
       description: 'B 站、抖音直播的本地录制、回看与剪辑。',
@@ -153,42 +143,42 @@ export const works: Work[] = [
     highlights: [
       {
         index: '01',
-        title: '跟着主播录',
-        body: '粘贴 B 站直播间、抖音直播间或抖音名片即可监控主播；抖音支持自动跟随本人直播与连麦，确认退出连麦后结束该段。发现依赖平台信息与轮询，素材标明实际房间。',
+        title: '开播就录',
+        body: '可同时监控多个直播间，开播后自动录制。',
       },
       {
         index: '02',
         title: '边录边看',
-        body: '直播还在继续，也能回看已经录下的内容，在同一条时间轴上标记想要的片段。',
+        body: '不用等到下播，回看时就能标记片段。',
       },
       {
         index: '03',
-        title: '顺着声音和弹幕找',
-        body: '通过音频波形、弹幕密度和弹幕搜索定位内容，也能按录制时间查找。',
+        title: '定位片段',
+        body: '看波形和弹幕密度，或按关键词、时间查找。',
       },
       {
         index: '04',
-        title: '导出时再决定样子',
-        body: '每个选段独立导出，可选纯净版、弹幕版，或两份都要。弹幕样式也可以调整。',
+        title: '选择弹幕样式',
+        body: '每段可导出纯净版、弹幕版，或同时导出两版。',
       },
     ],
     updates: [],
     steps: [
       {
         title: '按系统下载',
-        body: 'Windows 运行安装包，或把便携版完整解压。Mac 从镜像里把“菜播·录包机”拖进“应用程序”。',
+        body: 'Windows 运行安装包或解压便携版。Mac 将应用拖入“应用程序”。',
       },
       {
         title: '添加直播间',
-        body: '打开软件，粘贴直播链接或纯数字房间号。只有一个匹配时会直接添加；两边同号时，先确认主播再添加。',
+        body: '粘贴直播链接或房间号。遇到同号直播间，先确认主播。',
       },
       {
         title: '回看并选段',
-        body: '在左侧点开素材。拖动标记确定起止，看一看旁边的时长，再点“添加选段”。',
+        body: '打开素材，拖动起止标记，点“添加选段”。',
       },
       {
         title: '导出成片',
-        body: '勾选片段后选择纯净版、弹幕版或双文件。任务按顺序处理。完成后在任务里打开文件夹即可。',
+        body: '勾选片段和导出版本，完成后从任务列表打开文件夹。',
       },
     ],
     notes: [
@@ -218,14 +208,9 @@ export const works: Work[] = [
       },
     ],
   },
-  {
-    slug: 'teleprompter',
-    name: '菜包口播助手',
-    nameEn: 'Caibao Teleprompter',
+  teleprompter: {
     tagline: '把想说的话，留给你的节奏。',
-    summary:
-      '粘贴台本，为每段安排时间，再从原文中选择要说的内容。在电脑或手机浏览器里，跟着逐字阅读进度完成口播，也可录制视频或声音并保存到本机。',
-    appPath: '/tools/teleprompter',
+    summary: '粘贴台本即可滚动提词。电脑和手机都能录视频或音频。',
     status: 'released',
     version: '在线使用',
     releasedAt: '2026.10.16',
@@ -252,47 +237,47 @@ export const works: Work[] = [
     highlights: [
       {
         index: '01',
-        title: '时间与台词，一起安排',
-        body: '在同一个编辑器里安排时间、填写台词，也可从原文中滑动选字。已分配的内容会留在原位并锁定，下一段接着安排。',
+        title: '台本分段',
+        body: '按换行自动分段，也可手动选取台词、设置时间。',
       },
       {
         index: '02',
-        title: '字数有参考，节奏由你定',
-        body: '按本段时长与自定语速计算建议字数，实时显示已选字数和预计朗读时间，不强制限制篇幅。',
+        title: '估算时长',
+        body: '根据语速估算朗读时间，给出每段建议字数。',
       },
       {
         index: '03',
-        title: '让停顿成为台本的一部分',
-        body: '分段之间的时间空档自动显示停顿倒计时，也可添加动作提示，用不同标记提醒展示产品、调整姿势或看向镜头。暂停与继续会保留当前位置。',
+        title: '停顿提示',
+        body: '段间空档自动倒计时，还能添加“看镜头”等动作提示。',
       },
       {
         index: '04',
-        title: '看见自己，也看见台词',
-        body: '按需开启摄像头取景并录制视频，或只使用麦克风录音。保存时支持音画分离，可选视频、音频或两者。',
+        title: '本地录制',
+        body: '可单独录音，也可录制视频后分开导出画面和声音。',
       },
     ],
     steps: [
       {
         title: '放入台本',
-        body: '粘贴全文、复制时间模板填写，或直接添加第一段台词。从空白台本开始，只展示你自己的内容。',
+        body: '粘贴全文或带时间标记的台本。',
       },
       {
-        title: '安排分段',
-        body: '添加一段，在同一处填写时间和台词，也可从原文滑动选取。按字数参考调整，确认后添加。',
+        title: '选择分段方式',
+        body: '点“开始提词”直接朗读，或选“手动分段”安排时间。',
       },
       {
-        title: '开始口播',
-        body: '按播放开始，整篇台词连贯滚动，阅读进度逐字划过。可随时加速、减速或暂停，也可同步录制。',
+        title: '调整节奏',
+        body: '全屏时按空格暂停或继续，用 ↑ ↓ 调速。',
       },
     ],
     notes: [
       {
         title: '退出后会保留台本吗？',
-        body: '台本、分段和未保存的录制只在本次页面中保留。刷新或退出后不会恢复，请在本次使用结束前保存视频或音频。',
+        body: '默认不保留。点“在此浏览器保存草稿”可命名保存多份台本和分段。也可导出 TXT 或 JSON，录制需另行导出。',
       },
       {
         title: '录制与保存',
-        body: '开启取景只预览，不会自动录制。点击开始录制后会申请麦克风权限，也可仅录音；手机取景时可翻转前后摄像头。结束后填写保存名称并确认，再保存到本机，勾选音画分离可保存无声视频、独立音频或两者的 ZIP。格式根据浏览器支持情况显示，单次上限 256 MB。',
+        body: '开启取景不会录制。点“开始录制”后需授权麦克风。结束后可分别保存画面和声音，或打包为 ZIP。格式取决于浏览器，单次上限 256 MB。',
       },
       {
         title: '切换页面时会怎样？',
@@ -300,16 +285,9 @@ export const works: Work[] = [
       },
     ],
   },
-  {
-    slug: 'media-downloader',
-    name: '菜包下载助手',
-    nameEn: 'Caibao Downloader',
+  'media-downloader': {
     tagline: '把视频和图片，按需留在手边。',
-    summary:
-      '粘贴抖音、B 站或小红书的作品链接，查看作品信息和图片。图文可以逐张查看、多选打包，B 站分 P 勾选后分别下载为 MP4。',
-    appPath: '/tools/downloader',
-    useTitle: '选好内容，再保存。',
-    useSummary: '粘贴分享链接，选择要下载的图片或分 P。',
+    summary: '保存抖音、B 站和小红书的作品，支持图集打包和分 P 下载。',
     status: 'released',
     version: '在线使用',
     releasedAt: '2026.10.21',
@@ -322,39 +300,39 @@ export const works: Work[] = [
     highlights: [
       {
         index: '01',
-        title: '分享链接，直接识别',
-        body: '支持抖音、B 站和小红书的短链接、完整链接，也可以粘贴整段分享文字。小红书请保留完整分享内容，避免删除链接里的签名参数。',
+        title: '识别分享链接',
+        body: '可以粘贴短链接、分享文字或多条链接。多条自动去重，小红书请保留完整链接。',
       },
       {
         index: '02',
-        title: '图片，按张挑选',
-        body: '图文展示全部可获取的缩略图，点击查看大图。可以保存单张，也可以勾选后打包下载。',
+        title: '挑选图片',
+        body: '点开大图预览，单张保存或多选打包。实况可选照片、MP4 视频或两者。选择“iPhone 实况”会将本次所选内容打包下载，其他任务的保存方式不变。',
       },
       {
         index: '03',
-        title: '分 P，选好再保存',
-        body: '从同一投稿任意分 P 的链接，列出完整分 P 列表，按需选择下载。',
+        title: '批量下载分 P',
+        body: '粘贴任一分 P 链接，即可选择同一投稿的其他分 P。',
       },
     ],
     steps: [
-      { title: '粘贴链接', body: '把作品分享链接或分享文字放入输入框，点击解析链接。' },
+      { title: '粘贴链接', body: '单个视频可点“立即下载”。' },
       {
-        title: '查看和选择',
-        body: '查看作品信息和图片，勾选想要保存的图片或分 P。',
+        title: '预览内容',
+        body: '需要挑选时，点“预览内容”再勾选图片或分 P。',
       },
       {
         title: '保存文件',
-        body: '视频保存为 MP4，多个分 P 分别下载；图片保存为 JPG / PNG，多张图片可以打包为 ZIP。',
+        body: '动图默认保留 GIF 和动态 WebP，也可转成 GIF 或 MP4。选择“iPhone 实况”后，在“文件”中解压 ZIP，保留同目录的“保存说明.jpg”。打开实况，点顶部文件名旁的箭头，选择保存到“照片”。',
       },
     ],
     notes: [
       {
         title: '画质和水印',
-        body: '抖音和小红书使用平台可提供的无水印视频和图片源；作者嵌入素材的水印会保留。图片保留原始分辨率，普通图片转为高质量 JPG，带透明背景的图片转为 PNG；视频以 MP4 封装，不放大转码。B 站免登录优先获取 1080P，并比较实际可下载的全部档位，自动选择最高可用画质。',
+        body: '抖音和小红书优先使用无水印源，作者嵌入的水印会保留。图片保留原尺寸，透明图用 PNG。视频不放大，B 站自动选择免登录可用的最高画质。',
       },
       {
         title: '临时文件',
-        body: '媒体在服务器临时准备，完成后请及时保存。临时文件约一小时后清理，刷新页面后需重新解析。',
+        body: '媒体在服务器临时准备，完成后请及时保存。在有效期内，可从“最近任务”继续选图、保存或补下失败的文件。',
       },
       {
         title: '单次下载额度',
@@ -362,10 +340,64 @@ export const works: Work[] = [
       },
     ],
   },
-  {
-    slug: 'browser-plugins',
-    name: '浏览器插件合集',
-    nameEn: 'Browser Tools',
+  fitness: {
+    tagline: '点选肌群找动作，对照图片认器材。',
+    summary: '想练哪里，就在人体模型上点一下。看看手边的器械怎么用，也可以切换到徒手训练。',
+    status: 'released',
+    version: '在线使用',
+    releasedAt: '2026.12.29',
+    category: '在线工具',
+    license: '',
+    platforms: [],
+    downloads: [],
+    updates: [],
+    highlights: [
+      {
+        index: '01',
+        title: '按肌群找动作',
+        body: `左右拖动人物查看正面和背面。点选 ${fitnessStats.muscles} 个肌群中的一个，查看对应的器械和徒手动作。`,
+      },
+      {
+        index: '02',
+        title: '按外观认器材',
+        body: `对照 ${fitnessStats.machines} 种器材和用具的示意图，了解座椅、腿垫和握把的位置。遇到一体机，还能切换训练模式。`,
+      },
+      {
+        index: '03',
+        title: '比较不同练法',
+        body: `动作库收录 ${fitnessStats.lessons} 份教学，其中 ${fitnessStats.free} 份可以徒手练习。搜“俯卧撑”就能比较宽距、窄距等变式。`,
+      },
+    ],
+    steps: [
+      {
+        title: '选一个部位',
+        body: '点人物上的肌群。记不清名称时，打开“肌群名称”查看标注。',
+      },
+      {
+        title: '选一种练法',
+        body: '在手机浮窗里上下滑动浏览，左右滑动切换器械和徒手训练。点浮窗外即可重新选择部位。',
+      },
+      {
+        title: '看动作图解',
+        body: '先读准备要点，再逐步查看三幅图解。点“连续演示”看完整动作，也能打开 B 站视频。',
+      },
+    ],
+    notes: [
+      {
+        title: '不知道器械叫什么，怎么找？',
+        body: '打开“器械图鉴”，按部位和器材类型筛选，点图放大查看。器材图由 AI 生成，实际调节方式请以现场铭牌为准。',
+      },
+      {
+        title: '同一台器械能练不同的部位吗？',
+        body: '可以。比如在“器械图鉴”中选择龙门架，就能切换训练部位，查看对应动作和滑轮位置。',
+      },
+      {
+        title: '视频和图解为什么有时不同？',
+        body: '标有“同部位训练参考”的视频可能使用其他器材或姿势。图解和视频用于了解动作，首次使用器械时可请现场教练指导。',
+      },
+    ],
+  },
+  'browser-plugins': {
     kind: 'collection',
     tagline: '给浏览器，加一点顺手的功能。',
     summary: '一些在浏览器里使用的小工具。逐个了解功能，前往插件主页，或查看并复制完整源码。',
@@ -391,4 +423,12 @@ export const works: Work[] = [
     steps: [],
     notes: [],
   },
-]
+}
+
+export const works: Work[] = products.map((product) => ({
+  slug: product.slug,
+  name: product.name,
+  nameEn: product.nameEn,
+  ...('appPath' in product ? { appPath: product.appPath } : {}),
+  ...details[product.slug],
+}))

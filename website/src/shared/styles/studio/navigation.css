@@ -1,0 +1,92 @@
+.page {
+  animation-duration: 0.24s;
+}
+#root :is(.nav, .tool-header) {
+  background-color: #103532;
+  color: #fff7e6;
+  border-color: #274946;
+}
+#root .nav-inner {
+  width: min(1120px, 92%);
+}
+#root :is(.nav .brand, .tool-logo) {
+  color: #fff8ec;
+  gap: 9px;
+  font-size: 21px;
+  line-height: 1.2;
+  font-weight: 840;
+}
+#root .nav .brand strong {
+  font-size: inherit;
+  letter-spacing: 0.03em;
+}
+#root :is(.nav .brand, .tool-logo) > svg {
+  color: #ffcd4e;
+  width: 32px;
+  height: 32px;
+  stroke: currentColor;
+  stroke-width: 0.48px;
+  margin: 0;
+  transform: rotate(-13deg);
+  transition: transform 0.26s ease;
+}
+#root :is(.nav .brand, .tool-logo):is(:hover, :focus-visible) > svg {
+  transform: rotate(13deg) scale(1.09);
+}
+#root .nav-links > a:not(.nav-cta),
+#root .tool-header nav > a:not(.tool-logo, .tool-return) {
+  color: #fff9ec;
+}
+#root :is(.nav-links, .tool-header nav) > a:not(.nav-cta, .tool-return):is(:hover, :focus-visible) {
+  color: #ffd270;
+}
+#root :is(.nav, .tool-header) a:focus-visible,
+#root :is(.nav, .tool-header) button:focus-visible {
+  outline-color: #ffcf69;
+}
+#root .nav .switcher-panel {
+  background: #fffcf5;
+  color: var(--color-heading);
+  border-radius: 16px;
+}
+#root .switcher-panel a {
+  color: var(--color-heading);
+}
+#root :is(.switcher-item, .switcher-all, .mobile-panel a):is(:hover, :focus-visible) {
+  background-color: var(--color-soft);
+  color: var(--tone);
+}
+#root .mobile-panel {
+  background: var(--color-surface);
+  color: var(--color-heading);
+}
+#root .tool-header .tool-return {
+  background: #ffffff14;
+  border-color: #ffffff50;
+  box-shadow: none;
+  color: #fff4d5;
+}
+#root .tool-header .tool-return:is(:hover, :focus-visible) {
+  background: #fff4d5;
+  color: #153733;
+}
+#root :is(.nav, .nav-actions) .menu-button {
+  background: #ffffff14;
+  border-color: #ffffff50;
+  color: #fff4d5;
+}
+#root .tool-header nav {
+  height: 68px;
+}
+#root .tp-app:not(:has(.tp-workspace)) .tool-header nav {
+  width: min(1110px, 92%);
+}
+#root .nav-links .nav-cta,
+#root .nav-actions .nav-cta {
+  color: #321f07;
+}
+.crumb a:is(:hover, :focus-visible) {
+  text-decoration: underline;
+  text-underline-offset: 5px;
+  text-decoration-color: var(--bright);
+}

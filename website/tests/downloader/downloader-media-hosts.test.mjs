@@ -1,6 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { approvedUrl, permittedAddress } from '../../server/downloader/infrastructure/network.mjs'
+import {
+  approvedUrl,
+  permittedAddress,
+  mediaRequestHeaders,
+} from '../../server/downloader/infrastructure/network.mjs'
 import {
   shareUrl,
   douyinResult,
@@ -55,6 +59,97 @@ test('Bilibili media families retain domestic edges and the exact overseas Akama
     'child.upos-hz-mirrorakam.akamaized.net',
   ])
     assert.throws(() => approvedUrl(`https://${host}/video`), { code: 'UNSUPPORTED_MEDIA_HOST' })
+})
+
+test('rednote page aliases are exact hosts and retain URL safety checks', () => {
+  const path = '/discovery/item/6af6d5bb0000000018024a31?xsec_token=test-only'
+  for (const host of ['rednote.com', 'www.rednote.com']) {
+    assert.equal(approvedUrl(`https://${host}${path}`).hostname, host)
+    assert.equal(shareUrl(`https://${host}${path}`).hostname, host)
+    for (const address of [
+      `https://${host}.evil.example${path}`,
+      `https://evil${host}${path}`,
+      `https://child.${host}${path}`,
+      `https://${host}:444${path}`,
+      `https://user:secret@${host}${path}`,
+    ]) {
+      assert.throws(() => approvedUrl(address))
+      assert.throws(() => shareUrl(address))
+    }
+  }
+  assert.throws(() => approvedUrl(`ftp://www.rednote.com${path}`))
+})
+
+test('rednotecdn media hosts cannot become note inputs or admit suffix lookalikes', () => {
+  for (const host of [
+    'sns-video-v6.rednotecdn.com',
+    'sns-bak-v1.rednotecdn.com',
+    'sns-webpic-qc.rednotecdn.com',
+  ]) {
+    assert.equal(approvedUrl(`https://${host}/file`).hostname, host)
+    assert.throws(() => shareUrl(`https://${host}/explore/6af6d5bb0000000018024a31`))
+    for (const fake of [`${host}.evil.example`, 'evilrednotecdn.com'])
+      assert.throws(() => approvedUrl(`https://${fake}/file`), { code: 'UNSUPPORTED_MEDIA_HOST' })
+  }
+})
+
+test('XHS and rednote media requests use the matching CDN referer without changing range headers', () => {
+  for (const key of ['Referer', 'referer', 'REFERER', 'rEfErEr']) {
+    for (const [source, target, expected] of [
+      ['www.rednote.com', 'sns-video-bd.xhscdn.com', 'https://www.xiaohongshu.com/'],
+      ['rednote.com', 'xhscdn.com', 'https://www.xiaohongshu.com/'],
+      ['www.rednote.com', 'ci.xiaohongshu.com', 'https://www.xiaohongshu.com/'],
+      ['www.xiaohongshu.com', 'sns-video-v6.rednotecdn.com', 'https://www.rednote.com/'],
+      ['xiaohongshu.com', 'rednotecdn.com', 'https://www.rednote.com/'],
+    ]) {
+      const original = Object.freeze({
+        [key]: `https://${source}/discovery/item/note?xsec_token=test-only`,
+        Range: 'bytes=1024-2047',
+        'If-Range': '"media-version"',
+        'If-None-Match': '"cached-version"',
+        'User-Agent': 'test-agent',
+      })
+      const before = { ...original }
+      const adjusted = mediaRequestHeaders(new URL(`https://${target}/media`), original)
+      assert.deepEqual(adjusted, { ...before, [key]: expected })
+      assert.deepEqual(original, before)
+      assert.notEqual(adjusted, original)
+      assert.equal(
+        Object.keys(adjusted).filter((name) => name.toLowerCase() === 'referer').length,
+        1,
+      )
+    }
+  }
+})
+
+test('same-site and unrelated requests retain their original signed referer and headers', () => {
+  for (const [source, target] of [
+    ['www.rednote.com', 'sns-video-v6.rednotecdn.com'],
+    ['www.xiaohongshu.com', 'sns-video-bd.xhscdn.com'],
+    ['www.rednote.com', 'www.xiaohongshu.com'],
+    ['www.xiaohongshu.com', 'www.rednote.com'],
+    ['www.douyin.com', 'sns-video-bd.xhscdn.com'],
+    ['www.bilibili.com', 'sns-video-v6.rednotecdn.com'],
+    ['www.rednote.com', 'v26-web.douyinvod.com'],
+    ['www.rednote.com', 'sns-video-bd.xhscdn.com.evil.example'],
+    ['www.xiaohongshu.com', 'evilrednotecdn.com'],
+    ['www.rednote.com.evil.example', 'sns-video-bd.xhscdn.com'],
+    ['evilrednote.com', 'ci.xiaohongshu.com'],
+    ['child.rednote.com', 'sns-video-bd.xhscdn.com'],
+    ['www.xiaohongshu.com.evil.example', 'sns-video-v6.rednotecdn.com'],
+  ]) {
+    const headers = Object.freeze({
+      Referer: `https://${source}/discovery/item/note?xsec_token=test-only`,
+      Range: 'bytes=0-1023',
+      'If-Range': '"media-version"',
+    })
+    assert.equal(mediaRequestHeaders(new URL(`https://${target}/media`), headers), headers)
+  }
+  for (const headers of [{ Range: 'bytes=0-1023' }, { Referer: 'invalid URL' }, { Referer: null }])
+    assert.equal(
+      mediaRequestHeaders(new URL('https://sns-video-bd.xhscdn.com/media'), headers),
+      headers,
+    )
 })
 
 test('CDN coverage never accepts lookalike or suffix-spoofed hosts', () => {
