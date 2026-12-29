@@ -59,6 +59,9 @@ test('multiple recording rooms preserve old source errors, writer stalls, aliase
   const {root,cleanup}=await workspace(t);
   const store=new Store(root);
   cleanup.defer(()=>store.close());
+  // Writer health is gated by a separate CPU budget, including on small CI runners.
+  let cores=4;
+  t.mock.method(os,'availableParallelism',()=>cores);
   let now=10000;
   const rooms=[];
   const lag=new Set();
@@ -88,6 +91,10 @@ test('multiple recording rooms preserve old source errors, writer stalls, aliase
   };
   assert.equal(poll().state,'observing');assert.equal(poll().state,'healthy');
   assert.equal(calls.mock.callCount(),2);
+  cores=3;
+  assert.deepEqual(poll(),{state:'observing',reason:'录制期间保守上传'});
+  cores=4;
+  assert.equal(poll().state,'healthy');
   lag.add('s4-3');assert.equal(poll().state,'pressure');lag.clear();
   store.run("UPDATE sources SET error='disk error' WHERE id='s5-1'");
   assert.equal(poll().state,'paused');

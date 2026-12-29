@@ -233,6 +233,7 @@ test('cold foreground policy renders two balanced parts, publishes dual files an
   // Exercise the hardware scheduling policy with tiny real CPU encodes, without
   // opening a GPU session or competing with the production recorder.
   f.media.exportEncoder=Promise.resolve({id:'libx264',label:'test scheduling',hardware:true,args:['-preset','veryfast','-crf','20','-threads','2']});
+  f.media.idlePolicy.resources=async()=>({cores:4,total:8*1024**3,available:4*1024**3});
   f.media.renderCache.build=async()=>{throw new Error('foreground must not reserve background cache space');};
   const render=f.media.renderer.renderVideo.bind(f.media.renderer),spans=[];let active=0,peak=0;
   f.media.renderer.renderVideo=async(plan,source,from,to,file,options)=>{

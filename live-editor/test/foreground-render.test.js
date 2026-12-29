@@ -17,6 +17,10 @@ test('long cold exports expand only on a measured encoder with enough CPU and me
   assert.equal(await foregroundRenderConcurrency({...plan,profile:{...plan.profile,encoder:{hardware:false}}},parts,{resources}),1);
   assert.equal(await foregroundRenderConcurrency({...plan,profile:{...plan.profile,encoder:{hardware:true,id:'h264_nvenc'}}},parts,{resources}),2);
   assert.equal(await foregroundRenderConcurrency(plan,parts.slice(0,2),{resources}),2);
+  for(const cores of [3,4]){
+    const sample=async()=>({cores,total:8*GiB,available:4*GiB});
+    assert.equal(await foregroundRenderConcurrency(plan,parts.slice(0,2),{resources:sample}),cores===3?1:2);
+  }
   for(const sample of [{cores:4,total:16*GiB,available:8*GiB},{cores:8,total:16*GiB,available:2*GiB}])
     assert.equal(await foregroundRenderConcurrency(plan,parts,{resources:async()=>sample}),2);
   assert.equal(await foregroundRenderConcurrency({...plan,profile:{...plan.profile,width:3840,height:2160}},parts,{resources:async()=>({cores:8,total:16*GiB,available:5*GiB})}),2);
