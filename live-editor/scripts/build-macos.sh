@@ -32,11 +32,8 @@ APP="$OUTPUT/菜播·录包机.app"
 CONTENTS="$APP/Contents"
 RESOURCES="$CONTENTS/Resources"
 mkdir -p "$CONTENTS/MacOS" "$RESOURCES/live-editor" "$RESOURCES/runtime/node" "$RESOURCES/runtime/ffmpeg" "$RESOURCES/licenses"
-# Some Xcode Swift drivers trap with a non-ASCII TMPDIR. Node tests still use
-# the canonical project directory; only the compiler uses macOS's temp root.
-SWIFT_FLAGS=(-swift-version 5 -O -j 1 -target arm64-apple-macos14.0 -module-cache-path "$ROOT/.tools/swift-module-cache")
-POWER_SOURCES=(live-editor/desktop-macos/ClosedLidLease.swift live-editor/desktop-macos/ClosedLidPower.swift live-editor/desktop-macos/ProcessOwnership.swift)
-TMPDIR=/private/tmp TMP=/private/tmp TEMP=/private/tmp xcrun swiftc "${SWIFT_FLAGS[@]}" -framework AppKit -framework WebKit -framework IOKit -framework ServiceManagement -framework Security -framework Network "${POWER_SOURCES[@]}" live-editor/desktop-macos/ClosedLidBetaPilot.swift live-editor/desktop-macos/ClosedLidController.swift live-editor/desktop-macos/Repair.swift live-editor/desktop-macos/Backend.swift live-editor/desktop-macos/App.swift -o "$CONTENTS/MacOS/CaiboDesktop"
+source live-editor/scripts/macos-swift.sh
+build_caibo_desktop "$CONTENTS/MacOS/CaiboDesktop"
 if [[ "$IDENTITY" != '-' ]]; then
   TMPDIR=/private/tmp TMP=/private/tmp TEMP=/private/tmp xcrun swiftc "${SWIFT_FLAGS[@]}" -framework IOKit -framework SystemConfiguration -framework Security "${POWER_SOURCES[@]}" live-editor/desktop-macos/ClosedLidPowerHelper.swift -o "$CONTENTS/MacOS/CaiboPowerHelper"
   mkdir -p "$CONTENTS/Library/LaunchDaemons"
