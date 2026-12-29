@@ -33,6 +33,8 @@ async function readMetadata(image) {
   return metadata
 }
 
+const rawXhs = /^https:\/\/sns-img-(?:bd|qc)\.xhscdn\.com\/[\w./-]+$/
+
 function sourceKey(urls, imageSource) {
   return imageSource
     ? JSON.stringify(['xhs', imageSource.width, imageSource.height, urls])
@@ -41,15 +43,20 @@ function sourceKey(urls, imageSource) {
 
 // A CDN can respond with HTTP 200 but send a placeholder or a verification
 // page. Check the media before caching so another original can still be tried.
-async function verifySource(data, url, source) {
-  const image = await readMetadata(sharp(data, inputOptions).timeout({ seconds: 30 }))
+async function verifySource(data, url, source, binary) {
+  const decoder = sharp(data, inputOptions).timeout({ seconds: 30 })
+  const image = await readMetadata(decoder)
   // An untransformed CDN key is the original source of truth. The note's
   // declared dimensions can differ from that file; other candidates must
   // prove they carry at least the same dimensions, including rotated images.
-  if (/^https:\/\/sns-img-(?:bd|qc)\.xhscdn\.com\/[\w./-]+$/.test(url)) return
+  if (!binary && rawXhs.test(url)) return image.mediaType
   const { width, height } = image.autoOrient
   if (width < source.width || height < source.height)
     throw new Error('图片来源只返回了缩略图，未取得原图。')
+  // A binary response has no declared image type. Decode before caching so
+  // a truncated file with a valid header can still fall back to another host.
+  if (binary) await decoder.resize(1, 1).toBuffer()
+  return image.mediaType
 }
 
 export async function compatibleImage(input, { imageFormat = 'auto', signal } = {}) {
@@ -140,9 +147,18 @@ export class MediaImages {
                 })
                 const type = response.headers['content-type'] || '',
                   total = Number(response.headers['content-length']) || 0
+                const finalUrl = response.url || url
+                const binary =
+                  type.split(';')[0].trim().toLowerCase() === 'application/octet-stream' &&
+                  rawXhs.test(url) &&
+                  rawXhs.test(finalUrl) &&
+                  [imageSource?.width, imageSource?.height].every(
+                    (n) => Number.isSafeInteger(n) && n > 0,
+                  )
                 if (
                   response.status !== 200 ||
-                  !/^image\/(?:jpe?g|png|webp|avif|gif|bmp|heic|heif)(?:;|$)/i.test(type) ||
+                  (!binary &&
+                    !/^image\/(?:jpe?g|png|webp|avif|gif|bmp|heic|heif)(?:;|$)/i.test(type)) ||
                   total > maxInputBytes
                 ) {
                   response.stream.destroy()
@@ -162,15 +178,13 @@ export class MediaImages {
                 if (!bytes || (total && bytes !== total))
                   throw new Error('图片未下载完整，请重试。')
                 const data = Buffer.concat(chunks)
-                if (imageSource)
-                  await this.conversions.run(
-                    () => verifySource(data, response.url || url, imageSource),
-                    {
-                      signal: active,
-                      owner,
-                    },
-                  )
-                return { data, type: type.split(';')[0] }
+                const mediaType = imageSource
+                  ? await this.conversions.run(
+                      () => verifySource(data, finalUrl, imageSource, binary),
+                      { signal: active, owner },
+                    )
+                  : type.split(';')[0]
+                return { data, type: mediaType }
               } catch (error) {
                 if (active.aborted || (imageSource && resourceError(error))) throw error
                 last = deadline?.aborted ? new Error('获取原图超时，请稍后重试。') : error

@@ -188,3 +188,56 @@ test('a redirect of a raw address to a small card cannot replace the original', 
   )
   assert.deepEqual((await images.download(stock, { imageSource })).data, full)
 })
+
+function binaryResponse(bytes, status = 200) {
+  const result = response(bytes, status)
+  result.headers['content-type'] = 'Application/Octet-Stream; charset=binary'
+  return result
+}
+
+test('XHS binary originals are inspected before caching and retain their actual media type', async (t) => {
+  const input = await sharp(await picture())
+    .png()
+    .toBuffer()
+  let calls = 0
+  const images = setup(t, async () => {
+    calls++
+    return binaryResponse(input)
+  })
+  const raw = await images.original([stock[0]], { imageSource })
+  assert.equal(raw.type, 'image/png')
+  const output = await images.download([stock[0]], { imageSource })
+  assert.equal(output.type, 'image/png')
+  assert.deepEqual(output.data, input)
+  assert.equal(calls, 1)
+  await assert.rejects(images.download([stock[0]]), /没有返回可处理的图片/)
+  await assert.rejects(images.download([stock[2]], { imageSource }), /没有返回可处理的图片/)
+  await assert.rejects(
+    images.download([stock[0] + '?size=small'], { imageSource }),
+    /没有返回可处理的图片/,
+  )
+})
+
+test('XHS binary responses skip HTML, SVG, partial and undersized files before accepting an original', async (t) => {
+  const input = await picture()
+  const invalid = [
+    binaryResponse(Buffer.from('<html>error</html>')),
+    binaryResponse(
+      Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="128" height="160"/>'),
+    ),
+    binaryResponse(input, 206),
+    binaryResponse(input.subarray(0, input.length - 20)),
+    binaryResponse(await picture(32, 40)),
+    { ...binaryResponse(input), url: 'https://sns-img-bd.xhscdn.com.example.org/' + key },
+  ]
+  for (const bad of invalid) {
+    const visited = []
+    const images = setup(t, async (url) => {
+      visited.push(url)
+      return url === stock[0] ? bad : binaryResponse(input)
+    })
+    const output = await images.download(stock, { imageSource })
+    assert.deepEqual(visited, stock.slice(0, 2))
+    assert.deepEqual(output.data, input)
+  }
+})
