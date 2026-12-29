@@ -1,12 +1,18 @@
 <script setup>
 import { ui } from '../../shared/ui-copy.js';
 
-import {ref,computed,watch,nextTick,onMounted,onBeforeUnmount} from 'vue';
+import {ref,shallowRef,triggerRef,computed,watch,nextTick,onMounted,onBeforeUnmount} from 'vue';
 const props=defineProps({rows:{type:Array,default:()=>[]},busy:Boolean,hasBefore:Boolean,hasAfter:Boolean,automatic:Boolean});
 const emit=defineEmits(['page','manual','time']);
-const box=ref(null),top=ref(0),height=ref(600),revision=ref(0),sizes=new Map(),nodes=new Map();
+const box=ref(null),top=ref(0),height=ref(600),nodes=new Map();
+const estimatedHeight=88;
+const sizes=shallowRef(new Map());
 const key=row=>`${row.type}:${row.id}`;
-const offsets=computed(()=>{revision.value;const out=[0];for(const row of props.rows)out.push(out.at(-1)+(sizes.get(key(row))||88));return out;});
+const offsets=computed(()=>{
+  const measured=sizes.value,out=[0];
+  for(const row of props.rows)out.push(out.at(-1)+(measured.get(key(row))||estimatedHeight));
+  return out;
+});
 function indexAt(y){const a=offsets.value;let l=0,r=props.rows.length;while(l<r){const m=(l+r)>>1;if(a[m+1]<=y)l=m+1;else r=m;}return Math.min(l,Math.max(0,props.rows.length-1));}
 const first=computed(()=>Math.max(0,indexAt(Math.max(0,top.value-32))-6));
 const last=computed(()=>Math.min(props.rows.length,indexAt(top.value+height.value)+8));
@@ -33,12 +39,22 @@ function page(direction){if(!props.busy)emit('page',direction);}
 function scroll(){const controlled=programmatic||programmaticTop!==null&&Math.abs((box.value?.scrollTop||0)-programmaticTop)<1,mayPage=!props.automatic&&!controlled;if(raf)return;raf=requestAnimationFrame(()=>{raf=0;top.value=box.value?.scrollTop||0;const row=props.rows[indexAt(top.value-32)];if(row&&!controlled)emit('time',row.time);if(mayPage){if(top.value<180&&props.hasBefore)page('before');else if(top.value+height.value>offsets.value.at(-1)-180&&props.hasAfter)page('after');}});}
 function manual(){navigationVersion++;programmaticTop=null;programmatic=false;emit('manual');}
 function bind(el,k){const old=nodes.get(k);if(old&&old!==el)observer?.unobserve(old);if(!el){nodes.delete(k);return;}nodes.set(k,el);observer?.observe(el);}
-watch(()=>props.rows,()=>{const live=new Set(props.rows.map(key));for(const k of sizes.keys())if(!live.has(k))sizes.delete(k);});
+watch(()=>props.rows,rows=>{
+  const live=new Set(rows.map(key));
+  for(const k of sizes.value.keys())if(!live.has(k))sizes.value.delete(k);
+});
 onMounted(()=>{
   observer=new ResizeObserver(entries=>{
-    const anchor=capture();let changed=false;
-    for(const entry of entries){if(entry.target===box.value){height.value=entry.contentRect.height;continue;}const k=entry.target.dataset.rowKey,h=entry.borderBoxSize?.[0]?.blockSize||entry.target.getBoundingClientRect().height;if(h>0&&Math.abs((sizes.get(k)||88)-h)>.5){sizes.set(k,h);changed=true;}}
-    if(changed){revision.value++;void restore(anchor);}
+    const anchor=capture(),measured=sizes.value;
+    let changed=false;
+    for(const entry of entries){
+      if(entry.target===box.value){height.value=entry.contentRect.height;continue;}
+      const k=entry.target.dataset.rowKey;
+      const h=entry.borderBoxSize?.[0]?.blockSize||entry.target.getBoundingClientRect().height;
+      if(h>0&&Math.abs((measured.get(k)||estimatedHeight)-h)>.5){measured.set(k,h);changed=true;}
+    }
+    // One invalidation for the entire batch, even when many rows resize.
+    if(changed){triggerRef(sizes);void restore(anchor);}
   });observer.observe(box.value);for(const el of nodes.values())observer.observe(el);
 });
 onBeforeUnmount(()=>{observer?.disconnect();cancelAnimationFrame(raf);});

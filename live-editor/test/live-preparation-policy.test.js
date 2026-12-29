@@ -213,7 +213,7 @@ test('preview, indexing or CPU pressure promptly interrupt paced work without ex
 test('measured warm Macs allow one paced hardware worker only when headroom is proven',async()=>{
   const f=fixture();Object.assign(f.resource,{source:'macos-native',cores:8,thermal:'fair'});
   const r=await f.ready();assert.equal(r.allowed,true);assert.equal(r.pace.mode,'hardware');assert.equal(r.pace.readRate,4);
-  f.resource.cpuUsage=.5;assert.equal((await f.evaluate()).reason,'thermal-warm');
+  f.resource.cpuUsage=.5;const busy=await f.evaluate();assert.equal(busy.reason,'cpu-busy');assert.equal(busy.allowed,false);
   f.resource.cpuUsage=null;assert.equal((await f.evaluate()).reason,'cpu-observation');
   f.resource.cpuUsage=.1;f.resource.availableMemoryBytes=2.8*GiB;assert.equal((await f.evaluate()).allowed,false);
   f.resource.availableMemoryBytes=5*GiB;f.resource.thermal='serious';assert.equal((await f.evaluate()).urgent,true);
@@ -459,7 +459,7 @@ test('a recent CPU sample during rest preserves the backlog but never overrides 
   for(const [load,keep] of [[.43,true],[.6,false]]){
     const f=continuous();await f.build();
     f.resource.cpuUsage=load;
-    const paused=await f.tick(10);assert.equal(paused.allowed,false);assert.equal(paused.reason,'thermal-warm');
+    const paused=await f.tick(10);assert.equal(paused.allowed,false);assert.equal(paused.reason,'cpu-busy');
     f.resource.cpuUsage=.20;assert.equal((await f.tick(4)).allowed,false);
     const allowed=await f.tick(1);
     assert.equal(allowed.allowed,true);assert.equal(!!allowed.catchUp,keep);

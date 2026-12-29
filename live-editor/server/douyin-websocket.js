@@ -2,7 +2,7 @@ import https from 'node:https';
 import {createHash,randomBytes} from 'node:crypto';
 import {douyinChatError} from './douyin-chat-status.js';
 
-export const MAX_WS_BYTES=8*1024*1024;
+const MAX_WS_BYTES=8*1024*1024;
 // RFC 6455 framing, without compression extensions. Douyin compresses the
 // protobuf payload itself. No dependency or browser cookie store is required.
 export class WebSocketFrames {

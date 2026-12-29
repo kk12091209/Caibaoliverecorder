@@ -1,44 +1,36 @@
-import { recordingSeamAliases, projectedEventTime } from '../shared/recording-seams.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { setImmediate as yieldTurn } from 'node:timers/promises';
-import { sourceStream, seekBase } from './source-stream.js';
-import { availableSegments, exportSegments, exportPictureSize, sourceExportPlan, copyOriginal, connectedClip, clipDecodeInput, clipPreroll } from './export-plan.js';
-import { copyFullAudio, audioSourceStream } from './export-audio.js';
+import { availableSegments, exportSegments, exportPictureSize, sourceExportPlan, copyOriginal, clipPreroll } from './export-plan.js';
 import { muxPreparedPair } from './prepared-pair.js';
-import { configureCooperation, renderAssisted, renderPreparedCpu, resumeCooperation } from './cooperative-encoding.js';
+import { configureCooperation, resumeCooperation } from './cooperative-encoding.js';
 import { canOverlap, ExportOverlap } from './export-overlap.js';
 import { commentWindows, repairCommentBlock } from './comment-patch.js';
-import { cachedVideoIndex, splitCachedVideo } from './cached-video-slice.js';
-import { sequenceEligible, renderRendezvous } from './render-sequence.js';
+import { sequenceEligible } from './render-sequence.js';
 import { mediaFailure } from './media-retry.js';
-import { automaticExtraWorkers, exportPower, foregroundRenderConcurrency, preparedCpuWorker } from './foreground-render-policy.js';
-import { renderAss } from './dense-ass.js';
+import { exportPower } from './foreground-render-policy.js';
 import { giftBlockSignature, renderGifts } from './gift-export.js';
-import { giftArtwork, giftSubtitles } from './gift-render.js';
-import { giftRange } from '../shared/gift-layout.js';
-import { PREPARED_REORDER, preparedVideoClock, frontIndexBytes, writeFrontIndex, preparedEncoderArguments, checkpointEncoderArguments, videoGeometryFilter, canCopyFullSource } from './export-encoding.js';
+import { PREPARED_REORDER, preparedMacGop, preparedEncoderArguments, checkpointEncoderArguments } from './export-encoding.js';
 import { clipFile } from './output-names.js';
 import { danmakuAssSize } from './danmaku-font.js';
-import { savedDanmakuStyle, normalizedDanmakuStyle, danmakuGeometry, danmakuDuration } from '../shared/danmaku-style.js';
-import { linkmicAss } from './linkmic.js';
-import { avatarBudgetExceeded, avatarFilter, radioBackdropFilter } from './linkmic-avatars.js';
+import { savedDanmakuStyle, normalizedDanmakuStyle, danmakuDuration } from '../shared/danmaku-style.js';
 import { hasLinkmicOverlay, isRadioStage } from '../shared/linkmic-labels.js';
 import { chatRate, validateChatRate } from './chat-rules.js';
 import { stableSourceFingerprint, stableSourceRangeStatus, codecHeaderSignature } from './source-range-identity.js';
 import { liveBlockSeconds, livePictureFits, liveRenderBlocks, liveMetadataReady, blockLinkmicEvents, liveLayoutWithinBudget } from './render-live-state.js';
 import { savedRecordingStyle, normalizedRecordingStyle, originalRecordingStyle, blockCameraEvents } from '../shared/recording-style.js';
-import { recordingLayoutFilter } from './recording-layout.js';
 import { savedHighlightStyle, normalizedHighlightStyle } from '../shared/highlight-style.js';
-import { customRow } from '../shared/custom-messages.js';
 import { messageEditsKey } from '../shared/message-edits.js';
-import { CPU_CHECKPOINT_SECONDS, presentationSegments, seamFramePhase, renderBlocks, preparationIntervals, splitForCache, frameSpan, balancedSpans, checkpointSpans, cleanCheckpointParts, completeMixedSources } from './render-timeline.js';
-import { hashRender, orderedLayout, placeLocalComments, legacyCommentPlacement, affectedSecond, editSecond, resumeBefore, layoutCommentsAsync, visibleComments, commentSignature, assertRenderActive } from './render-layout.js';
+import { CPU_CHECKPOINT_SECONDS, presentationSegments, seamFramePhase, renderBlocks, frameSpan, completeMixedSources } from './render-timeline.js';
+import { hashRender, legacyCommentPlacement, visibleComments, commentSignature, assertRenderActive } from './render-layout.js';
+import { layout } from './render-session-layout.js';
+import { renderVideo, renderSequence } from './render-video.js';
+import { prepareNext } from './render-preparation.js';
+import { foregroundParts, renderForegroundParts } from './render-foreground.js';
+import { audio, cleanVideos, mux } from './render-output.js';
 
-export {exportSegments} from './export-plan.js';
 export {
   CPU_CHECKPOINT_SECONDS, presentationSegments, seamFramePhase, renderBlocks,
-  splitForCache, frameSpan, balancedSpans, checkpointSpans,
+  frameSpan, balancedSpans, checkpointSpans,
   cleanCheckpointParts
 } from './render-timeline.js';
 export {
@@ -49,24 +41,6 @@ export {
 export const RENDER_VERSION = 11;
 export const DANMAKU_MOTION_VERSION = 2;
 export const CPU_EXPORT_ROUTE = 'cpu-chunks-v1';
-const concatPath = file => path.resolve(file).replace(/\\/g,'/').replace(/'/g,"'\\''");
-
-// Keep the row limit fixed across yields and any full rebuild.
-async function readLayoutRows(store,id,from,until,aliases,signal) {
-  const rows=[];
-  let cursor=from;
-  while(cursor<until) {
-    assertRenderActive(signal);
-    const batch=store.all(`SELECT d.rowid AS rowid,d.*,COALESCE(f.reason='lottery',0) AS lottery,
-      COALESCE(f.reason IN ('length','repeat'),0) AS policyFiltered
-      FROM danmaku d LEFT JOIN danmaku_filters f ON f.message=d.id WHERE d.session=? AND d.rowid>? AND d.rowid<=? ORDER BY d.rowid LIMIT 2048`,id,cursor,until);
-    if(!batch.length)break;
-    if(aliases?.size)for(const row of batch)row.time=projectedEventTime(aliases,row.source,row.time);
-    rows.push(...batch);cursor=batch.at(-1).rowid;await yieldTurn();
-  }
-  return rows;
-}
-
 export class RenderPipeline {
   constructor(media, assText, {blockSeconds=60}={}) {
     this.media=media;this.store=media.store;this.assText=assText;this.blockSeconds=blockSeconds;
@@ -85,109 +59,8 @@ export class RenderPipeline {
     }else this.preparationPlans.delete(id);
     this.media.idlePolicy?.reset(id);
   }
-  async layout(id,signal,rate=chatRate(this.store),geometry={}) {
-    const {customMessages=[],messageEdits={},legacyPlacement,...rest}=geometry;
-    if(legacyPlacement)return this.capturedLayout(id,signal,rate,geometry);
-    // Compute the unchanged recorded timeline once. Edits live on top of
-    // that timeline, independently of which revision was previewed last.
-    const work=this.lastLayoutWork;
-    const marks=rest.highlighted?[...rest.highlighted]:[];
-    const base=await this.capturedLayout(id,signal,rate,marks.length?{...rest,highlighted:[]}:rest);
-    const ids=[...new Set([...Object.keys(messageEdits),...marks])];
-    if(!ids.length&&!customMessages.length)return base;
-    const previous=this.localLayouts.get(base);
-    const key=JSON.stringify([messageEdits,customMessages,marks]);
-    if(previous?.key===key)return previous.messages;
-    const revision=this.store.layoutVersion?.(id),external=this.store.get('PRAGMA data_version').data_version;
-    const originals=new Map(ids.length?this.store.all(
-      'SELECT d.id,d.text FROM json_each(?) i CROSS JOIN danmaku d ON d.id=i.value WHERE d.session=?',
-      JSON.stringify(ids),id).map(m=>[m.id,m.text]):[]);
-    const messages=await placeLocalComments(base,geometry,originals,signal);
-    if(revision!==this.store.layoutVersion?.(id)||external!==this.store.get('PRAGMA data_version').data_version)
-      throw Object.assign(new Error('弹幕规则已更新，请重试。'),{code:'PREP_STALE'});
-    if(!this.store.db?.isTransaction){
-      this.localLayouts.set(base,{key,messages});
-      if(base!==messages)this.originalLayouts.set(messages,base);
-    }
-    const previousWork=work===this.lastLayoutWork?{readRows:0,laidOut:0,incremental:false}:this.lastLayoutWork;
-    this.lastLayoutWork={...previousWork,readRows:previousWork.readRows+originals.size,
-      laidOut:previousWork.laidOut+originals.size+customMessages.length,total:messages.length};
-    return messages;
-  }
-  async capturedLayout(id,signal,rate,geometry) {
-    validateChatRate(rate);
-    await this.store.chatRules?.prepare(id);
-    const revision=this.store.layoutVersion?.(id), external=this.store.get('PRAGMA data_version').data_version;
-    const aliases=this.store.seamSessions?.has(id) ? recordingSeamAliases(this.store.sources(id)) : null;
-    const {highlighted,messageEdits,...style}=geometry;
-    const signature=JSON.stringify([revision,external,rate,style,!!highlighted,...(aliases??[])]),cached=this.layouts.get(id);
-    const edits=JSON.stringify([highlighted instanceof Set ? [...highlighted] : highlighted??[],messageEdits??{}]);
-    const inTransaction=this.store.db?.isTransaction;
-    const match=!inTransaction && revision!==undefined && cached?.signature===signature;
-    const same=match && cached.edits===edits;
-    // Capture before yielding. An append while we are laying out an older
-    // range must be seen on the next call. Writes in other rooms are irrelevant.
-    const appends=this.store.layoutAppends?.(id);
-    const unchanged=match && appends!==undefined && appends===cached.appends;
-    if(same && unchanged)return cached.messages;
-    const stamp=this.store.get('SELECT COALESCE(MAX(rowid),0) AS last FROM danmaku WHERE session=?',id);
-    const readRows=from=>readLayoutRows(this.store,id,from,stamp.last,aliases,signal);
-    const previous=same ? cached.stamp : null;
-    if (previous && stamp.last===previous.last) {
-      const {count}=this.store.get('SELECT COUNT(*) AS count FROM danmaku WHERE session=?',id);
-      if (count===previous.count) {
-        cached.appends=appends;
-        return cached.messages;
-      }
-    }
-    // Seam aliases may project a later source into an earlier second.
-    const replay=second=>!geometry.customMessages?.length && !aliases?.size && Number.isFinite(second)
-      ? resumeBefore(this.store,id,cached,second,stamp.last) : null;
-    let incremental=!!previous && stamp.last>previous.last,rows,resume;
-    if(incremental){
-      rows=await readRows(previous.last);
-      const delta=appends-cached.appends;
-      if(delta!==rows.length || this.store.layoutAppends?.(id)!==appends){
-        const prefix=this.store.get('SELECT COUNT(*) AS count FROM danmaku WHERE session=? AND rowid<=?',id,previous.last);
-        incremental=prefix.count===previous.count;
-      }
-      if(incremental){
-        stamp.count=previous.count+rows.length;
-        const second=affectedSecond(rows,cached.state.lastInput);
-        if(Number.isFinite(second)){resume=replay(second);incremental=false;}
-      }
-    }else if(unchanged && !same && !aliases?.size && cached.messages.length>=2048 && stamp.last===cached.stamp.last){
-      resume=replay(editSecond(this.store,id,cached.edits,edits));
-      if(resume)stamp.count=cached.stamp.count;
-    }
-    let fetched;
-    if(resume){
-      const tail=await readRows(resume.first-1);
-      fetched=(rows?.length??0)+tail.length;
-      rows=tail.filter(m=>m.time>=resume.second);
-    }
-    else if(!incremental){ rows=await readRows(0);stamp.count=rows.length; }
-    const state=resume?.state??(incremental?{...cached.state,active:cached.state.active.slice(),rowUses:cached.state.rowUses.slice()}:{});
-    // Custom rows belong to the submitted edit. Keep them out of SQLite's
-    // append cursor and only insert them on a full layout, never twice.
-    if (!incremental && geometry.customMessages?.length) rows.push(...geometry.customMessages.map(customRow));
-    const added=await layoutCommentsAsync(rows,{rate,...geometry,signal,state});
-    assertRenderActive(signal);
-    if(revision!==this.store.layoutVersion?.(id)||external!==this.store.get('PRAGMA data_version').data_version)throw Object.assign(new Error('弹幕规则已更新，请重试。'),{code:'PREP_STALE'});
-    let messages=incremental?cached.messages.concat(added):added;
-    if(resume){
-      messages=cached.messages.slice(0,resume.from);
-      for(const m of added)messages.push(m);
-    }
-    orderedLayout(messages);
-    this.lastLayoutWork={incremental,readRows:fetched??rows.length,laidOut:added.length,total:messages.length,...(resume?{reused:resume.from}:{})};
-
-    // SQLite triggers run before a potential rollback. Never make a
-    // checkpoint out of the contents of an open local transaction.
-    if(inTransaction || this.store.db?.isTransaction) return messages;
-    this.layouts.delete(id);this.layouts.set(id,{signature,edits,messages,stamp,state,appends});
-    while(this.layouts.size>2)this.layouts.delete(this.layouts.keys().next().value);
-    return messages;
+  layout(id, signal, rate, geometry) {
+    return layout(this, id, signal, rate, geometry);
   }
   async encoder(options={}) {
     try{return await this.media.selectExportEncoder(options);}
@@ -261,15 +134,19 @@ export class RenderPipeline {
     if(snapshot.mode!=='clean')profile.danmakuMotion=DANMAKU_MOTION_VERSION;
     if(cameraEvents.length)profile.recordingStyle=recordingStyle;
     let profileHash=hashRender(profile),candidates;
-    if(!options.cpuCheckpoints&&snapshot.mode!=='clean'&&selected.id==='libx264'&&selected.hardware===false){
+    const software=selected.id==='libx264'&&selected.hardware===false;
+    const gopFrames=preparedMacGop(profile);
+    if(!options.cpuCheckpoints&&snapshot.mode!=='clean'&&(software||gopFrames)){
       // A pre-upgrade cache or interrupted job keeps its exact AVC profile.
       // A candidate only selects the format. Every lease still has to match
       // the source bytes, style and comment layout before any frame is used.
       const recovery=snapshot.processingRecovery?.route==='prepared-v9'?snapshot.processingRecovery:null;
       if(!recovery)candidates=await this.media.renderCache?.candidateBlocks?.(id,profileHash);
-      if(recovery?recovery.reorderFrames===PREPARED_REORDER:!candidates?.size){
-        profile.arguments=preparedEncoderArguments(selected,threads,{compact:true});
-        profile.reorderFrames=PREPARED_REORDER;
+      const resumeCompact=software?recovery?.reorderFrames===PREPARED_REORDER:recovery?.gopFrames===gopFrames;
+      if(recovery?resumeCompact:!candidates?.size){
+        profile.arguments=preparedEncoderArguments(selected,threads,{compact:software,gopFrames});
+        if(software)profile.reorderFrames=PREPARED_REORDER;
+        else profile.gopFrames=gopFrames;
         profileHash=hashRender(profile);
         candidates=undefined;
       }
@@ -348,159 +225,11 @@ export class RenderPipeline {
     this.encodedInfo.set(file,info);while(this.encodedInfo.size>512)this.encodedInfo.delete(this.encodedInfo.keys().next().value);
     return info;
   }
-  async renderVideo(plan,source,from,to,file,options={}) {
-    try{return (await this.renderSequence(plan,source,[{from,to,file}],options))[0];}
-    catch(error){
-      if(error.giftStripFailed&&!options.disableGiftStrip){
-        this.media.assertExportActive?.();assertRenderActive(options.signal);
-        // Optional FFmpeg filters may be absent in a custom build.
-        return this.renderVideo(plan,source,from,to,file,{...options,disableGiftStrip:true});
-      }
-      // An oversized artwork graph is local to this interval, never evidence
-      // that the encoder failed. Keep the parent cache key and both neighbors.
-      if(!plan.gifts||plan.cleanVideo||error.code!=='EXPORT_OVERLAY_EXPRESSION'||to-from<=2)throw error;
-      this.media.assertExportActive?.();assertRenderActive(options.signal);
-      if(this.media.closed)throw error;
-      return this.renderGiftSlices(plan,source,from,to,file,options);
-    }
+  renderVideo(plan, source, from, to, file, options) {
+    return renderVideo(this, plan, source, from, to, file, options);
   }
-  async renderGiftSlices(plan,source,from,to,file,options) {
-    const m=this.media,fps=plan.profile.fps,span=frameSpan(from,to,fps);
-    const cut=span.from+Math.floor(span.frames/2)/fps;
-    const operation=m.exportContext?.getStore();
-    if(operation)operation.splits=(operation.splits||0)+1;
-    const work=await m.temporaryDirectory('bili-export-',plan.id);
-    const files=[path.join(work,'a.mp4'),path.join(work,'b.mp4')];
-    try{
-      const first=await this.renderVideo(plan,source,from,cut,files[0],options);
-      const second=await this.renderVideo(plan,source,cut,to,files[1],options);
-      if(!first.encodingSignature||first.encodingSignature!==second.encodingSignature)
-        throw Object.assign(new Error('礼物分段的编码信息不同。'),{code:'PREP_INCOMPATIBLE'});
-      const list="ffconcat version 1.0\nfile a.mp4\nduration "+frameSpan(from,cut,fps).duration+"\nfile b.mp4\n";
-      await fs.writeFile(path.join(work,'slices.txt'),list);
-      await m.process(['-copyts','-f','concat','-safe','1','-auto_convert','0','-i','slices.txt','-map','0:v:0','-an',
-        '-c:v','copy','-video_track_timescale','60000','-movie_timescale','60000','-y',file],
-      {cwd:work,signal:options.signal,background:options.background,stage:'mux'});
-      const info=await m.probe(file,options);
-      if(info.frames!==span.frames||info.audioStreams!==0||info.encodingSignature!==first.encodingSignature||
-         !Number.isFinite(info.startTime)||Math.abs(info.startTime)>.00001||
-         !Number.isFinite(info.duration)||Math.abs(info.duration-span.duration)>.00002)
-        throw Object.assign(new Error('礼物分段合并后帧数、时长或编码不一致。'),{code:'PREP_INCOMPATIBLE'});
-      this.encodedInfo.set(file,info);return info;
-    }finally{
-      for(const piece of files)this.encodedInfo.delete(piece);
-      await m.temporaryWorkspaces.finish(work);
-    }
-  }
-  async renderSequence(plan,source,parts,options={}) {
-    const m=this.media,fps=plan.profile.fps,spans=parts.map(p=>frameSpan(p.from,p.to,fps));
-    const span=frameSpan(parts[0].from,parts.at(-1).to,fps);
-    if(!span.frames||spans.some(s=>!s.frames))throw new Error('选段不足一帧。');
-    const sourceInfo=source.id===plan.sources[0].id?plan.info:await m.probeSource(source,span.from,{...options,...(plan.live?{fresh:true}:{})});
-    if(!livePictureFits(plan.live?.pace,sourceInfo,plan.profile))
-      throw Object.assign(new Error('新来源的画面超出录制时处理预算。'),{code:'PREP_PICTURE_BUDGET'});
-    const readTo=Math.min(span.to,options.readTo??span.to);
-    const input=clipDecodeInput(this.store,plan.sources,[{source,from:span.from,to:readTo}],sourceInfo);
-    const {base}=input;
-    const workDir=await m.temporaryDirectory('bili-export-',plan.id);
-    try {
-      assertRenderActive(options.signal);
-      const events=plan.cleanVideo?[]:visibleComments(plan.layout,plan.snapshot,span.from,span.to);
-      const fontDirectory=plan.cleanVideo?null:await m.fonts.stage(plan.font,workDir);
-      const fonts=fontDirectory?':fontsdir='+fontDirectory:'';
-      const {width,height,danmakuStyle}=plan.profile;
-      const gifts=plan.cleanVideo?null:plan.gifts;
-      const window={from:span.from,to:span.to,fps:options.disableGiftStrip?undefined:fps,fontScale:gifts?.style.appearanceVersion?danmakuAssSize(1,plan.font):1};
-      const lettering=gifts?giftSubtitles(gifts.track,width,height,gifts.style,window):'';
-      const artwork=gifts?await giftArtwork(gifts.track,gifts.icons,width,height,gifts.style,workDir,window):'';
-      // Image-backed Super Chats need a lettering pass above the image. The
-      // common icon-only case uses one libass pass for chat and gift text.
-      const top=lettering&&giftRange(gifts.track,span.from,span.to).some(segment=>segment.items.some(item=>
-        item.entry.type==='sc'&&(gifts.style.backgroundKey||gifts.style.tiers?.[item.tier]?.background)));
-      if(top)await fs.writeFile(path.join(workDir,'gift.ass'),this.assText([],width,height,plan.font,danmakuStyle)+lettering);
-      const subtitles=events.length||(!top&&lettering);
-      if(subtitles)await fs.writeFile(path.join(workDir,'part-0.ass'),this.assText(events,width,height,plan.font,danmakuStyle)+(top?'':lettering));
-      const geometry=recordingLayoutFilter(blockCameraEvents(plan.cameraEvents,source.id,span.from,span.to),plan.recordingStyle??originalRecordingStyle(),plan.profile.width,plan.profile.height,
-        {sourceWidth:sourceInfo.width,sourceHeight:sourceInfo.height,from:span.from,to:span.to,fallback:videoGeometryFilter(sourceInfo,plan.profile.width,plan.profile.height)||'null'});
-      const labels=(plan.linkmicEvents||[]).filter(e=>e.source===source.id&&e.time<span.to&&e.end>span.from&&hasLinkmicOverlay(e));
-      const backdrop=radioBackdropFilter(labels,{from:span.from,to:span.to});
-      if(labels.length)await fs.writeFile(path.join(workDir,'names.ass'),linkmicAss(labels,plan.profile.width,plan.profile.height,{from:span.from,to:span.to,sourceWidth:sourceInfo.width,sourceHeight:sourceInfo.height}));
-      const cards=await avatarFilter(this.store,labels,plan.profile.width,plan.profile.height,workDir,{from:span.from,to:span.to,sourceWidth:sourceInfo.width,sourceHeight:sourceInfo.height});
-      const phase=seamFramePhase(plan.sources,source,fps);
-      const phasing=Math.abs(phase)>.000001?[`settb=AVTB`,`setpts=PTS+(${phase})/TB`]:[];
-      const before=[`setpts=PTS+${base}/TB`,geometry,backdrop,...phasing,'format=yuv420p',`tpad=stop_mode=clone:stop_duration=${plan.cleanVideo?Math.max(.1,2/fps):.1}`,`fps=fps=${fps}:start_time=${span.from}:round=near`].filter(Boolean).join(',');
-      const ass=subtitles?'ass=part-0.ass'+fonts:'';
-      const after=[cards,labels.length?'ass=names.ass':'',`trim=start=${span.from}:end=${span.to}`,'setpts=PTS-STARTPTS'].filter(Boolean).join(',');
-      const chain=[before,ass,artwork,top?'ass=gift.ass'+fonts:'',after].filter(Boolean).join(',');
-      const pace=plan.live?.pace;
-      const threads=String(options.assisted||pace?1:m.idlePolicy?.threads||2);
-      // Limit only input and filter scheduling. Do not change the output
-      // encoder arguments or the key used for the post-stop cache lookup.
-      const inputRate=pace?['-readrate',String(pace.readRate)]:[];
-      let frames=0;const cuts=spans.slice(0,-1).map(s=>(frames+=s.frames));
-      // These are local intermediate blocks, read by seeking. Faststart only
-      // belongs on the final user MP4; moving every block's mdat adds I/O.
-      const reorder=plan.profile.reorderFrames||0;
-      // Small AVC sources without input reordering can feed x264 from
-      // one decoder. Leave filter and encoder thread budgets unchanged.
-      const simpleInput=reorder&&sourceInfo.codec==='h264'&&sourceInfo.pixelFormat==='yuv420p'&&
-        sourceInfo.bFrames===0&&sourceInfo.fps<=30&&sourceInfo.width*sourceInfo.height<=1280*720&&width*height<=1280*720;
-      // x264 omits decode preroll on a standalone single-frame clip.
-      // Restore only that missing DTS lead in encoder ticks. The segment
-      // muxer must also leave the first block's negative DTS untouched.
-      const tiny=reorder&&span.frames<=reorder?['-bsf:v','setts=pts=PTS:dts=N-'+reorder]:[];
-      const output=parts.length===1?[...tiny,...(options.streamable?['-movflags','+faststart']:[]),'-y',parts[0].file]:
-        [...(reorder?['-avoid_negative_ts','disabled']:[]),'-force_key_frames',cuts.map(n=>String(n/fps)).join(','),'-f','segment','-segment_frames',cuts.join(','),'-reset_timestamps','1',
-          '-segment_format','mp4','-segment_format_options','video_track_timescale=60000:movie_timescale=60000','-y','sequence-%d.mp4'];
-      const parallel=ass && !lettering && !artwork && plan.profile.encoder?.hardware && !plan.live && !plan.automatic && source.closed===2 &&
-        !labels.length && geometry==='null' && sourceInfo.pixelFormat==='yuv420p' && !phasing.length;
-      const simpleGift=!!(artwork&&lettering&&!top&&source.closed===2&&!plan.live&&(plan.preparing||plan.fullExport)&&
-        !labels.length&&geometry==='null'&&!phasing.length&&sourceInfo.pixelFormat==='yuv420p');
-      const spec=parallel ? {before,ass,after,events,from:span.from,to:span.to,fps,signal:options.signal,
-        fullSource:plan.fullExport && !options.background ? sourceInfo : undefined,
-        encoder:plan.profile.encoder,width:plan.profile.width,height:plan.profile.height,
-        size:danmakuGeometry(plan.profile.height,plan.profile.danmakuStyle).size}
-        : simpleGift?{giftLayer:true,fullSource:sourceInfo,encoder:plan.profile.encoder,width,height,fps,signal:options.signal}:null;
-      const encode=(graph,parallelAss,assTool)=>{
-        assertRenderActive(options.signal);
-        const filters=graph ? [...graph,'-map','[danmaku]','-an'] : ['-map','0:v:0','-an','-filter_threads',threads,'-vf',chain];
-        const timing=m.exportContext?.getStore()||m.preparationContext?.getStore();
-        if(assTool&&simpleGift&&timing)timing.iconRendererCalls=(timing.iconRendererCalls||0)+1;
-        // Only a whole unit has a useful completion estimate. A repaired
-        // window or a split gift overlay is not the end of its parent.
-        const whole=plan.live&&timing?.onLiveFrames&&parts.length===1&&
-          span.duration===liveBlockSeconds(plan.live.pace,this.blockSeconds,plan.live.blockSeconds===30);
-        const onFrame=whole?frames=>timing.onLiveFrames(frames,span.frames):undefined;
-        // A half-second progress interval can miss the last usable sample
-        // before stop. Only paced live CPU work needs more frequent reports.
-        const report=whole&&pace?.mode==='software'?['-stats_period','0.1']:[];
-        if(timing?.onLiveFrames)timing.onLiveFrames(0,span.frames);
-        return m.processExportVideo(['-copyts','-fflags','+genpts','-threads',simpleInput?'1':threads,...inputRate,...report,'-f','flv','-i','pipe:0',...filters,
-          ...(options.assisted?.arguments??plan.profile.arguments),'-frames:v',String(span.frames),'-r',String(fps),...output],
-        {cwd:workDir,parallelAss,assTool,onFrame,input:input.open(options.signal),signal:options.signal,background:options.background,stage:'render'});
-      };
-      const render=options.assisted?encode(undefined,undefined,options.assisted.tool):renderAss(m,spec,encode);
-      await render.catch(error=>{
-        if(artwork.startsWith('null[base0];')&&!m.closed&&!options.signal?.aborted&&mediaFailure(error)==='stop'&&
-          !['MEDIA_STALLED','EXPORT_CANCELLED','PREP_CANCELLED','ABORT_ERR'].includes(error.code)&&error.name!=='AbortError')error.giftStripFailed=true;
-        throw error;
-      });
-      assertRenderActive(options.signal);
-      const infos=[];let signature;
-      for(let i=0;i<parts.length;i++){
-        const file=parts.length===1?parts[i].file:path.join(workDir,`sequence-${i}.mp4`),info=await m.probe(file,options);
-        const invalidClock=reorder?!preparedVideoClock(info,spans[i].frames,fps,reorder):
-          (parts.length>1||plan.cpuCheckpoints||plan.live?.pace)&&(!Number.isFinite(info.startTime)||Math.abs(info.startTime)>.00001||!Number.isFinite(info.duration)||Math.abs(info.duration-spans[i].duration)>.00002);
-        if(info.codec!=='h264'||info.audioStreams!==0||info.frames!==spans[i].frames||!info.encodingSignature||signature&&signature!==info.encodingSignature||invalidClock||
-          (parts.length>1||plan.live?.pace)&&info.bFrames!==reorder)throw new Error('连续分块视频的帧数、时间或编码信息不完整。'+JSON.stringify({block:i,expected:spans[i],actual:info}));
-        signature=info.encodingSignature;infos.push(info);
-      }
-      for(let i=0;i<parts.length;i++){
-        if(parts.length>1)await fs.rename(path.join(workDir,`sequence-${i}.mp4`),parts[i].file);
-        this.encodedInfo.set(parts[i].file,infos[i]);
-      }
-      return infos;
-    }finally{await m.temporaryWorkspaces.finish(workDir);}
+  renderSequence(plan, source, parts, options) {
+    return renderSequence(this, plan, source, parts, options);
   }
   sequenceAllowed(plan,parts){
     if(plan.gifts||this.media.sequenceRendering===false||!sequenceEligible(plan,parts)||!this.store.all)return false;
@@ -602,564 +331,23 @@ export class RenderPipeline {
     }
     return {...lease,spec,...(patch?{patch}:{})};
   }
-  async prepareNext(id,{signal,onProgress,live,automatic,ranges}={}) {
-    assertRenderActive(signal);
-    const empty={done:true,preparedSeconds:0,totalSeconds:0,bytes:0};
-    if(ranges && !ranges.some(range=>range.selected!==false)){
-      this.preparationPlans.delete(id);return empty;
-    }
-    const operation={sessionId:id},leases=[];this.operations.add(operation);
-    try {
-      const plan=await this.describe(id,this.store.edit(id),null,{signal,background:true,live,ranges});
-      if(!plan.profile&&plan.waiting)return {done:false,preparedSeconds:0,totalSeconds:(plan.allBlocks||[]).reduce((sum,b)=>sum+(b.endMs-b.startMs)/1000,0),bytes:0,waiting:plan.waiting,live:true,retryAfterMs:plan.retryAfterMs||10000,...(plan.waiting==='tail'&&plan.nextEligibleAt!==undefined?{nextEligibleAt:plan.nextEligibleAt}:{})};
-      if(ranges && !plan.blocks.length){this.preparationPlans.delete(id);return empty;}
-      plan.preparing=true;operation.plan=plan;
-      const seconds=block=>frameSpan(block.startMs/1000,block.endMs/1000,plan.profile?.fps).duration;
-      const totalSeconds=(plan.allBlocks||plan.blocks).reduce((sum,b)=>sum+seconds(b),0);
-      const cache=this.media.renderCache;
-      let state=this.preparationPlans.get(id);
-      // With no eviction budget, a closed recording needs one inventory and
-      // one final proof. Each newly encoded range still verifies its own source,
-      // layout and cache lease before publication.
-      const incremental=!live&&cache.maxBytes===Infinity;
-      const intervals=preparationIntervals(plan,!!ranges);
-      const scope=ranges?hashRender(intervals.map(({source,from,to})=>[source.id,from,to])):null;
-      const sourceShape=incremental?hashRender(plan.sources.map(s=>[s.id,s.path,s.start,s.duration,s.pos,s.closed,s.header,s.seamToNext])):null;
-      const resume=incremental&&state?.missing.length&&state.scope===scope&&state.sourceShape===sourceShape&&state.layout===plan.layout&&state.revision===cache.revision;
-      const fingerprints=resume?state.fingerprints:[],inventory=new Map();
-      if(live){
-        // Use the exact per-block overlay key including seam phases, late
-        // comments and gift artwork. Never hash the same whole timeline again.
-        let turn=performance.now();
-        for(const block of plan.blocks){
-          if(performance.now()-turn>6){await yieldTurn();turn=performance.now();}
-          assertRenderActive(signal);
-          const span=frameSpan(block.startMs/1000,block.endMs/1000,plan.profile.fps);
-          const pixels=await this.blockPixels(plan,block,span);
-          block.progressStamp=hashRender([block.source.id,block.startMs,block.endMs,block.progressStamp,pixels]);
-          fingerprints.push(block.progressStamp);
-        }
-      }else if(!resume){
-        const bySource=!ranges&&intervals.length&&plan.blocks.length>1?Map.groupBy(plan.blocks,b=>b.source.id):null;
-        for(const {source,from,to} of intervals){
-          assertRenderActive(signal);
-          const children=bySource?.get(source.id)?.map(block=>({block,...frameSpan(block.startMs/1000,block.endMs/1000,plan.profile?.fps)}));
-          fingerprints.push(await this.sourceFingerprint(source,from,to,children));
-          if(children)for(const child of children)if(child.fingerprint)inventory.set(child.block,child.fingerprint);
-        }
-      }
-      const signature=live?hashRender(['live',scope,plan.profileHash,fingerprints]):
-        hashRender([scope,plan.profileHash,[...plan.snapshot.excluded].sort(),plan.snapshot.filterLottery,
-          plan.linkmicEvents,fingerprints,null,this.blockSeconds,plan.cameraEvents,plan.gifts?.stamp]);
-      const pinReady=async entries=>{
-        const unavailable=new Set();
-        for(const ready of entries) {
-          assertRenderActive(signal);const lease=await cache.acquire(ready.spec);
-          if(lease)leases.push(lease);
-          else unavailable.add(ready);
-        }
-        if(unavailable.size){
-          state.ready=state.ready.filter(ready=>!unavailable.has(ready));
-          for(const ready of unavailable){state.missing.push(ready.block);state.preparedSeconds-=seconds(ready.block);state.bytes-=ready.bytes;}
-        }
-      };
-      // A growing source never reports "done". Its previous verified rows
-      // are provisional scheduling hints only. Audit one old range per turn
-      // and always verify new candidates, writes and the entire final export.
-      const previous=live&&state?.live&&state.revision===cache.revision?state:null;
-      const audit=previous?.ready.length?previous.ready[previous.cursor%previous.ready.length]:null;
-      if(audit){
-        const {block,spec}=audit,span=frameSpan(block.startMs/1000,block.endMs/1000,plan.profile.fps);
-        if(await this.sourceFingerprint(block.source,span.from,span.to)!==spec.sourceFingerprint)state=null;
-      }
-      let deferredReady;
-      if(!state||state.signature!==signature||state.sourceShape!==sourceShape||(!live&&state.layout!==plan.layout)||state.revision!==cache.revision) {
-        const retained=state&&previous?new Map(previous.ready.map(row=>[row.block.progressStamp,row])):null;
-        state={signature,scope,sourceShape,fingerprints,layout:plan.layout,preparedSeconds:0,totalSeconds,bytes:0,missing:[],ready:[],
-          ...(live?{live:true,cursor:previous?.cursor??0}:{})};
-        const candidates=live?await cache.candidateBlocks?.(id,plan.profileHash):null;
-        for(const block of plan.blocks) {
-          assertRenderActive(signal);
-          const prior=block.progressStamp&&retained?.get(block.progressStamp);
-          if(prior&&prior.spec.profileHash===plan.profileHash){
-            state.preparedSeconds+=seconds(block);state.bytes+=prior.bytes;state.ready.push({...prior,block});
-            continue;
-          }
-          if(candidates&&!candidates.has(block.source.id+':'+block.startMs+':'+block.endMs)){
-            state.missing.push(block);continue;
-          }
-          const spec=await this.spec(plan,block,inventory.get(block)),lease=await cache.acquire(spec);
-          if(lease){state.preparedSeconds+=seconds(block);state.bytes+=lease.bytes;leases.push(lease);state.ready.push({block,spec,bytes:lease.bytes});}
-          else state.missing.push(block);
-        }
-        if(retained)await pinReady(state.ready.filter(r=>retained.get(r.block.progressStamp)?.spec===r.spec&&
-          (cache.maxBytes!==Infinity||r.spec===audit?.spec)));
-        state.revision=cache.revision;this.preparationPlans.delete(id);this.preparationPlans.set(id,state);
-        while(this.preparationPlans.size>2)this.preparationPlans.delete(this.preparationPlans.keys().next().value);
-      } else if(resume)deferredReady=state.ready.length;
-      else await pinReady(live&&cache.maxBytes===Infinity?(audit?[audit]:[]):state.ready);
-      if(live&&audit){
-        // Freeze the size of a sweep. Newly appended blocks must not cause
-        // the audit cursor to follow the newest minute forever.
-        const limit=previous.auditLimit||previous.ready.length;
-        state.cursor=state.cursor+1<limit?state.cursor+1:0;
-        state.auditLimit=state.cursor?limit:0;
-      }
-      // A new block can reuse layout only after checking the full input
-      // stamp. Do not keep large timelines alive under memory pressure.
-      if(!live&&plan.gifts)state.giftPlan=new WeakRef(plan.gifts);
-      const report=()=>({preparedSeconds:state.preparedSeconds,totalSeconds,bytes:state.bytes});
-      onProgress?.(report());
-      const beforeBatch=state.preparedSeconds;
-      if(state.missing.length) {
-        const media=this.media,policy=media.idlePolicy,decision=live||(automatic&&media.isRecording?.())?{concurrency:1,reason:'live-recording'}:policy?await policy.choose(id,signature,plan,state.missing,cache):{concurrency:1};
-        const timing=media.preparationContext?.getStore();if(timing)timing.policy={...decision,...(plan.live?.pace??{})};
-        let batch=state.missing.slice(0,decision.concurrency);
-        const adjacent=state.missing.slice(0,2).map(b=>({...b,from:b.startMs/1000,to:b.endMs/1000}));
-        const sequenceBytes=adjacent.reduce((sum,p)=>sum+Math.ceil((p.to-p.from)*2*1024**2),0);
-        const cacheUsed=cache.maxBytes===Infinity?0:[...(cache.entries?.values()||[])].reduce((sum,e)=>sum+e.bytes,0);
-        if(!live&&!automatic&&decision.concurrency===1&&!['last-block','cache-budget','disk-pressure','memory-pressure','small-device','resources-unavailable'].includes(decision.reason)&&
-          this.sequenceAllowed(plan,adjacent)&&cacheUsed+(cache.reserved||0)+sequenceBytes<=cache.maxBytes)batch=state.missing.slice(0,2);
-        operation.blocks=batch;
-        const started=performance.now();
-        const waitBefore=Object.values(timing?.stages||{}).reduce((sum,stage)=>sum+stage.waitMs,0);
-        const run=async(blocks,capacity)=>{
-          const revision=cache.revision,controller=new AbortController(),batchSignal=signal?AbortSignal.any([signal,controller.signal]):controller.signal;
-          let firstError;
-          const work=async()=>{
-            // Acquire protects disk reservations and finished-block leases.
-            // Abort siblings on error, but never release their workspaces or
-            // current-plan pins before every child process has actually closed.
-            const parts=blocks.map(b=>({...b,from:b.startMs/1000,to:b.endMs/1000}));
-            const sequence=capacity===1&&this.sequenceAllowed(plan,parts)?renderRendezvous(parts.length,async(files,signal)=>{
-              const selected=parts.flatMap((p,i)=>files[i]?[{...p,file:files[i]}]:[]);
-              try{if(selected.length)await this.renderSequence(plan,selected[0].source,selected,{signal,background:true});}
-              catch(error){assertRenderActive(signal);this.media.assertExportActive?.();if(this.media.closed||mediaFailure(error)==='action')throw error;
-                for(const p of selected)await this.renderVideo(plan,p.source,p.from,p.to,p.file,{signal,background:true});}
-            }):null;
-            const results=await Promise.allSettled(blocks.map(async(block,index)=>{
-              try{const lease=await this.acquire(plan,block,{signal:batchSignal,background:true,...(sequence?{render:(file,options)=>sequence.render(index,file,options)}:{})});sequence?.skip(index);leases.push(lease);return {block,lease,spec:lease.spec??await this.spec(plan,block)};}
-              catch(error){firstError??=error;controller.abort();sequence?.stop(error);throw error;}
-            }));
-            await sequence?.settle();
-            let completed=0;
-            for(const result of results)if(result.status==='fulfilled'){
-              const {block,lease,spec}=result.value;state.preparedSeconds+=seconds(block);state.bytes+=lease.bytes;
-              state.missing.splice(state.missing.indexOf(block),1);state.ready.push({block,spec,bytes:lease.bytes});completed++;
-            }
-            // Revisions created only by this batch retain the cursor. Any
-            // concurrent eviction/change causes a fresh scan next turn.
-            if(cache.revision>=revision&&cache.revision<=revision+completed)state.revision=cache.revision;
-            onProgress?.(report());
-            return {firstError,failed:blocks.filter(block=>state.missing.includes(block))};
-          };
-          return media.withBackgroundBatch?media.withBackgroundBatch(capacity,work):work();
-        };
-        const result=await run(batch,decision.concurrency);
-        if(result.firstError){
-          // The same encoder/profile is retained on serial recovery. Completed
-          // siblings stay valid; a cancelled/incomplete block is never a hit.
-          if(decision.concurrency===2&&!signal?.aborted&&!media.closed&&!['PREP_SPACE','PREP_STALE','PREP_CANCELLED'].includes(result.firstError.code)){
-            if(policy)policy.state(id,signature).decision='serial';
-            for(const block of result.failed){const retry=await run([block],1);if(retry.firstError)throw retry.firstError;}
-            if(timing)timing.policy={...decision,decision:'serial',reason:'parallel-failed'};
-          }else throw result.firstError;
-        }else {
-          const elapsed=performance.now()-started,wait=Object.values(timing?.stages||{}).reduce((sum,stage)=>sum+stage.waitMs,0)-waitBefore;
-          if(!live&&!signal?.aborted&&wait<Math.max(50,elapsed*.05)&&!['short-block','last-block'].includes(decision.reason))policy?.observe(id,signature,decision,batch.reduce((sum,block)=>sum+seconds(block),0),elapsed);
-          if(!live&&timing&&policy?.last)timing.policy={...policy.last};
-        }
-        assertRenderActive(signal);
-        if(incremental&&!state.missing.length&&state.revision===cache.revision){
-          // Files/sidecars can also change outside the process, without a cache
-          // revision. Audit the complete source and released leases before ready.
-          for(const [i,{source,from,to}] of intervals.entries()){
-            assertRenderActive(signal);
-            if(await this.sourceFingerprint(source,from,to)!==fingerprints[i]){
-              this.preparationPlans.delete(id);return {done:false,preparedSeconds:0,totalSeconds,bytes:0};
-            }
-          }
-          if(deferredReady)await pinReady(state.ready.slice(0,deferredReady));
-        }
-      }
-      if(!state.missing.length)delete state.giftPlan;
-      if(live){
-        // Only complete, selected blocks with a stable codec and index reached
-        // this inventory. The open tail is never backlog, even in a long take.
-        const pendingSeconds=state.missing.length*liveBlockSeconds(plan.live.pace,this.blockSeconds,plan.live.blockSeconds===30);
-        const completedSeconds=state.preparedSeconds-beforeBatch;
-        return {done:false,...report(),live:true,pendingSeconds,completedSeconds,
-          ...(!state.missing.length?{waiting:plan.waiting||'tail',retryAfterMs:plan.retryAfterMs||10000,
-            ...(plan.waiting==='tail'&&plan.nextEligibleAt!==undefined?{nextEligibleAt:plan.nextEligibleAt}:{})}:{})};
-      }
-      return {done:!state.missing.length&&state.revision===cache.revision&&this.preparationPlans.get(id)===state,...report()};
-    }catch(error){
-      if(live&&error.code==='PREP_PICTURE_BUDGET'){
-        const progress=this.preparationPlans.get(id);
-        return {done:false,preparedSeconds:progress?.preparedSeconds||0,totalSeconds:progress?.totalSeconds||0,
-          bytes:progress?.bytes||0,live:true,waiting:'picture-budget',retryAfterMs:30000};
-      }
-      if(live&&['PREP_STALE','PREP_SOURCE_STALE','PREP_PENDING'].includes(error.code)){
-        if(error.code!=='PREP_PENDING')this.preparationPlans.delete(id);
-        return {done:false,preparedSeconds:0,totalSeconds:0,bytes:0,live:true,
-          waiting:error.code==='PREP_SOURCE_STALE'?'codec':'metadata',retryAfterMs:10000,stale:error.code!=='PREP_PENDING'};
-      }
-      throw error;
-    }finally{try{for(const lease of leases)await lease.release();}finally{this.operations.delete(operation);}}
+  prepareNext(id, options) {
+    return prepareNext(this, id, options);
   }
-  async foregroundParts(plan,segments,leases,prepareSelected) {
-    if(plan.cpuCheckpoints)return segments.flatMap(segment=>checkpointSpans(segment.from,segment.to,plan.profile.fps).map(span=>({...span,source:segment.source})));
-    const cold=segment=>balancedSpans(segment.from,segment.to,plan.profile?.fps,
-      plan.automatic&&plan.profile.encoder.hardware&&plan.profile.encoder.maxSessions!==1).map(span=>({...span,source:segment.source}));
-    // No cache inventory means no per-block lookup. exportWorkspace still
-    // authenticates the full input and no checkpoint checks are skipped.
-    if(plan.resumeCooperative||plan.fullExport&&!prepareSelected&&await this.media.renderCache?.emptySession?.(plan.id))
-      return segments.flatMap(cold);
-    const result=[];
-    let currentPreparation;
-    for(const segment of segments) {
-      const partition=splitForCache(segment,plan.blocks);let hits=0;
-      for(let i=0;i<partition.length;i++) {
-        const part=partition[i];if(!frameSpan(part.from,part.to,plan.profile?.fps).frames)continue;
-        const spec = await this.spec(plan,part);
-        let lease = await this.media.renderCache.acquire(spec);
-        if (!lease && prepareSelected?.()) {
-          try {
-            const signal = this.media.exportSignal();
-            // An export can carry older styles or a clip-only camera snapshot.
-            // Persist a whole block only when the saved material agrees.
-            currentPreparation ??= await this.describe(plan.id,this.store.edit(plan.id),plan.profile.encoder,{signal});
-            currentPreparation.preparing = true;
-            const currentSpec = await this.spec(currentPreparation,part);
-            if (hashRender(currentSpec) === hashRender(spec) && prepareSelected())
-              lease = await this.acquire(currentPreparation,part,{signal,canPublish:prepareSelected},currentSpec);
-          } catch (error) {
-            this.media.assertExportActive();
-            if (this.media.closed || !['PREP_SPACE','PREP_STALE','PREP_PATH','PREP_PENDING'].includes(error.code)) throw error;
-            // This optional block cannot be saved. Continue the requested
-            // export with available cached parts and ordinary foreground work.
-            prepareSelected = null;
-          }
-        }
-        if(!lease){
-          // Keep canonical boundaries if this is an edit to a prepared block.
-          if(part.complete&&this.media.renderCache.commentSources?.(spec).length){part.repairSpec=spec;hits++;}
-          continue;
-        }
-        if(part.complete){leases.push(lease);part.file=lease.file;part.cached=true;if(lease.patch)part.patch=lease.patch;hits++;continue;}
-        let retained=false;
-        try{
-          const info=await this.inspect(lease.file);let index=this.sliceIndexes.get(lease.file);
-          if(index===undefined){
-            const {fps,reorderFrames=0}=plan.profile;
-            index=info.bFrames===reorderFrames?cachedVideoIndex(info,await this.media.probePackets(lease.file),fps,reorderFrames):null;
-            this.sliceIndexes.set(lease.file,index);while(this.sliceIndexes.size>8)this.sliceIndexes.delete(this.sliceIndexes.keys().next().value);
-          }
-          const pieces=index&&splitCachedVideo({...part,cacheFile:lease.file},index,plan.profile.fps);
-          if(pieces){leases.push(lease);retained=true;partition.splice(i,1,...pieces);i+=pieces.length-1;hits++;}
-        }catch(error){this.media.assertExportActive?.();if(this.media.closed)throw error;}
-        finally{if(!retained)await lease.release();}
-      }
-      // A completely cold interval can be balanced without disturbing the
-      // canonical boundaries of any existing sixty-second cache blocks.
-      result.push(...(hits?partition:cold(segment)));
-    }
-    return result.filter(part=>frameSpan(part.from,part.to,plan.profile?.fps).frames>0);
+  foregroundParts(plan, segments, leases, prepareSelected) {
+    return foregroundParts(this, plan, segments, leases, prepareSelected);
   }
-  async renderForegroundParts(plan,parts,workDir,{onProgress,checkpoint,overlap}={}) {
-    const prepared=parts.map((part,index)=>({...part,file:part.file||path.join(workDir,`part-${index}${plan.cleanVideo?'-danmaku':''}.mp4`),duration:frameSpan(part.from,part.to,plan.profile?.fps).duration}));
-    const missing=prepared.filter(part=>!part.cached),cachedDuration=prepared.filter(part=>part.cached).reduce((sum,part)=>sum+part.duration,0),completedParts=new Set();
-    const capacity=await foregroundRenderConcurrency(plan,missing,{recording:this.media.isRecording?.()===true,
-      resources:this.media.idlePolicy?.resources,power:plan.power});
-    const assist=capacity>=2?plan.assist:null;
-    const extra=!assist&&capacity===2&&plan.automatic?await automaticExtraWorkers(this.media,plan,parts):undefined;
-    const spare=capacity===1?await preparedCpuWorker(this.media,plan,parts):null;
-    const concurrency=spare?2:assist?Math.max(3,capacity):extra?4:plan.automatic?Math.min(2,capacity):capacity;
-    let reported=0;
-    const progress=value=>{reported=Math.max(reported,value);onProgress?.(reported);};
-    const renderAttempt=async concurrency=>{
-      const pending=missing.filter(part=>!completedParts.has(part)),remaining=[];
-      for(let i=0;i<pending.length;i++){
-        const pair=pending.slice(i,i+2);
-        // Hardware foreground batching was slower in the local ABBA check.
-        // Keep its independent bounded workers; idle preparation may batch.
-        if(concurrency===1&&!plan.cpuCheckpoints&&!plan.profile.encoder.hardware&&this.sequenceAllowed(plan,pair)){remaining.push(pair);i++;}else remaining.push([pending[i]]);
-      }
-      const controller=new AbortController();let cursor=0,completed=cachedDuration+[...completedParts].reduce((sum,part)=>sum+part.duration,0),firstError;
-      progress(completed);
-      // Hardware takes blocks in chronological order. One optional software
-      // worker takes them backwards from just before the mux tail. This
-      // keeps its output contiguous and leaves the final pipe on hardware.
-      const reference=assist&&concurrency>=3?Promise.withResolvers():null;
-      const reserve=overlap?prepared.length-overlap.gate:2;
-      let handoff=reference&&Promise.withResolvers();
-      if(reference)controller.signal.addEventListener('abort',()=>{
-        reference.resolve(null);handoff.resolve();
-      },{once:true});
-      const worker=async(_,slot)=>{
-        const cpu=reference&&slot===concurrency-1,secondCpu=spare&&slot===1;
-        const anchor=cpu?await reference.promise:null;
-        if(cpu&&!anchor)return;
-        while(!controller.signal.aborted) {
-          let unit;
-          try {
-            if(this.media.closed)throw new Error('视频服务已关闭。');
-            if(cursor<remaining.length&&(slot>=2&&extra&&!(await extra())||secondCpu&&!(await spare('next')))){
-              const operation=this.media.exportContext?.getStore();
-              if(operation)operation.reducedParallelism=true;
-              return;
-            }
-            if(cpu){
-              if(remaining.length-cursor<=reserve)return;
-              const next=handoff.promise,admitted=await assist.permit('next');
-              if(admitted===null){
-                if(!controller.signal.aborted&&remaining.length-cursor>reserve)await next;
-                continue;
-              }
-              if(!admitted){
-                const op=this.media.exportContext?.getStore();
-                if(op)op.reducedParallelism=true;
-                return;
-              }
-              // Do not let a slow software block delay prefix muxing. Keep
-              // the CPU output contiguous even after a thread downgrade.
-              const tail=assist.permit.threads===1?5:assist.permit.threads===2?2:0;
-              if(remaining.length-cursor<=reserve+tail)return;
-            }
-            if(controller.signal.aborted||cursor>=remaining.length||cpu&&remaining.length-cursor<=reserve)return;
-            unit=cpu?remaining.splice(remaining.length-reserve-1,1)[0]:remaining[cursor++];
-            const renderUnit=async()=>{
-            if(unit.length>1){
-              try{await this.renderSequence(plan,unit[0].source,unit,{signal:controller.signal});}
-              catch(error){this.media.assertExportActive?.();assertRenderActive(controller.signal);if(this.media.closed||mediaFailure(error)==='action'||mediaFailure(error)==='temporary')throw error;
-                for(const part of unit)await this.renderVideo(plan,part.source,part.from,part.to,part.file,{signal:controller.signal});}
-              assertRenderActive(controller.signal);
-              return;
-            }
-            const part=unit[0],renderOptions={signal:controller.signal,...(overlap&&prepared[overlap.gate]===part?{streamable:true}:{}),...(part.readTo===undefined?{}:{readTo:part.readTo})};
-            this.encodedInfo.delete(part.file);
-            if(cpu)return renderAssisted(this,plan,part,anchor,renderOptions);
-            if(secondCpu)return renderPreparedCpu(this,plan,part,renderOptions,spare);
-            if(part.reuse){
-              try{
-                const r=part.reuse,{fps,reorderFrames=0}=plan.profile;
-                // -t compares decode timestamps and would copy the next IDR
-                // plus its preroll. Count complete packets from the key instead.
-                const limit=reorderFrames?['-frames:v',String(r.frames)]:['-t',String(r.to-r.from)];
-                await this.media.process(['-ss',String(r.from),'-i',r.file,...limit,'-map','0:v:0','-an','-c:v','copy',
-                  '-video_track_timescale','60000','-movie_timescale','60000','-movflags','+faststart','-y',part.file],{signal:controller.signal,stage:'copy'});
-                const info=await this.inspect(part.file);
-                if(info.frames!==r.frames||info.bFrames!==reorderFrames||!Number.isFinite(info.startTime)||!Number.isFinite(info.duration)||Math.abs(info.startTime)>.00001||
-                  Math.abs(info.duration-(r.to-r.from))>.00001||info.encodingSignature!==r.signature||
-                  reorderFrames&&!cachedVideoIndex(info,await this.media.probePackets(part.file,{signal:controller.signal}),fps,reorderFrames))
-                  throw new Error('缓存裁剪的帧数、时间或编码签名不一致。');
-                part.reusedSlice=true;
-              }catch(error){
-                this.media.assertExportActive?.();assertRenderActive(controller.signal);if(this.media.closed||mediaFailure(error)==='action'||mediaFailure(error)==='temporary')throw error;
-                this.encodedInfo.delete(part.file);part.reuseFallback=error.message;
-                await this.renderVideo(plan,part.source,part.from,part.to,part.file,renderOptions);
-              }
-            }else{
-              const patch=part.repairSpec&&await repairCommentBlock(this,plan,part,part.repairSpec,part.file,renderOptions);
-              if(patch)return {patch};
-              await this.renderVideo(plan,part.source,part.from,part.to,part.file,renderOptions);
-            }
-            };
-            const outcome=checkpoint?await checkpoint.run(hashRender(unit.map(p=>[p.source.id,p.from,p.to,path.basename(p.file)])),renderUnit,unit.map(p=>path.basename(p.file))):await renderUnit();
-            if(outcome?.patch)unit[0].patch=outcome.patch;
-            if(outcome?.assisted)unit[0].assisted=true;
-            if(reference&&!cpu){
-              reference.resolve(this.encodedInfo.get(unit[0].file));
-              handoff.resolve();handoff=Promise.withResolvers();
-            }
-            assertRenderActive(controller.signal);for(const part of unit){completedParts.add(part);completed+=part.duration;}progress(completed);
-            overlap?.beginPrefix(prepared,completedParts);
-          }catch(error){
-            if((cpu||secondCpu)&&unit&&error.code==='COOPERATIVE_MISS'&&!controller.signal.aborted){
-              const op=this.media.exportContext?.getStore();
-              if(op){if(secondCpu)op.reducedParallelism=true;else op.assistFallback=error.reason;}
-              remaining.splice(cursor,0,unit);
-              return;
-            }
-            firstError??=error;controller.abort();throw error;
-          }
-        }
-      };
-      const results=await Promise.allSettled(Array.from({length:Math.min(concurrency,Math.max(1,remaining.length))},worker));
-      const failed=firstError||results.find(result=>result.status==='rejected')?.reason;
-      if(failed)throw failed;
-      // Even if a late CPU miss returned after both hardware slots had
-      // drained, there is still one ordinary worker to claim its block.
-      if(cursor<remaining.length)await worker(null,0);
-      let signature;
-      const files=[],{fps,reorderFrames}=plan.profile;
-      // Snapshot hits before probing any misses. A new insertion could
-      // otherwise evict the next item, forcing a probe for every block.
-      const previous=reorderFrames&&prepared.map(part=>this.encodedInfo.get(part.file));
-      for(const [i,part] of prepared.entries()) {
-        if(this.media.closed)throw new Error('视频服务已关闭。');
-        const info=previous?.[i]||await this.inspect(part.file);
-        if(!info.encodingSignature||signature&&signature!==info.encodingSignature||
-          reorderFrames&&(info.audioStreams!==0||!preparedVideoClock(info,Math.round(part.duration*fps),fps,reorderFrames)))
-          throw Object.assign(new Error('缓存视频编码参数不同，将使用常规导出。'),{code:'PREP_INCOMPATIBLE'});
-        signature=info.encodingSignature;
-        // The shared probe cache holds only 512 entries. Keep this job's
-        // checked format until muxing even for thousands of short blocks.
-        // A one- or two-picture standalone CPU file can omit the usual
-        // negative DTS. Remember this even when resuming older checkpoints.
-        const tiny=plan.cpuCheckpoints&&info.bFrames>0&&info.frames<=info.bFrames;
-        files.push({file:part.file,duration:part.duration,...(reorderFrames?{verified:info}:{}),
-          ...(tiny?{shortClock:{fps,lead:info.bFrames}}:{})});
-      }
-      return files;
-    };
-    const result=files=>{
-      const repairs=prepared.filter(p=>p.patch),operation=this.media.exportContext?.getStore();
-      if(operation&&prepared.some(p=>p.assisted)){
-        const assisted=prepared.filter(p=>p.assisted);
-        operation.assistedBlocks=assisted.length;
-        operation.assistedSeconds=assisted.reduce((sum,p)=>sum+p.duration,0);
-      }
-      if(operation&&repairs.length){
-        operation.patchCount=repairs.length;
-        operation.patchSeconds=repairs.reduce((sum,p)=>sum+p.patch.renderedSeconds,0);
-      }
-      return {files,reused:prepared.filter(p=>p.cached||p.reusedSlice).length,
-        reusedSeconds:prepared.reduce((sum,p)=>sum+(p.patch?.reusedSeconds??(p.cached||p.reusedSlice?p.duration:0)),0),
-        renderedSeconds:prepared.reduce((sum,p)=>sum+(p.patch?.renderedSeconds??(p.cached||p.reusedSlice?0:p.duration)),0)};
-    };
-    const cannotRetry=error=>this.media.closed||error?.name==='AbortError'||
-      ['PREP_INCOMPATIBLE','EXPORT_CANCELLED','PREP_CANCELLED','ABORT_ERR','EXPORT_OVERLAY_EXPRESSION','CAMERA_LAYOUT_COMPLEX',avatarBudgetExceeded].includes(error?.code)||['action','temporary'].includes(mediaFailure(error));
-    const attempt=capacity=>this.media.withForegroundBatch?this.media.withForegroundBatch(capacity,()=>renderAttempt(capacity)):renderAttempt(capacity);
-    try{return {...result(await attempt(concurrency)),workers:concurrency};}
-    catch(error) {
-      this.media.assertExportActive?.();
-      if(concurrency===1||cannotRetry(error))throw error;
-      // The first attempt has fully settled, including aborted siblings. A
-      // busy GPU may still support two sessions, or one. Keep completed blocks.
-      for(const capacity of concurrency>2?[2,1]:[1]) {
-        try{return {...result(await attempt(capacity)),workers:capacity,parallelRetry:true,serialRetry:capacity===1,serialReason:error.message};}
-        catch(retry){
-          this.media.assertExportActive?.();
-          if(cannotRetry(retry))throw retry;
-          if(capacity===1){if(plan.profile.encoder.hardware)retry.hardwareEncoderFailure=true;throw retry;}
-        }
-      }
-    }
+  renderForegroundParts(plan, parts, workDir, options) {
+    return renderForegroundParts(this, plan, parts, workDir, options);
   }
-  async audio(segments,plan,workDir,job,checkpoint) {
-    let infos=await Promise.all(segments.map(({source,from})=>source.id===plan.sources[0].id?plan.info:this.media.probeSource(source,from)));
-    if(infos.every(info=>info.audioStreams===0))return null;
-    if(!job.audioStreamCopyFallback&&plan.sourceExport?.canCopyStreams){
-      try{
-        const copied=await copyFullAudio(this.media,plan.sourceExport,plan.profile.fps,workDir);
-        if(copied){job.audioStreamCopy=true;return copied;}
-      }catch(error){
-        this.media.assertExportActive?.();if(this.media.closed||['action','temporary'].includes(mediaFailure(error)))throw error;
-        if(error.code!=='AUDIO_COPY_UNSAFE'&&!/AAC|音轨|拼接|音频|视频处理失败/.test(error.message))throw error;
-        job.audioCopyFallback=error.message;
-      }
-    }
-    const single=segments[0],base=seekBase(this.store,single.source.id,single.from);
-    if(!job.audioCopyFallback&&!job.audioStreamCopyFallback&&(plan.sourceExport?.canCopyStreams??true)&&infos[0].audioCodec==='aac'&&canCopyFullSource(job,plan.sources,infos[0],base)) {
-      await this.media.process(['-copyts','-f','flv','-i','pipe:0','-map','0:a:0','-vn','-c:a','copy','-movflags','+faststart','-y','audio.m4a'],
-        {cwd:workDir,stage:'audio',input:sourceStream(this.store,single.source.id,single.from,single.to)});
-      return 'audio.m4a';
-    }
-    const connected=job.scope==='clips'&&segments.length>1&&connectedClip(this.store,plan.sources,segments,infos[0]);
-    if(connected){
-      await this.media.process(['-copyts','-f','flv','-i','pipe:0','-ss',String(connected.start),'-t',String(connected.duration),'-map','0:a:0','-vn','-c:a','aac','-b:a','192k','-movflags','+faststart','-y','audio.m4a'],
-        {cwd:workDir,stage:'audio',input:connected.open()});
-      return 'audio.m4a';
-    }
-    // Repair/decode bounded lossless audio blocks, then encode AAC once. This
-    // keeps sample continuity and avoids AAC priming at every video checkpoint.
-    if(plan.cpuCheckpoints){
-      const pieces=segments.flatMap((segment,i)=>checkpointSpans(segment.from,segment.to,plan.profile.fps).map(span=>({...span,source:segment.source,info:infos[i]})));
-      segments=pieces;infos=pieces.map(piece=>piece.info);
-    }
-    const files=[];
-    for(let i=0;i<segments.length;i++) {
-      const {source,from,to}=segments[i],span=frameSpan(from,to,plan.profile?.fps),name=`audio-${i}.flac`;
-      if(!span.frames)continue;
-      const samples=Math.round(span.duration*48000);
-      // Both supported frame rates (30/60) produce multiples of 800 samples at
-      // 48 kHz. Uniform lossless blocks avoid a short final FLAC block changing
-      // the decoder's block limit before the next concatenated file starts.
-      const encoding=['-c:a','flac','-compression_level','0',...(segments.length>1?['-sample_fmt','s32','-frame_size','800']:[])];
-      const render=async()=>{if(infos[i].audioStreams===0) {
-        await this.media.process(['-f','lavfi','-i','anullsrc=r=48000:cl=stereo','-t',String(span.duration),...encoding,'-y',name],{cwd:workDir,stage:'audio'});
-      } else {
-        const base=seekBase(this.store,source.id,Math.max(source.start,span.from));
-        const filter=`aresample=48000:async=1:first_pts=0,atrim=start=${Math.max(0,span.from-base)}:end=${span.to-base},asetpts=PTS-STARTPTS,apad=whole_len=${samples},atrim=end_sample=${samples}`;
-        await this.media.process(['-copyts','-threads','2','-f','flv','-i','pipe:0','-map','0:a:0','-vn','-af',filter,'-ar','48000','-ac','2',...encoding,'-y',name],
-          {cwd:workDir,stage:'audio',input:audioSourceStream(this.store,source,Math.max(source.start,span.from),span.to)});
-      }};
-      if(checkpoint)await checkpoint.run(hashRender(['audio',source.id,span.from,span.to,name]),render,[name]);else await render();
-      files.push(name);
-    }
-    await fs.writeFile(path.join(workDir,'audio-concat.txt'),files.map(name=>`file '${name}'`).join('\n'));
-    await this.media.process(['-xerror','-f','concat','-safe','1','-i','audio-concat.txt','-vn','-c:a','aac','-b:a','192k','-movflags','+faststart','-y','audio.m4a'],{cwd:workDir,stage:'audio'});
-    return 'audio.m4a';
+  audio(segments, plan, workDir, job, checkpoint) {
+    return audio(this, segments, plan, workDir, job, checkpoint);
   }
-  async cleanVideos(segments,plan,encoder,workDir,job,checkpoint) {
-    if(plan.cpuCheckpoints){
-      const cleanPlan={...plan,cleanVideo:true,profile:{...plan.profile,fps:plan.sourceExport.cleanFps}};
-      const parts=cleanCheckpointParts(segments,plan.profile.fps,cleanPlan.profile.fps);
-      const total=parts.reduce((sum,p)=>sum+p.to-p.from,0),start=job.mode==='clean'?.1:.85,end=job.mode==='clean'?.9:.94;
-      return (await this.renderForegroundParts(cleanPlan,parts,workDir,{checkpoint,onProgress:processed=>
-        this.store.run('UPDATE jobs SET progress=MAX(progress,?) WHERE id=?',Math.min(end,start+(end-start)*processed/total),job.id)})).files;
-    }
-    const files=[];
-    for(let i=0;i<segments.length;i++) {
-      const {source,from,to}=segments[i],span=frameSpan(from,to,plan.profile?.fps),name=`part-${i}-danmaku.mp4`;
-      const info=source.id===plan.sources[0].id?plan.info:await this.media.probeSource(source,from);
-      const exact=job.scope==='clips'&&segments.length===1&&info.bFrames!==0?clipDecodeInput(this.store,plan.sources,[segments[i]],info):null;
-      const base=exact?.base??seekBase(this.store,source.id,from);
-      const labels=(plan.linkmicEvents||[]).filter(e=>e.source===source.id&&e.time<to&&e.end>from&&hasLinkmicOverlay(e));
-      if(!labels.length&&(plan.sourceExport?.canCopyOriginal??true)&&canCopyFullSource(job,plan.sources,info,base)) {
-        await this.media.process(['-copyts','-f','flv','-i','pipe:0','-map','0:v:0','-an','-c:v','copy','-movflags','+faststart','-y',name],
-          {cwd:workDir,input:sourceStream(this.store,source.id,from,to)});
-        files.push({file:path.join(workDir,name),duration:span.duration});continue;
-      }
-      const geometry=recordingLayoutFilter(blockCameraEvents(plan.cameraEvents,source.id,from,to),plan.recordingStyle??originalRecordingStyle(),plan.profile.width,plan.profile.height,
-        {sourceWidth:info.width,sourceHeight:info.height,base,from,to,fallback:videoGeometryFilter(info,plan.profile.width,plan.profile.height)||'null'});
-      const labelFile=`clean-names-${i}.ass`;
-      if(labels.length)await fs.writeFile(path.join(workDir,labelFile),linkmicAss(labels,plan.profile.width,plan.profile.height,{base,from,to,sourceWidth:info.width,sourceHeight:info.height}));
-      const cards=await avatarFilter(this.store,labels,plan.profile.width,plan.profile.height,workDir,{base,from,to,sourceWidth:info.width,sourceHeight:info.height});
-      const filters=[geometry,radioBackdropFilter(labels,{base,from,to}),cards,labels.length?`ass=${labelFile}`:''].filter(Boolean).join(',');
-      if(exact)await this.media.encodeConnectedClip(exact,info,encoder,workDir,name,{withAudio:false,videoFilter:filters});
-      else await this.media.processExportVideo(['-copyts','-threads','2','-f','flv','-i','pipe:0','-ss',String(Math.max(0,span.from-base)),'-t',String(span.duration),'-map','0:v:0','-an',
-        ...(filters?['-vf',filters]:[]),...preparedEncoderArguments(encoder),'-r',String(plan.sourceExport.cleanFps),'-movflags','+faststart','-y',name],
-        {cwd:workDir,input:sourceStream(this.store,source.id,from,to)});
-      files.push({file:path.join(workDir,name),duration:span.duration});
-    }
-    return files;
+  cleanVideos(segments, plan, encoder, workDir, job, checkpoint) {
+    return cleanVideos(this, segments, plan, encoder, workDir, job, checkpoint);
   }
-  async mux(files,audio,name,workDir,listName,fps,prefix) {
-    if(files.length>1)await fs.writeFile(path.join(workDir,listName),'ffconcat version 1.0\n'+files.map((item,i)=>`file '${i===prefix?.gate?'pipe:0':concatPath(item.file)}'\nduration ${item.duration}`).join('\n'));
-    const duration=files.reduce((sum,item)=>sum+item.duration,0);
-    const reorder=files[0].verified?.bFrames||0;
-    const clock=files.length>1&&files.find(item=>item.shortClock)?.shortClock;
-    // Only independently encoded constant-rate CPU checkpoints use this
-    // fix. Keep packet bytes and PTS, restore the common decode clock at
-    // the join in the muxer's time base, including fractional frame rates.
-    const align=clock?['-bsf:v',`setts=pts=PTS:dts=(N-${clock.lead})/(TB*${clock.fps})`]:[];
-    const eligible=fps&&files.length>1&&(prefix||files.every(({file,verified})=>(verified||this.encodedInfo.get(file))?.bFrames===reorder));
-    const bytes=eligible?frontIndexBytes(duration,fps,!!audio,reorder):0;
-    // All video parts are verified as one AVC configuration before they
-    // reach publication. Keep their MP4 packet representation on long joins.
-    const videoInput=files.length===1?['-i',files[0].file]:[...(prefix?['-protocol_whitelist','file,pipe']:[]),
-      '-f','concat','-safe','0',...(bytes||reorder?['-auto_convert','0']:[]),'-i',listName];
-    await writeFrontIndex(this.media,bytes,flags=>this.media.process([...(reorder||clock?['-xerror']:[]),'-copyts',...videoInput,...(audio?['-i',audio]:[]),
-      '-map','0:v:0',...(audio?['-map','1:a:0']:['-an']),'-c','copy',...align,'-t',String(duration),'-movie_timescale','60000',
-      ...flags,'-y',name],{cwd:workDir,stage:'mux',...(prefix?{input:prefix.input,signal:prefix.signal,spareCopy:true}:{})}));
-    if(reorder){
-      const info=await this.media.probe(path.join(workDir,name));
-      if(!preparedVideoClock(info,Math.round(duration*fps),fps,reorder)||
-        info.encodingSignature!==files[0].verified.encodingSignature||info.audioStreams!==(audio?1:0))
-        throw Object.assign(new Error('弹幕成片的时长或编码信息不完整。'),{code:'PREP_INCOMPATIBLE'});
-    }
+  mux(files, audio, name, workDir, listName, fps, prefix) {
+    return mux(this, files, audio, name, workDir, listName, fps, prefix);
   }
   async exportJob(job,encoder,sourcePlan,{cpuCheckpoints=false,prepareSelected}={}) {
     const m=this.media,plan=await this.describe(job.session,job,encoder,{cpuCheckpoints});

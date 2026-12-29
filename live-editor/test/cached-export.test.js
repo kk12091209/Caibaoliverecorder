@@ -9,6 +9,7 @@ import {Ingestor,tags,timestamp} from '../server/ingest.js';
 import {Media} from '../server/media.js';
 import {softwareEncoder} from '../server/export-encoding.js';
 import {cachedVideoIndex,splitCachedVideo} from '../server/cached-video-slice.js';
+import {patchIntervals} from '../server/comment-patch.js';
 import {DANMAKU_STYLE_SETTING} from '../shared/danmaku-style.js';
 import {sourceReaderCount} from '../server/storage-files.js';
 
@@ -275,3 +276,54 @@ test('small AVC input can use one decoder without changing the encoded frame seq
   assert.equal(small.encoder,unknown.encoder);
   assert.deepEqual(small.frames,unknown.frames);
 });
+
+test('longer Mac key intervals keep comment corrections and precise cuts inside measured decode boundaries',()=>{
+  const frames=1800,fps=60;
+  const keys=[0,300,600,747,1047,1347,1647];
+  const packets=Array.from({length:frames},(_,i)=>({pts_time:i/fps,dts_time:i/fps,flags:keys.includes(i)?'K__':'___'}));
+  const index=cachedVideoIndex({codec:'h264',bFrames:0,fps,frames,encodingSignature:'mac'},packets,fps);
+  assert.deepEqual(index.keys,keys);
+  const part={startMs:0,from:6,to:25,cacheFile:'sealed.mp4'};
+  assert.deepEqual(splitCachedVideo(part,index,fps).map(p=>[p.from,p.to,!!p.reuse]),
+    [[6,10,false],[10,1347/fps,true],[1347/fps,25,false]]);
+  const result=patchIntervals(index,[13],fps);
+  assert.equal(result.redraw,300);
+  assert.deepEqual(result.spans.filter(s=>s.changed),[{first:747,last:1047,changed:true}]);
+});
+
+test('native Mac preparation reuses the full file and the interior of a frame-accurate clip',
+  {skip:process.platform!=='darwin',timeout:90000},async t=>{
+    const f=await fixture(t,{prepare:false,bframes:2});
+    f.media.exportAcceleration='auto';
+    const encoder=await f.media.selectExportEncoder();
+    if(encoder.id!=='h264_videotoolbox')return t.skip('VideoToolbox hardware unavailable');
+    await f.media.prepareNext(f.session.id,{});
+    const cache=await f.cacheFile(),source=frames(cache);
+    const meta=await f.media.probe(cache),packets=await f.media.probePackets(cache);
+    const index=cachedVideoIndex(meta,packets,60);
+    assert.ok(index);assert.equal(meta.bFrames,0);
+    assert.ok(index.keys.every((k,i)=>k-(index.keys[i-1]??0)<=300));
+    assert.ok(f.calls.some(args=>args.includes('-g')&&args[args.indexOf('-g')+1]==='300'));
+    const plan=await f.media.renderer.describe(f.session.id,f.store.edit(f.session.id));
+    const live={tailSeconds:90,blockSeconds:30,catchUp:true,pace:{mode:'hardware',readRate:6,maxPixels:1920*1080}};
+    const fast=await f.media.renderer.renderVideo({...plan,live},plan.sources[0],0,4,path.join(f.root,'burst.mp4'));
+    const args=f.calls.findLast(cmd=>cmd.includes('-readrate'));
+    assert.equal(args[args.indexOf('-g')+1],'120');
+    assert.equal(args[args.indexOf('-readrate')+1],'6');
+    assert.equal(plan.profile.arguments[plan.profile.arguments.indexOf('-g')+1],'300');
+    assert.equal(fast.frames,240);assert.equal(fast.encodingSignature,meta.encodingSignature);
+    const whole=await f.exported();
+    assert.equal(whole.job.preparationFallback,undefined);
+    assert.equal(whole.job.renderedVideoSeconds,0);
+    assert.deepEqual(frames(whole.file),source);
+    const from=3.25,to=11.75;
+    const spans=splitCachedVideo({startMs:0,from,to,cacheFile:cache},index,60);
+    const inner=spans?.find(p=>p.reuse);assert.ok(inner);
+    const cut=await f.exported({scope:'clips',ranges:[{start:from,end:to}]});
+    assert.equal(cut.job.preparationFallback,undefined);
+    assert.equal(Math.round(cut.job.reusedVideoSeconds*60),inner.reuse.frames);
+    const pictures=frames(cut.file);
+    assert.equal(pictures.length,Math.round((to-from)*60));
+    const start=Math.round((inner.from-from)*60),first=Math.round(inner.from*60);
+    assert.deepEqual(pictures.slice(start,start+inner.reuse.frames),source.slice(first,first+inner.reuse.frames));
+  });

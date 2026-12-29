@@ -14,7 +14,7 @@ import {inside} from './storage-files.js';
 
 const confirmedOwner=room=>room?.recordingPolicyOwnerId??room?.uid;
 
-export const CHAT_ONLY_CONFIG={
+const CHAT_ONLY_CONFIG={
   optionalRecordDanmaku:{hasValue:true,value:true},
   optionalRecordDanmakuSuperChat:{hasValue:true,value:true},
   optionalRecordDanmakuGift:{hasValue:true,value:true},
@@ -579,7 +579,7 @@ export function roomNumber(value){
   const id=url.pathname.match(/^\/(?:blanc\/)?(\d+)/)?.[1];if(!id||Number(id)<=0)throw new Error('链接中没有有效的直播间号。');return Number(id);
 }
 
-export async function resolveRoom(value){
+async function resolveRoom(value){
   const text=String(value).trim(),link=text.match(/https?:\/\/[^\s<>]+/)?.[0]||text;
   if(/^\d+$/.test(link))return roomNumber(link);
   let url;try{url=new URL(link);}catch{throw new Error('请输入 B 站直播链接或房间号。');}

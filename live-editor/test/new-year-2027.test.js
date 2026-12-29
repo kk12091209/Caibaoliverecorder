@@ -73,3 +73,15 @@ test('2027 welcome • the single-play WebP is paced at 0.8× with a matching di
   const view=await fs.readFile(new URL('../src/components/NewYearGreeting.vue',import.meta.url),'utf8');
   assert.ok(view.includes('setTimeout(close, '+duration+')'));
 });
+
+test('the cleanup warning starts at the deadline, including builds made before the greeting opens',async t=>{
+  let now=greetingStart-1;
+  t.mock.method(Date,'now',()=>now);
+  const warnings=t.mock.method(console,'warn',()=>{});
+  for(const time of [greetingStart-1,greetingStart,greetingDeadline-1,greetingDeadline]){
+    now=time;
+    await import('../vite.config.js?build='+time);
+    const alerts=warnings.mock.calls.filter(call=>String(call.arguments[0]).includes('发布前清理'));
+    assert.equal(alerts.length,Number(time>=greetingDeadline));
+  }
+});

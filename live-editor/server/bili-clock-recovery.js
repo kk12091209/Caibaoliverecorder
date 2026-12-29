@@ -34,7 +34,7 @@ export function* clockGroups(beats,point,step) {
   }
 }
 
-export function corroborate(left,right,beats,wall) {
+function corroborate(left,right,beats,wall) {
   for (const group of left) {
     const drift=wall>MAX_SPAN?Math.min(JITTER,(right.at-group.at)*.04):0;
     if (Math.max(group.hi,right.hi)-Math.min(group.lo,right.lo)>3*JITTER+drift ||

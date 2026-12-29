@@ -13,7 +13,7 @@ function comparePlacement(a,b) {
 }
 
 // Full and incremental layout must agree on what can change a lane.
-export function layoutCandidate(m) {
+function layoutCandidate(m) {
   return m.type==='d' && Number.isFinite(m.time) && !m.policyFiltered && (m.custom || !isStickerPlaceholder(m.text));
 }
 

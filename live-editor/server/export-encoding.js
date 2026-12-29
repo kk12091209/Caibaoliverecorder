@@ -43,6 +43,10 @@ export function videoMetadata(streams) {
     pixelFormat: video.pix_fmt || null, sampleAspectRatio: video.sample_aspect_ratio || null,
     videoStreams: videos.length, audioStreams: audio.length, audioCodec: audio[0]?.codec_name || null };
   if(video.extradata_hash)result.encodingSignature=JSON.stringify([video.codec_name,video.profile,video.level,video.width,video.height,video.pix_fmt,video.sample_aspect_ratio,video.time_base,video.extradata_hash]);
+  if(video.codec_name==='h264'&&video.extradata_hash){
+    const fields=[video.color_primaries,video.color_transfer,video.color_space];
+    result.hasAvcColorDescription=fields.some(value=>!!value&&!['unknown','unspecified','reserved'].includes(value));
+  }
   if(Number.isFinite(Number(video.nb_frames)))result.frames=Number(video.nb_frames);
   if(Number.isFinite(Number(video.duration)))result.duration=Number(video.duration);
   if(Number.isInteger(video.has_b_frames))result.bFrames=video.has_b_frames;
@@ -51,14 +55,23 @@ export function videoMetadata(streams) {
 }
 
 // One adaptive B picture permits a single frame of decode preroll.
-// Keep legacy, clean-video and hardware arguments byte-for-byte stable.
 export const PREPARED_REORDER = 1;
 
-export function preparedEncoderArguments(encoder,threads=2,{compact=false}={}) {
+// The 60 fps VideoToolbox preset used to force a full picture every 2 s.
+// Cap the new interval at 5 s and keep a fresh random-access point at every
+// independent block. Never change quality, frame order or a legacy profile.
+export function preparedMacGop({encoder,width,height,fps}){
+  if(encoder?.id!=='h264_videotoolbox'||encoder.hardware!==true||fps!==60||
+    !(width>0&&height>0&&width*height<=1920*1080))return;
+  const quality=encoder.args?.indexOf('-q:v')??-1;
+  if(quality>=0&&encoder.args[quality+1]==='65')return fps*5;
+}
+
+export function preparedEncoderArguments(encoder,threads=2,{compact=false,gopFrames=120}={}) {
   // Keep full subpixel motion search. Let x264 decide when a B picture
   // helps instead of imposing a fixed pattern on faces and scrolling text.
   const reordered=compact&&encoder.id==='libx264'&&encoder.hardware===false;
-  return [...encoderArguments({...encoder,threads:Math.max(1,Math.min(6,threads,encoder.threads||2))}),'-g','120',
+  return [...encoderArguments({...encoder,threads:Math.max(1,Math.min(6,threads,encoder.threads||2))}),'-g',String(gopFrames),
     ...(reordered?['-bf','1','-b-pyramid','none','-flags','+cgop','-b_strategy','1']:['-bf','0']),
     ...(encoder.id==='libx264'?['-sc_threshold','0']:[]),'-pix_fmt','yuv420p','-video_track_timescale','60000','-movie_timescale','60000'];
 }

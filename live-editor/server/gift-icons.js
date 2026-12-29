@@ -31,7 +31,7 @@ async function boundedBody(response,maximum){
   finally{await reader.cancel().catch(()=>{});}
   return Buffer.concat(chunks);
 }
-export function normalizeGiftIcon(bytes,ffmpeg,signal){return new Promise((resolve,reject)=>{
+function normalizeGiftIcon(bytes,ffmpeg,signal){return new Promise((resolve,reject)=>{
   const child=execFile(ffmpeg,['-v','error','-threads','1','-protocol_whitelist','pipe','-f','image2pipe','-max_pixels','4194304','-i','pipe:0','-frames:v','1','-filter_threads','1',
     '-vf','format=rgba,scale=64:64:force_original_aspect_ratio=decrease,pad=64:64:(ow-iw)/2:(oh-ih)/2:color=0x00000000,format=rgba','-c:v','png','-compression_level','9','-f','image2pipe','pipe:1'],{encoding:'buffer',maxBuffer:128*1024,timeout:5000,signal},(e,out)=>e||!out?.length?reject(e||Error('图标为空')):resolve(out));
   child.stdin.on('error',()=>{});child.stdin.end(bytes);

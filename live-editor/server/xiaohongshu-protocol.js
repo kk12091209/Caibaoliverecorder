@@ -9,7 +9,7 @@ export function xhsError(kind, message) {
   return Object.assign(new Error(message), {code: 'XHS_' + kind.toUpperCase(), kind});
 }
 
-export function xhsResponse(value, status = 200) {
+function xhsResponse(value, status = 200) {
   if ([403, 406, 461, 471].includes(status)) throw xhsError('restricted', '小红书访问受限，将稍后重试。');
   if (status === 429) throw xhsError('limited', '小红书请求频繁，将稍后重试。');
   if (status === 401) throw xhsError('auth', '小红书需要有效的 Cookie。');

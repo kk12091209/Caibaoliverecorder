@@ -1,9 +1,9 @@
 import { horizontalConflict } from './danmaku-collision.js';
 import {highlightPresentation} from './highlight-style.js';
 
-export const DANMAKU_SECONDS = 6;
+const DANMAKU_SECONDS = 6;
 export const danmakuText = text => String(text).replace(/[{}\\\r\n]/g, ' ').slice(0, 200);
-export const danmakuGap = size => Math.max(12, Math.ceil(size * 0.6));
+const danmakuGap = size => Math.max(12, Math.ceil(size * 0.6));
 
 // Reserve more than a glyph's advance, including outline and font overhang.
 // Imported fonts supply their maximum horizontal advance in em units.

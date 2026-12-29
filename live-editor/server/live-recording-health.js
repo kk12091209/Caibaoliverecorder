@@ -1,5 +1,5 @@
 import os from 'node:os';
-import { limitedLiveDevice, measuredLoad, smallLiveDevice, warmHardwareRoom, windowsLoadReady } from './live-system-resources.js';
+import { limitedLiveDevice, measuredLoad, minimumLiveMemory, smallLiveDevice, warmHardwareWait, windowsLoadReady } from './live-system-resources.js';
 import {monitorEventLoopDelay} from 'node:perf_hooks';
 
 const MiB=1024**2;
@@ -76,8 +76,11 @@ export class LiveRecordingHealth {
     const sourceSeconds=(source.start??0)+source.duration;
     // The progress stamp advances only when both media time and byte
     // count advance. Index-only platforms cannot supply this evidence.
-    const writerAdvancedAt=writer?this.progress.get(room.platform+':'+room.roomId)?.advanced:undefined;
-    return {writerSource:source.id,writerCheckedAt:at,writerAdvancedAt,recordingState,recordingHealthy:recordingState==='healthy',recordingWriteHealthy,ingestLagMs,writeLatencyMs,indexWriteLatencyMs,
+    // The Bilibili core supplies output bytes and media time every two
+    // seconds but no FLV write latency. Keep these two proofs separate.
+    const outputAdvancedAt=this.progress.get(room.platform+':'+room.roomId)?.advanced;
+    const writerAdvancedAt=writer?outputAdvancedAt:undefined;
+    return {writerSource:source.id,writerCheckedAt:at,writerAdvancedAt,outputAdvancedAt,indexPending:pending,recordingState,recordingHealthy:recordingState==='healthy',recordingWriteHealthy,ingestLagMs,writeLatencyMs,indexWriteLatencyMs,
       sourceSeconds,sourceReady:finite(sourceSeconds)&&sourceSeconds>=102&&!!header?.video&&!!header?.audio};
   }
   automaticWorkHealthy(evidence=this.publicationState()) {
@@ -168,11 +171,14 @@ export class LiveRecordingHealth {
       if(resource.cpuUsage>.6||base.ingestLagMs>5000)return wait('cpu-busy');
     }else{
       if(resource.source==='macos-native'&&!measuredLoad(resource))return wait('cpu-observation');
-      if(resource.thermal!=='nominal'&&!warmHardwareRoom(resource))return wait('thermal-warm');
+      if(resource.thermal==='serious'||resource.thermal==='critical')return wait('thermal-pressure');
+      if(resource.thermal!=='nominal'){
+        const reason=warmHardwareWait(resource);
+        if(reason)return wait(reason);
+      }
       if(resource.cpuUsage>.7)return wait('cpu-busy');
     }
-    if(!finite(resource.availableMemoryBytes)||resource.availableMemoryBytes<Math.max((windows?3:2)*1024**3,
-      resource.totalMemoryBytes*(windows ? .2 : .15)))return wait('memory-pressure');
+    if(!finite(resource.availableMemoryBytes)||resource.availableMemoryBytes<minimumLiveMemory(resource.totalMemoryBytes,windows))return wait('memory-pressure');
     // An absent GPU does not prove that the bundled software encoder works.
     // Coalesce simultaneous polls, including the tiny one-thread CPU trial.
     this.probing??=Promise.resolve().then(async()=>{

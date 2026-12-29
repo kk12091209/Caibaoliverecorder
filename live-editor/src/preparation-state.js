@@ -56,9 +56,13 @@ export function livePreparationView(session, preparation, entry) {
     reason==='recording-write-pressure'?ui.preparation.等待写入:
     reason==='disabled-for-recording'?ui.preparation.本场暂停:
     ['resources-unavailable','resources-stale','platform-unavailable','resources-unknown'].includes(reason)?ui.preparation.设备检测不可用:
-    ['thermal-pressure','memory-pressure','cpu-busy','cpu-pressure','thermal-warm'].includes(reason)?ui.preparation.等待系统空闲:null;
+    reason==='thermal-pressure'?ui.preparation.设备过热:
+    reason==='thermal-warm'?ui.preparation.等待降温:
+    reason==='memory-pressure'?ui.preparation.等待内存:
+    ['cpu-busy','cpu-pressure'].includes(reason)?ui.preparation.等待处理器:
+    reason==='slow-encoder'?ui.preparation.等待编码恢复:null;
   const note = active
-    ? current.catchUp ? ui.preparation.追赶预处理
+    ? current.tempered ? ui.preparation.降速续做 : current.catchUp ? ui.preparation.追赶预处理
       : (current.mode ? ui.preparation.限速预处理 : ui.preparation.正在利用设备余量提前处理录制优先)
     : waitingForTail ? ui.preparation.新录制的内容稳定后再自动提前处理
       : waitNote||ui.preparation.录制优先处理说明;

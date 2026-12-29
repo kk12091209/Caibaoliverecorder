@@ -666,3 +666,37 @@ test('only a published, complete startup trial can restore the same live prepara
     assert.ok(log.some(line=>line.includes(success?'低速试跑通过':'低速试跑未通过')));
   }
 });
+
+test('a reduced hardware block updates live progress once and never double counts a shared rest or cache hit',async t=>{
+  const {scheduler,state,store,policy}=await fixture(t,{selected:false}),log=[];
+  store.diagnostics={record:(_event,message)=>log.push(message)};
+  await scheduler.setLiveFullWhenEmpty(true);
+  state.decisions={allowed:false,reason:'work-budget',overlap:true};
+  await scheduler.tick();
+  state.now+=2000;
+  state.decisions={allowed:false,reason:'cpu-busy'};
+  await scheduler.tick();
+  state.now+=1000;
+  state.decisions={allowed:true,tempered:true,blockSeconds:30,budgetMs:18000,
+    pace:{mode:'hardware',readRate:3,maxPixels:1920*1080}};
+  policy.start=()=>({blockSeconds:30,tempered:{readRate:3}});
+  const block=deferred(),done={...complete,done:false,pendingSeconds:90,completedSeconds:30};
+  state.prepare=async()=>{await block.promise;return {...done,performance:{stages:{render:{count:1}}}};};
+  const running=scheduler.tick();
+  await until(()=>state.calls.length);
+  const live=scheduler.snapshot().live;
+  block.resolve();await running;
+  assert.equal(live.tempered,true);assert.equal(live.readRate,3);assert.equal(live.mode,'hardware');
+  assert.ok(!live.catchUp);assert.ok(!scheduler.snapshot().live.tempered);
+  state.prepare=async()=>({...done,performance:{stages:{probe:{count:1}}}});
+  await scheduler.tick();
+  assert.equal(state.finishes.at(-1).completedSeconds,undefined);
+  store.run("UPDATE sessions SET status='finishing' WHERE id='live'");state.busy='indexing';
+  await scheduler.tick();
+  const report=log.find(x=>x.includes('录制时预处理结束'));
+  assert.match(report,/降速续做累计处理 30 秒/);
+  assert.match(report,/编码间歇约 2 秒/);
+  assert.match(report,/编码间歇中约 2 秒与前次编码负载采样重叠/);
+  assert.match(report,/CPU 忙碌约 1 秒/);
+  assert.doesNotMatch(report,/等待降温|加速任务|因压力停止降速/);
+});

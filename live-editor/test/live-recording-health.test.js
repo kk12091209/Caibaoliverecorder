@@ -162,7 +162,7 @@ test('actual Mac telemetry must be measured before probing a warm machine',async
   const f=fixture(t);await f.health.context();
   Object.assign(f.resource,{source:'macos-native',cores:8,cpuUsage:null,thermal:'fair'});
   assert.equal((await f.tick()).resourceWait,'cpu-observation');assert.equal(f.probes,0);
-  f.resource.cpuUsage=.46;assert.equal((await f.tick()).resourceWait,'thermal-warm');assert.equal(f.probes,0);
+  f.resource.cpuUsage=.46;assert.equal((await f.tick()).resourceWait,'cpu-busy');assert.equal(f.probes,0);
   f.resource.cpuUsage=.24;assert.equal((await f.tick()).hardwareAvailable,true);assert.equal(f.probes,1);
 });
 
@@ -213,7 +213,10 @@ test('a foreground delay needs separate fresh byte, media and index progress bef
   w.mediaMs+=2000;w.observedAt=f.now+1000;
   assert.equal((await f.tick()).writerAdvancedAt,f.now);
   const other=fixture(t);await other.health.context();
-  assert.equal((await other.tick()).writerAdvancedAt,undefined,'index-only telemetry must not stand in for a separate writer');
+  const core=await other.tick();
+  assert.equal(core.writerAdvancedAt,undefined,'index-only telemetry must not stand in for a separate writer');
+  assert.equal(core.outputAdvancedAt,other.now);
+  assert.equal((await other.tick(1000,{progress:false})).outputAdvancedAt,core.outputAdvancedAt);
 });
 
 test('original-writer telemetry can confirm a delayed foreground poll without opening a new live grant',async t=>{

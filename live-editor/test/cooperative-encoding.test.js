@@ -6,6 +6,7 @@ import {appleWorkerBudget} from '../server/foreground-render-policy.js';
 import {RenderPipeline} from '../server/render-plan.js';
 import {assertRenderActive} from '../server/render-layout.js';
 import {exportMetrics} from '../server/export-metrics.js';
+import {videoMetadata} from '../server/export-encoding.js';
 
 const GiB=1024**3;
 const resources=async()=>({cores:10,total:16*GiB,available:6*GiB});
@@ -16,7 +17,7 @@ const parts=Array.from({length:18},(_,i)=>({from:i*60,to:(i+1)*60,source}));
 function createPlan(){
   const size={width:720,height:1280};
   return {fullExport:true,automatic:true,profile:{...size,fps:60,arguments:['-g','120','-bf','0'],
-    encoder:{id:'h264_videotoolbox',hardware:true}},info:{...size},sourceExport:{duration:1080,canCopyStreams:true,entries:[{source}]}};
+    encoder:{id:'h264_videotoolbox',hardware:true}},info:{...size,hasAvcColorDescription:false},sourceExport:{duration:1080,canCopyStreams:true,entries:[{source}]}};
 }
 const meta={encodingSignature:'High,level32,avcC',videoStreams:1,codec:'h264',audioStreams:0,
   fps:60,frames:3600,bFrames:0,startTime:0,duration:60};
@@ -221,4 +222,28 @@ test('disk and user cancellation errors are terminal even when only a CPU segmen
   const c=new AbortController();c.abort();
   renderer.renderVideo=async()=>meta;
   await assert.rejects(renderAssisted(renderer,plan,{source,from:0,to:60,duration:60,file:'unused'},meta,{signal:c.signal}),{name:'AbortError'});
+});
+
+test('AVC colour metadata prevents a wasted software encode without changing the source or resumed clock',async()=>{
+  const video={codec_type:'video',codec_name:'h264',width:720,height:1280,extradata_hash:'avcC'};
+  const read=fields=>videoMetadata([{...video,...fields}]);
+  const untagged=read({color_primaries:'unknown',color_space:'unspecified'});
+  assert.equal(untagged.hasAvcColorDescription,false);
+  for(const field of ['color_primaries','color_transfer','color_space']){
+    const info=read({[field]:'bt709'});
+    assert.equal(info.hasAvcColorDescription,true);
+    const plan={...createPlan(),info,power:'normal'};
+    await configureCooperation({get exportAcceleration(){assert.fail('must skip before opening the worker');}},{},plan,parts);
+    assert.equal(plan.assist,undefined);assert.equal(plan.profile.cooperativeAvc,undefined);
+    const old={processingRecovery:{route:'prepared-v9'},cooperativeAvc:1};
+    assert.ok(resumeCooperation(old,plan));
+    await configureCooperation({},old,plan,parts);
+    assert.equal(plan.profile.cooperativeAvc,1);
+    assert.equal(plan.assist,undefined);
+  }
+  const legacy=createPlan();delete legacy.info.hasAvcColorDescription;
+  await configureCooperation({get exportAcceleration(){assert.fail('uncertain old metadata');}},{},legacy,parts);
+  let checked=false;
+  await configureCooperation({get exportAcceleration(){checked=true;return 'software';}},{},{...createPlan(),info:untagged},parts);
+  assert.ok(checked);
 });

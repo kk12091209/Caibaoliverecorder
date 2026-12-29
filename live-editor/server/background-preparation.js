@@ -49,13 +49,15 @@ const liveWaitLabels=new Map([
   ['recording-observation','等待录制进度'],['source-not-ready','等待素材写稳'],
   ['cpu-observation','等待负载采样'],['cpu-busy','CPU 忙碌'],['thermal-warm','等待降温'],['power-saving','电源限制'],
   ['recording-write-pressure','录制写入延迟'],['index-pressure','索引写入延迟'],['event-loop-pressure','主线程响应延迟'],
-  ['ingest-behind','索引积压'],['recording-unhealthy','录制异常'],['memory-pressure','内存不足'],
+  ['slow-encoder','编码过慢'],['ingest-behind','索引积压'],['recording-unhealthy','录制异常'],['memory-pressure','内存不足'],
   ['cpu-pressure','CPU 压力过大'],['thermal-pressure','设备过热'],['processing-failed','处理失败']
 ]);
 function sampleLiveWait(report,decision,at){
   if(!report)return;
   const gap=at-report.at;
   if(report.wait&&gap>0&&gap<=5000)report[report.wait]=(report[report.wait]||0)+gap;
+  if(report.overlap&&gap>0&&gap<=5000)report.sharedRest=(report.sharedRest||0)+gap;
+  report.overlap=decision.overlap===true;
   report.at=at;
   report.wait=liveWaitLabels.has(decision.reason)?decision.reason:null;
   if(decision.disabledBy)report.disabledBy=decision.disabledBy;
@@ -136,7 +138,8 @@ export class BackgroundPreparation {
     const item = items.find(row => row.session === this.continuing?.id && row.status === 'queued');
     if (item && this.now() < this.continuing.until) item.status = 'preparing';
     return {cache:cacheWarningSnapshot(this.store,this.media.renderCache?.snapshot()), enabled:this.enabled,
-      liveEnabled:this.liveEnabled, liveFullWhenEmpty:this.liveFullWhenEmpty, live:{...this.liveState,active:!!this.active?.live,...(this.active?.live?.catchUp?{catchUp:true}:{}),...(this.active?.live?.pace?{mode:this.active.live.pace.mode}:{})}, items};
+      liveEnabled:this.liveEnabled, liveFullWhenEmpty:this.liveFullWhenEmpty, live:{...this.liveState,active:!!this.active?.live,...(this.active?.live?.catchUp?{catchUp:true}:{}),...(this.active?.live?.pace?{mode:this.active.live.pace.mode,readRate:this.active.live.pace.readRate}:{}),
+        ...(this.active?.live&&this.active.token?.tempered?{tempered:true}:{})}, items};
   }
   discover(first = false) {
     if (this.closed) return;
@@ -165,9 +168,12 @@ export class BackgroundPreparation {
         report.peakPending && `取样时待处理最多 ${Math.round(report.peakPending)} 秒`,
         report.catchUpSeconds && `加速任务累计处理 ${Math.round(report.catchUpSeconds)} 秒`,
         report.shorter && `其中缩短间歇的任务处理 ${Math.round(report.shorter)} 秒`,
+        report.tempered && `降速续做累计处理 ${Math.round(report.tempered)} 秒`,
+        report.temperStopped && '本场已因压力停止降速续做',
         report.pressureStops && `因压力让路 ${report.pressureStops} 次`,
         report.shorterPaused && '本场已因压力停止缩短间歇',
         ...Array.from(liveWaitLabels,([key,label])=>report[key]>=500&&`${label}约 ${Math.round(report[key]/1000)} 秒`),
+        report.sharedRest>=500 && `编码间歇中约 ${Math.round(report.sharedRest/1000)} 秒与前次编码负载采样重叠`,
         report.disabledBy && `触发保护 ${liveWaitLabels.get(report.disabledBy)??report.disabledBy}`,
         report.startupTrial
       ].filter(Boolean);
@@ -503,6 +509,7 @@ export class BackgroundPreparation {
           report.peakPending=Math.max(report.peakPending||0,finite(result.pendingSeconds));
           if(active.live.catchUp)report.catchUpSeconds=(report.catchUpSeconds||0)+result.completedSeconds;
           if(active.token.shortened)report.shorter=(report.shorter||0)+result.completedSeconds;
+          if(active.token.tempered)report.tempered=(report.tempered||0)+result.completedSeconds;
         }
       }
       outcome='success';
@@ -548,6 +555,7 @@ export class BackgroundPreparation {
         if(report&&outcome==='interrupted'&&(active.token.pressure||active.token.safetyStop)){
           report.pressureStops=(report.pressureStops||0)+1;
           if(active.token.shortened)report.shorterPaused=true;
+          if(active.token.tempered)report.temperStopped=true;
         }
         this.livePolicy.finish(active.token,{outcome,...feedback,elapsedMs:Math.max(0,this.now()-active.startedAt)});
         if(report&&active.token.startupTrial)

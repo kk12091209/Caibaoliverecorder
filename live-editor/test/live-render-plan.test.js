@@ -427,3 +427,40 @@ test('hardware thermal transitions share the same verified 30-second cache grid 
     assert.ok(lease);lease.release();
   }
 });
+
+test('60 fps Mac preparation keeps the quality target and existing sessions retain their actual key interval',async t=>{
+  const f=await pacedFixture(t),id=f.session.id;
+  f.renderer.encoder=async()=>hardware;
+  const describe=(recovery,pace=4,encoder=hardware,overrides={})=>f.renderer.describe(id,
+    {...f.store.edit(id),...overrides,processingRecovery:recovery},encoder,
+    {live:{...paced(pace,'hardware'),blockSeconds:30,...(pace>4?{catchUp:true}:{})}});
+  const old=await describe({route:'prepared-v9'}),current=await describe();
+  assert.equal(old.profile.gopFrames,undefined);
+  assert.equal(current.profile.gopFrames,300);
+  assert.notEqual(current.profileHash,old.profileHash);
+  const args=[...old.profile.arguments];
+  assert.equal(args[args.indexOf('-g')+1],'120');
+  args[args.indexOf('-g')+1]='300';
+  assert.deepEqual(current.profile.arguments,args);
+  assert.equal(current.profile.arguments[current.profile.arguments.indexOf('-q:v')+1],'65');
+  assert.equal(current.profile.arguments[current.profile.arguments.indexOf('-bf')+1],'0');
+  for(const pace of [2,3,4,6])assert.equal((await describe(null,pace)).profileHash,current.profileHash);
+  for(const id of ['h264_nvenc','h264_qsv','h264_amf']){
+    const same=await describe(null,4,{...hardware,id});
+    assert.equal(same.profile.gopFrames,undefined);
+  }
+  const custom=await describe(null,4,{...hardware,args:['-allow_sw','0','-q:v','60']});
+  assert.equal(custom.profile.gopFrames,undefined);
+  const clean=await describe(null,4,hardware,{mode:'clean'});
+  assert.equal(clean.profile.gopFrames,undefined);
+  const low=await describe(null,4,hardware,{danmakuStyle:{...current.profile.danmakuStyle,fps:30}});
+  assert.equal(low.profile.fps,30);
+  assert.equal(low.profile.gopFrames,undefined);
+  const lease=await f.renderer.acquire(old,old.blocks[0]);lease.release();
+  assert.equal((await describe()).profileHash,old.profileHash);
+  assert.equal((await describe({route:'prepared-v9',gopFrames:300})).profileHash,current.profileHash);
+  await finish(f);
+  const closed=await plan(f,false);
+  assert.equal(closed.profileHash,old.profileHash);
+  assert.equal(closed.blocks[0].endMs,30000);
+});

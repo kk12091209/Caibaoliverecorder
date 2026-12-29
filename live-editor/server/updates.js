@@ -23,7 +23,7 @@ const RATE_LIMIT_MESSAGE = '更新服务暂时限制请求，请等待恢复后�
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const fail = message => { throw Object.assign(new Error(message),{updateError:true}); };
 export const buildIdentity = ({version,revision}) => `${version}-r${revision}`;
-export function releaseIdentity(value) {
+function releaseIdentity(value) {
   if (typeof value?.version !== 'string' || !UPDATE_VERSION_PATTERN.test(value.version) || (value.revision !== undefined && (!Number.isSafeInteger(value.revision) || value.revision < 1))) fail('更新版本信息无效。');
   const parts=value.version.split('.').map(Number);
   const legacy=!isPrerelease(value.version)&&parts[0]===0&&parts[1]===1&&parts[2]<=6;

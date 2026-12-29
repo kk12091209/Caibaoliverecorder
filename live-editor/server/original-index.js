@@ -159,7 +159,7 @@ export function sealedDraft(store,source,stat,head) {
         proof.prefix<0 || proof.prefix>stat.size || fingerprint(saved)!==fingerprint(stat)) return;
     if (head.readUInt32BE(9)!==0 || !/^[0-9a-f]{64}$/.test(proof.sha256)) return;
     return new SealedDraft(stat,receipt,proof,head);
-  } catch { return; }
+  } catch { /* Ignore an unreadable receipt and use ordinary indexing. */ }
 }
 
 // Both physical chunks and verified source ranges use the same playback

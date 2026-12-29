@@ -10,7 +10,7 @@ import { douyinCameraLayout } from './recording-layout.js';
 export const DOUYIN_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
 const roomHosts = new Set(['live.douyin.com','douyin.com','www.douyin.com','v.douyin.com','m.douyin.com','webcast.amemv.com']);
 const streamHosts = ['.douyincdn.com','.douyinliving.com','.bytecdntp.com','.douyinvod.com','.bytecdn.cn','.snssdk.com','.douyin.com'];
-export function safeDouyinLink(url) {
+function safeDouyinLink(url) {
   if (url.protocol !== 'https:' || url.port || url.username || url.password || !roomHosts.has(url.hostname)) throw new Error('请使用抖音直播间链接。');
   return url;
 }
@@ -241,18 +241,22 @@ export class DouyinResolver {
   async cookie(signal) {
     const saved=this.credentials?.get('douyin')||'';
     const hasVisitor=/(?:^|;\s*)ttwid=[^;]+/.test(saved);
-    const visitor=hasVisitor?null:await this.visitorCookie(signal);
+    // Multiple rooms share the same refresh. Cancelling one lookup must
+    // not cancel the network request that other rooms are waiting for.
+    signal?.throwIfAborted();
+    const visitor=hasVisitor?null:await this.visitorCookie();
+    signal?.throwIfAborted();
     // Re-read after async visitor bootstrap: a removed/replaced login must not
     // be reintroduced by an older in-flight request.
     const current=this.credentials?.get('douyin')||'';
-    if(!current){this.accountCookie='';this.accountId='';return visitor||this.visitorCookie(signal);}
+    if(!current){this.accountCookie='';this.accountId='';return visitor||this.visitorCookie();}
     if(current!==saved)return this.cookie(signal);
     if(this.accountCookie!==current){this.accountCookie=current;this.accountId=(randomBytes(8).readBigUInt64BE()&9223372036854775807n).toString();}
     const parts=new Map((visitor?.cookie||'').split(';').filter(Boolean).map(p=>{const at=p.indexOf('=');return [p.slice(0,at).trim(),p.slice(at+1)];}));
     for(const part of current.split(';')){const at=part.indexOf('=');parts.set(part.slice(0,at).trim(),part.slice(at+1));}
     return {cookie:[...parts].map(([k,v])=>`${k}=${v}`).join('; '),userUniqueId:this.accountId};
   }
-  async visitorCookie(signal) {
+  async visitorCookie() {
     if (this.visitor && this.visitor.expires > this.now()) return this.visitor;
     if (this.refreshing) return this.refreshing;
     this.refreshing = (async () => {

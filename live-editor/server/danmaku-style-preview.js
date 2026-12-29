@@ -11,7 +11,8 @@ import {layoutComments} from './render-plan.js';
 import {videoGeometryFilter} from './export-encoding.js';
 import {normalizedHighlightStyle,validateHighlightStyle,highlightPresentation} from '../shared/highlight-style.js';
 
-export const STYLE_PREVIEW_WIDTH=1672,STYLE_PREVIEW_HEIGHT=940,STYLE_PREVIEW_TIME=4.65;
+export const STYLE_PREVIEW_WIDTH=1672,STYLE_PREVIEW_HEIGHT=940;
+const STYLE_PREVIEW_TIME=4.65;
 export const STYLE_MOTION_WIDTH=836,STYLE_MOTION_HEIGHT=470;
 export async function stylePreviewBackground(imageRoot){
   // Resolve the current build's asset. Windows upgrades can retain older PNG

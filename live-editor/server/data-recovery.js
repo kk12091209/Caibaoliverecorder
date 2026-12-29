@@ -5,7 +5,7 @@ import { Store } from './store.js';
 import { atomicJson } from './service-runtime.js';
 
 export const damagedDatabase=error=>[11,26].includes(error.errcode)||error.errcode===1&&/no such column|has no column|malformed database|no such table/i.test(error.message);
-export async function privateDirectory(directory) {
+async function privateDirectory(directory) {
   await fs.mkdir(directory,{recursive:true,mode:0o700});
   const stat=await fs.lstat(directory);
   if(!stat.isDirectory()||stat.isSymbolicLink())throw new Error('数据恢复目录异常，已保留原文件。');

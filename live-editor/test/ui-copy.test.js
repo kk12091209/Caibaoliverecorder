@@ -15,17 +15,29 @@ async function sourceFiles(directory){
   return files;
 }
 
-test('workbench and shared helpers reference existing copy entries',async()=>{
-  const files=[...await sourceFiles(new URL('../src/',import.meta.url)),...await sourceFiles(new URL('../shared/',import.meta.url))];
-  let references=0;
-  for(const file of files){
-    const source=await fs.readFile(file,'utf8');
-    for(const match of source.matchAll(/\bui\.([a-zA-Z]+)\.([\p{L}\p{N}_]+)/gu)){
-      const value=ui[match[1]]?.[match[2]];references++;
-      assert.ok(typeof value==='function'||typeof value==='string'&&value.length>0,`Missing copy: ${match[0]} in ${file.pathname}`);
+test('workbench copy is used and all direct references and section aliases resolve',async()=>{
+  const used=new Set();
+  function check(group,name,file){
+    const value=ui[group]?.[name];
+    const entries=value&&typeof value==='object'?Object.values(value):[value];
+    assert.ok(entries.length&&entries.every(item=>typeof item==='function'||typeof item==='string'&&item.length>0),
+      `Missing copy: ui.${group}.${name} in ${file.pathname}`);
+    used.add(group+'.'+name);
+  }
+  for(const folder of ['src','shared','server']){
+    for(const file of await sourceFiles(new URL('../'+folder+'/',import.meta.url))){
+      const source=await fs.readFile(file,'utf8');
+      for(const [,group,name] of source.matchAll(/\bui\.(\w+)\.([\p{L}\p{N}_]+)/gu))check(group,name,file);
+      const alias=source.match(/\bconst copy\s*=\s*ui\.(\w+)\s*;/);
+      if(alias)for(const [,name] of source.matchAll(/(?<![\w-])copy\.([\p{L}\p{N}_]+)/gu))check(alias[1],name,file);
     }
   }
-  assert.ok(references>800,'the check must cover the workbench, settings and shared helpers');
+  // Theme and storage dictionaries use dynamic keys. Check direct strings and formatters here.
+  const unused=[];
+  for(const [section,entries] of Object.entries(ui))for(const [name,value] of Object.entries(entries)){
+    if(typeof value!=='object'&&!used.has(section+'.'+name))unused.push(section+'.'+name);
+  }
+  assert.deepEqual(unused,[]);
 });
 
 test('formatted copy preserves names, counters and all export summary fields',()=>{

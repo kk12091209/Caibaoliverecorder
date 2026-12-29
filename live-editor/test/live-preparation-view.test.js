@@ -103,3 +103,14 @@ test('索引变慢、应用响应慢和异常后观察的提示不误报原片�
     assert.equal(view.waitingNotice,true);assert.match(view.note,message);
   }
 });
+
+test('硬件降速处理和温度、CPU、内存等待单独展示',()=>{
+  for(const [reason,pattern] of [['thermal-warm',/略热/],['thermal-pressure',/温度过高/],
+    ['cpu-busy',/CPU/],['memory-pressure',/内存/],['slow-encoder',/编码/]]){
+    const view=livePreparationView(session,state({reason}));
+    assert.ok(view.waitingNotice);
+    assert.match(view.note,pattern);
+  }
+  const slow=livePreparationView(session,state({active:true,tempered:true,mode:'hardware'}));
+  assert.ok(!slow.waitingNotice);assert.match(slow.note,/降低/);
+});

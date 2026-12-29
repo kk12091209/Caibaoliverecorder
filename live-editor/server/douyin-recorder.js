@@ -4,7 +4,7 @@ import { DouyinChat } from './douyin-chat.js';
 import { chatStatusMessage } from './douyin-chat-status.js';
 import { radioShareDetails } from './douyin-user-discovery.js';
 
-export { xmlText, writeAll, chatXml } from './flv-recorder.js';
+export { chatXml } from './flv-recorder.js';
 
 export class DouyinRecorder extends FlvRecorder {
   roomLookupDetails(room) {

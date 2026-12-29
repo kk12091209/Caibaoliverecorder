@@ -6,6 +6,18 @@ import { promisify } from 'node:util';
 
 const execute=promisify(execFile),appRoot=fileURLToPath(new URL('..',import.meta.url));
 
+export const GiB=1024**3;
+export const within=(value,max)=>Number.isFinite(value)&&value>=0&&value<=max;
+
+// The initial encoder probe and the live scheduler must agree on the
+// minimum. Faster and reduced-speed work can require additional headroom.
+export function minimumLiveMemory(totalBytes,windows){
+  return Math.max((windows?3:2)*GiB,totalBytes*(windows ? .2 : .15));
+}
+export function largeLiveDevice(sample){
+  return sample.cores>=8&&sample.totalMemoryBytes>=12*GiB;
+}
+
 export function liveResourceHelperPath({env=process.env,root=appRoot}={}) {
   if(env.CAIBO_LIVE_RESOURCE_HELPER)return path.resolve(env.CAIBO_LIVE_RESOURCE_HELPER);
   // The installed app keeps runtimes beside live-editor; development keeps
@@ -33,10 +45,10 @@ export function measuredLoad(sample) {
 // must still clear the full live write, CPU, memory and power checks.
 export function smallLiveDevice(sample) {
   return (Number.isInteger(sample?.cores)&&sample.cores<4)||
-    !Number.isFinite(sample?.totalMemoryBytes)||sample.totalMemoryBytes<(sample.source==='windows-native'?7:8)*1024**3;
+    !Number.isFinite(sample?.totalMemoryBytes)||sample.totalMemoryBytes<(sample.source==='windows-native'?7:8)*GiB;
 }
 export function limitedLiveDevice(sample) {
-  return sample.cores<6||sample.totalMemoryBytes<=8*1024**3;
+  return sample.cores<6||sample.totalMemoryBytes<=8*GiB;
 }
 
 export function windowsLoadReady(sample) {
@@ -45,9 +57,10 @@ export function windowsLoadReady(sample) {
 
 // Only the hardware route can start on a warm Mac. Unknown counters and
 // memory pressure never qualify, even if a hardware encoder was found.
-export function warmHardwareRoom(sample) {
-  return sample?.source==='macos-native'&&sample.thermal==='fair'&&measuredLoad(sample)&&
-    sample.cpuUsage<=.4&&sample.availableMemoryBytes>=3*1024**3;
+export function warmHardwareWait(sample) {
+  if(sample?.source!=='macos-native'||sample.thermal!=='fair'||!measuredLoad(sample))return 'thermal-warm';
+  if(!Number.isFinite(sample.availableMemoryBytes)||sample.availableMemoryBytes<3*GiB)return 'memory-pressure';
+  return sample.cpuUsage>.4?'cpu-busy':null;
 }
 
 // Commands are fixed, local, read-only, time-bounded and coalesced. A failed
@@ -89,11 +102,12 @@ export function liveSystemResources({platform=process.platform,now=Date.now,inte
           !['nominal','fair','serious','critical'].includes(sample.thermal)||!percent||Number(percent[1])>100)
           throw new Error('Untrusted resource sample');
         const total=totalMemory(),cpu=cpuTotals(cpus()),elapsed=previousCpu?cpu.total-previousCpu.total:0;
-        const usage=elapsed>0&&at>previousCpu.at&&at-previousCpu.at<=30000?1-(cpu.idle-previousCpu.idle)/elapsed:null;
+        const cpuSince=previousCpu?.at;
+        const usage=elapsed>0&&at>cpuSince&&at-cpuSince<=30000?1-(cpu.idle-previousCpu.idle)/elapsed:null;
         previousCpu={...cpu,at};
         return cached={supported:true,source:'macos-native',sampledAt:at,acPower:sample.acPower,cores:cores(),
           lowPowerMode:sample.lowPowerMode,thermal:sample.thermal,totalMemoryBytes:total,
-          availableMemoryBytes:total*Number(percent[1])/100,cpuUsage:usage===null?null:Math.max(0,Math.min(1,usage))};
+          availableMemoryBytes:total*Number(percent[1])/100,cpuSince,cpuUsage:usage===null?null:Math.max(0,Math.min(1,usage))};
       } catch { previousCpu=undefined;return cached={supported:false,reason:'resources-unavailable',sampledAt:now()}; }
     })().finally(()=>{checked=now();pending=null;});
     return pending;

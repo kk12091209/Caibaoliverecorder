@@ -1,9 +1,8 @@
-import { limitedLiveDevice, liveSystemResources, measuredLoad, smallLiveDevice, warmHardwareRoom } from './live-system-resources.js';
+import { GiB, limitedLiveDevice, liveSystemResources, measuredLoad, minimumLiveMemory, smallLiveDevice, warmHardwareWait } from './live-system-resources.js';
+import { LiveHardwarePacing } from './live-hardware-pacing.js';
 import { liveBlockSeconds } from './render-live-state.js';
 import { catchUpPressure, LivePreparationFeedback, observeSoftwareBlock,
   openingPressure, openingTrial, verifiedOpening } from './live-preparation-feedback.js';
-
-const GiB=1024**3;
 
 // Only a separate recorder clock can prove that the original stream kept
 // advancing while the editor and the index were briefly slow together.
@@ -28,7 +27,7 @@ export class LivePreparationPolicy {
   }
   state(identity) {
     let state=this.sessions.get(identity);
-    if(!state){state={feedback:new LivePreparationFeedback(),healthySince:null,failures:0,cooldownUntil:0,fault:null,disabled:false};this.sessions.set(identity,state);}
+    if(!state){state={feedback:new LivePreparationFeedback(),hardware:new LiveHardwarePacing(),healthySince:null,failures:0,cooldownUntil:0,fault:null,disabled:false};this.sessions.set(identity,state);}
     while(this.sessions.size>16)this.sessions.delete(this.sessions.keys().next().value);
     return state;
   }
@@ -157,7 +156,7 @@ export class LivePreparationPolicy {
     if(!windows&&!['nominal','fair','serious','critical'].includes(resource.thermal)){state.healthySince=null;return result('thermal-unavailable',{urgent:!!this.active});}
     if(resource.thermal==='serious'||resource.thermal==='critical')return unsafe('thermal-pressure');
     if(!Number.isFinite(resource.availableMemoryBytes)) {state.healthySince=null;return result('memory-unavailable',{urgent:!!this.active});}
-    if(resource.availableMemoryBytes<Math.max((windows?3:2)*GiB,resource.totalMemoryBytes*(windows ? .2 : .15)))return unsafe('memory-pressure');
+    if(resource.availableMemoryBytes<minimumLiveMemory(resource.totalMemoryBytes,windows))return unsafe('memory-pressure');
     // Start with ample headroom. Once a job is running its own CPU cost is
     // included in the next sample, so use a separate stop threshold. Losing
     // headroom yields the worker without counting a recorder failure.
@@ -174,9 +173,10 @@ export class LivePreparationPolicy {
       // just ended. An idle poll can still prove the writer is advancing.
       // Keep the verified queue, never the grant. The normal pause and a
       // fresh, stricter load check still apply before every acceleration.
-      const idleLoad=!this.active&&state.healthySince!==null&&feedback.pending>0&&
-        (reason==='cpu-busy'||reason==='thermal-warm'&&!software&&resource.cpuUsage>.4)&&
-        resource.cpuUsage<=.5&&resource.availableMemoryBytes>=3.5*GiB;
+      const recentHardware=!software&&this.adaptive&&resource.thermal==='fair'&&
+        state.hardware.window&&feedback.units>0;
+      const idleLoad=!this.active&&state.healthySince!==null&&(feedback.pending>0||recentHardware)&&
+        reason==='cpu-busy'&&resource.cpuUsage<=.5&&resource.availableMemoryBytes>=3.5*GiB;
       if(idleLoad){
         // A ten-second CPU sample may still cover the previous encode.
         // Wait for a new low reading. Persistent load discards the bonus.
@@ -188,7 +188,15 @@ export class LivePreparationPolicy {
       state.resumeAt=checked+5000;
       return result(reason,{urgent:urgent&&!!this.active,retryAfterMs:5000});
     };
-    if(this.active?.catchUp||this.active?.startupTrial){
+    let tempered=null;
+    const hardware=state.hardware;
+    const monitored=this.adaptive&&!software&&resource.source==='macos-native';
+    const hold=monitored?hardware.observe(context,resource,checked,revision):'recording-observation';
+    if(this.active?.tempered){
+      const stop=hardware.check(this.active,hold,checked);
+      if(stop)return pause(stop);
+    }
+    if(this.active?.catchUp||this.active?.startupTrial||this.active?.tempered){
       const pressure=catchUpPressure(context,resource,checked,this.active);
       if(pressure)return pause(pressure);
     }
@@ -210,8 +218,22 @@ export class LivePreparationPolicy {
       }
       state.slowSince=null;
     }else if(warm){
-      if(!this.active&&!warmHardwareRoom(resource))return pause('thermal-warm');
-      if(this.active&&(resource.cpuUsage>.78||resource.availableMemoryBytes<3*GiB))return pause('cpu-busy');
+      if(!this.active){
+        const reason=warmHardwareWait(resource);
+        if(reason==='cpu-busy'&&monitored&&!state.disabled&&!state.fault&&!hold){
+          const rest=Math.min(this.nextStartAt,this.nextCatchUpAt)-checked;
+          // This sample includes our own last block. Preserve the original
+          // debt, and recheck after it, without restarting a 5 s timer on
+          // every poll of the same counters. No work may start here.
+          if(rest>0&&hardware.overlaps(feedback,this.history.at(-1),resource)){
+            feedback.observe(context,checked,resource);
+            return {...result('work-budget',{retryAfterMs:Math.ceil(rest)}),overlap:true};
+          }
+          tempered=hardware.offer(context,resource,checked,feedback,small);
+        }
+        if(reason&&!tempered)return pause(reason);
+      }else if(resource.availableMemoryBytes<3*GiB)return pause('memory-pressure');
+      else if(resource.cpuUsage>.78)return pause('cpu-busy');
     }else if(small&&resource.cpuUsage>(this.active ? .78 : .45)){
       return pause('cpu-busy');
     }else if(Number.isFinite(resource.cpuUsage)&&resource.cpuUsage>(windows ? .60 : .70)){
@@ -253,31 +275,34 @@ export class LivePreparationPolicy {
     const blockSeconds=liveBlockSeconds(pace,60,measuredLoad(resource));
     if(context.sourceReady!==true||context.sourceSeconds<this.tailSeconds+blockSeconds)
       return result('source-not-ready',{retryAfterMs:1000});
-    const catchUp=!restart&&this.adaptive&&feedback.canCatchUp(context,resource,checked,{software,small});
+    const last=this.history.at(-1);
+    // Step back through the normal rate before returning to 6x.
+    const catchUp=!tempered&&!restart&&!(warm&&last?.tempered)&&this.adaptive&&feedback.canCatchUp(context,resource,checked,{software,small});
     // Neither the last nor the next grant can borrow a larger allowance
     // from its neighbour. A shrinking backlog or rising load reinstates
     // the longer rest before the next block, even after a fast success.
     const proof=restart||(catchUp&&software?feedback.softwareTrial(context,resource,checked):null);
     const standard=catchUp?(small?20000:software||warm?22000:24000):this.budgetMs;
-    const budgetMs=standard+(proof?.bonus||0);
-    const used=this.used(checked),last=this.history.at(-1);
-    const repay=last?.shortened?last.start+(last.end-last.start)*this.windowMs/budgetMs:0;
-    const notBefore=catchUp?Math.max(this.nextCatchUpAt,repay):this.nextStartAt;
+    const budgetMs=standard+(proof?.bonus||tempered?.bonus||0);
+    const used=this.used(checked);
+    const repay=last&&(last.shortened||last.tempered||tempered)?last.start+(last.end-last.start)*this.windowMs/budgetMs:0;
+    const notBefore=catchUp||tempered?Math.max(this.nextCatchUpAt,repay):this.nextStartAt;
     if(checked<notBefore||used>=budgetMs){
       const windowWait=used>=budgetMs?Math.max(1000,(this.history[0]?.start??checked)+this.windowMs-checked+1000):0;
       return {...result('work-budget',{retryAfterMs:Math.max(1000,notBefore-checked,windowWait)}),budgetMs};
     }
-    const selected=feedback.pace(pace,catchUp,!!restart);
-    const shortened=budgetMs>standard;
+    const selected=tempered?{...pace,readRate:tempered.readRate}:feedback.pace(pace,catchUp,!!restart);
+    const shortened=!!proof?.bonus;
     this.grant={identity,at:writerAt,writerSource:context.writerSource,notBefore,blockSeconds,budgetMs,catchUp,small,
-      thermal:resource.thermal,proof,shortened,startupTrial:!!restart};
+      thermal:resource.thermal,proof,shortened,startupTrial:!!restart,tempered,startSeconds:context.sourceSeconds};
     return {...result('ready',{allowed:true,retryAfterMs:0}),blockSeconds,budgetMs,
-      ...(catchUp?{catchUp:true}:{}),...(selected?{pace:selected}:{})};
+      ...(catchUp?{catchUp:true}:{}),...(tempered?{tempered:true}:{}),...(selected?{pace:selected}:{})};
   }
   start(identity) {
     const at=this.now(),grant=this.grant;identity=String(identity);
     if(this.active||!grant||grant.identity!==identity||at<grant.at||at-grant.at>1000||
       at<grant.notBefore||this.used(at)>=grant.budgetMs)return null;
+    if(grant.tempered&&at>grant.tempered.expires)return null;
     if((grant.shortened||grant.startupTrial)&&
        (at-grant.proof.writerAt>1000||at-grant.proof.indexAt>3000||at-grant.proof.cpuAt>12000))return null;
     const state=this.state(identity);
@@ -288,11 +313,12 @@ export class LivePreparationPolicy {
     if(!token||token!==this.active)return false;
     const at=this.now(),duration=Math.max(0,at-token.startedAt,Number.isFinite(elapsedMs)?elapsedMs:0);
     this.active=null;this.grant=null;
-    this.history.push({start:at-duration,end:at,shortened:token.shortened});
+    this.history.push({start:at-duration,end:at,shortened:token.shortened,tempered:!!token.tempered});
     // A block may exceed its allowance; charge every millisecond, including
     // cancellation, and repay the overrun through rest rather than redoing it.
     this.nextStartAt=Math.max(this.nextStartAt,at,token.startedAt+duration*this.windowMs/this.budgetMs);
     const state=this.state(token.identity);
+    state.hardware.finish(token,at,outcome,completedSeconds,pendingSeconds,duration);
     if(token.startupTrial){
       // The stop stays latched during the trial. Only one whole published
       // block can retire a single opening incident. No shortened rests.
@@ -310,7 +336,7 @@ export class LivePreparationPolicy {
       if(token.pressure&&outcome==='interrupted')state.feedback.interrupted(at,token);
     }
     // If pressure returns, the full base rest applies even to a fast unit.
-    this.nextCatchUpAt=token.catchUp&&state.feedback.units?
+    this.nextCatchUpAt=(token.catchUp||token.tempered)&&state.feedback.units?
       Math.max(at,token.startedAt+duration*this.windowMs/token.budgetMs):this.nextStartAt;
     if(outcome==='failure')this.fault(state,'processing-failed',at);
     this.used(at);return true;

@@ -177,7 +177,7 @@ function runProbe(media,file,{signal,background=false,kind='video'},register){
   return new Promise((resolve,reject) => {
     if(signal?.aborted)return reject(Object.assign(new Error('处理已取消。'),{name:'AbortError'}));
     const query=kind==='packets'?['-select_streams','v:0','-show_packets','-show_entries','packet=pts_time,dts_time,flags']:
-      ['-show_data_hash','sha256','-show_entries','stream=codec_type,codec_name,width,height,r_frame_rate,pix_fmt,sample_aspect_ratio,profile,level,time_base,extradata_hash,nb_frames,duration,start_time,has_b_frames,sample_rate,channels'];
+      ['-show_data_hash','sha256','-show_entries','stream=codec_type,codec_name,width,height,r_frame_rate,pix_fmt,sample_aspect_ratio,profile,level,time_base,extradata_hash,nb_frames,duration,start_time,has_b_frames,sample_rate,channels,color_primaries,color_transfer,color_space'];
     const child = media.spawnTracked(media.ffprobe, ['-v','error','-analyzeduration','1000000','-probesize','1000000',...query,'-of','json', file], {windowsHide:true},path.dirname(file),register);
     let output='',log='',timedOut=false,oversized=false,spawnError;media.children.add(child);if(background)media.backgroundChildren.add(child);
     const abort=()=>stopChild(child);signal?.addEventListener('abort',abort,{once:true});

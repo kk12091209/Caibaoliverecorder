@@ -12,7 +12,7 @@ export function mediaDigest(data) {
 }
 export const keyframesDigest=keys=>digest(JSON.stringify(keys.map(key=>[key.time,key.offset])));
 export const directKeyframesDigest=keys=>digest(JSON.stringify(keys.map(key=>[key.time,key.chunk_offset,key.raw_offset])));
-export const staleSource=message=>Object.assign(new Error(message),{code:'PREP_SOURCE_STALE'});
+const staleSource=message=>Object.assign(new Error(message),{code:'PREP_SOURCE_STALE'});
 
 // ACL propagation can change ctime on Windows without changing any media.
 // This is only permission to verify content, never permission to trust it.
@@ -24,7 +24,7 @@ export function metadataOnlyChange(stat,saved) {
 
 // FLV repeats sequence headers with later timestamps without changing codecs.
 // Store the original header for decoding, but compare only its retimed bytes.
-export function normalizedCodecHeader(value) {
+function normalizedCodecHeader(value) {
   const input=typeof value==='string'?JSON.parse(value):value,result={};
   for(const name of ['video','audio'])if(input?.[name]) {
     const tag=Buffer.from(input[name],'base64');

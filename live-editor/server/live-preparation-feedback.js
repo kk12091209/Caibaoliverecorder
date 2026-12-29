@@ -1,7 +1,5 @@
-import { measuredLoad } from './live-system-resources.js';
+import { GiB, largeLiveDevice, measuredLoad, within } from './live-system-resources.js';
 
-const GiB=1024**3;
-const within=(value,max)=>Number.isFinite(value)&&value>=0&&value<=max;
 const responsive=(c,write,index,loop,lag)=>c.recordingState==='healthy'&&c.recordingWriteHealthy===true&&
   within(c.writeLatencyMs,write)&&within(c.indexWriteLatencyMs,index)&&within(c.loopDelayMs,loop)&&within(c.ingestLagMs,lag);
 
@@ -71,7 +69,7 @@ export function openingTrial(opening,c,r,at,revision) {
   w.revision=revision;
   if(c.sourceSeconds>w.lastSeconds)w.advancedAt=at;
   w.checked=at;w.lastSeconds=c.sourceSeconds;w.lastWriter=c.writerAdvancedAt;
-  const large=r.cores>=8&&r.totalMemoryBytes>=12*GiB;
+  const large=largeLiveDevice(r);
   if(!softwareRoom(c,r,at,false,large)){w.quiet=null;return null;}
   w.quiet??=at;
   if(at-w.start<300000||c.writerAdvancedAt-w.writer<300000||c.sourceSeconds-w.seconds<300||
@@ -130,7 +128,7 @@ export class LivePreparationFeedback {
   // Work faster only by shortening the rest between verified blocks.
   // Input pace, encoder threads and peak concurrency do not change.
   softwareTrial(c,r,at) {
-    const large=r.cores>=8&&r.totalMemoryBytes>=12*GiB;
+    const large=largeLiveDevice(r);
     if(this.shortRestStopped||this.fastStrikes||this.baseStrikes||this.pending<90||!softwareRoom(c,r,at,false,large)||
        r.sampledAt<=this.lastCompleted||!within(at-this.indexAt,3000))return null;
     // Modest machines get at most two extra seconds per minute, only
@@ -217,7 +215,7 @@ export class LivePreparationFeedback {
     // headroom per unit until the eligible queue is empty. At nearly 1x
     // speed dropping early can strand the same last unit indefinitely.
     this.draining=pending>0&&(catchUp||this.draining);
-    this.pending=pending;this.lastCompleted=at;this.units++;
+    this.pending=pending;this.lastCompleted=at;this.completedSource=this.sourceSeconds;this.units++;
     // Retire only one old, transient incident per ten observed minutes.
     // Encoder, memory, heat and recorder errors are never forgiven here.
     if(this.transientFailures&&this.observedMs>=600000&&this.productiveSeconds>=300){

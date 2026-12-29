@@ -32,6 +32,11 @@ export async function configureCooperation(media,job,plan,parts) {
   if(job.processingRecovery){
     if(!resumeCooperation(job,plan))return;
   }else{
+    // The bundled stitchable x264 helper omits VUI. VideoToolbox can carry
+    // the source colour description there, so those blocks cannot share an
+    // AVC configuration. Avoid encoding a minute only to return it to the
+    // hardware queue. A prior checkpoint retains its original configuration.
+    if(plan.info.hasAvcColorDescription!==false)return;
     if(media.exportAcceleration!=='auto'||plan.power!=='normal')return;
     const tool=cooperativeRenderer(media,plan.info);
     if(!tool)return;

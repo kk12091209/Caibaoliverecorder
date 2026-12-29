@@ -2,8 +2,7 @@
 import { ui } from '../shared/ui-copy.js';
 import { useMaterialPages } from './use-material-pages.js';
 import { useSessionEdits } from './use-session-edits.js';
-
-import { provide, ref, shallowRef, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
+import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue';
 import DanmakuOverlay from './components/DanmakuOverlay.vue';
 import GiftAppearanceSettings from './components/GiftAppearanceSettings.vue';
 import GiftOverlay from './components/GiftOverlay.vue';
@@ -11,9 +10,7 @@ import MessageBody from './components/MessageBody.vue';
 import ExcludedMessages from './components/ExcludedMessages.vue';
 import VirtualMessageList from './components/VirtualMessageList.vue';
 import MessageTimeNavigator from './components/MessageTimeNavigator.vue';
-import {normalizedGiftStyle} from '../shared/gifts.js';
 import {normalizedDanmakuStyle} from '../shared/danmaku-style.js';
-import {cacheWarningInGB,MAX_CACHE_WARNING_GB} from '../shared/cache-warning-units.js';
 import {senderFilterFor} from '../shared/sender-filter.js';
 import {applyMessageEdit} from '../shared/message-edits.js';
 import MessageTextEditor from './components/MessageTextEditor.vue';
@@ -54,18 +51,15 @@ import TimelineNavigator from './components/TimelineNavigator.vue';
 import TimelineMarker from './components/TimelineMarker.vue';
 import RecordingTimePicker from './components/RecordingTimePicker.vue';
 import TimelineScrubber from './components/TimelineScrubber.vue';
-import { signalWindow, viewWindow, windowPercent, visibleRange, panWindow, zoomWindow,followWindow,signalFetchWindow } from './timeline-signals.js';
-import { recordingCoverage } from './recording-coverage.js';
-import { hasPreparationWork, livePreparationView, preparationAction, preparationStatus } from './preparation-state.js';
+import { hasPreparationWork, preparationStatus } from './preparation-state.js';
 import DismissibleNotice from './components/DismissibleNotice.vue';
 import appIcon from './assets/app-icon.png';
 import { formatVideoTime as format, formatClipDuration, sumRangeDuration } from './video-time.js';
 import { previewFrameAt, videoFrameRate } from '../shared/preview-position.js';
 import { toRecordingInput } from './recording-time.js';
-import { overlayWindow as makeOverlayWindow, containsOverlay } from './message-window.js';
-import { isDesktop, isMacDesktop, authorPage, openAuthorPage, openStudioPage, pickExportFolder, watchPowerStrategy } from './desktop.js';
+import { isDesktop, isMacDesktop, authorPage, openAuthorPage, openStudioPage, watchPowerStrategy } from './desktop.js';
 import { api } from './api.js';
-import { publicationCleanupDetails, publicationRetryLabel, publicationStatus, publicationTransferLabel } from './bilibili-publication.js';
+import { publicationRetryLabel, publicationStatus, publicationTransferLabel } from './bilibili-publication.js';
 import { roomAvailable } from './room-status.js';
 import { stateSync } from './state-sync.js';
 import { createBackdropClickGuard } from './backdrop-click.js';
@@ -77,6 +71,13 @@ import { useMessageBrowser } from './use-message-browser.js';
 import { useExportDialog } from './use-export-dialog.js';
 import { useSettingsNavigation } from './use-settings-navigation.js';
 import { MessageSquareText, Gift, MessagesSquare, CalendarDays, Link2, AudioLines, CircleCheck, Video, Radio, Film, Play, Pause, StepBack, StepForward, RotateCcw, Undo2, Settings, Plus, Minus, MoreHorizontal, Search, Trash2, Download, X, ChevronUp, ChevronDown, Check, AlertCircle, LoaderCircle, Target, Scissors, Pencil, Trophy, FolderOpen, Volume2, Volume1, VolumeX, Flag, Send, Expand, Shrink, Maximize, Minimize } from 'lucide-vue-next';
+import { useMonitoredRooms } from './use-monitored-rooms.js';
+import { useExportJobs } from './use-export-jobs.js';
+import { usePreparationControls } from './use-preparation-controls.js';
+import { useMaterialCleanup } from './use-material-cleanup.js';
+import { useTimeline } from './use-timeline.js';
+import { useOverlay } from './use-overlay.js';
+import { useLottery } from './use-lottery.js';
 
 const state=ref({sessions:[],rooms:[],jobs:[],recorder:{online:false,error:''},dataPath:'',paths:{},preparation:{enabled:true,items:[]}} );
 const recordingCameraEvents=ref([]);
@@ -97,8 +98,7 @@ const pages=useMaterialPages({state,api,onError:tell,onReloaded(){
 }});
 const {materialSessions,loadingOlder,noMoreSessions,loadOlderSessions}=pages;
 onBeforeUnmount(pages.close);
-const roomExpanded=ref(false);
-const roomUrl=ref(''),addingRoom=ref(false),notice=ref(''),noticeKind=ref('error'),connected=ref(false);
+const notice=ref(''),noticeKind=ref('error'),connected=ref(false);
 const noticeSequence=ref(0);
 const { theme: themeCopy } = ui.workbench;
 const choosingTheme=ref('');
@@ -123,55 +123,14 @@ async function setWorkbenchTheme(theme){
 }
 
 const recoveryNoticeKey=computed(()=>{const r=state.value.recovery||{};return JSON.stringify([!!r.safeMode,!!r.recovering,r.isolatedRecords||0,!!r.coreConfigRecovered,r.error||'']);});
-const roomChoice=shallowRef(null),roomChoicePlatform=ref(''),roomChoiceError=ref('');
-provide('giftAppearance',computed(()=>state.value.giftAppearance));
-const giftFeed=shallowRef([]);
-const previewGifts=computed(()=>state.value.giftStyle?.preview===true);
-const previewSC=computed(()=>state.value.giftStyle?.scPreview===true);
-const giftPreviewEnabled=computed(()=>previewGifts.value||previewSC.value);
-const savingPreviewGifts=ref(false);
-async function setPreviewGifts(event,key='preview'){
-  if(savingPreviewGifts.value)return;
-  const checkbox=event.target;
-  savingPreviewGifts.value=true;
-  try{
-    const result=await api('settings',{giftStyle:{...normalizedGiftStyle(state.value.giftStyle),[key]:checkbox.checked}});
-    state.value.giftStyle=result.giftStyle;
-  }catch(error){tell(error.message);}
-  finally{checkbox.checked=(key==='preview'?previewGifts:previewSC).value;savingPreviewGifts.value=false;}
-}
-watch(()=>JSON.stringify(state.value.giftStyle),()=>{giftWindow=null;giftFeed.value=[];if(giftPreviewEnabled.value)void loadGiftOverlay();});
-const showOverlay=ref(true);
-watch(showOverlay,enabled=>{if(enabled)void loadOverlay();});
-const roomBusyIds=ref([]);
 const modal=ref(''),modalBusy=ref(false),materialDeleteError=ref('');
 const modalBackdropClick=createBackdropClickGuard();
 watch(modal,()=>modalBackdropClick.reset(),{flush:'sync'});
 const sessionMenu=ref(null),confirmTarget=ref(null);
-const anchorMenu=ref(null), autoPostAnchor=shallowRef(null), anchorMenuElement=ref(null);
-let anchorModalReturnFocus=null;
-const activeAnchorMenuItem=computed(()=>state.value.anchors?.find(anchor=>anchor.key===anchorMenu.value?.key));
-const canConfigureAutoPost=anchor=>!!anchor?.key&&state.value.autoPost?.cookieConfigured===true;
 const messageMenu=ref(null),senderFilter=ref(null);
 const messageEditTarget=ref(null);
-const lotteryTarget=ref(null),lotteryEditing=ref(false),lotteryLoading=ref(false),lotteryError=ref('');
-let lotteryDetailRequest=0;
+const lotteryTarget=ref(null),lotteryEditing=ref(false);
 const senderWarning=computed(()=>senderFilter.value?.mode==='approx'?ui.workbench.打码昵称匹配提示:senderFilter.value?.mode==='name'?ui.workbench.同名用户提示:'');
-const jobMenu=ref(null),jobDeleteTarget=ref(null),jobDeletePreview=shallowRef(null),jobPreviewLoading=ref(false),jobDeleteError=ref('');
-const quickPublishTarget=ref(null);
-const jobDeleteRecordOnly=ref(false),abandonSave=ref(false);
-const retrySaveTarget=ref(null),retrySaveDirectory=ref(''),retrySaveError=ref(''),retrySavingIds=ref([]),jobRetryErrors=ref({});
-const cacheWarningGBDraft=ref(null),cacheWarningBusy=ref(false),cacheWarningError=ref(''),cacheWarningDismissed=ref('');
-const maxCacheWarningInputGB = Math.floor(MAX_CACHE_WARNING_GB);
-const cacheWarningDisplayGB = computed(() => cacheWarningInGB(state.value.preparation?.cache?.warningGiB));
-const cacheWarningKey=computed(()=>`${state.value.preparation?.cache?.warningGiB}:${state.value.preparation?.cache?.warningCycle}`);
-const cacheWarningVisible=computed(()=>connected.value&&state.value.preparation?.cache?.warningDue===true&&cacheWarningDismissed.value!==cacheWarningKey.value&&!modal.value&&!sessionMenu.value&&!jobMenu.value&&!messageMenu.value&&!anchorMenu.value&&!timelineDragging.value&&!scrubbing.value);
-const cookieWarningBusy=ref(false),cookieWarningError=ref(''),cookieSettingsPlatform=ref('');
-const dismissedCookieWarnings=new Map();
-const cookieWarning=computed(()=>state.value.credentialWarnings?.find(warning=>dismissedCookieWarnings.get(warning.platform)!==warning.generation));
-const cookieWarningVisible=computed(()=>connected.value&&!!cookieWarning.value&&!cacheWarningVisible.value&&!modal.value&&!sessionMenu.value&&!jobMenu.value&&!messageMenu.value&&!anchorMenu.value&&!timelineDragging.value&&!scrubbing.value);
-watch(()=>cookieWarning.value?.generation,()=>{cookieWarningError.value='';});
-const preparationBusyIds=ref([]),preparationErrors=ref({}),preparationSettingsBusy=ref(false),preparationSettingsError=ref(''),preparationEnabledDraft=ref(null),livePreparationEnabledDraft=ref(null),liveFullDraft=ref(null);
 const closeActionBusy=ref(false),closeActionError=ref(''),closeActionDraft=ref(null);
 const danmakuPreference=ref(true),bottomTab=ref('clips');
 const {enlarged,fullscreen,fullPanel,idle,mode:previewMode,stage,stageSize,resizing,wake,toggleFull,exitView,
@@ -179,15 +138,6 @@ const {enlarged,fullscreen,fullPanel,idle,mode:previewMode,stage,stageSize,resiz
   startResize,moveResize,endResize,resizeBy,resetSize}=usePreviewLayout({state,selected,api,tell,bottomTab});
 const danmakuVisible=computed(()=>!!selected.value&&(fullscreen.value?fullPanel.value:danmakuPreference.value));
 watch(selected,()=>{danmakuPreference.value=true;},{flush:'sync'});
-const pendingCleanup=computed(()=>(state.value.pendingCleanup||[]).map(item=>({...item,task:state.value.deletions?.find(task=>task.id===item.id)})));
-const cleanupAfterPublication=computed(()=>new Set(pendingCleanup.value.filter(item=>item.waitingForPublication).map(item=>item.id)));
-const cleanupPublicationDetails=computed(()=>publicationCleanupDetails(cleanupAfterPublication.value,state.value.autoPost?.jobs,state.value.quickPublish));
-const batchCandidates=computed(()=>pendingCleanup.value.filter(item=>!item.waitingForPublication&&!item.invalidReceipt));
-const storageCleanupRevision = computed(() => JSON.stringify([
-  state.value.pendingCleanup?.map(({ id }) => id) ?? [], state.value.retainedCleanup ?? [],
-]));
-const requestedDeletions=new Map();
-function cleanupLabel(item){const task=item.task;if(!task)return item.canKeep?ui.workbench.有文件已保留:item.purge_error?ui.workbench.等待重试:ui.workbench.等待清理;const count=task.total?`（${task.completed}/${task.total}）`:'';return ({resources:ui.workbench.正在释放占用,checking:ui.workbench.正在核对文件,files:ui.workbench.正在清理文件,cache:ui.workbench.正在清理缓存,temporary:ui.workbench.正在清理临时文件,records:ui.workbench.正在清理记录,waiting:ui.workbench.等待占用释放随后自动重试})[task.phase]+count;}
 const selectionReady=computed(()=>!!selected.value&&detail.value?.id===selected.value);
 const editor=useSessionEdits({selected,selectionReady,edit,api,tell:message=>tell(message,'edit-error'),selectionVersion:()=>selectionGeneration});
 const {unsavedEdit,editConflict,saving,save,excluded,lastExcludedId}=editor;
@@ -196,20 +146,6 @@ watch([unsavedEdit,modal],([pending,dialog])=>{
 });
 
 const confirmation=computed(()=>['remove-room','delete-session','delete-job'].includes(modal.value));
-const jobMenuTarget=computed(()=>visibleJobs.value.find(job=>job.id===jobMenu.value?.id));
-const retrySaveJob=computed(()=>state.value.jobs.find(job=>job.id===retrySaveTarget.value?.id));
-const retrySaveBlock=computed(()=>retrySaveReason(retrySaveJob.value));
-const retrySaveCategory=computed(()=>retrySaveTarget.value?.scope==='full'?'完整素材':'导出片段');
-const jobDeleteBlock=computed(()=>{
-  if(modal.value!=='delete-job')return '';
-  const job=visibleJobs.value.find(job=>job.id===jobDeleteTarget.value?.id)||jobDeleteTarget.value;
-  if(abandonSave.value)return job?.status==='save_failed'?'':ui.workbench.该任务当前不需要重试保存;
-  const blocked=jobRemovalBlock(job);if(blocked)return blocked;
-  if(jobDeleteRecordOnly.value)return '';
-  if(jobPreviewLoading.value)return ui.workbench.正在核对导出文件;
-  if(!jobDeletePreview.value)return ui.workbench.请先核对该任务对应的导出文件;
-  return jobDeletePreview.value.blocked?(jobDeletePreview.value.reason||ui.workbench.该任务暂时无法删除):'';
-});
 const deleteBlock=computed(()=>{
   if(modal.value!=='delete-session'||!confirmTarget.value)return '';
   const s=[...materialSessions.value,...pendingCleanup.value].find(s=>s.id===confirmTarget.value.id);
@@ -224,114 +160,16 @@ const confirmAfterPublication=computed(()=>modal.value==='delete-session' &&
   materialSessions.value.some(s=>s.id===confirmTarget.value?.id && s.publicationCleanupEligible));
 const modalTitle=computed(()=>({settings:ui.workbench.设置,'auto-post':ui.autoPost.设置,'quick-publish':ui.autoPost.快速投稿,'edit-message':ui.workbench.编辑文本,'custom-message':customTarget.value?.message?'编辑自定义弹幕':'添加弹幕',lottery:lotteryEditing.value?ui.workbench.编辑奖品备注:ui.workbench.天选时刻中奖名单,'danmaku-style':ui.workbench.调整弹幕样式,'gift-appearance':'礼物样式','recording-style':ui.workbench.调整录制样式,'cookie-management':ui.common.Cookie管理,'xiaohongshu-cookie-notice':ui.credentials.小红书采集提示标题,export:exportScope.value==='full'?ui.workbench.导出完整素材:ui.workbench.导出选段,'choose-room':ui.workbench.选择主播,'remove-room':ui.common.移除监控主播,'delete-session':ui.workbench.删除已录制素材,'delete-job':abandonSave.value?ui.workbench.放弃这次导出:ui.workbench.删除导出任务,'retry-save':ui.workbench.更换保存位置})[modal.value]||'');
 const activeSession=computed(()=>materialSessions.value.find(s=>s.id===selected.value)||detail.value);
-const preparationEnabled=computed(()=>state.value.preparation?.enabled!==false);
-const livePreparationEnabled=computed(()=>state.value.preparation?.liveEnabled===true);
-const selectedPreparation=computed(()=>preparationFor(selected.value));
-const selectedLivePreparation=computed(()=>livePreparationView(activeSession.value,state.value.preparation,selectedPreparation.value));
-const menuPreparation=computed(()=>preparationFor(sessionMenu.value?.session.id));
-const menuPreparationAction=computed(()=>preparationAction(menuPreparation.value));
-const menuScopeAction=computed(()=>menuPreparation.value?.scope==='full'?'selection':'full');
-const selectedPreparationAction=computed(()=>preparationAction(selectedPreparation.value));
-const selectedPreparationBlock=computed(()=>preparationActionBlock(activeSession.value));
-const preparationExpanded=computed(()=>selectedLivePreparation.value?.active||['queued','preparing','waiting','paused','error'].includes(selectedPreparation.value?.status)||!!preparationErrors.value[selected.value]||!!selectedPreparation.value?.error);
 const duration=computed(()=>activeSession.value?.duration||0);
-const coverage=computed(()=>recordingCoverage(detail.value?.sources,duration.value));
-const timelineAutoFollow=ref(true),activeMarker=ref(null);
-const timelineWindow=ref(null),signals=shallowRef(null),signalsLoading=ref(false),signalsError=ref('');
-const timelineDragging=ref(false);
-const viewport=computed(()=>viewWindow(duration.value,timelineWindow.value));
-const viewSpan=computed(()=>viewport.value.to-viewport.value.from);
-const visibleRanges=computed(()=>edit.value.ranges.map((range,index)=>({range,index,view:visibleRange(range,viewport.value.from,viewport.value.to)})).filter(item=>item.view));
-const visibleGaps=computed(()=>coverage.value.gaps.map(gap=>({gap,view:visibleRange(gap,viewport.value.from,viewport.value.to)})).filter(item=>item.view));
-const draftView=computed(()=>draftStart.value!==null&&draftEnd.value!==null?visibleRange({start:draftStart.value,end:draftEnd.value},viewport.value.from,viewport.value.to):null);
 function frameRateAt(time){return videoFrameRate(previewFrameAt(detail.value?.sources||[],time).source?.metadata?.fps);}
 const fps=computed(()=>frameRateAt(position.value));
 const highlighted=computed(()=>new Set(edit.value.highlighted||[]));
-const visibleDanmaku=shallowRef(new Set());
-const previewGiftEvents = computed(() => giftFeed.value.filter(gift => !excluded.value.has(gift.id)));
-const visibleGiftIds = shallowRef(new Set());
-function isCurrentMessage(message) {
-  if (message.type === 'd') return visibleDanmaku.value.has(message.id);
-  if (message.type === 'lottery') return Math.abs(message.time - position.value) < 1;
-  return giftPreviewEnabled.value&&visibleGiftIds.value.has(message.id);
-}
 const mergedMessages=computed(()=>[
   ...(!showGiftList.value||searching.value?messages.value.map(m=>applyMessageEdit(m,edit.value.messageEdits)):[]),
   ...(showGiftList.value||searching.value?[...giftRows.value,...lotteryRows.value]:[]),
 ].sort((a,b)=>a.time-b.time||(feedKey(a)<feedKey(b)?-1:feedKey(a)>feedKey(b)?1:0)));
 const visibleMessages=computed(()=>mergedMessages.value.filter(row=>Number.isFinite(row.time)&&
   (scrubbing.value||row.time>=messageRange.value.from&&row.time<=messageRange.value.to)));
-const overlayFeed=shallowRef([]);
-let overlayBusy=false, overlayWindow=null;
-const jobHistory=ref([]), jobHistoryCursor=ref(0), loadingJobHistory=ref(false);
-const visibleJobs=computed(()=>{
-  const seen=new Set(state.value.jobs.map(job=>job.id));
-  return [...state.value.jobs,...jobHistory.value.filter(job=>!seen.has(job.id))];
-});
-const myJobs=computed(()=>visibleJobs.value.filter(job=>job.session===selected.value).sort((a,b)=>String(b.created||'').localeCompare(String(a.created||''))));
-const autoPostJobs=computed(()=>selected.value?(state.value.autoPost?.jobs||[]).filter(job=>job.session===selected.value):[]);
-const retryClock = ref(Date.now());
-watch(() => autoPostJobs.value.some(job => job.retry && !job.retry.offline && job.transfer?.state !== 'paused'),
-  (counting, _, onCleanup) => {
-    if (!counting) return;
-    retryClock.value = Date.now();
-    const timer = setInterval(() => { retryClock.value = Date.now(); }, 1000);
-    onCleanup(() => clearInterval(timer));
-  }, { immediate:true });
-const retryAutoPostIds=ref([]);
-const quickPublications=computed(()=>new Map((state.value.quickPublish||[]).map(posting=>[posting.exportJobId,posting])));
-
-function canQuickPublish(job){
-  return state.value.autoPost?.cookieConfigured===true&&job?.status==='done'&&job.autoPostExport!==true&&!!(job.file||job.danmaku_file);
-}
-async function openQuickPublish(job){
-  if(!canQuickPublish(job)||modal.value||modalBusy.value)return;
-  closeContext();
-  quickPublishTarget.value=job.id;
-  modal.value='quick-publish';
-  await nextTick();
-  document.querySelector('.modal .close-modal')?.focus({preventScroll:true});
-}
-async function copyPublicationDiagnostic(job) {
-  const summary = [
-    `房间 ${job.room || '未知'}`,
-    `录像 ${job.session}`,
-    job.exportJob && `导出 ${job.exportJob}`,
-    publicationStatus(job.stage || job.status),
-    job.error,
-    job.bvid || job.aid,
-  ].filter(Boolean).join('\n');
-  try {
-    await navigator.clipboard.writeText(summary);
-    tell('已复制投稿诊断', 'success');
-  } catch {
-    tell('暂时无法写入剪贴板，请在运行日志中查看投稿诊断。');
-  }
-}
-async function retryAutoPost(job){
-  if(retryAutoPostIds.value.includes(job.session))return;
-  retryAutoPostIds.value.push(job.session);
-  try{
-    await api(`auto-post/${encodeURIComponent(job.session)}/retry`,{});
-    await refresh();
-  }catch(error){tell(error.message);}
-  finally{retryAutoPostIds.value=retryAutoPostIds.value.filter(id=>id!==job.session);}
-}
-async function loadJobHistory(){
-  const id=selected.value,version=selectionGeneration;
-  if(!id||loadingJobHistory.value)return;
-  loadingJobHistory.value=true;
-  try{
-    const result=await api(`sessions/${id}/export-history?before=${jobHistoryCursor.value}`);
-    if(selected.value!==id||version!==selectionGeneration)return;
-    jobHistory.value.push(...result.jobs);
-    jobHistoryCursor.value=result.next;
-  }catch(error){if(selected.value===id&&version===selectionGeneration)tell(error.message);}
-  finally{if(selected.value===id&&version===selectionGeneration)loadingJobHistory.value=false;}
-}
-function resetJobHistory(){
-  jobHistory.value=[];jobHistoryCursor.value=0;loadingJobHistory.value=false;
-}
 const selectedRanges=computed(()=>edit.value.ranges.filter(r=>r.selected!==false));
 const allRangesSelected=computed(()=>edit.value.ranges.length>0&&selectedRanges.value.length===edit.value.ranges.length);
 const rangeDuration=computed(()=>sumRangeDuration(selectedRanges.value));
@@ -343,7 +181,7 @@ const {
   playFrom, playNext, pausePreview, togglePlay, played, loaded, paused, failed, waiting, updateTime, step, returnToLatest, ended,
   startScrub, moveScrub, commitScrub, cancelScrub, disposePreview, invalidatePreview, releasePagePreview
 }=usePreview({
-  selected, detail, duration, canPreview, fps, tell, loadOverlay
+  selected, detail, duration, canPreview, fps, tell, loadOverlay: () => loadOverlay()
 });
 const {
   positionMode, startText, endText, startDateText, endDateText, startMarked, endMarked, marksComplete,
@@ -364,7 +202,7 @@ const {
 }=useMessageBrowser({
   selected, selectionReady, selectionVersion:()=>selectionGeneration, duration, position, scrubbing,
   danmakuVisible, messageMenu, modal, modalBusy, senderFilter, lotteryTarget, lotteryEditing,
-  refreshLotteryDetail, tell, visibleMessages
+  refreshLotteryDetail: () => refreshLotteryDetail(), tell, visibleMessages
 });
 const {
   exportMode, exportGifts, exportSC, exportDirectory, savedExportDirectory, exportScope, exportTarget,
@@ -389,146 +227,164 @@ onMounted(() => {
 });
 onBeforeUnmount(() => stopWatchingPowerStrategy?.());
 let messageTimer,signalsTimer,noticeTimer,detailBusy=false,detailRefreshedAt=0,selectionGeneration=0;
-let overlayRequest=0,signalRequest=0,signalController=null,lastSignalKey='',lastSignalAt=0;
-let windowSignalTimer=null,lastWindowRequestAt=0,disposing=false;
-let jobPreviewRequest=0;
+const selectionVersion = () => selectionGeneration;
+let disposing = false;
+const isDisposing = () => disposing;
+const canPrompt = computed(() => connected.value && !modal.value && !sessionMenu.value && !jobMenu.value &&
+  !messageMenu.value && !anchorMenu.value && !timelineDragging.value && !scrubbing.value);
 
+const {
+  roomExpanded, roomChoice, roomChoicePlatform, roomChoiceError, roomBusyIds, anchorMenu, autoPostAnchor,
+  anchorMenuElement, activeAnchorMenuItem, canConfigureAutoPost, showAnchorContext, closeAnchorContextWithFocus,
+  restoreAnchorFocus, openAutoPostSettings, saveAutoPostSettings, requestRemove, leaveRoomForm,
+  collapseRoomForm, addRoom, confirmRoomChoice, roomAction, roomUrl, addingRoom, clearAnchorFocus
+} = useMonitoredRooms({
+  state, modal, modalBusy, closeContext, closeModal, tell, refresh, confirmTarget, isDisposing
+});
+
+const {
+  jobMenu, jobDeleteTarget, jobDeletePreview, jobPreviewLoading, jobDeleteError, quickPublishTarget,
+  jobDeleteRecordOnly, abandonSave, retrySaveTarget, retrySaveDirectory, retrySaveError, retrySavingIds,
+  jobRetryErrors, jobMenuTarget, retrySaveJob, retrySaveBlock, retrySaveCategory, jobDeleteBlock,
+  jobHistoryCursor, loadingJobHistory, myJobs, autoPostJobs, retryClock, retryAutoPostIds, quickPublications,
+  canQuickPublish, openQuickPublish, copyPublicationDiagnostic, retryAutoPost, loadJobHistory, resetJobHistory,
+  retryExportIds, abandonExport, retryExportJob, jobCancellationBlock, cancelJob, jobRemovalBlock,
+  jobStatusText, jobDescription, focusJob, retrySaveReason, openRetrySave, browseRetryFolder, retryJobSave,
+  showJobContext, loadJobDeletePreview, requestJobDelete, confirmJobRemoval, resetJobPreview
+} = useExportJobs({
+  state, modal, selected, modalBusy, closeContext, tell, refresh, selectionVersion, date, bottomTab,
+  isDisposing
+});
+
+const {
+  cacheWarningGBDraft, cacheWarningBusy, cacheWarningError, maxCacheWarningInputGB, cacheWarningDisplayGB,
+  cacheWarningVisible, cookieWarningBusy, cookieWarningError, cookieSettingsPlatform, cookieWarning,
+  cookieWarningVisible, preparationBusyIds, preparationErrors, preparationSettingsBusy,
+  preparationSettingsError, preparationEnabledDraft, livePreparationEnabledDraft, liveFullDraft,
+  preparationEnabled, livePreparationEnabled, selectedPreparation, selectedLivePreparation, menuPreparation,
+  menuPreparationAction, menuScopeAction, selectedPreparationAction, selectedPreparationBlock,
+  preparationExpanded, preparationActionLabel, preparationProgress, preparationReason, preparationActionBlock,
+  updatePreparationSettings, saveCacheWarningGB, acknowledgeCacheWarning, acknowledgeCookieWarning,
+  clearPreparationCache, setPreparationEnabled, setLivePreparationEnabled, actPreparation
+} = usePreparationControls({
+  state, canPrompt, selected, activeSession, sessionMenu, materialSessions, isDisposing, refresh,
+  openSettingsSection, openSettings, modal, tell, closeContext
+});
+
+const {
+  pendingCleanup, cleanupAfterPublication, cleanupPublicationDetails, batchCandidates, storageCleanupRevision,
+  cleanupLabel, requestDelete, deleteRecording, cleanupRequests, finishCleanupId, cleanupBatchSize,
+  stoppingDeferred, reviewingRetained, reviewRetainedFiles, stopDeferredCleanup, cleanVisibleMaterials,
+  finishCleanupItem, requestFinishCleanup, cancelFinishCleanup, confirmFinishCleanup, retryCleanup,
+  changePublicationCleanup, checkDeletions, trackDeletion
+} = useMaterialCleanup({
+  state, tell, closeContext, openCleanup, materialDeleteError, confirmTarget, modal, refresh, formatBytes
+});
+
+const {
+  coverage, timelineAutoFollow, activeMarker, timelineWindow, signals, signalsLoading, signalsError,
+  timelineDragging, viewport, viewSpan, visibleRanges, visibleGaps, draftView, timelinePercent, inViewport,
+  rangeStyle, setTimelineWindow, focusTimeline, zoomTimeline, panTimeline, returnToPosition, endTimelineDrag,
+  resetTimelineNavigation, invalidateSignals, loadSignals, signalsVisibility, disposeTimeline
+} = useTimeline({
+  detail, duration, edit, draftStart, draftEnd, canPreview, position, isDisposing, scrubbing, selectionReady,
+  selected, activeSession, selectionVersion
+});
+
+const {
+  giftFeed, previewGifts, previewSC, giftPreviewEnabled, savingPreviewGifts, setPreviewGifts, showOverlay,
+  visibleDanmaku, previewGiftEvents, visibleGiftIds, isCurrentMessage, overlayFeed, loadOverlay,
+  invalidateOverlay
+} = useOverlay({
+  state, tell, excluded, position, selectionReady, selected, selectionVersion, activeSession, duration
+});
+
+const {
+  lotteryLoading, lotteryError, openLottery, refreshLotteryDetail, saveLotteryRemark, resetLottery
+} = useLottery({
+  selectionReady, closeContext, lotteryTarget, selected, selectionVersion, lotteryEditing, modal, modalBusy,
+  invalidateMessages, loadMessages
+});
 
 function materialPeople(session,kind){const names=[...new Set((session.monitoring||[]).filter(entry=>(entry.kind==='guest'?'guest':'self')===kind).map(entry=>entry.name).filter(Boolean))];return names.join('、')||(kind==='guest'?'':session.hostName||'');}
 function date(text){return new Date(text).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',timeZone:'Asia/Shanghai'});}
 function categoryPath(root,category){const raw=String(root||''),value=raw.replace(/[\\/]+$/,'');return raw?value+(raw.startsWith('/')?'/':'\\')+category:category;}
 function formatBytes(bytes,base=1024){const size=Math.max(0,Number(bytes)||0);if(size<base)return size+ui.workbench.字节;const units=['KB','MB','GB','TB'],power=Math.min(4,Math.floor(Math.log(size)/Math.log(base)));return (size/base**power).toFixed(1)+' '+units[power-1];}
-function closeModal(){if(modalBusy.value)return;if(['danmaku-style','recording-style','gift-appearance','cookie-management'].includes(modal.value)){const selector=modal.value==='gift-appearance'?'.open-gift-appearance':modal.value==='cookie-management'?'.open-cookie-management':modal.value==='danmaku-style'?'.open-danmaku-style':'.open-recording-style';modal.value='settings';void nextTick(()=>document.querySelector(selector)?.focus());return;}const kind=modal.value,messageId=kind==='edit-message'?messageEditTarget.value?.message.id:kind==='lottery'?lotteryTarget.value?.record.id:null,jobId=kind==='delete-job'?jobDeleteTarget.value?.id:kind==='retry-save'?retrySaveTarget.value?.id:kind==='quick-publish'?quickPublishTarget.value:null;modal.value='';if(kind==='custom-message')customTarget.value=null;if(kind==='quick-publish')quickPublishTarget.value=null;if(kind==='auto-post'){autoPostAnchor.value=null;restoreAnchorFocus();}if(kind==='remove-room')restoreAnchorFocus();if(kind==='choose-room'){roomChoice.value=null;roomChoicePlatform.value='';roomChoiceError.value='';void nextTick(()=>document.querySelector('.room-form input')?.focus());}if(kind==='delete-job'){jobPreviewRequest++;jobPreviewLoading.value=false;jobDeleteTarget.value=null;jobDeletePreview.value=null;}if(kind==='retry-save'){retrySaveTarget.value=null;retrySaveError.value='';}if(kind==='lottery'){lotteryDetailRequest++;lotteryLoading.value=false;lotteryTarget.value=null;lotteryError.value='';if(messageId)void nextTick(()=>document.getElementById('danmaku-'+messageId)?.querySelector('.lottery-open')?.focus());}if(kind==='edit-message'){messageEditTarget.value=null;if(messageId)void nextTick(()=>document.getElementById('danmaku-'+messageId)?.querySelector('.message-more')?.focus());}if(jobId)void nextTick(()=>focusJob(jobId));}
-function dismissModalFromBackdrop(event){if(modalBackdropClick.click(event))closeModal();}
-function preparationFor(id){return state.value.preparation?.items?.find(item=>item.session===id);}
-function preparationActionLabel(entry,context=false){
-  if(preparationAction(entry)==='full')return ui.workbench.更新预处理缓存;
-  if(preparationAction(entry)==='pause')return context?ui.workbench.暂停后台预处理:ui.workbench.暂停;
-  if(entry?.status==='error')return context?ui.workbench.重试后台预处理:ui.workbench.重试;
-  return context?ui.workbench.继续后台预处理:ui.workbench.继续;
-}
-function preparationProgress(entry){const total=Number(entry?.totalSeconds)||0;return total>0?Math.max(0,Math.min(1,(Number(entry?.preparedSeconds)||0)/total)):entry?.status==='ready'?1:0;}
-function preparationReason(entry){
-  if(entry?.status==='exported')return entry.reason==='edited'?ui.workbench.已保留旧成片:ui.workbench.整场已导出说明;
-  if(entry?.status==='ready')return '';
-  if(!preparationEnabled.value)return ui.workbench.自动预处理已关闭请在设置中开启;
-  if(['space','disk','capacity','space-check'].includes(entry?.reason))return entry.error||ui.workbench.预处理空间检查未通过可重试;
-  if(entry?.status==='error')return entry.error||ui.workbench.预处理暂未完成可稍后重试;
-  if(entry?.status==='preparing')return ui.workbench.预处理可暂停说明;
-  const reasons={recording:ui.workbench.正在录制空闲后继续,connection:ui.workbench.等待录制核心连接,preview:ui.workbench.播放优先预览结束后继续,export:ui.workbench.正在导出完成后继续,indexing:ui.workbench.素材正在整理完成后继续,compaction:ui.workbench.素材正在整理完成后继续,source:ui.workbench.素材尚未准备好稍后继续,space:ui.workbench.磁盘可用空间不足腾出空间后继续,disabled:ui.workbench.自动预处理已关闭请在设置中开启,foreground:ui.workbench.当前操作优先空闲后继续,idle:ui.workbench.等待空闲后开始,user:ui.workbench.已手动暂停可随时继续};
-  return reasons[entry?.reason]||(['queued','waiting'].includes(entry?.status)?ui.workbench.等待后台空闲:entry?.status==='paused'?ui.workbench.已手动暂停可随时继续:'');
-}
-function preparationActionBlock(session,action=preparationAction(preparationFor(session?.id))){
-  const current=materialSessions.value.find(item=>item.id===session?.id);
-  if(!current)return ui.workbench.素材已被删除;
-  if(preparationSettingsBusy.value||preparationBusyIds.value.includes(current.id))return ui.workbench.正在更新预处理状态;
-  if(action==='selection')return '';
-  if(action!=='pause'&&!preparationEnabled.value)return ui.workbench.请在设置中开启后台预处理;
-  if(action==='full')return '';
-  if(current.status!=='finished')return ui.workbench.录制或整理完成后可开始后台预处理;
-  return current.duration>0?'':ui.workbench.这份素材暂时没有可预处理的画面;
-}
-function applyPreparation(value){if(value&&typeof value.enabled==='boolean'&&Array.isArray(value.items))state.value.preparation=value;}
-async function updatePreparationSettings(values){
-  if(preparationSettingsBusy.value)return;preparationSettingsBusy.value=true;preparationEnabledDraft.value=values.enabled??null;livePreparationEnabledDraft.value=values.liveEnabled??null;liveFullDraft.value=values.liveFullWhenEmpty??null;preparationSettingsError.value='';
-  try{const result=await api('preparation/settings',values);if(disposing)return;applyPreparation(result);if(values.cacheWarningEnabled===true)cacheWarningDismissed.value='';await refresh();}
-  catch(e){if(!disposing)preparationSettingsError.value=e.message;}
-  finally{preparationSettingsBusy.value=false;preparationEnabledDraft.value=null;livePreparationEnabledDraft.value=null;liveFullDraft.value=null;}
-}
-async function saveCacheWarningGB(input) {
-  const value = input.valueAsNumber;
-  if (value === cacheWarningDisplayGB.value) {
-    cacheWarningGBDraft.value = null;
+function closeModal() {
+  if (modalBusy.value) return;
+  if (['danmaku-style', 'recording-style', 'gift-appearance', 'cookie-management'].includes(modal.value)) {
+    const selector =
+      modal.value === 'gift-appearance'
+        ? '.open-gift-appearance'
+        : modal.value === 'cookie-management'
+          ? '.open-cookie-management'
+          : modal.value === 'danmaku-style'
+            ? '.open-danmaku-style'
+            : '.open-recording-style';
+    modal.value = 'settings';
+    void nextTick(() => document.querySelector(selector)?.focus());
     return;
   }
-  if (!Number.isInteger(value) || value < 1 || value > maxCacheWarningInputGB) {
-    preparationSettingsError.value = ui.cacheWarning.阈值无效;
-  } else {
-    await updatePreparationSettings({ cacheWarningGB: value });
+  const kind = modal.value,
+    messageId =
+      kind === 'edit-message'
+        ? messageEditTarget.value?.message.id
+        : kind === 'lottery'
+          ? lotteryTarget.value?.record.id
+          : null,
+    jobId =
+      kind === 'delete-job'
+        ? jobDeleteTarget.value?.id
+        : kind === 'retry-save'
+          ? retrySaveTarget.value?.id
+          : kind === 'quick-publish'
+            ? quickPublishTarget.value
+            : null;
+  modal.value = '';
+  if (kind === 'custom-message') customTarget.value = null;
+  if (kind === 'quick-publish') quickPublishTarget.value = null;
+  if (kind === 'auto-post') {
+    autoPostAnchor.value = null;
+    restoreAnchorFocus();
   }
-  cacheWarningGBDraft.value = null;
+  if (kind === 'remove-room') restoreAnchorFocus();
+  if (kind === 'choose-room') {
+    roomChoice.value = null;
+    roomChoicePlatform.value = '';
+    roomChoiceError.value = '';
+    void nextTick(() => document.querySelector('.room-form input')?.focus());
+  }
+  if (kind === 'delete-job') {
+    resetJobPreview();
+  }
+  if (kind === 'retry-save') {
+    retrySaveTarget.value = null;
+    retrySaveError.value = '';
+  }
+  if (kind === 'lottery') {
+    resetLottery();
+    if (messageId)
+      void nextTick(() =>
+        document
+          .getElementById('danmaku-' + messageId)
+          ?.querySelector('.lottery-open')
+          ?.focus()
+      );
+  }
+  if (kind === 'edit-message') {
+    messageEditTarget.value = null;
+    if (messageId)
+      void nextTick(() =>
+        document
+          .getElementById('danmaku-' + messageId)
+          ?.querySelector('.message-more')
+          ?.focus()
+      );
+  }
+  if (jobId) void nextTick(() => focusJob(jobId));
 }
-async function acknowledgeCacheWarning(manage=false){
-  if(cacheWarningBusy.value)return;cacheWarningBusy.value=true;cacheWarningError.value='';
-  const {warningCycle:cycle,warningGiB:thresholdGiB}=state.value.preparation.cache;
-  try{
-    const result=await api('preparation/cache/acknowledge',{cycle,thresholdGiB});
-    if(disposing)return;applyPreparation(result);
-    if(result.cache?.warningAcknowledged&&result.cache.warningCycle===cycle&&result.cache.warningGiB===thresholdGiB)cacheWarningDismissed.value=`${thresholdGiB}:${cycle}`;
-    await nextTick();
-    if(manage)await openSettingsSection('.cache-settings', { group: 'advanced', focus: '.cache-settings button' });
-  }catch(error){if(!disposing)cacheWarningError.value=error.message;}
-  finally{cacheWarningBusy.value=false;}
-}
-async function acknowledgeCookieWarning(manage=false){
-  if(cookieWarningBusy.value||!cookieWarning.value)return;
-  const {platform,generation}=cookieWarning.value;
-  cookieWarningBusy.value=true;
-  cookieWarningError.value='';
-  try{
-    await api(`platform-credentials/${platform}/acknowledge`,{generation});
-    if(disposing)return;
-    dismissedCookieWarnings.set(platform,generation);
-    state.value.credentialWarnings=state.value.credentialWarnings?.filter(warning=>warning.platform!==platform||warning.generation!==generation);
-    if(manage){
-      openSettings('advanced');
-      cookieSettingsPlatform.value=platform;
-      modal.value='cookie-management';
-    }
-  }catch(error){if(!disposing)cookieWarningError.value=error.message;}
-  finally{cookieWarningBusy.value=false;}
-}
-async function clearPreparationCache(){
-  if(preparationSettingsBusy.value)return;preparationSettingsBusy.value=true;preparationSettingsError.value='';
-  try{applyPreparation(await api('preparation/cache/clear',{}));tell(ui.workbench.缓存清理成功,'success');}
-  catch(e){preparationSettingsError.value=e.message;}finally{preparationSettingsBusy.value=false;}
-}
-function setPreparationEnabled(enabled){return updatePreparationSettings({enabled});}
-function setLivePreparationEnabled(liveEnabled){return updatePreparationSettings({liveEnabled});}
-async function actPreparation(session,action=preparationAction(preparationFor(session?.id))){
-  if(!action)return;
-  const blocked=preparationActionBlock(session,action);
-  if(blocked){tell(blocked);return;}
-  const id=session.id;
-  closeContext();preparationBusyIds.value.push(id);delete preparationErrors.value[id];
-  try{const result=await api(`sessions/${encodeURIComponent(id)}/preparation`,{action});if(disposing)return;applyPreparation(result);await refresh();}
-  catch(e){if(!disposing){preparationErrors.value[id]=e.message;tell(e.message);}}
-  finally{preparationBusyIds.value=preparationBusyIds.value.filter(value=>value!==id);}
-}
-function timelinePercent(time){return windowPercent(time,viewport.value.from,viewport.value.to);}
-function inViewport(time){return time!==null&&Number.isFinite(time)&&time>=viewport.value.from-.001&&time<=viewport.value.to+.001;}
-function rangeStyle(range){return {left:range.left+'%',width:range.width+'%'};}
-function setTimelineWindow(window){if(window===null&&timelineWindow.value===null)return;if(window&&timelineWindow.value&&window.from===timelineWindow.value.from&&window.to===timelineWindow.value.to)return;timelineWindow.value=window;}
-function focusTimeline(){if(canPreview.value){timelineAutoFollow.value=true;setTimelineWindow(followWindow(duration.value,signalWindow(duration.value,position.value),position.value,true));}}
-function zoomTimeline(factor){if(canPreview.value)setTimelineWindow(zoomWindow(duration.value,timelineWindow.value,position.value,factor));}
-function panTimeline(from){if(canPreview.value){timelineAutoFollow.value=false;setTimelineWindow(panWindow(duration.value,timelineWindow.value,from));}}
-function returnToPosition(){timelineAutoFollow.value=true;if(canPreview.value&&timelineWindow.value)setTimelineWindow(followWindow(duration.value,timelineWindow.value,position.value,true));}
-function queueWindowSignals(immediate=false){
-  clearTimeout(windowSignalTimer);windowSignalTimer=null;
-  if(disposing)return;
-  const delay=immediate?0:Math.max(0,180-(Date.now()-lastWindowRequestAt));
-  if(delay){windowSignalTimer=setTimeout(()=>queueWindowSignals(true),delay);return;}
-  lastWindowRequestAt=Date.now();void loadSignals();
-}
-function endTimelineDrag(){activeMarker.value=null;scrubbing.value=false;timelineDragging.value=false;queueWindowSignals(true);}
-function resetTimelineNavigation(){clearTimeout(windowSignalTimer);windowSignalTimer=null;timelineDragging.value=false;timelineAutoFollow.value=true;activeMarker.value=null;timelineWindow.value=null;}
-function invalidateMessages(){invalidateFeed();overlayRequest++;overlayBusy=false;overlayWindow=null;}
-let pendingSignalKey='';
-function invalidateSignals(clear=false){signalRequest++;signalController?.abort();signalController=null;signalsLoading.value=false;lastSignalKey='';if(clear){pendingSignalKey='';signals.value=null;signalsError.value='';}}
-async function loadSignals(force=false){
-  if(disposing||!selectionReady.value||duration.value<=0||document.hidden||(!force&&timelineDragging.value))return;
-  const id=selected.value,{from,to}=signalFetchWindow(duration.value,timelineWindow.value),key=`${id}:${from}:${to}`;
-  const audio=signals.value?.audio,settled=audio&&audio.status!=='pending'&&audio.status!=='processing'&&!audio.bins?.some(bin=>bin.state==='pending')&&signals.value?.density?.status!=='building';
-  if(signalsLoading.value&&key===pendingSignalKey)return;
-  if(!force&&key===lastSignalKey&&settled&&(activeSession.value?.status==='finished'||Date.now()-lastSignalAt<2500))return;
-  pendingSignalKey=key;
-  invalidateSignals();const request=signalRequest,version=selectionGeneration,controller=new AbortController();signalController=controller;signalsLoading.value=true;
-  try{const response=await fetch(`/api/sessions/${id}/signals?from=${from}&to=${to}&bins=600`,{signal:controller.signal});const result=await response.json();if(!response.ok)throw new Error(result.error||ui.workbench.读取时间轴信号失败);if(request!==signalRequest||version!==selectionGeneration||selected.value!==id)return;signals.value=result;signalsError.value='';lastSignalKey=key;lastSignalAt=Date.now();}
-  catch(e){if(request===signalRequest&&e.name!=='AbortError')signalsError.value=e.message;}
-  finally{if(request===signalRequest){signalsLoading.value=false;signalController=null;}}
-}
-function signalsVisibility(){if(document.hidden){clearTimeout(windowSignalTimer);windowSignalTimer=null;invalidateSignals();}else void loadSignals(true);}
-
+function dismissModalFromBackdrop(event){if(modalBackdropClick.click(event))closeModal();}
+function invalidateMessages(){invalidateFeed();invalidateOverlay();}
 function resetSelection(){
   detailError.value='';resetJobHistory();disposePreview();selectionGeneration++;invalidatePreview();senderFilter.value=null;selected.value=null;detail.value=null;
   invalidateMessages();invalidateSignals(true);resetTimelineNavigation();pausePreview();
@@ -536,74 +392,15 @@ function resetSelection(){
   edit.value={revision:0,ranges:[],excluded:[],undo:[]};messages.value=[];giftRows.value=[];lotteryRows.value=[];giftFeed.value=[];overlayFeed.value=[];position.value=0;
   clearDraftMarks();
 }
-async function notifyCleanupFinished(id, request, retained) {
-  request.notifying=true;
-  const result = await api('sessions/'+id+'/cleanup-result').catch(() => null);
-  if(requestedDeletions.get(id)!==request)return;
-  requestedDeletions.delete(id);
-  const {title}=request;
-  const message = result?.deferredFiles>0 ? ui.workbench.素材原盘待补清(title,result.deferredFiles) :
-    result?.filesPreserved ? ui.workbench.已结束单条清理任务(title) :
-    retained ? ui.workbench.清理结束已保留文件 : result?.storageChanged ? ui.workbench.原存储位置已变化清理任务已结束 :
-    result ? ui.workbench.素材清理完成(title) : ui.workbench.清理任务已结束;
-  tell(message, 'success');
-}
 function applyState(value){
   state.value=value;
   const reloadingPages=pages.acceptState(value);
   if(selected.value&&(value.pendingCleanup?.some(s=>s.id===selected.value && !s.waitingForPublication)||
     !reloadingPages&&!materialSessions.value.some(s=>s.id===selected.value)))resetSelection();
-  for(const [id,request] of requestedDeletions){
-    if(!request.notifying&&!value.sessions.some(s=>s.id===id)&&!value.pendingCleanup?.some(s=>s.id===id)&&!value.deletions?.some(s=>s.id===id)){
-      void notifyCleanupFinished(id, request, value.retainedCleanup?.some(item=>item.session===id));
-    }
-  }
+  checkDeletions(value);
 }
 function closeContext(){
   sessionMenu.value=null;jobMenu.value=null;messageMenu.value=null;anchorMenu.value=null;
-}
-async function showAnchorContext(event,anchor){
-  if(modal.value||modalBusy.value)return;
-  const target=event.currentTarget;
-  const trigger=target.closest('.monitored-anchor')?.querySelector('.anchor-menu-trigger');
-  if(event.type==='click'&&target===trigger&&anchorMenu.value?.key===anchor.key){
-    closeAnchorContextWithFocus();
-    return;
-  }
-  const rect=(trigger||target).getBoundingClientRect();
-  closeContext();
-  anchorMenu.value={key:anchor.key,trigger,x:event.clientX||rect.left,y:event.clientY||rect.bottom};
-  await nextTick();
-  const menu=anchorMenuElement.value;
-  if(!menu||anchorMenu.value?.key!==anchor.key)return;
-  const bounds=menu.getBoundingClientRect();
-  anchorMenu.value.x=Math.max(8,Math.min(anchorMenu.value.x,window.innerWidth-bounds.width-8));
-  anchorMenu.value.y=Math.max(8,Math.min(anchorMenu.value.y,window.innerHeight-bounds.height-8));
-  (menu.querySelector('button:not(:disabled)')||menu).focus({preventScroll:true});
-}
-function closeAnchorContextWithFocus(){
-  const trigger=anchorMenu.value?.trigger;
-  closeContext();
-  trigger?.focus({preventScroll:true});
-}
-function restoreAnchorFocus(){
-  const trigger=anchorModalReturnFocus;
-  anchorModalReturnFocus=null;
-  if(trigger)void nextTick(()=>trigger.focus({preventScroll:true}));
-}
-async function openAutoPostSettings(anchor){
-  if(!canConfigureAutoPost(anchor))return;
-  anchorModalReturnFocus=anchorMenu.value?.trigger;
-  closeContext();
-  autoPostAnchor.value=anchor;
-  modal.value='auto-post';
-  await nextTick();
-  document.querySelector('.modal .close-modal')?.focus({preventScroll:true});
-}
-function saveAutoPostSettings(){
-  closeModal();
-  tell(ui.autoPost.已保存,'success');
-  void refresh();
 }
 async function showMessageContext(event,message){
   if(modal.value)return;
@@ -614,25 +411,6 @@ async function showMessageContext(event,message){
 function filterSender(message){const filter=senderFilterFor(message);closeContext();if(!filter)return;senderFilter.value=filter;showGiftList.value=false;query.value='';searchChanged();}
 function clearSenderFilter(){senderFilter.value=null;searchChanged();}
 async function toggleHighlight(message){if(saving.value||message.type!=='d')return;closeContext();const marked=new Set(edit.value.highlighted||[]);if(marked.has(message.id))marked.delete(message.id);else marked.add(message.id);edit.value.highlighted=[...marked];await save();}
-async function openLottery(message,editing=false){
-  if(!selectionReady.value||message.type!=='lottery')return;
-  closeContext();lotteryTarget.value={session:selected.value,version:selectionGeneration,record:message};lotteryEditing.value=editing;lotteryError.value='';modal.value='lottery';
-  await refreshLotteryDetail();
-}
-async function refreshLotteryDetail(){
-  const target=lotteryTarget.value;if(!target||lotteryLoading.value)return;const request=++lotteryDetailRequest;lotteryLoading.value=true;lotteryError.value='';
-  try{const record=await api(`sessions/${target.session}/lotteries/${target.record.id}`);
-    if(request===lotteryDetailRequest&&target===lotteryTarget.value&&target.session===selected.value&&target.version===selectionGeneration)target.record=record;
-  }catch(e){if(request===lotteryDetailRequest)lotteryError.value=e.message;}finally{if(request===lotteryDetailRequest)lotteryLoading.value=false;}
-}
-async function saveLotteryRemark(input){
-  const target=lotteryTarget.value;if(!target||modalBusy.value||lotteryLoading.value)return;
-  if(target.session!==selected.value||target.version!==selectionGeneration){lotteryError.value=ui.workbench.素材已切换请重新打开这条天选记录;return;}
-  modalBusy.value=true;lotteryError.value='';
-  try{const record=await api(`sessions/${target.session}/lotteries/${target.record.id}/note`,input);
-    if(target===lotteryTarget.value&&target.session===selected.value&&target.version===selectionGeneration){target.record=record;lotteryEditing.value=false;invalidateMessages();await loadMessages(true);}
-  }catch(e){lotteryError.value=e.message;}finally{modalBusy.value=false;}
-}
 const searchOpen=ref(false),searchButton=ref(null),customTarget=ref(null),customAction=ref(null);
 const activeAction=computed(()=>{
   const action=customAction.value;
@@ -741,217 +519,6 @@ async function saveMessageText(patch){
 }
 function messageMenuKey(event){const buttons=[...event.currentTarget.querySelectorAll('button:not(:disabled)')],index=buttons.indexOf(document.activeElement);buttons[(index+(event.key==='ArrowUp'?-1:1)+buttons.length)%buttons.length]?.focus();}
 async function showContext(event,session){closeContext();const rect=event.currentTarget.getBoundingClientRect();sessionMenu.value={session,x:Math.max(8,Math.min(event.clientX||rect.left+30,window.innerWidth-248)),y:Math.max(8,event.clientY||rect.bottom)};await nextTick();const menu=document.querySelector('.session-context');if(menu&&sessionMenu.value)sessionMenu.value.y=Math.max(8,Math.min(sessionMenu.value.y,window.innerHeight-menu.offsetHeight-8));menu?.querySelector('button:not(:disabled)')?.focus();}
-const cancellingJobIds=ref([]);
-const retryExportIds=ref([]);
-async function abandonExport(job){
-  closeContext();
-  jobDeleteTarget.value={...job};
-  jobDeletePreview.value=null;
-  jobDeleteError.value='';
-  jobDeleteRecordOnly.value=true;
-  abandonSave.value=true;
-  modal.value='delete-job';
-  await nextTick();
-  document.querySelector('.job-delete-cancel')?.focus();
-}
-async function retryExportJob(job){
-  if(!job?.canRetryExport||retryExportIds.value.includes(job.id))return;
-  closeContext();retryExportIds.value.push(job.id);
-  try{
-    const result=await api(`jobs/${encodeURIComponent(job.id)}/retry`,{});
-    tell(result.status==='save_failed'?ui.workbench.成片已暂存重试保存无需重新编码:result.status==='done'?ui.workbench.导出完成:result.checkpointMissing?ui.workbench.导出断点缺失:ui.workbench.导出重试已安排,'success');
-    await refresh();
-  }
-  catch(error){tell(error.message);}finally{retryExportIds.value=retryExportIds.value.filter(id=>id!==job.id);}
-}
-function jobCancellationBlock(job){return !job?ui.workbench.任务不存在:cancellingJobIds.value.includes(job.id)||job.status==='cancelling'?ui.workbench.正在取消请稍候:job.status==='saving'?ui.workbench.成片正在保存完成后可删除:!['queued','running','finalizing'].includes(job.status)?ui.workbench.该任务当前无法取消:'';}
-async function cancelJob(job){
-  const reason=jobCancellationBlock(job);if(reason){tell(reason);return;}
-  closeContext();cancellingJobIds.value=[...cancellingJobIds.value,job.id];
-  try{await api('jobs/'+encodeURIComponent(job.id)+'/cancel',{});tell(ui.workbench.导出已取消原始素材和已完成缓存保留,'success');await refresh();}
-  catch(error){tell(error.message);}finally{cancellingJobIds.value=cancellingJobIds.value.filter(id=>id!==job.id);}
-}
-function jobRemovalBlock(job){return !job?ui.workbench.该导出任务已不存在:job.status==='save_failed'?ui.workbench.未保存成片禁止删除:['queued','running','finalizing','saving','cancelling'].includes(job.status)||retrySavingIds.value.includes(job.id)?ui.workbench.导出进行中禁止删除:!['done','failed','cancelled','canceled'].includes(job.status)?ui.workbench.该任务暂时无法删除:'';}
-function jobStatusText(job){return ({queued:ui.workbench.等待导出,running:ui.workbench.正在导出,finalizing:ui.workbench.正在整理成片,saving:ui.workbench.正在保存,cancelling:ui.workbench.正在取消,interrupted:ui.workbench.待恢复,save_failed:ui.workbench.保存失败编码已完成,done:ui.workbench.导出完成,failed:ui.workbench.导出失败,cancelled:ui.workbench.已取消,canceled:ui.workbench.已取消})[job.status]||job.status;}
-function jobDescription(job){return (job.scope==='full'?ui.workbench.完整素材:job.clipCount>1?ui.workbench.选段序号(job.clipIndex, job.clipCount):ui.workbench.选段)+' · '+(({clean:ui.workbench.纯净版,danmaku:ui.workbench.弹幕版,dual:ui.workbench.纯净弹幕双文件})[job.mode]||ui.workbench.视频)+' · '+date(job.created);}
-function focusJob(id){bottomTab.value='jobs';void nextTick(()=>{const row=Array.from(document.querySelectorAll('.job-row')).find(element=>element.dataset.jobId===String(id));(row||document.querySelector('.jobs-panel'))?.focus({preventScroll:true});});}
-function retrySaveReason(job){return !job?ui.workbench.该导出任务已不存在:retrySavingIds.value.includes(job.id)||job.status==='saving'?ui.workbench.正在提交或保存请稍候:job.status!=='save_failed'?ui.workbench.该任务当前不需要重试保存:job.canRetrySave!==true?ui.workbench.暂存成片暂不可用无法重试保存:'';}
-async function openRetrySave(job){
-  const blocked=retrySaveReason(job);if(blocked){tell(blocked);return;}closeContext();retrySaveTarget.value={id:job.id,scope:job.scope,description:jobDescription(job)};retrySaveDirectory.value=job.exportDirectory||'';retrySaveError.value='';modal.value='retry-save';await nextTick();document.querySelector('.retry-save-directory')?.focus();
-}
-async function browseRetryFolder(){
-  if(modalBusy.value)return;const id=retrySaveTarget.value?.id;modalBusy.value=true;
-  try{const value=await pickExportFolder(retrySaveDirectory.value);if(value&&modal.value==='retry-save'&&retrySaveTarget.value?.id===id)retrySaveDirectory.value=value;}
-  catch(e){retrySaveError.value=e.message;}finally{modalBusy.value=false;}
-}
-async function retryJobSave(job,changeDirectory=false){
-  const id=job?.id,current=state.value.jobs.find(item=>item.id===id),blocked=retrySaveReason(current);if(blocked){if(changeDirectory)retrySaveError.value=blocked;else tell(blocked);return;}
-  if(changeDirectory&&(modal.value!=='retry-save'||retrySaveTarget.value?.id!==id||modalBusy.value))return;
-  const directory=retrySaveDirectory.value.trim();if(changeDirectory&&!directory){retrySaveError.value=ui.workbench.请填写完整的保存文件夹路径;return;}
-  retrySavingIds.value.push(id);delete jobRetryErrors.value[id];if(changeDirectory){modalBusy.value=true;retrySaveError.value='';}
-  try{
-    await api(`jobs/${encodeURIComponent(id)}/retry-save`,changeDirectory?{exportDirectory:directory}:{});
-    if(disposing)return;
-    const latest=state.value.jobs.find(item=>item.id===id);if(latest?.status==='save_failed'){latest.status='saving';latest.canRetrySave=false;latest.error='';}
-    if(changeDirectory&&modal.value==='retry-save'&&retrySaveTarget.value?.id===id){modal.value='';retrySaveTarget.value=null;void nextTick(()=>focusJob(id));}
-    tell(ui.workbench.已开始重试保存复用已编码的成片,'success');await refresh();
-  }catch(e){if(disposing)return;jobRetryErrors.value[id]=e.message;if(changeDirectory&&modal.value==='retry-save'&&retrySaveTarget.value?.id===id)retrySaveError.value=e.message;else tell(e.message);await refresh();}
-  finally{retrySavingIds.value=retrySavingIds.value.filter(value=>value!==id);if(changeDirectory)modalBusy.value=false;}
-}
-async function showJobContext(event,job){
-  if(modal.value||modalBusy.value)return;closeContext();const rect=event.currentTarget.getBoundingClientRect(),keyboard=event.type==='keydown';
-  jobMenu.value={id:job.id,x:Math.max(8,keyboard?rect.left+24:event.clientX),y:Math.max(8,keyboard?rect.bottom:event.clientY)};
-  await nextTick();if(jobMenu.value?.id!==job.id)return;const menu=document.querySelector('.job-context');if(!menu)return;
-  const bounds=menu.getBoundingClientRect();jobMenu.value.x=Math.max(8,Math.min(jobMenu.value.x,window.innerWidth-bounds.width-8));jobMenu.value.y=Math.max(8,Math.min(jobMenu.value.y,window.innerHeight-bounds.height-8));
-  (menu.querySelector('button:not(:disabled)')||menu).focus({preventScroll:true});
-}
-async function loadJobDeletePreview(clearError=true){
-  if(modal.value!=='delete-job'||!jobDeleteTarget.value)return;
-  const id=jobDeleteTarget.value.id,request=++jobPreviewRequest;jobPreviewLoading.value=true;if(clearError)jobDeleteError.value='';
-  try{const result=await api(`jobs/${encodeURIComponent(id)}/delete-preview`);if(request!==jobPreviewRequest||modal.value!=='delete-job'||jobDeleteTarget.value?.id!==id||disposing)return;if(result.id!==id||!Array.isArray(result.files)||(!result.blocked&&(typeof result.token!=='string'||!result.token.trim())))throw new Error(ui.workbench.无法核对该任务对应的导出文件请重试);jobDeletePreview.value=result;}
-  catch(e){if(request===jobPreviewRequest&&modal.value==='delete-job'&&jobDeleteTarget.value?.id===id){jobDeletePreview.value=null;if(clearError||!jobDeleteError.value)jobDeleteError.value=e.message;}}
-  finally{if(request===jobPreviewRequest)jobPreviewLoading.value=false;}
-}
-async function requestJobDelete(job){
-  const blocked=jobRemovalBlock(job);if(blocked){tell(blocked);return;}closeContext();jobDeleteTarget.value={...job};jobDeletePreview.value=null;jobDeleteError.value='';jobDeleteRecordOnly.value=false;abandonSave.value=false;modal.value='delete-job';
-  await nextTick();document.querySelector('.job-delete-cancel')?.focus();void loadJobDeletePreview();
-}
-async function confirmJobRemoval(){
-  if(modal.value!=='delete-job'||modalBusy.value||jobDeleteBlock.value)return;
-  const recordOnly=jobDeleteRecordOnly.value;
-  if(!recordOnly&&(jobDeletePreview.value?.id!==jobDeleteTarget.value?.id||typeof jobDeletePreview.value?.token!=='string'||!jobDeletePreview.value.token.trim()))return;
-  const id=jobDeleteTarget.value.id,token=jobDeletePreview.value?.token;modalBusy.value=true;jobDeleteError.value='';
-  try{await api(`jobs/${encodeURIComponent(id)}/delete`,recordOnly?{confirmed:true,recordOnly:true,abandonSave:abandonSave.value}:{confirmed:true,token});state.value.jobs=state.value.jobs.filter(job=>job.id!==id);jobHistory.value=jobHistory.value.filter(job=>job.id!==id);modal.value='';jobPreviewRequest++;jobDeleteTarget.value=null;jobDeletePreview.value=null;tell(recordOnly?ui.workbench.任务记录已移除现有文件保留:ui.workbench.导出任务删除成功,'success');await refresh();await nextTick();focusJob(id);}
-  catch(e){jobDeleteError.value=e.message;if(!recordOnly)await loadJobDeletePreview(false);}
-  finally{modalBusy.value=false;}
-}
-function requestDelete(session){
-  closeContext();
-  if(cleanupAfterPublication.value.has(session.id)){void openCleanup();return;}
-  materialDeleteError.value='';
-  confirmTarget.value={id:session.id,title:session.title,created:session.created,duration:session.duration};modal.value='delete-session';
-}
-async function deleteRecording(id){
-  // Only wait for acceptance; a disconnected page never cancels confirmed cleanup.
-  return api('sessions/'+id+'/delete',{confirmed:true,background:true},{signal:AbortSignal.timeout(15000)});
-}
-const cleanupRequests=ref(new Set());
-const finishCleanupId=ref('');
-const cleanupBatchSize=ref(0);
-const stoppingDeferred=ref('');
-const reviewingRetained=ref(false);
-async function reviewRetainedFiles() {
-  if (reviewingRetained.value) return;
-  reviewingRetained.value=true;
-  try {
-    await api('storage/cleanup/review?usage=if-retained',{});
-    await refresh();
-  } catch (error) {
-    tell(error.message);
-  } finally {
-    reviewingRetained.value=false;
-  }
-}
-async function stopDeferredCleanup(session) {
-  if (stoppingDeferred.value || !state.value.deferredCleanup?.groups.some(group => group.session === session)) return;
-  stoppingDeferred.value=session;
-  try {
-    const {stopped}=await api('sessions/'+encodeURIComponent(session)+'/stop-deferred-cleanup',{confirmed:true});
-    tell(stopped ? ui.workbench.已停止补清(stopped) : ui.workbench.这场已无待补清文件,'success');
-  } catch (error) {
-    tell(error.message);
-  } finally {
-    await refresh();
-    stoppingDeferred.value='';
-  }
-}
-async function cleanVisibleMaterials(event){
-  if(event.detail>1||cleanupBatchSize.value||cleanupRequests.value.size||!batchCandidates.value.length)return;
-  const batch=batchCandidates.value;
-  const ids=batch.map(item=>item.id);
-  cleanupBatchSize.value=ids.length;
-  finishCleanupId.value='';
-  const tracked=batch.filter(item=>requestedDeletions.delete(item.id));
-  try{
-    const result=await api('sessions/cleanup-batch',{ids,confirmed:true});
-    const finished=new Set(result.results.filter(item=>!item.pending).map(item=>item.id));
-    state.value.pendingCleanup=(state.value.pendingCleanup||[]).filter(item=>!finished.has(item.id));
-    tell(ui.workbench.批量清理结果(result,formatBytes(result.freedBytes)),result.failed?'error':'success');
-  }catch(error){
-    const pending=new Set(pendingCleanup.value.map(item=>item.id));
-    for(const {id,title} of tracked)if(pending.has(id))requestedDeletions.set(id,{title});
-    tell(error.message);
-  }finally{
-    cleanupBatchSize.value=0;
-    void refresh();
-  }
-}
-const finishCleanupItem=computed(()=>batchCandidates.value.find(item=>item.id===finishCleanupId.value && item.canFinishWithoutFiles===true && !item.task));
-watch([modal,finishCleanupItem],([view,item])=>{if(view!=='settings'||!item)finishCleanupId.value='';});
-function requestFinishCleanup(id){
-  finishCleanupId.value=id;
-  void nextTick(()=>document.getElementById('cancel-finish-cleanup-'+id)?.focus());
-}
-function cancelFinishCleanup(){
-  const id=finishCleanupId.value;
-  if(cleanupRequests.value.has(id))return;
-  finishCleanupId.value='';
-  void nextTick(()=>document.getElementById('finish-cleanup-'+id)?.focus());
-}
-async function confirmFinishCleanup(){
-  const item=finishCleanupItem.value;
-  if(!item||modal.value!=='settings'||cleanupRequests.value.has(item.id))return;
-  cleanupRequests.value.add(item.id);
-  // A completion snapshot can arrive before the POST returns. This action owns its notice.
-  const wasTracked=requestedDeletions.delete(item.id);
-  try{
-    await api('sessions/'+encodeURIComponent(item.id)+'/finish-cleanup',{confirmed:true});
-    state.value.pendingCleanup=(state.value.pendingCleanup||[]).filter(pending=>pending.id!==item.id);
-    finishCleanupId.value='';
-    tell(ui.workbench.已结束单条清理任务(item.title),'success');
-  }catch(error){
-    if(wasTracked && pendingCleanup.value.some(pending=>pending.id===item.id))requestedDeletions.set(item.id,{title:item.title});
-    tell(error.message);
-  }finally{
-    cleanupRequests.value.delete(item.id);
-    void refresh();
-  }
-}
-async function retryCleanup(item,keepRetained=false){
-  if(cleanupRequests.value.has(item.id))return;
-  cleanupRequests.value.add(item.id);
-  try{
-    await api('sessions/'+item.id+'/retry-cleanup',{keepRetained});
-    requestedDeletions.set(item.id,{title:item.title});
-    await refresh();
-  }catch(error){tell(error.message);}
-  finally{cleanupRequests.value.delete(item.id);}
-}
-async function changePublicationCleanup(id,abandon=false){
-  const current=pendingCleanup.value.find(item=>item.id===id && item.waitingForPublication);
-  if(!current || (abandon && !current.publicationNeedsAttention) || cleanupRequests.value.has(id))return;
-  cleanupRequests.value.add(id);
-  try{
-    const options={signal:AbortSignal.timeout(15000)};
-    if(abandon){
-      const result=await api('sessions/'+encodeURIComponent(id)+'/retry-cleanup',{abandonPublication:true,confirmed:true},options);
-      tell(result.waitingForPublication?ui.workbench.已安排投稿后清理:ui.workbench.已开始后台清理可继续操作其他素材,'success');
-    }else{
-      const result=await api('sessions/'+encodeURIComponent(id)+'/cancel-publication-cleanup',{confirmed:true},options);
-      tell(result.cancelled?ui.workbench.已撤回自动清理:ui.workbench.自动清理状态已变化,'success');
-    }
-  }catch(error){tell(error.name==='TimeoutError'?ui.workbench.清理操作响应超时:error.message);}
-  finally{await refresh();cleanupRequests.value.delete(id);}
-}
-async function requestRemove(room){
-  if(!roomAvailable(room,state.value.recorder)||roomBusyIds.value.includes(room.key))return;
-  anchorModalReturnFocus=anchorMenu.value?.trigger;
-  closeContext();
-  confirmTarget.value={...room};
-  modal.value='remove-room';
-  await nextTick();
-  document.querySelector('.modal .confirm-actions button')?.focus({preventScroll:true});
-}
 async function confirmRemoval(){if(!['remove-room','delete-session'].includes(modal.value)||!confirmTarget.value||modalBusy.value||deleteBlock.value)return;modalBusy.value=true;const kind=modal.value,target=confirmTarget.value;try{
   if(kind==='remove-room'){await api('anchors/'+target.key+'/remove',{confirmed:true});tell(ui.workbench.已移除监控主播已录制素材保留,'success');}
   else if(kind==='delete-session'){
@@ -959,12 +526,12 @@ async function confirmRemoval(){if(!['remove-room','delete-session'].includes(mo
     const result=await deleteRecording(target.id);
     if(result.waitingForPublication)tell(ui.workbench.已安排投稿后清理,'success');
     else {
-      requestedDeletions.set(target.id,{title:target.title});
+      trackDeletion(target);
       pages.forget(target.id);editor.forget(target.id);if(selected.value===target.id)resetSelection();
       tell(ui.workbench.已开始后台清理可继续操作其他素材,'success');
     }
   }
-  modal.value='';if(kind==='remove-room')anchorModalReturnFocus=null;void refresh();
+  modal.value='';if(kind==='remove-room')clearAnchorFocus();void refresh();
 }catch(e){if(kind==='delete-session'){materialDeleteError.value=e.name==='TimeoutError'?ui.workbench.清理确认超时:e.message;tell(materialDeleteError.value);void refresh();}else tell(e.message);}finally{modalBusy.value=false;}}
 function statusText(s){return ({recording:ui.common.录制中,waiting:ui.common.等待重连,finishing:ui.workbench.整理中,finished:ui.workbench.已完成,importing:ui.workbench.整理中})[s]||s;}
 function tell(text,kind='error'){noticeSequence.value++;notice.value=text;noticeKind.value=kind;clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>notice.value='',8000);}
@@ -1027,44 +594,9 @@ async function choose(id){
   if(selected.value===id){closeContext();resetSelection();return;}
   selectionGeneration++;senderFilter.value=null;detailError.value='';resetJobHistory();
   detail.value=null;invalidateMessages();invalidateSignals(true);resetTimelineNavigation();
-  disposePreview();overlayWindow=null;closeContext();clearDraftMarks();invalidatePreview();video.value?.pause();previewUrl.value='';isPlaying.value=false;loading.value=false;selected.value=id;detail.value=null;edit.value={revision:0,ranges:[],excluded:[],undo:[]};messages.value=[];giftRows.value=[];lotteryRows.value=[];giftFeed.value=[];overlayFeed.value=[];position.value=0;previewEnded.value=false;
+  disposePreview();closeContext();clearDraftMarks();invalidatePreview();video.value?.pause();previewUrl.value='';isPlaying.value=false;loading.value=false;selected.value=id;detail.value=null;edit.value={revision:0,ranges:[],excluded:[],undo:[]};messages.value=[];giftRows.value=[];lotteryRows.value=[];giftFeed.value=[];overlayFeed.value=[];position.value=0;previewEnded.value=false;
   await refreshDetail(true);
 }
-function leaveRoomForm(event){
-  if(!event.currentTarget.contains(event.relatedTarget)&&!roomUrl.value.trim()&&!addingRoom.value)roomExpanded.value=false;
-}
-function collapseRoomForm(event){
-  if(event.isComposing||addingRoom.value)return;
-  event.target.blur();
-  roomExpanded.value=false;
-}
-async function roomAdded(result,entered){
-  if(roomUrl.value.trim()===entered){
-    roomUrl.value='';
-    roomExpanded.value=false;
-  }
-  tell(ui.workbench.主播已添加已开启自动监控,'success');
-  await refresh();
-  if(!disposing&&result.platform==='xiaohongshu'&&result.needsCookie)modal.value='xiaohongshu-cookie-notice';
-}
-async function addRoom(){
-  if(addingRoom.value||modal.value||!state.value.recorder.online||!roomUrl.value.trim())return;const entered=roomUrl.value.trim();addingRoom.value=true;
-  try{
-    const result=await api('anchors',{url:entered});if(disposing)return;
-    if(result.needsSelection){roomChoice.value={...result,entered};roomChoicePlatform.value='';roomChoiceError.value='';modal.value='choose-room';await nextTick();document.querySelector('.room-choice-options input')?.focus();return;}
-    await roomAdded(result,entered);
-  }catch(e){if(!disposing)tell(e.message);}finally{addingRoom.value=false;}
-}
-async function confirmRoomChoice(){
-  const candidate=roomChoice.value?.candidates.find(room=>room.platform===roomChoicePlatform.value);if(modalBusy.value||!candidate)return;
-  const entered=roomChoice.value.entered;modalBusy.value=true;roomChoiceError.value='';
-  try{
-    const result=await api('anchors',{url:candidate.url});if(disposing)return;
-    modal.value='';roomChoice.value=null;roomChoicePlatform.value='';
-    await roomAdded(result,entered);
-  }catch(e){if(!disposing)roomChoiceError.value=e.message;}finally{modalBusy.value=false;}
-}
-async function roomAction(anchor,action,data={}){if(roomBusyIds.value.includes(anchor.key))return;roomBusyIds.value.push(anchor.key);try{await api(`anchors/${anchor.key}/${action}`,data);await refresh();}catch(e){tell(e.message);}finally{roomBusyIds.value=roomBusyIds.value.filter(id=>id!==anchor.key);}}
 async function addRange(){if(saving.value||!canPreview.value||draftDuration.value===null)return;const id=selected.value,version=selectionGeneration;try{const start=readMark('start'),end=readMark('end');if(start<0||end<=start||end>duration.value+.05)throw new Error(ui.workbench.请选择已录制范围内的起点和终点);edit.value.ranges.push({start,end:Math.min(end,duration.value),selected:true});if(await save()&&selected.value===id&&version===selectionGeneration)clearDraftMarks();}catch(e){tell(e.message);}}
 async function selectRange(index,value){edit.value.ranges[index].selected=value;await save();}
 async function selectAllRanges(value){for(const range of edit.value.ranges)range.selected=value;await save();}
@@ -1118,33 +650,6 @@ function finishPlaybackScrub(cancelled){
   endTimelineDrag();
   finishMessageScrub();
 }
-function sameMessages(a,b){return a.length===b.length&&a.every((m,i)=>m.id===b[i].id&&m.time===b[i].time&&m.text===b[i].text&&m.color===b[i].color&&m.user===b[i].user&&m.senderId===b[i].senderId&&m.senderPlatform===b[i].senderPlatform&&m.edited===b[i].edited&&m.originalUser===b[i].originalUser&&m.originalText===b[i].originalText);}
-let giftFeedBusy=false, giftWindow=null;
-async function loadGiftOverlay(){
-  if(!giftPreviewEnabled.value||!selectionReady.value||giftFeedBusy)return;
-  const id=selected.value,version=selectionGeneration,at=position.value;
-  const style=JSON.stringify(state.value.giftStyle),live=activeSession.value?.status!=='finished';
-  if(giftWindow?.id===id&&giftWindow.version===version&&giftWindow.style===style&&at>=giftWindow.from&&at<giftWindow.to&&
-      Date.now()-giftWindow.loaded<(live?2000:45000))return;
-  const from=Math.floor(at/30)*30,to=from+60;
-  giftFeedBusy=true;
-  try{
-    const events=await api(`sessions/${id}/gifts?from=${from}&to=${to}&overlay=1`);
-    if(version===selectionGeneration&&id===selected.value&&style===JSON.stringify(state.value.giftStyle)){
-      giftFeed.value=events;
-      giftWindow={id,version,style,from,to,loaded:Date.now()};
-    }
-  }catch{}finally{giftFeedBusy=false;}
-}
-async function loadOverlay(){
-  if(document.hidden)return;
-  void loadGiftOverlay();if(!showOverlay.value)return;
-  if(!selectionReady.value||overlayBusy)return;const id=selected.value,t=position.value,version=selectionGeneration;
-  if(containsOverlay(overlayWindow,id,t))return;
-  const from=Math.max(0,t-45),to=t+35,recordedDuration=duration.value,finished=activeSession.value?.status==='finished',request=++overlayRequest;overlayBusy=true;
-  try{const result=await api(`sessions/${id}/messages?from=${from}&to=${to}&overlay=1`);if(request===overlayRequest&&version===selectionGeneration&&id===selected.value){if(!sameMessages(overlayFeed.value,result))overlayFeed.value=result;overlayWindow=makeOverlayWindow(id,from,to,recordedDuration,finished,result);}}
-  catch{}finally{if(request===overlayRequest)overlayBusy=false;}
-}
 let applyingUpdate=false;
 watch(()=>[state.value.updates?.status,state.value.updates?.autoInstall,state.value.updates?.installBlocked],async()=>{
   const update=state.value.updates;
@@ -1187,16 +692,45 @@ function onKey(e){
   else if(e.key.toLowerCase()==='i')setMark('start');
   else if(e.key.toLowerCase()==='o')setMark('end');
 }
-watch([selectionReady,selected],()=>{invalidateSignals(true);void loadSignals(true);});
 watch(()=>[selected.value,previewUrl.value],()=>{recordingCameraEvents.value=[];});
-watch(timelineWindow,()=>{signalsError.value='';queueWindowSignals(false);},{flush:'sync'});
-watch(position,value=>{if(timelineAutoFollow.value&&!timelineDragging.value&&!scrubbing.value&&timelineWindow.value)setTimelineWindow(followWindow(duration.value,timelineWindow.value,value));});
-onMounted(()=>{stateTransport.start();messageTimer=setInterval(()=>{void loadMessages(false);void loadOverlay();},1500);signalsTimer=setInterval(()=>void loadSignals(),3000);document.addEventListener('visibilitychange',signalsVisibility);window.addEventListener('keydown',onKey);window.addEventListener('pointerdown',closeContext);window.addEventListener('pointerup',previewVolumeUp);window.addEventListener('pointercancel',previewVolumeUp);window.addEventListener('blur',closeContext);window.addEventListener('blur',modalBackdropClick.reset);});
+onMounted(() => {
+  stateTransport.start();
+  messageTimer = setInterval(() => {
+    void loadMessages(false);
+    void loadOverlay();
+  }, 1500);
+  signalsTimer = setInterval(() => void loadSignals(), 3000);
+  document.addEventListener('visibilitychange', signalsVisibility);
+  window.addEventListener('keydown', onKey);
+  window.addEventListener('pointerdown', closeContext);
+  window.addEventListener('pointerup', previewVolumeUp);
+  window.addEventListener('pointercancel', previewVolumeUp);
+  window.addEventListener('blur', closeContext);
+  window.addEventListener('blur', modalBackdropClick.reset);
+});
 onMounted(()=>window.addEventListener('keydown',onViewKey,true));
 onBeforeUnmount(()=>window.removeEventListener('keydown',onViewKey,true));
 onMounted(()=>window.addEventListener('pagehide',releasePagePreview));
 onBeforeUnmount(()=>window.removeEventListener('pagehide',releasePagePreview));
-onBeforeUnmount(()=>{disposePreview();disposing=true;clearTimeout(windowSignalTimer);invalidateSignals();invalidateMessages();stateTransport.close();clearInterval(messageTimer);clearInterval(signalsTimer);closeMessageBrowser();clearTimeout(noticeTimer);document.removeEventListener('visibilitychange',signalsVisibility);window.removeEventListener('keydown',onKey);window.removeEventListener('pointerdown',closeContext);window.removeEventListener('pointerup',previewVolumeUp);window.removeEventListener('pointercancel',previewVolumeUp);window.removeEventListener('blur',closeContext);window.removeEventListener('blur',modalBackdropClick.reset);modalBackdropClick.reset();});
+onBeforeUnmount(() => {
+  disposePreview();
+  disposing = true;
+  disposeTimeline();
+  invalidateMessages();
+  stateTransport.close();
+  clearInterval(messageTimer);
+  clearInterval(signalsTimer);
+  closeMessageBrowser();
+  clearTimeout(noticeTimer);
+  document.removeEventListener('visibilitychange', signalsVisibility);
+  window.removeEventListener('keydown', onKey);
+  window.removeEventListener('pointerdown', closeContext);
+  window.removeEventListener('pointerup', previewVolumeUp);
+  window.removeEventListener('pointercancel', previewVolumeUp);
+  window.removeEventListener('blur', closeContext);
+  window.removeEventListener('blur', modalBackdropClick.reset);
+  modalBackdropClick.reset();
+});
 </script>
 
 <template>
