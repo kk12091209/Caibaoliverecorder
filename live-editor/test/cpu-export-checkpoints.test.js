@@ -199,12 +199,34 @@ test('cancelling a CPU export discards its checkpoints and settles source reader
   await assert.rejects(fs.access(directory),{code:'ENOENT'});assert.equal(f.media.children.size,0);assert.equal(sourceReaderCount(f.store,f.source.id),0);await fs.access(f.source.path);
 });
 
-for(const fps of [30,60])test(`a one-frame CPU tail at ${fps} fps joins without changing codec configuration`,async t=>{
+function assertCpuTimeline(file,fps,frames) {
+  const video=streams(file).find(s=>s.codec_type==='video');
+  assert.equal(Number(video.nb_frames),frames);
+  const packets=JSON.parse(run(ffprobe,['-v','error','-select_streams','v:0','-show_packets','-show_entries','packet=pts_time,dts_time','-of','json',file])).packets;
+  assert.equal(packets.length,frames);
+  assert.ok(packets.every((p,i)=>Math.abs(Number(p.dts_time)-(i-video.has_b_frames)/fps)<.00002),'short checkpoint must keep decode preroll');
+  assert.ok(packets.map(p=>Number(p.pts_time)).sort((a,b)=>a-b).every((pts,i)=>Math.abs(pts-i/fps)<.00002));
+  run(ffmpeg,['-v','error','-xerror','-i',file,'-f','null','-']);
+}
+
+for(const fps of [30,60])for(const tail of [1,2])test(`a ${tail}-frame CPU tail at ${fps} fps preserves both clocks`,async t=>{
   const f=await fixture(t,{duration:62,audio:false}),job=await f.enqueue('danmaku'),start=1.5;
-  job.ranges=[{start,end:start+60+1/fps}];job.danmakuStyle={...job.danmakuStyle,fps};
+  job.ranges=[{start,end:start+60+tail/fps}];job.danmakuStyle={...job.danmakuStyle,fps};
   await f.media.exportJob(job);await f.media.waitForSaves();
-  assert.equal(Number(streams(job.output.danmakuFile)[0].nb_frames),60*fps+1);
-  run(ffmpeg,['-v','error','-xerror','-i',job.output.danmakuFile,'-f','null','-']);
+  assertCpuTimeline(job.output.danmakuFile,fps,60*fps+tail);
+});
+
+test('tiny CPU checkpoints at the beginning and middle preserve AAC and presentation order',async t=>{
+  const f=await fixture(t,{duration:65}),job=await f.enqueue('dual');
+  job.ranges=[{start:1.5,end:1.5+1/60},{start:2,end:62+2/60},{start:63,end:64}];
+  job.danmakuStyle={...job.danmakuStyle,fps:60};
+  await f.media.exportJob(job);await f.media.waitForSaves();
+  const files=[job.output.file,job.output.danmakuFile];
+  for(const [i,file] of files.entries()){
+    const fps=i?60:30;
+    assertCpuTimeline(file,fps,Math.round(3663*fps/60));
+    assert.ok(streams(file).some(s=>s.codec_type==='audio'&&s.codec_name==='aac'));
+  }
 });
 
 test('a completed whole-source CPU checkpoint from the older route is preserved through upgrade',async t=>{
@@ -240,4 +262,33 @@ test('CPU dual precise clips share one accumulated audio/video clock across diff
     assert.ok(Math.abs(Number(video.duration)-Number(audio.duration))<1/fps+.005);
     run(ffmpeg,['-v','error','-xerror','-i',file,'-f','null','-']);
   }
+});
+
+test('a short final CPU checkpoint keeps the fractional clean frame rate',async t=>{
+  const f=await fixture(t,{duration:62,fps:'30000/1001',audio:false}),job=await f.enqueue('clean');
+  job.ranges=[{start:1.5,end:61.5+2/60}];
+  job.danmakuStyle={...job.danmakuStyle,fps:60};
+  await f.media.exportJob(job);await f.media.waitForSaves();
+  const fps=30000/1001;
+  assert.equal(streams(job.output.file)[0].r_frame_rate,'30000/1001');
+  assertCpuTimeline(job.output.file,fps,Math.floor(60*fps)+1);
+});
+
+test('repairing CPU decode preroll preserves every encoded video and AAC packet and presentation timestamp',async t=>{
+  const f=await fixture(t,{duration:5}),job=await f.enqueue('danmaku');
+  const renderer=f.media.renderer,plan=await renderer.describe(f.session.id,job,softwareEncoder(),{cpuCheckpoints:true});
+  const parts=[{from:1.5,to:3.5,source:f.source},{from:3.5,to:3.5+1/60,source:f.source}];
+  const {files}=await renderer.renderForegroundParts(plan,parts,f.root);
+  const audio=path.join(f.root,'tone.m4a');
+  run(ffmpeg,['-v','error','-f','lavfi','-i','sine=frequency=481:sample_rate=48000','-t','2.05','-c:a','aac',audio]);
+  await renderer.mux(files.map(({file,duration})=>({file,duration})),audio,'legacy.mp4',f.root,'legacy.txt');
+  await renderer.mux(files,audio,'aligned.mp4',f.root,'aligned.txt');
+  const packets=(name,stream)=>run(ffprobe,['-v','error','-select_streams',stream,'-show_packets','-show_data_hash','sha256',
+    '-show_entries','packet=pts,data_hash','-of','csv=p=0',path.join(f.root,name)]);
+  for(const stream of ['v:0','a:0']){
+    const before=packets('legacy.mp4',stream);
+    assert.ok(before.includes('SHA256:'));
+    assert.equal(packets('aligned.mp4',stream),before);
+  }
+  assertCpuTimeline(path.join(f.root,'aligned.mp4'),60,121);
 });

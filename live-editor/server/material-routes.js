@@ -74,8 +74,13 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
   if((match=/^\/api\/sessions\/([\w-]+)\/edit$/.exec(p))&&req.method==='POST'){
     const id=match[1],input=await body(req);
     const previous=store.edit(id),saved=store.saveEdit(id,input);
-    const visibility=edit=>JSON.stringify([edit.filterLottery!==false,[...edit.excluded].sort(),[...(edit.highlighted||[])].sort(),messageEditsKey(edit.messageEdits)]);
-    if(visibility(previous)!==visibility(saved))await preparation.invalidate(id,{keepLayout:true});
+    if(saved.customMessages?.length){
+      const ids=new Set(previous.customMessages?.map(row=>row.id));
+      const added=saved.customMessages.find(row=>!ids.has(row.id));
+      if(added)store.setting('custom-nickname',added.user);
+    }
+    const visibility=edit=>JSON.stringify([edit.filterLottery!==false,[...edit.excluded].sort(),[...(edit.highlighted||[])].sort(),messageEditsKey(edit.messageEdits),edit.customMessages||[]]);
+    if(visibility(previous)!==visibility(saved))await preparation.invalidate(id,{keepLayout:true,previous,saved});
     else if(selectedIntervals(previous)!==selectedIntervals(saved))await preparation.selectionChanged(id);
     return json(res,saved);
   }
@@ -144,7 +149,7 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
   if((match=/^\/api\/sessions\/([\w-]+)\/excluded-messages$/.exec(p))&&req.method==='POST'){
     const id=match[1],input=await body(req,64*1024);
     if(!store.session(id))return json(res,{error:'素材不存在或已删除。'},404);
-    return json(res,{rows:excludedMessages(store,id,input?.ids)});
+    return json(res,{rows:excludedMessages(store,id,input?.ids,input?.includeGiftId===true)});
   }
   if((match=/^\/api\/sessions\/([\w-]+)\/feed$/.exec(p))&&req.method==='GET'){
     const id=match[1];if(!store.session(id))return json(res,{error:'素材不存在或已删除。'},404);
@@ -185,7 +190,7 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
     const start=Number(url.searchParams.get('start')||0);if(!Number.isFinite(start)||start<0)throw new Error('播放位置无效。');
     const client=url.searchParams.get('client'),sequence=Number(url.searchParams.get('sequence'));
     if(!client&&url.searchParams.has('sequence'))throw new Error('预览请求标识无效。');
-    const frame=url.searchParams.get('frame')==='1';
+    const frame=url.searchParams.get('frame')==='1' && (url.searchParams.get('codec')==='avc'?'avc':true);
     const abort=new AbortController();res.on('close',()=>abort.abort());await media.preview(match[1],start,res,abort.signal,{client,sequence,frame});return true;
   }
   if((match=/^\/api\/previews\/([a-zA-Z0-9_-]+)\/stop$/.exec(p))&&req.method==='POST'){

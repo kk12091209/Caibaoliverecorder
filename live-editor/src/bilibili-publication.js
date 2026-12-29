@@ -55,6 +55,8 @@ export function publicationStatus(status) {
     queued: copy.等待导出,
     'waiting-source': copy.等待录制收尾,
     'waiting-media': copy.等待媒体任务,
+    'uploading-clean': copy.正在提前上传纯净版,
+    'uploaded-clean': copy.已提前上传纯净版,
     'waiting-upload': copy.等待上传,
     'waiting-retry': '等待自动重试上传',
     'waiting-idle': copy.等待系统空闲,

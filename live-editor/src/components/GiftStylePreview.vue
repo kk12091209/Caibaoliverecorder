@@ -1,9 +1,10 @@
 <script setup>
-import { computed, onBeforeUnmount, ref } from 'vue';
+import { computed, inject, onBeforeUnmount, onMounted, ref } from 'vue';
 import GiftOverlay from './GiftOverlay.vue';
 import { giftMetrics, giftRegions } from '../../shared/gift-layout.js';
-import lantern from '../assets/sample-gift-lantern.png';
-import snack from '../assets/sample-gift-snack.png';
+import {configuredGifts} from '../../shared/gift-appearance.js';
+import {previewChats} from '../gift-preview.js';
+import {api} from '../api.js';
 
 const props=defineProps({ style:Object, disabled:Boolean, active:{type:String,default:'gift'} });
 const emit=defineEmits(['select','height']);
@@ -56,26 +57,33 @@ function keyHeight(event){
   changeHeight(event.key==='Home'?1:event.key==='End'?100:value+
     (event.key==='ArrowUp'?-1:1)*(regions.value[props.active].bottom?-1:1));
 }
-const gifts=[
-  {id:'snack',type:'gift',time:.08,platform:'douyin',name:'辣条',user:'南风',count:1,iconUrl:snack},
-  {id:'lamp',type:'gift',time:.15,platform:'bilibili',name:'粉丝团灯牌',user:'木木',count:3,iconUrl:lantern},
-  {id:'fallback',type:'gift',time:.2,platform:'bilibili',name:'打call',user:'阿池',count:2},
-  {id:'guard',type:'guard',time:.35,platform:'bilibili',name:'舰长',user:'星野',count:1},
+const appearance=inject('giftAppearance',null);
+const official=ref([]);
+onMounted(async()=>{try{official.value=await api('gift-appearance?preview=1');}catch{/* Text still previews offline. */}});
+const examples=[
+  {id:'snack',type:'gift',time:.08,platform:'bilibili',name:'辣条',user:previewChats[0].user,count:1},
+  {id:'lamp',type:'gift',time:.15,platform:'bilibili',name:'粉丝团灯牌',user:previewChats[1].user,count:3},
+  {id:'call',type:'gift',time:.2,platform:'bilibili',name:'打call',user:previewChats[0].user,count:2},
+  {id:'guard',type:'guard',time:.35,platform:'bilibili',name:'舰长',user:previewChats[1].user,count:1},
 ];
 const messages=[
-  ['山海听风',30,'这把空格键听起来真舒服。'],
-  ['不困的阿喵',50,'能再敲一下回车键吗？'],
-  ['一颗小橘子',100,'我想听一下两把键盘有什么区别，能敲一下刚才那把吗？'],
-  ['浅蓝',500,'请问这个配色还会补货吗？'],
-  ['慢慢',1000,'喜欢这次直播，辛苦啦。'],
-  ['小云',2000,'来晚啦，刚才的演示能再看一遍吗？'],
+  ...previewChats,
+  {user:'不困的阿喵',totalPrice:50,text:'今天也来报到啦！'},
+  {user:'浅蓝',totalPrice:500,text:'今天的配色真好看！'},
+  {user:'慢慢',totalPrice:1000,text:'喜欢这次直播，辛苦啦。'},
+  {user:'小云',totalPrice:2000,text:'来晚啦，刚才的演示能再看一遍吗？'},
 ];
 function chat(index,time){
-  const [user,totalPrice,text]=messages[index%messages.length];
-  return {id:'sc-'+index,type:'sc',platform:'bilibili',time,user,totalPrice,text};
+  return {id:'sc-'+index,type:'sc',platform:'bilibili',time,...messages[index%messages.length]};
 }
 const events=computed(()=>{
-  if(scene.value==='daily')return [gifts[0],chat(0,.36)];
+  const custom=configuredGifts(appearance?.value);
+  const gifts=examples.map(example=>{
+    const at=custom.findIndex(g=>g.type===example.type);
+    const gift=at<0?official.value.find(g=>g.name===example.name):custom.splice(at,1)[0];
+    return {...example,...gift};
+  });
+  if(scene.value==='daily')return [gifts[0],chat(0,.36),chat(1,.6)];
   const full=Array.from({length:15},(_,i)=>chat(i,.36+i*.068));
   if(scene.value==='full')return [gifts[1],gifts[2],gifts[3],...full];
   return [...gifts,...full,...Array.from({length:14},(_,i)=>chat(i+15,2+i*.44)),

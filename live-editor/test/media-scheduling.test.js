@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mediaDeadline } from '../server/media-process.js';
 import { MediaScheduler } from '../server/media-scheduler.js';
 import { RenderPipeline, visibleComments } from '../server/render-plan.js';
 import { Media } from '../server/media.js';
@@ -224,4 +225,22 @@ test('closed material changed between background batches cannot finish with bloc
   assert.equal(audit.done,false);assert.equal(audit.preparedSeconds,0);
   assert.equal((await pipeline.prepareNext('session')).done,true);
   assert.deepEqual([...ready].sort(),['initial-0','updated-0','updated-120000','updated-60000']);
+});
+
+test('a late media timeout allows one I/O grace period but never repeats it on a frozen counter',t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const op={},events=[];let clock=0;
+  const deadline=mediaDeadline({exportContext:{getStore:()=>op}},120000,late=>events.push(late),()=>clock);
+  deadline.refresh();
+  clock+=904000;t.mock.timers.tick(120000);
+  assert.deepEqual(events,[]);assert.equal(op.delayedTimers,1);
+  clock+=1000;t.mock.timers.tick(1000);deadline.refresh();
+  clock+=4000;t.mock.timers.tick(4000);assert.deepEqual(events,[],'real progress superseded the expired check');
+  clock+=116000;t.mock.timers.tick(116000);assert.deepEqual(events,[false],'a normal stall still expires on time');
+  deadline.refresh();clock+=904000;t.mock.timers.tick(120000);
+  clock+=904000;t.mock.timers.tick(4999);assert.deepEqual(events,[false]);
+  clock++;t.mock.timers.tick(1);assert.deepEqual(events,[false,true],'a second clock jump cannot extend a frozen process');
+  assert.equal(op.delayedTimers,2);
+  deadline.refresh();clock+=904000;t.mock.timers.tick(120000);
+  deadline.stop();clock+=10000;t.mock.timers.tick(10000);assert.deepEqual(events,[false,true]);
 });

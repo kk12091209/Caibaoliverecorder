@@ -26,8 +26,8 @@ async function removeUnregisteredFile(root, file, handle, initialBytes) {
   if (atPath?.nlink===1n && fingerprint(atPath)===fingerprint(opened)) await fs.unlink(file);
 }
 
-export const xmlText=value=>String(value??'').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g,'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&apos;');
-export async function writeAll(file, bytes, position = null) {
+const xmlText=value=>String(value??'').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g,'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&apos;');
+async function writeAll(file, bytes, position = null) {
   bytes = Buffer.from(bytes);
   let written = 0;
   while (written < bytes.length) {
@@ -494,67 +494,91 @@ export class FlvRecorder {
             await xml.sync();
           } catch (error) {reportChatFileError('收尾',error);}
         }
-        try {await flv.sync();}
-        catch(error){
-          if(isOriginalDiskFull(error)){spaceError=error;this.stopForFullDisk(room);}
-          else {recordError??=error;room.blocked=true;room.error='录像保存失败，请检查磁盘。';}
-        }
-        try {if((await flv.stat()).size<13)recordError??=new Error('本次录制未收到完整画面。');}
-        catch(error){recordError??=error;room.blocked=true;room.error='录像保存失败，请检查磁盘。';}
-        try { await sealWrittenRecordingFiles(this.store,source,[flv,xml]); }
-        catch (error) { this.store.diagnostics?.record('素材文件登记',error,{level:'警告'}); }
-      } else if (flv) {
-        // No recorder writes begin until database registration is committed.
-        // A path may already have been replaced, even though our handle is still open.
-        for(const [name,handle,initial] of [[file,flv],[xmlFile,xml,initialXml]]){
-          try {await removeUnregisteredFile(this.store.root,name,handle,initial);}
-          catch(error){this.store.diagnostics?.record(this.label+'未开始录制的文件',error,{level:'警告'});}
-        }
       }
-      const [,videoClose]=await Promise.allSettled([xml?.close(),flv?.close()]);
-      if(videoClose.status==='rejected') {
-        if(isOriginalDiskFull(videoClose.reason)){spaceError=videoClose.reason;this.stopForFullDisk(room);}
-        else {recordError??=videoClose.reason;room.blocked=true;room.error='录像保存失败，请检查磁盘。';}
-      }
-      if(spaceError){room.session=null;room.actualRoom=null;room.recordingAnchorKey=null;}
-      if(source){
-        this.store.diagnostics?.record(this.label+'录制',`房间 ${room.webRid}：结束当前文件；${recordError?'文件错误：'+recordError.message:spaceError?diskStopMessage:!room.enabled?'用户停止':this.closed?'应用退出':'直播结束或连接中断，将按监控设置继续'}`,{level:recordError?'错误':spaceError?'警告':'信息'});
-        // An unsupported/empty/failed source has no index work left to wait for.
-        // Preserve its originals and expose the error; it remains deletable.
-        const continueSession=!recordError && !spaceError && this.wanted(room) && !this.closed;
-        room.pendingSourceClose={source:source.id,session:session.id,closed:recordError?2:1,error:recordError?.message||'',status:continueSession?'waiting':'finishing'};
-        this.finishSource(room);
-      }
-      if(source&&!recordError&&!spaceError&&!stable&&(recoverable||endedByInput)&&!this.closed&&room.streaming&&this.wanted(room)){
-        // A valid first frame followed by a short EOF or stall is not a healthy
-        // recording. Prefer other current routes next time, but retain this one
-        // as a fallback. Repeated failures move to the back of that group.
-        room.deferredRoutes??=new Set();
-        deferRecordingRoute(room.deferredRoutes,input.key);
-      }
-      room.retryAt=this.now()+3000;
-      if((recoverable||endedByInput)&&!recordError&&!spaceError&&!this.closed&&room.streaming&&this.wanted(room)){
-        // A clean EOF can also be a CDN disconnect. Recheck the room before
-        // opening a new source, without waiting for the normal 15 s live poll.
-        const delay=recoverable?Math.min(30000,1000*2**Math.min(room.recoveryFailures++,5)):3000;
-        room.retryAt=this.now()+delay;
-        if(recoverable){
-          room.recoveryReason=`直播流切换或停滞，正在恢复录制（${delay/1000} 秒后重试）`;
-          this.store.diagnostics?.record(this.label+'录制恢复',`房间 ${room.webRid}：${recoverable.message} ${delay/1000} 秒后重新查询直播地址。`,{level:'警告'});
-        }
-        clearTimeout(room.recoveryTimer);
-        const timer=setTimeout(async()=>{
-          // A concurrent scan may already have taken its snapshot of due rooms.
-          if(this.polling)await this.polling.catch(()=>{});
-          if(room.recoveryTimer!==timer)return;
-          room.recoveryTimer=null;
-          if(!this.closed&&!this.paused&&!room.active&&this.entries.get(room.webRid)===room&&this.wanted(room)){
-            room.nextPoll=0;void this.poll().catch(error=>this.reportPollError(error));
-          }
-        },delay);
-        room.recoveryTimer=timer;timer.unref?.();
+      await this.#finishCapture(room,
+        {source,session,flv,xml,file,xmlFile,initialXml},
+        {recordError,spaceError,recoverable,endedByInput,stable,input});
+    }
+  }
+
+  // Flush and seal registered files before closing either handle. The close
+  // result determines whether indexing and reconnecting are still safe.
+  async #finishCapture(room,{source,session,flv,xml,file,xmlFile,initialXml},
+    {recordError,spaceError,recoverable,endedByInput,stable,input}){
+    const saveFailed=error=>{
+      recordError??=error;
+      room.blocked=true;
+      room.error='录像保存失败，请检查磁盘。';
+    };
+    const writeFailed=error=>{
+      if(isOriginalDiskFull(error)){spaceError=error;this.stopForFullDisk(room);}
+      else saveFailed(error);
+    };
+    if(source){
+      try {await flv.sync();} catch(error){writeFailed(error);}
+      try {if((await flv.stat()).size<13)recordError??=new Error('本次录制未收到完整画面。');}
+      catch(error){saveFailed(error);}
+      try {await sealWrittenRecordingFiles(this.store,source,[flv,xml]);}
+      catch(error){this.store.diagnostics?.record('素材文件登记',error,{level:'警告'});}
+    }else if(flv){
+      // An unregistered path might already belong to a different file.
+      for(const [name,handle,initial] of [[file,flv],[xmlFile,xml,initialXml]]){
+        try {await removeUnregisteredFile(this.store.root,name,handle,initial);}
+        catch(error){this.store.diagnostics?.record(this.label+'未开始录制的文件',error,{level:'警告'});}
       }
     }
+    const [,videoClose]=await Promise.allSettled([xml?.close(),flv?.close()]);
+    if(videoClose.status==='rejected')writeFailed(videoClose.reason);
+    if(spaceError){room.session=null;room.actualRoom=null;room.recordingAnchorKey=null;}
+    if(source){
+      const reason=recordError?'文件错误：'+recordError.message:spaceError?diskStopMessage:
+        !room.enabled?'用户停止':this.closed?'应用退出':'直播结束或连接中断，将按监控设置继续';
+      this.store.diagnostics?.record(this.label+'录制',`房间 ${room.webRid}：结束当前文件；${reason}`,
+        {level:recordError?'错误':spaceError?'警告':'信息'});
+      // Save the close request before committing it. A database error must
+      // leave the same request available for the next poll.
+      const continuing=!recordError&&!spaceError&&this.wanted(room)&&!this.closed;
+      room.pendingSourceClose={source:source.id,session:session.id,closed:recordError?2:1,
+        error:recordError?.message||'',status:continuing?'waiting':'finishing'};
+      this.finishSource(room);
+    }
+    room.retryAt=this.now()+3000;
+    if(!recoverable&&!endedByInput)return;
+    if(recordError||spaceError||this.closed||!room.streaming||!this.wanted(room))return;
+    if(source&&!stable){
+      // Keep short-lived routes as a fallback behind the other candidates.
+      room.deferredRoutes??=new Set();
+      deferRecordingRoute(room.deferredRoutes,input.key);
+    }
+    this.#scheduleRecovery(room,recoverable);
+  }
+
+  #scheduleRecovery(room,recoverable){
+    // A clean EOF can also be a CDN disconnect. Recheck the room before
+    // opening a new source, without waiting for the normal 15 s live poll.
+    const delay=recoverable?Math.min(30000,1000*2**Math.min(room.recoveryFailures++,5)):3000;
+    room.retryAt=this.now()+delay;
+    if(recoverable){
+      room.recoveryReason=`直播流切换或停滞，正在恢复录制（${delay/1000} 秒后重试）`;
+      this.store.diagnostics?.record(this.label+'录制恢复',`房间 ${room.webRid}：${recoverable.message} ${delay/1000} 秒后重新查询直播地址。`,{level:'警告'});
+    }
+    clearTimeout(room.recoveryTimer);
+    const scheduleRetry=wait=>{
+      const timer=setTimeout(async()=>{
+        // A concurrent scan may already have taken its snapshot of due rooms.
+        if(this.polling)await this.polling.catch(()=>{});
+        if(room.recoveryTimer!==timer)return;
+        room.recoveryTimer=null;
+        if(this.closed||this.paused||room.active||this.entries.get(room.webRid)!==room||!this.wanted(room))return;
+        // The timer clock can fire before the wall-clock retry deadline.
+        // Keep the remaining delay without consuming another backoff step.
+        const remaining=room.retryAt-this.now();
+        if(remaining>0)return scheduleRetry(Math.min(30000,Math.ceil(remaining)));
+        room.nextPoll=0;void this.poll().catch(error=>this.reportPollError(error));
+      },wait);
+      room.recoveryTimer=timer;timer.unref?.();
+    };
+    scheduleRetry(delay);
   }
   async startRoom(key,{manual=true}={}){this.assertOpen();const room=this.room(key);this.policy?.assertAllowed(this.platform,room.metadata?.ownerId,{requireIdentity:false});if(manual)await this.clearDiskStop(room.webRid);room.followOnly=false;room.enabled=true;room.blocked=false;if(!room.storageFullStopped)room.error='';room.recoveryFailures=0;room.recoveryReason='';clearTimeout(room.recoveryTimer);room.recoveryTimer=null;room.retryAt=0;room.nextPoll=0;this.save();await this.poll();this.maybeRecord(room);}
   async setAuto(key,enabled){this.assertOpen();const room=this.room(key);if(enabled)this.policy?.assertAllowed(this.platform,room.metadata?.ownerId,{requireIdentity:false});room.followOnly=false;room.autoRecord=!!enabled;if(enabled){room.enabled=true;room.blocked=false;room.retryAt=0;room.nextPoll=0;}else if(!room.active||room.storageFullStopped){room.startGeneration++;room.enabled=false;if(!this.wanted(room))await this.finish(room);}this.save();await this.poll();}

@@ -2,12 +2,12 @@ import { scrollingTrackEvents } from '../shared/danmaku-tracks.js';
 // Legacy callers use one velocity; export-style callers prefer clear lanes
 // while retaining every comment admitted by the user's per-second limit.
 export const DANMAKU_FONT_SIZE = 22 * 2 / 3;
-export function layoutDanmaku(messages, { width, height, clipTop = 0, clipBottom = height, fontSize = DANMAKU_FONT_SIZE, lineHeight = fontSize + 12, top = 18, maxLanes = 10, exportLayout = false, font, measure, highlightStyle, duration = 6, previous = new Map() }) {
+export function layoutDanmaku(messages, { width, height, clipTop = 0, clipBottom = height, fontSize = DANMAKU_FONT_SIZE, lineHeight = fontSize + 12, top = 18, maxLanes = 10, exportLayout = false, localHighlights = false, font, measure, highlightStyle, duration = 6, previous = new Map() }) {
   const speed = Math.max(100, width / 6);
   const laneCount = exportLayout ? Math.max(1, maxLanes) : Math.max(1, Math.min(maxLanes, Math.floor((height - top * 2) / lineHeight)));
   if(exportLayout){
     const result=new Map();
-    const events=scrollingTrackEvents(messages,{width,height,clipTop,clipBottom,lanes:laneCount,top,lineHeight,size:fontSize,font,measure,highlightStyle,duration,previous});
+    const events=scrollingTrackEvents(messages,{width,height,clipTop,clipBottom,lanes:laneCount,top,lineHeight,size:fontSize,font,measure,highlightStyle,duration,previous,localHighlights});
     for(const event of events)result.set(event.id,event);
     return result;
   }

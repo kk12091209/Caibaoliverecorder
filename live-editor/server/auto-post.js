@@ -21,7 +21,8 @@ function sameAuthorization(config, current) {
 }
 
 function normalize(input) {
-  if (!input || typeof input.enabled !== 'boolean' || !MODES.includes(input.mode)) {
+  if (!input || typeof input.enabled !== 'boolean' || !MODES.includes(input.mode) ||
+      (input.overlapUpload!==undefined&&typeof input.overlapUpload!=='boolean')) {
     throw new Error('自动投稿设置无效。');
   }
   const tags = normalizePublicationTags(input.tags, { required: input.enabled, legacy: !input.enabled });
@@ -46,7 +47,8 @@ function normalize(input) {
   if (![1, 2].includes(copyright) && (input.enabled || copyright !== '')) throw new Error('请选择自制或转载。');
   const source = input.source === undefined ? '' : text('source', 200);
   if (input.enabled && copyright === 2 && (!source || /[\x00-\x1f\x7f]/.test(source))) throw new Error('转载稿件请填写有效来源。');
-  return { enabled: input.enabled, titleTemplate, description, homepage, tags, categoryId, copyright, source: copyright === 2 ? source : '', mode: input.mode };
+  return { enabled: input.enabled, titleTemplate, description, homepage, tags, categoryId, copyright, source: copyright === 2 ? source : '', mode: input.mode,
+    ...(input.enabled&&input.mode==='dual'&&input.overlapUpload===true?{overlapUpload:true}:{}) };
 }
 
 export class AutoPost {
@@ -57,6 +59,22 @@ export class AutoPost {
       room TEXT NOT NULL, config TEXT NOT NULL, status TEXT NOT NULL,
       export_job TEXT, result TEXT, error TEXT NOT NULL DEFAULT ''
     ); CREATE INDEX IF NOT EXISTS auto_post_cleanup ON auto_post_jobs(session,status) WHERE status NOT IN ('submitted','cancelled','canceled')`);
+  }
+
+  liveTargets() {
+    // Only active, authorized, queued publications need an overlay track.
+    // No blanket switch from selected clips to full recordings.
+    if(this.closed)return [];
+    const jobs=this.store.all(`SELECT p.session,p.room,p.config FROM auto_post_jobs p JOIN sessions s ON s.id=p.session
+      WHERE p.status='queued' AND p.export_job IS NULL AND s.status IN ('recording','waiting') AND s.deleted_at=''`);
+    if(!jobs.length||!this.configured)return [];
+    const uid=this.uid;
+    return jobs.filter(row=>{
+      let config;try{config=JSON.parse(row.config);}catch{return false;}
+      const current=this.store.setting(settingsKey(sourceAnchor(row.room)));
+      return this.hasAnchor(sourceAnchor(row.room))&&uid&&uid===config?.uid&&uid===current?.uid&&config.live&&current.live&&current.enabled&&
+        current.enabledAt===config.enabledAt&&['dual','danmaku'].includes(config.mode);
+    }).map(row=>row.session);
   }
 
   get configured() { return this.credentials.snapshot().platforms.bilibili.configured; }
@@ -171,7 +189,10 @@ export class AutoPost {
   }
 
   isUploadingExport(jobId) {
-    return !!this.store.get("SELECT 1 FROM auto_post_jobs WHERE export_job=? AND status IN ('submitting','uploading')", jobId);
+    return this.publisher.preuploading?.(jobId)===true||!!this.store.get(`SELECT 1 FROM auto_post_jobs p
+      WHERE p.status IN ('submitting','uploading') AND (p.export_job=? OR EXISTS (
+        SELECT 1 FROM jobs j WHERE j.id=p.export_job AND j.session=p.session
+        AND CASE WHEN json_valid(j.data) THEN json_extract(j.data,'$.pairedCleanId') END=?))`,jobId,jobId);
   }
 
   hasPendingExport() {
@@ -207,9 +228,11 @@ export class AutoPost {
           stage = preparation.active?.id === row.session ? 'preparing' : 'waiting-preparation';
         } else stage = 'waiting-media';
       } else if (row.status === 'exporting' && row.export_status === 'queued') stage = 'waiting-media';
+      else if (row.status==='exporting'&&row.export_job)stage=this.publisher.preuploadStage?.(row.export_job);
       else if (retry) stage = 'waiting-retry';
       else if (uploadTask && result.waitingUpload) stage = 'waiting-upload';
-      const transfer = uploadTask ? this.publisher.transferStatus?.(uploadTask) : undefined;
+      const transfer = uploadTask ? this.publisher.transferStatus?.(uploadTask)
+        : stage==='uploading-clean'?this.publisher.transferStatus?.(row.export_job):undefined;
       return { id: row.session, session: row.session, room: sourceAnchor(row.room), exportJob: row.export_job,
         title, mode, status: row.status, stage, retry, error: row.error,
         parts: result?.parts?.map(part => ({ title: part.title })), progress: transfer?.progress ?? result?.progress, transfer,
@@ -257,8 +280,18 @@ export class AutoPost {
             continue;
           }
           if (!row.duration || !config.title || config.title.length > 80) throw new Error('请检查录像时长和投稿标题。');
+          // A frozen artwork snapshot may be several MiB. Between enqueue
+          // and completion only status is needed, except when starting P2.
+          if(row.status==='exporting'&&row.export_job){
+            const running=this.store.get('SELECT status,mode FROM jobs WHERE id=? AND session=?',row.export_job,row.session);
+            if(running&&['queued','running','saving','finalizing'].includes(running.status)){
+              const early=config.overlapUpload===true&&config.mode==='dual'&&running.mode==='danmaku'&&
+                current.overlapUpload===true&&running.status==='running'&&this.publisher.canPreupload?.(row.export_job);
+              if(!early)continue;
+            }
+          }
           const existing = this.store.get(`SELECT * FROM jobs WHERE session=? AND (? IS NULL OR id=?)
-            AND json_valid(data) AND json_extract(data,'$.autoPost')=? ORDER BY rowid DESC LIMIT 1`,
+            AND json_valid(data) AND json_extract(data,'$.autoPost')=? AND json_extract(data,'$.pairedDanmakuId') IS NULL ORDER BY rowid DESC LIMIT 1`,
             row.session, row.export_job, row.export_job, row.session);
           if (!existing) {
             if (row.export_job) {
@@ -274,16 +307,23 @@ export class AutoPost {
               this.status(row.session, 'queued');
               return;
             }
-            const job = await this.media.enqueue(row.session, { scope: 'full', mode: config.mode }, { autoPost: row.session });
+            const overlapUpload=config.overlapUpload===true&&current.overlapUpload===true&&current.mode==='dual';
+            const job = await this.media.enqueue(row.session, { scope: 'full', mode: config.mode }, {
+              autoPost: row.session,...(overlapUpload?{overlapUpload:true}:{}) });
             this.store.run('UPDATE auto_post_jobs SET export_job=? WHERE session=?', job?.id ?? null, row.session);
             this.status(row.session, 'exporting');
             this.store.diagnostics?.record('自动投稿', `${key}；录像 ${row.session}；导出 ${job?.id || '未分配'}：已加入导出队列。`);
             return;
           }
           if (!row.export_job) this.store.run('UPDATE auto_post_jobs SET export_job=? WHERE session=?', existing.id, row.session);
-          if (['cancelled', 'canceled', 'cancelling'].includes(existing.status)) {
+          const pair=config.overlapUpload===true&&config.mode==='dual'&&existing.mode==='danmaku'?
+            this.companion(row,existing):null;
+          if (['cancelled', 'canceled', 'cancelling'].includes(existing.status)||pair&&['cancelled','canceled','cancelling'].includes(pair.status)) {
             this.status(row.session, 'cancelled');
+          } else if (pair&&pair.status!=='done') {
+            if(!['queued','running','saving','finalizing'].includes(pair.status))this.status(row.session,'blocked','请在导出任务中继续处理纯净版。');
           } else if (existing.status === 'done') {
+            if(pair&&this.publisher.preuploading?.(existing.id))continue;
             // Export records their final timings after marking the files saved.
             // Validate the settled row so that bookkeeping cannot invalidate it mid-check.
             await this.media.exportOperations?.get(existing.id)?.done;
@@ -291,13 +331,23 @@ export class AutoPost {
             const saved = this.store.get("SELECT * FROM jobs WHERE id=? AND status='done'", existing.id);
             if (!saved || !this.canSubmit(row, config, saved)) continue;
             const files = await publicationFiles(this.store, saved, this.store.jobDetails(saved));
-            if (saved.mode !== config.mode || files.size !== (config.mode === 'dual' ? 2 : 1)) {
+            if(pair){
+              const companion=await this.cleanPart(row,saved);
+              if(companion)files.set('clean',companion);
+            }
+            if ((!pair&&saved.mode !== config.mode) || files.size !== (config.mode === 'dual' ? 2 : 1)) {
               throw new Error('自动导出的成片已移动、修改或删除。');
             }
             await this.submit(row, config, saved, [...files.values()]);
             return;
           } else if (['queued', 'running', 'saving', 'finalizing'].includes(existing.status)) {
             if (row.status !== 'exporting') this.status(row.session, 'exporting');
+            if(pair&&existing.status==='running'&&current.overlapUpload===true&&this.publisher.canPreupload?.(existing.id)){
+              const part=await this.cleanPart(row,existing);
+              if(!part)throw new Error('自动导出的纯净版已移动、修改或删除。');
+              this.publisher.preuploadClean({id:existing.id,cleanId:pair.id,session:row.session,uid:config.uid,category:config.categoryId,part,
+                authorized:()=>this.mayPreupload(row.session,existing.id,pair.id,config)});
+            }
           } else {
             this.status(row.session, 'blocked', '请在导出任务中继续处理。');
           }
@@ -313,6 +363,33 @@ export class AutoPost {
     }
   }
 
+  companion(row,main) {
+    const job=this.store.jobDetails(main);
+    const clean=this.store.get("SELECT * FROM jobs WHERE session=? AND id=? AND mode='clean'",row.session,job.pairedCleanId||'');
+    const data=clean&&this.store.jobDetails(clean);
+    if(!data||data.pairedDanmakuId!==main.id||!data.batchId||data.batchId!==job.batchId||data.autoPost!==row.session||
+       job.autoPost!==row.session||job.scope!=='full'||data.scope!=='full')throw new Error(missingAutoExport);
+    return clean;
+  }
+
+  async cleanPart(row,main) {
+    const clean=this.companion(row,main);
+    if(clean.status!=='done'||this.store.deletingJobs?.has(clean.id))return;
+    return (await publicationFiles(this.store,clean,this.store.jobDetails(clean))).get('clean');
+  }
+
+  mayPreupload(session,mainId,cleanId,config) {
+    if(this.closed||this.busy()||!this.store.session(session)||this.store.deletions?.has(session)||
+       this.store.deletingJobs?.has(mainId)||this.store.deletingJobs?.has(cleanId)||this.uid!==config.uid)return false;
+    const row=this.store.get(`SELECT p.room,p.config FROM auto_post_jobs p JOIN jobs m ON m.session=p.session AND m.id=p.export_job
+      JOIN jobs c ON c.session=p.session AND c.id=? WHERE p.session=? AND p.status='exporting' AND p.export_job=?
+      AND m.status IN ('running','saving','finalizing','done') AND c.status='done'`,cleanId,session,mainId);
+    if(!row||row.config!==JSON.stringify(config))return false;
+    const key=sourceAnchor(row.room),current=this.store.setting(settingsKey(key));
+    return this.hasAnchor(key)&&sameAuthorization(config,current)&&current.mode==='dual'&&config.mode==='dual'&&
+      current.overlapUpload===true&&config.overlapUpload===true;
+  }
+
   canSubmit(row, config, exportJob) {
     const key = sourceAnchor(row.room), current = this.store.setting(settingsKey(key));
     if (this.closed || this.busy() || !current?.live || !current.enabled || config.uid !== this.uid ||
@@ -320,6 +397,10 @@ export class AutoPost {
         !this.hasAnchor(key)) return false;
     if (!this.store.session(row.session) || this.store.deletingJobs?.has(exportJob.id)) return false;
     const output = this.store.get("SELECT file,mode,data FROM jobs WHERE id=? AND status='done'", exportJob.id);
+    if(config.overlapUpload===true&&config.mode==='dual'&&output?.mode==='danmaku'){
+      const pair=this.companion(row,exportJob);
+      if(pair.status!=='done'||this.store.deletingJobs?.has(pair.id))return false;
+    }
     return !!output && output.file === exportJob.file && output.mode === exportJob.mode && output.data === exportJob.data;
   }
 
@@ -338,6 +419,8 @@ export class AutoPost {
     try {
       const { taskId } = await this.publisher.submit({ uid: config.uid, config: uploaderConfig, parts,
         owner: { kind: 'auto', id: row.session },
+        ...(config.overlapUpload===true&&this.store.setting(settingsKey(sourceAnchor(row.room)))?.overlapUpload===true?
+          {preuploadId:exportJob.id}:{}),
         beforeSend: () => {
           if (!this.canSubmit(row, config, exportJob)) throw pausedBeforeSubmission;
         },

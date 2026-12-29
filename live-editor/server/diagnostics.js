@@ -2,7 +2,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 
-export const LOG_MAX_BYTES=512*1024, LOG_RETENTION_DAYS=30;
+export const LOG_MAX_BYTES=512*1024;
+const LOG_RETENTION_DAYS=30;
 const stamp=ms=>new Date(ms+8*3600000).toISOString().replace('T',' ').replace('Z',' +08:00');
 export const logDay=ms=>stamp(ms).slice(0,10);
 // No request bodies, cookies, chat text or stream URLs are intentionally logged.

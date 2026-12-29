@@ -619,3 +619,58 @@ test('B站明确拒绝分 P、不再授权或手动快速投稿失败时都不�
   assert.equal((await quick.publisher.task(taskId)).status, 'failed');
   assert.equal((await quick.publisher.task(taskId)).retry, undefined);
 });
+
+test('提前上传只发送已保存的纯净版，双版本核对后仍按 P1 弹幕、P2 纯净顺序提交一次',async t=>{
+  const {publisher,requests,files,store}=await fixture(t,{isOnline:()=>true});
+  const auto={kind:'auto',id:'capture-123'};
+  const params={id:'main-123',cleanId:'clean-123',session:auto.id,uid,category:171,
+    part:{...files[1],...await publisher.fileIdentity(files[1].path)},authorized:allow};
+  const upload=publisher.preuploadClean(params);
+  assert.ok(publisher.preuploading(params.cleanId));
+  assert.equal(publisher.preuploadStage(params.id),'uploading-clean');
+  assert.equal(publisher.preuploadClean(params),undefined);
+  await upload;
+  assert.equal(publisher.preuploadStage(params.id),'uploaded-clean');
+  assert.deepEqual(requests.filter(r=>r[0]==='uploader').map(r=>r[1].title),['纯净版']);
+  assert.equal(requests.some(r=>r[0]==='commit'),false);
+  assert.equal(store.get('SELECT COUNT(*) n FROM bilibili_publisher_jobs').n,0);
+  const {taskId}=await publisher.submit({...request(files),owner:auto,preuploadId:params.id});
+  assert.equal(JSON.parse(taskRow(store,taskId).checkpoint).parts[1].cid,112);
+  assert.equal(publisher.preuploadStage(params.id),undefined);
+  await publisher.task(taskId);await publisher.tick(allow);await publisher.tick(allow);
+  assert.deepEqual(requests.filter(r=>r[0]==='uploader').map(r=>r[1].title),['纯净版','弹幕版']);
+  assert.deepEqual(requests.filter(r=>r[0]==='commit').map(r=>r[1].map(p=>p.cid)),[[111,112]]);
+});
+test('提前上传不能复用过期、取消、文件改变或其他场次的回执',async t=>{
+  for(const which of ['expired','revoked','changed','other-session','other-account','failed','offline'])await t.test(which,async t=>{
+    let now=1000,authorized=true,online=which!=='offline';
+    const {publisher,files,state,store,requests}=await fixture(t,{isOnline:()=>online,now:()=>now});
+    const auto={kind:'auto',id:'capture-321'};
+    state.onPart=async()=>{
+      if(which==='revoked')authorized=false;
+      if(which==='failed')throw Error('simulated network failure');
+    };
+    const part={...files[1],...await publisher.fileIdentity(files[1].path)};
+    await publisher.preuploadClean({id:'main',cleanId:'clean',session:auto.id,uid,category:171,part,authorized:()=>authorized});
+    if(which==='expired')now+=901000;
+    if(which==='changed')await fs.appendFile(files[1].path,'changed');
+    if(which==='other-session')auto.id='other';
+    if(which==='other-account')state.cookie=cookie.replace('4321','6543');
+    if(which==='offline')assert.equal(requests.length,0);
+    assert.equal(requests.some(r=>r[0]==='commit'),false);
+    online=true;
+    const {taskId}=await publisher.submit({...request(files),owner:auto,preuploadId:'main',uid:which==='other-account'?'6543':uid});
+    assert.ok(!JSON.parse(taskRow(store,taskId).checkpoint).parts?.[1]);
+  });
+});
+test('提前上传在账号撤销时可中止且从未创建可提交任务',async t=>{
+  const {publisher,files,state,requests}=await fixture(t,{isOnline:()=>true});
+  const entered=Promise.withResolvers(),finish=Promise.withResolvers();
+  let authorized=true;
+  state.onPart=()=>{entered.resolve();return finish.promise;};state.cancelPart=()=>finish.resolve();
+  const work=publisher.preuploadClean({id:'early',cleanId:'clean',session:'capture',uid,category:171,
+    part:{...files[1],...await publisher.fileIdentity(files[1].path)},authorized:()=>authorized});
+  await entered.promise;
+  authorized=false;publisher.updateRecording({state:'idle'});await work;
+  assert.equal(publisher.hasWork(),false);assert.equal(requests.some(r=>r[0]==='commit'),false);
+});

@@ -1,0 +1,31 @@
+--- a/encoder/set.c
++++ b/encoder/set.c
+@@ -182 +182,13 @@
+-    sps->b_vui = 1;
++    sps->b_vui = 1;
++    /* The optional recorder helper interleaves independent, closed
++     * AVC GOPs. Match the frame and picture counters used by the device.
++     * MP4 owns the presentation clock. Never alter an existing bitstream. */
++    if( param->b_stitchable && sps->i_profile_idc == PROFILE_HIGH &&
++        sps->i_num_ref_frames == 1 && !param->i_bframe && !param->b_interlaced &&
++        !param->b_intra_refresh && !param->i_nal_hrd && !param->i_avcintra_class )
++    {
++        sps->i_log2_max_frame_num = 5;
++        sps->i_poc_type = 0;
++        sps->i_log2_max_poc_lsb = 6;
++        sps->b_vui = 0;
++    }
+--- a/encoder/encoder.c
++++ b/encoder/encoder.c
+@@ -2106 +2106 @@
+-    nal_start( h, NAL_SPS, NAL_PRIORITY_HIGHEST );
++    nal_start( h, NAL_SPS, h->sps->b_vui ? NAL_PRIORITY_HIGHEST : NAL_PRIORITY_LOW );
+@@ -2112 +2112 @@
+-    nal_start( h, NAL_PPS, NAL_PRIORITY_HIGHEST );
++    nal_start( h, NAL_PPS, h->sps->b_vui ? NAL_PRIORITY_HIGHEST : NAL_PRIORITY_LOW );
+@@ -3668 +3668 @@
+-            nal_start( h, NAL_SPS, NAL_PRIORITY_HIGHEST );
++            nal_start( h, NAL_SPS, h->sps->b_vui ? NAL_PRIORITY_HIGHEST : NAL_PRIORITY_LOW );
+@@ -3678 +3678 @@
+-            nal_start( h, NAL_PPS, NAL_PRIORITY_HIGHEST );
++            nal_start( h, NAL_PPS, h->sps->b_vui ? NAL_PRIORITY_HIGHEST : NAL_PRIORITY_LOW );

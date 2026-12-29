@@ -15,17 +15,29 @@ async function sourceFiles(directory){
   return files;
 }
 
-test('workbench and shared helpers reference existing copy entries',async()=>{
-  const files=[...await sourceFiles(new URL('../src/',import.meta.url)),...await sourceFiles(new URL('../shared/',import.meta.url))];
-  let references=0;
-  for(const file of files){
-    const source=await fs.readFile(file,'utf8');
-    for(const match of source.matchAll(/\bui\.([a-zA-Z]+)\.([\p{L}\p{N}_]+)/gu)){
-      const value=ui[match[1]]?.[match[2]];references++;
-      assert.ok(typeof value==='function'||typeof value==='string'&&value.length>0,`Missing copy: ${match[0]} in ${file.pathname}`);
+test('workbench copy is used and all direct references and section aliases resolve',async()=>{
+  const used=new Set();
+  function check(group,name,file){
+    const value=ui[group]?.[name];
+    const entries=value&&typeof value==='object'?Object.values(value):[value];
+    assert.ok(entries.length&&entries.every(item=>typeof item==='function'||typeof item==='string'&&item.length>0),
+      `Missing copy: ui.${group}.${name} in ${file.pathname}`);
+    used.add(group+'.'+name);
+  }
+  for(const folder of ['src','shared','server']){
+    for(const file of await sourceFiles(new URL('../'+folder+'/',import.meta.url))){
+      const source=await fs.readFile(file,'utf8');
+      for(const [,group,name] of source.matchAll(/\bui\.(\w+)\.([\p{L}\p{N}_]+)/gu))check(group,name,file);
+      const alias=source.match(/\bconst copy\s*=\s*ui\.(\w+)\s*;/);
+      if(alias)for(const [,name] of source.matchAll(/(?<![\w-])copy\.([\p{L}\p{N}_]+)/gu))check(alias[1],name,file);
     }
   }
-  assert.ok(references>800,'the check must cover the workbench, settings and shared helpers');
+  // Theme and storage dictionaries use dynamic keys. Check direct strings and formatters here.
+  const unused=[];
+  for(const [section,entries] of Object.entries(ui))for(const [name,value] of Object.entries(entries)){
+    if(typeof value!=='object'&&!used.has(section+'.'+name))unused.push(section+'.'+name);
+  }
+  assert.deepEqual(unused,[]);
 });
 
 test('formatted copy preserves names, counters and all export summary fields',()=>{
@@ -87,4 +99,15 @@ test('local connection fallback and server error details remain visible',async t
   await assert.rejects(api('state'),{message:ui.service.本地服务连接失败});
   globalThis.fetch=async()=>new Response(JSON.stringify({error:'磁盘空间不足：可用 2 GiB'}),{status:400});
   await assert.rejects(api('settings'),{message:'磁盘空间不足：可用 2 GiB'});
+});
+
+test('导出详情区分全部复用、部分复用、重新绘制和直接封装',()=>{
+  const summary=ui.workbench.本次导出详情;
+  assert.equal(summary({elapsedMs:72100,cacheRatio:.821,cleanCopy:true}),'本次用时 1 分 12 秒 · 弹幕画面复用 82% · 纯净版直接封装');
+  assert.equal(summary({elapsedMs:1200,cacheRatio:7192/7200,renderedSeconds:8}),'本次用时 1 秒 · 弹幕画面复用 99.89% · 重画 8 秒');
+  assert.equal(summary({elapsedMs:700,cacheRatio:1}),'本次用时不到 1 秒 · 弹幕画面全部复用');
+  assert.doesNotMatch(summary({elapsedMs:2000,cacheRatio:null,cleanCopy:true}),/弹幕/);
+  assert.match(summary({elapsedMs:2000,cacheRatio:0}),/未复用弹幕缓存/);
+  assert.match(summary({elapsedMs:300000,assistedSeconds:960,cacheRatio:0}),/硬件与 CPU 协同编码/);
+  assert.doesNotMatch(summary({elapsedMs:300000,assistedSeconds:0,cacheRatio:0}),/协同编码/);
 });

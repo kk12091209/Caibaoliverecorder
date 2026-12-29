@@ -2,7 +2,7 @@ import { json, body } from './http-response.js';
 
 // A matched route returns true after sending its response. Unmatched requests
 // continue through the existing authenticated request pipeline.
-export async function handleSystemRoutes({req,res,url,p},{updates,credentials,recorder,cookieValidation,credentialSnapshot}) {
+export async function handleSystemRoutes({req,res,p},{updates,credentials,recorder,cookieValidation,credentialSnapshot}) {
   let match;
   if(p==='/api/updates/apply'&&req.method==='POST'){const input=await body(req);return json(res,updates.requestInstall(input?.key));}
   if(p==='/api/updates/check'&&req.method==='POST'){await body(req);return json(res,await updates.check());}

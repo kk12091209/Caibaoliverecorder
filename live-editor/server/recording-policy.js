@@ -6,8 +6,8 @@ import {POLICY_FILES, POLICY_LIMIT, policyUid, readRecordingPolicy} from '../../
 
 const FOUR_HOURS = 4 * 60 * 60 * 1000;
 const localDay = ms => new Date(ms).toDateString();
-export const recordingRestricted = '该主播已被限制录制。';
-export const recordingIdentityPending = '暂未确认主播账号，稍后重试。';
+const recordingRestricted = '该主播已被限制录制。';
+const recordingIdentityPending = '暂未确认主播账号，稍后重试。';
 
 export class RecordingPolicy {
   constructor(store, {channel, fetcher=fetch, now=Date.now, publicKey} = {}) {

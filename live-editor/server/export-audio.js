@@ -48,7 +48,7 @@ export async function* audioSourceStream(store,source,from,to,{signal,wholeSourc
   if(bytes)yield Buffer.concat(queued,bytes);
 }
 
-export async function copyFullAudio(media,sourcePlan,fps,workDir){
+export async function copyFullAudio(media,sourcePlan,fps,workDir,spareSignal){
   if(!sourcePlan?.canCopyStreams||!sourcePlan.entries.every(e=>e.info.audioStreams===1&&e.info.audioCodec==='aac'))return null;
   const parts=[],statsList=[];let duration=0,configuration;
   for(let index=0;index<sourcePlan.entries.length;index++){
@@ -56,7 +56,7 @@ export async function copyFullAudio(media,sourcePlan,fps,workDir){
     const entry=sourcePlan.entries[index],span=(Math.round(entry.to*fps)-Math.round(entry.from*fps))/fps;
     const file=sourcePlan.entries.length===1?'audio.m4a':`audio-copy-${index}.m4a`,stats={};
     await media.process(['-copyts','-f','flv','-i','pipe:0','-map','0:a:0','-vn','-t',String(span),'-c:a','copy','-movflags','+faststart','-y',file],
-      {cwd:workDir,stage:'audio',input:audioSourceStream(media.store,entry.source,entry.from,entry.to,
+      {cwd:workDir,stage:'audio',...(spareSignal?{signal:spareSignal,spareCopy:true}:{}),input:audioSourceStream(media.store,entry.source,entry.from,entry.to,
         {wholeSource:entry.wholeFromSource,seamEnd:entry.seamEnd,stats,verify:{duration:span,joined:sourcePlan.entries.length>1}})});
     if(configuration&&configuration!==stats.signature)throw unsafe('不同来源的 AAC 配置不兼容。');configuration=stats.signature;
     const info=await media.probeAudio(path.join(workDir,file));

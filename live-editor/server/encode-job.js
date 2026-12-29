@@ -17,10 +17,10 @@ import { avatarBudgetExceeded, avatarFilter, radioBackdropFilter } from './linkm
 import { hasLinkmicOverlay, isRadioStage } from '../shared/linkmic-labels.js';
 import { mediaFailure } from './media-retry.js';
 import { giftAss } from './gifts.js';
-import { giftTimeline } from '../shared/gift-layout.js';
+import { legacyCommentPlacement } from './render-layout.js';
+import { giftTrack as createGiftTrack } from './gift-export.js';
 import { giftArtwork, giftSubtitles } from './gift-render.js';
 import { giftIconFilter } from './gift-icons.js';
-import { GIFT_LAYOUT_VERSION } from '../shared/gifts.js';
 
 export function presentationClock(sources,source,start,end,base,rate,{danmaku=false}={}) {
   const span=frameSpan(start,end,rate),phase=seamFramePhase(sources,source,rate);
@@ -129,13 +129,15 @@ export async function encodeJob(media, job,encoder,prepared={}) {
   const info=sourcePlan.entries[0].info;
   const {width,height}=exportPictureSize(info,sources,job.linkmicEvents,job.ranges);
   const layoutFont=job.font?.id?await media.fonts.selection(job.font.id):job.font;
-  const chatLayout=dual||bakedOnly?await media.renderer.layout(job.session,undefined,job.danmakuPerSecond??chatRate(media.store),{width,height,style:job.danmakuStyle,font:layoutFont,highlightStyle:job.highlightStyle,highlighted:job.highlighted||[],messageEdits:job.messageEdits||{}}):null;
-  const giftTrack=job.giftLayoutVersion===GIFT_LAYOUT_VERSION&&job.gifts?.length
-    ? giftTimeline(job.gifts,width,height,job.giftStyle,{cameraEvents:job.giftCameras,recordingStyle:job.recordingStyle,
-      cameraSizeAt:event=>sources.find(source=>source.id===event.source)?.metadata,
-      outlineSuperChats:job.giftStyle.outlineSuperChats===true}) : null;
+  const chatLayout=dual||bakedOnly?await media.renderer.layout(job.session,undefined,job.danmakuPerSecond??chatRate(media.store),{width,height,style:job.danmakuStyle,font:layoutFont,highlightStyle:job.highlightStyle,highlighted:job.highlighted||[],messageEdits:job.messageEdits||{},customMessages:job.customMessages||[],legacyPlacement:legacyCommentPlacement(job)}):null;
+  const giftTrack=createGiftTrack(job,sources,width,height);
   const joined=segments.some((part,i)=>part.seamEnd&&part.seamEnd.next===segments[i+1]?.source.id);
   const trimMixedClip=job.scope==='clips'&&!joined&&sourcePlan.entries.some(entry=>entry.info.fps!==cleanFps);
+  // On the regular path these cache-route fields must stay absent. Timing
+  // still reports zero reuse, including after a failed prepared attempt.
+  delete job.reusedVideoSeconds;
+  delete job.renderedVideoSeconds;
+  delete job.preparedBlocks;
   const profile=[width,height,!!prepared.disableStreamCopy,...(connectedDual?['connected-dual']:[]),...(bakedOnly||dual?[danmakuAssSize(1,layoutFont)]:[])];
   if(bakedOnly||dual)profile.push({danmakuMotion:DANMAKU_MOTION_VERSION});
   if(trimMixedClip||(!bakedOnly&&cleanFps!==info.fps))profile.push({cleanFps,trimMixedClip});
@@ -181,17 +183,24 @@ export async function encodeJob(media, job,encoder,prepared={}) {
         const subFile=`${stem}.ass`,labelFile=`names-${stem}.ass`;
         const labelPadding=holdRadioEdges?1/Math.min(cleanFps,fps):0;
         const shownLabels=rangeLabels(labels,start,end,labelPadding);
-        let messages, ass='';
+        let messages, ass='',giftText='';
         if(writeDanmaku) {
           messages=visibleComments(chatLayout,{excluded,filterLottery:job.filterLottery!==false},start,end);
           // ASS uses the input clock, which starts at the preceding keyframe.
-          const window={base,from:start,to:end};
+          const window={base,from:start,to:end,fontScale:job.giftStyle?.appearanceVersion?danmakuAssSize(1,layoutFont):1};
           const gifts=giftTrack ? giftSubtitles(giftTrack,width,height,job.giftStyle,window)
             : giftAss(job.gifts||[],width,height,window);
           if(messages.length || gifts || sourceInfo.pixelFormat!=='yuv420p' || shownLabels.length || job.gifts?.length) {
             const timed=base===0 ? messages : messages.map(m=>({...m,time:m.time-base,end:m.end-base}));
-            await fs.writeFile(path.join(workDir,subFile),assText(timed,width,height,layoutFont,job.danmakuStyle)+gifts);
-            ass=`ass=${subFile}${fontDirectory?':fontsdir='+fontDirectory:''}`;
+            const fonts=fontDirectory?':fontsdir='+fontDirectory:'';
+            // Image-backed cards sit above danmaku but below the gift lettering.
+            if(gifts&&giftTrack&&(job.giftStyle.backgroundKey||Object.values(job.giftStyle.tiers??{}).some(t=>t.background))){
+              const file=`gifts-${stem}.ass`;
+              await fs.writeFile(path.join(workDir,file),assText([],width,height,layoutFont,job.danmakuStyle)+gifts);
+              giftText=`ass=${file}${fonts}`;
+            }
+            await fs.writeFile(path.join(workDir,subFile),assText(timed,width,height,layoutFont,job.danmakuStyle)+(giftText?'':gifts));
+            ass=`ass=${subFile}${fonts}`;
           }
         }
         const cameraEvents=blockCameraEvents(job.cameraEvents,source.id,start,end);
@@ -229,7 +238,7 @@ export async function encodeJob(media, job,encoder,prepared={}) {
         // the extra queued frames. Keep the usual decoder for other inputs.
         const decodeThreads=skip && both && encoder.id==='h264_videotoolbox' && end-start<10 &&
           sourceInfo.bFrames===0 && sourceInfo.fps<=30 && width<=1920 && height<=1080 ? '1' : '2';
-        const overlayFilter=[subtitleClock,ass,giftFilter].filter(Boolean).join(',');
+        const overlayFilter=[subtitleClock,ass,giftFilter,giftText].filter(Boolean).join(',');
         const mux=singlePart&&!videoOnly?['-movflags','+faststart']:[];
         const audio=videoOnly?['-an']:['-map','0:a:0?',...(copyAudio?['-c:a','copy']:['-c:a','aac','-b:a','192k'])];
         const encode=(map,file,baked=false)=>{
@@ -300,13 +309,18 @@ export async function encodeJob(media, job,encoder,prepared={}) {
       };
       const overlayFailure=error=>['EXPORT_OVERLAY_EXPRESSION','CAMERA_LAYOUT_COMPLEX',avatarBudgetExceeded].includes(error.code);
       const renderSplit=async()=>{
+        const operation=media.exportContext?.getStore();
+        if(operation)operation.splits=(operation.splits||0)+1;
+        // Only the overlay failed. Keep the unmodified picture and audio on a
+        // separate, verified remux path even for short/legacy split jobs.
+        const independent=dual&&compatibleFull&&sourcePlan.canCopyOriginal&&!job.streamCopyFallback&&!job.audioStreamCopyFallback;
         copyClean=false;copyAudio=false;job.cleanStreamCopy=false;
         const files=[],bakedFiles=[],failedBlocks=new Set(job.overlaySplitParts?.[splitKey]||[]);
         const splitBlock=async(start,end,block,holdRadioEdges=false)=>{
           media.assertExportActive();
           // A roster change can fall between the 15 fps clean and 60 fps
           // danmaku frame boundaries. Keep any frames due on either clock.
-          const cleanFrames=bakedOnly?0:frameCount(start,end,cleanFps);
+          const cleanFrames=bakedOnly||independent?0:frameCount(start,end,cleanFps);
           const danmakuFrames=dual||bakedOnly?frameCount(start,end,fps):0;
           if(!cleanFrames&&!danmakuFrames)return;
           const stem=`part-${number}-block-${block}`,file=stem+'.mp4',baked=stem+'-danmaku.mp4';
@@ -340,6 +354,24 @@ export async function encodeJob(media, job,encoder,prepared={}) {
           const end=to-next<1?to:next;
           await splitBlock(start,end,String(block));
           if(end===to)break;
+        }
+        if(independent){
+          try {
+            await checkpoint.run('split-original',()=>copyOriginal(media,sourcePlan,workDir,out),[out]);
+            copyClean=true;copyAudio=sourceInfo.audioStreams===1;
+          } catch(error) {
+            media.assertExportActive();
+            if(media.closed||error.savePending||['action','temporary'].includes(mediaFailure(error)))throw error;
+            job.streamCopyFallback=true;job.cleanEncodingReason=error.message;
+            const plan={sources,info:sourceInfo,profile:{width,height,fps:cleanFps},recordingStyle:job.recordingStyle,
+              linkmicEvents:job.linkmicEvents,cameraEvents:job.cameraEvents,sourceExport:{...sourcePlan,canCopyOriginal:false,canCopyStreams:false}};
+            // Use a distinct name: split video checkpoints own part-*-block-*.
+            const clean=await media.renderer.cleanVideos([{source,from,to}],plan,encoder,workDir,job,checkpoint);
+            const audio=await media.renderer.audio([{source,from,to}],plan,workDir,job);
+            await media.renderer.mux(clean,audio,out,workDir,'split-clean.txt');
+          }
+          await media.renderer.mux(bakedFiles,sourceInfo.audioStreams?out:null,bakedOut,workDir,'split-danmaku.txt');
+          return;
         }
         // Encode the parent span's audio once. Per-block AAC would round and
         // introduce encoder delay at every splice.

@@ -43,6 +43,10 @@ export function videoMetadata(streams) {
     pixelFormat: video.pix_fmt || null, sampleAspectRatio: video.sample_aspect_ratio || null,
     videoStreams: videos.length, audioStreams: audio.length, audioCodec: audio[0]?.codec_name || null };
   if(video.extradata_hash)result.encodingSignature=JSON.stringify([video.codec_name,video.profile,video.level,video.width,video.height,video.pix_fmt,video.sample_aspect_ratio,video.time_base,video.extradata_hash]);
+  if(video.codec_name==='h264'&&video.extradata_hash){
+    const fields=[video.color_primaries,video.color_transfer,video.color_space];
+    result.hasAvcColorDescription=fields.some(value=>!!value&&!['unknown','unspecified','reserved'].includes(value));
+  }
   if(Number.isFinite(Number(video.nb_frames)))result.frames=Number(video.nb_frames);
   if(Number.isFinite(Number(video.duration)))result.duration=Number(video.duration);
   if(Number.isInteger(video.has_b_frames))result.bFrames=video.has_b_frames;
@@ -50,9 +54,33 @@ export function videoMetadata(streams) {
   return result;
 }
 
-export function preparedEncoderArguments(encoder,threads=2) {
-  return [...encoderArguments({...encoder,threads:Math.max(1,Math.min(6,threads,encoder.threads||2))}),'-g','120','-bf','0',
+// One adaptive B picture permits a single frame of decode preroll.
+export const PREPARED_REORDER = 1;
+
+// The 60 fps VideoToolbox preset used to force a full picture every 2 s.
+// Cap the new interval at 5 s and keep a fresh random-access point at every
+// independent block. Never change quality, frame order or a legacy profile.
+export function preparedMacGop({encoder,width,height,fps}){
+  if(encoder?.id!=='h264_videotoolbox'||encoder.hardware!==true||fps!==60||
+    !(width>0&&height>0&&width*height<=1920*1080))return;
+  const quality=encoder.args?.indexOf('-q:v')??-1;
+  if(quality>=0&&encoder.args[quality+1]==='65')return fps*5;
+}
+
+export function preparedEncoderArguments(encoder,threads=2,{compact=false,gopFrames=120}={}) {
+  // Keep full subpixel motion search. Let x264 decide when a B picture
+  // helps instead of imposing a fixed pattern on faces and scrolling text.
+  const reordered=compact&&encoder.id==='libx264'&&encoder.hardware===false;
+  return [...encoderArguments({...encoder,threads:Math.max(1,Math.min(6,threads,encoder.threads||2))}),'-g',String(gopFrames),
+    ...(reordered?['-bf','1','-b-pyramid','none','-flags','+cgop','-b_strategy','1']:['-bf','0']),
     ...(encoder.id==='libx264'?['-sc_threshold','0']:[]),'-pix_fmt','yuv420p','-video_track_timescale','60000','-movie_timescale','60000'];
+}
+
+export function preparedVideoClock(info,frames,fps,reorder) {
+  return info?.codec==='h264'&&info.videoStreams===1&&!!info.encodingSignature&&
+    info.bFrames===reorder&&info.fps===fps&&info.frames===frames&&
+    Number.isFinite(info.startTime)&&Math.abs(info.startTime)<=.00001&&
+    Number.isFinite(info.duration)&&Math.abs(info.duration-frames/fps)<=.00002;
 }
 
 // Foreground CPU checkpoints are never mixed with the preparation cache. Keep
@@ -64,25 +92,63 @@ export function checkpointEncoderArguments(encoder) {
   return [...encoderArguments(encoder),'-pix_fmt','yuv420p','-video_track_timescale','60000','-movie_timescale','60000'];
 }
 
-export async function detectExportEncoder(run,{platform=process.platform,signal}={}) {
+export async function detectExportEncoder(run,{platform=process.platform,arch=process.arch,signal,allowSingle=false}={}) {
   const candidates=platform==='darwin'
     ?[{id:'h264_videotoolbox',label:'Apple 硬件加速',args:['-allow_sw','0','-q:v','65']}]
     :hardwareEncoders;
-  for(const candidate of candidates) {
+  const retry=[];
+  // Try all dual-capable devices first. A busy graphics driver may still
+  // have one free encoder. Never repeat a timed-out or slow driver probe.
+  for(const sessions of (allowSingle?[2,1]:[2]))for(const candidate of sessions===2?candidates:retry) {
     signal?.throwIfAborted();
     const encoder={...candidate,hardware:true},controller=new AbortController();
-    const timeout=setTimeout(()=>controller.abort(),8000);
+    const started=performance.now(),timeout=setTimeout(()=>controller.abort(),sessions===2?8000:2000);
     try {
       // A listed encoder may have no compatible GPU/driver. Encode actual frames,
       // and open two sessions because dual-file export needs both concurrently.
       const output=()=>['-map','0:v:0','-frames:v','8','-an','-pix_fmt','yuv420p',...encoderArguments(encoder),'-f','null','-'];
       const attempt=signal?AbortSignal.any([signal,controller.signal]):controller.signal;
-      await run(['-f','lavfi','-i','color=c=black:size=640x360:rate=30',...output(),...output()],{signal:attempt});
-      if(!attempt.aborted)return encoder;
-    } catch { /* Try the next vendor, then use the universally available CPU path. */ }
+      await run(['-f','lavfi','-i','color=c=black:size=640x360:rate=30',...output(),...(sessions===2?output():[])],{signal:attempt});
+      if(!attempt.aborted){
+        if(sessions===1)return {...encoder,maxSessions:1};
+        // The additional VideoToolbox lanes were only measured on Apple
+        // silicon. Other Macs keep the two sessions actually probed here.
+        return platform==='darwin'&&arch!=='arm64'?{...encoder,maxSessions:2}:encoder;
+      }
+    } catch(error) {
+      if(sessions===2&&!controller.signal.aborted&&performance.now()-started<2000&&error.code!=='ENOENT')retry.push(candidate);
+    }
     finally { clearTimeout(timeout); }
     // A cancelled caller says nothing about the driver's capabilities.
     signal?.throwIfAborted();
   }
   return softwareEncoder();
+}
+
+// A long, fixed-cadence overlay can reserve its movie index before copying.
+// Only the last remux changes. No encoder or source re-read is required on
+// an estimate miss: the verified video blocks and audio are still open.
+export function frontIndexBytes(duration,fps,hasAudio,reorder=0) {
+  if(!Number.isFinite(duration)||duration<300||![30,60].includes(fps))return 0;
+  // A composition-time table may need one eight-byte run per picture.
+  const budget=65536+duration*(fps*(reorder?22:14)+(hasAudio?1000:90));
+  return budget<=32*1024**2?Math.ceil(budget/65536)*65536:0;
+}
+
+export async function writeFrontIndex(media,bytes,run) {
+  const operation=media.exportContext?.getStore();
+  if(bytes){
+    try {
+      await run(['-moov_size',String(bytes)]);
+      if(operation)operation.frontIndexBytes=bytes;
+      return;
+    }catch(error){
+      media.assertExportActive?.();
+      if(media.closed||error.name==='AbortError'||error.code==='EXPORT_CANCELLED'||
+        ['ENOSPC','EACCES','EPERM','EIO','EDQUOT'].includes(error.code)||
+        !/(?:reserved_moov_size is too small|(?:unrecognized option|option not found).*moov_size)/i.test(error.message))throw error;
+      if(operation)operation.indexFallback=true;
+    }
+  }
+  await run(['-movflags','+faststart']);
 }

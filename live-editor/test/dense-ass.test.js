@@ -19,7 +19,11 @@ const spec = {
 const count = graph => Number(graph?.join(' ').match(/select=n=(\d+)/)?.[1] || 1);
 
 const stock = fileURLToPath(new URL('../../.tools/runtime/ffmpeg/ffmpeg',import.meta.url));
-const renderer = fileURLToPath(new URL('../../.tools/ass-9.0.2-v1/ffmpeg',import.meta.url));
+const cooperativeTool=fileURLToPath(new URL('../../.tools/ass-9.0.2-v3/ffmpeg',import.meta.url));
+const modernRenderer=await fs.lstat(cooperativeTool).then(()=>cooperativeTool,
+  ()=>fileURLToPath(new URL('../../.tools/ass-9.0.2-v2/ffmpeg',import.meta.url)));
+const renderer=await fs.lstat(modernRenderer).then(()=>modernRenderer,
+  ()=>fileURLToPath(new URL('../../.tools/ass-9.0.2-v1/ffmpeg',import.meta.url)));
 const source = {codec:'h264',pixelFormat:'yuv420p',videoStreams:1,audioStreams:1,audioCodec:'aac'};
 const full = {...spec,fullSource:source};
 const recording = () => ({...machine(),ffmpeg:stock,isRecording:()=>true});
@@ -274,4 +278,15 @@ test('interleaved ASS keeps every source frame, including odd tails and nonzero 
     assert.equal(draw(2),reference);
     assert.equal(draw(3),reference);
   }
+});
+
+test('gift overlay acceleration uses only a verified image-capable helper and never duplicates the filter graph',async()=>{
+  const gift={...full,giftLayer:true,width:720,height:1280};
+  const output=(graph,permit,tool)=>{assert.equal(graph,undefined);assert.equal(permit,undefined);return tool;};
+  const expected=renderer===modernRenderer&&await installed()?modernRenderer:undefined;
+  assert.equal(await renderAss(recording(),gift,output),expected);
+  assert.equal(await renderAss({...recording(),ffmpeg:'custom'},gift,output),undefined);
+  assert.equal(await renderAss(recording(),{...gift,encoder:{id:'libx264'}},output),undefined);
+  assert.equal(await renderAss(recording(),{...gift,fullSource:{...source,codec:'hevc'}},output),undefined);
+  assert.equal(await renderAss(recording(),{...gift,fullSource:undefined},output),undefined);
 });

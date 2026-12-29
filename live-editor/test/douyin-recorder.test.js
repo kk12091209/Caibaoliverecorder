@@ -446,3 +446,49 @@ test('a failed Douyin camera FLV switches to mixed HLS and persists one decodabl
   assert.ok(Math.abs(Number(metadata.format.duration) - 2) < 0.3, metadata.format.duration);
   execFileSync(ffmpeg,['-v','error','-i',source.path,'-f','null','-']);
 });
+
+test('an early recovery callback keeps its deadline instead of missing a stream switch until the next scan',async t=>{
+  let now=Date.now();
+  const f=await fixture(t,{now:()=>now});
+  f.recorder.start();await f.recorder.add({webRid:'123'},true);
+  const room=f.recorder.room('123');
+  await until(()=>room.progress?.mediaMs===2000);
+  const id=room.session;
+  t.mock.timers.enable({apis:['setTimeout']});
+  try{
+    f.controls[0].enqueue(flvTag(9,0,60,{key:true}));
+    await room.active;
+    assert.equal(room.retryAt-now,1000);
+    const firstTimer=room.recoveryTimer;
+    f.state.metadata.stream={url:'https://pull-test.douyincdn.com/moved.flv'};
+    now+=999;t.mock.timers.tick(1000);
+    await f.recorder.polling;
+    assert.equal(f.state.streams,1,'never reconnect before the requested delay');
+    assert.ok(room.recoveryTimer,'the final millisecond must stay scheduled');
+    assert.notEqual(room.recoveryTimer,firstTimer);
+    assert.equal(room.recoveryFailures,1);
+    now+=1;t.mock.timers.tick(1);
+    await f.recorder.polling;
+  }finally{t.mock.timers.reset();}
+  await until(()=>f.state.streams===2&&room.recording);
+  assert.equal(room.session,id);assert.equal(f.store.sources(id).length,2);
+  assert.equal(room.recoveryTimer,null);assert.ok(room.metadata.stream.url.endsWith('/moved.flv'));
+});
+
+test('manual stop cancels a re-armed early EOF retry even if the clock subsequently advances',async t=>{
+  let now=Date.now();
+  const f=await fixture(t,{now:()=>now});
+  f.recorder.start();await f.recorder.add({webRid:'123'},true);
+  const room=f.recorder.room('123');await until(()=>room.progress?.mediaMs===2000);
+  t.mock.timers.enable({apis:['setTimeout']});
+  try{
+    f.controls[0].close();await room.active;
+    assert.equal(room.retryAt-now,3000);
+    now+=2998;t.mock.timers.tick(3000);
+    await f.recorder.polling;assert.ok(room.recoveryTimer);
+    await f.recorder.stopRoom('douyin:123');
+    assert.equal(room.recoveryTimer,null);
+    now+=60000;t.mock.timers.tick(30000);await f.recorder.polling;
+    assert.equal(f.state.streams,1);assert.equal(room.active,null);
+  }finally{t.mock.timers.reset();}
+});

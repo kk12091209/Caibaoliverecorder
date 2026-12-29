@@ -218,3 +218,485 @@ test('enabling live preparation with an empty selection stays idle, and selected
   await scheduler.setScope('live','full');await scheduler.tick();
   assert.equal(state.calls[1].options.ranges,undefined);
 });
+
+test('only an authorized live export can use an empty selection, and stop never queues a full second pass',async t=>{
+  const {media,scheduler,state}=await fixture(t,{selected:false});
+  let requested=true;
+  media.automaticLiveTargets=()=>requested?['live']:[];
+  await scheduler.tick();
+  assert.equal(scheduler.status('live').scope,'full');
+  assert.equal(state.calls.length,1);assert.equal(state.calls[0].options.ranges,undefined);
+  assert.equal(scheduler.prioritizeAutomaticExport('live'),false);
+  requested=false;await scheduler.tick();
+  assert.equal(scheduler.status('live').scope,'selection');
+  assert.equal(scheduler.status('live').reason,'selection');
+  assert.equal(state.calls.length,1);
+});
+test('live auto publication respects checked ranges, an explicit scope change and either off switch',async t=>{
+  const selected=await fixture(t);selected.media.automaticLiveTargets=()=>['live'];
+  await selected.scheduler.tick();
+  assert.deepEqual(selected.state.calls[0].options.ranges,[{start:4,end:10}]);
+  const f=await fixture(t,{selected:false,enabled:false});f.media.automaticLiveTargets=()=>['live'];
+  await f.scheduler.tick();assert.equal(f.state.calls.length,0);
+  await f.scheduler.setEnabled(false);await f.scheduler.setLiveEnabled(true);await f.scheduler.tick();
+  assert.equal(f.state.calls.length,0);
+  await f.scheduler.setEnabled(true);await f.scheduler.tick();assert.equal(f.state.calls.length,1);
+  await f.scheduler.setScope('live','selection');await f.scheduler.tick();
+  assert.equal(f.state.calls.length,1);assert.equal(f.scheduler.status('live').reason,'selection');
+});
+
+test('a resource pause can resume automatic recording scope but a new saved selection takes precedence',async t=>{
+  const {scheduler,state,store,media}=await fixture(t,{selected:false});
+  media.automaticLiveTargets=()=>['live'];
+  await scheduler.tick();assert.equal(scheduler.status('live').scope,'full');
+  await scheduler.setLiveEnabled(false);await scheduler.tick();
+  assert.equal(scheduler.status('live').scope,'selection');
+  await scheduler.setLiveEnabled(true);await scheduler.tick();
+  assert.equal(scheduler.status('live').scope,'full');
+  store.saveEdit('live',{revision:0,ranges:[{start:22,end:41}]});
+  await scheduler.selectionChanged('live');await scheduler.tick();
+  assert.deepEqual(state.calls.at(-1).options.ranges,[{start:22,end:41}]);
+});
+
+test('temporary full preparation also supports manual exports by explicit opt-in without changing prior choices',async t=>{
+  const {scheduler,state,store}=await fixture(t,{selected:false});
+  assert.equal(scheduler.snapshot().liveFullWhenEmpty,false);
+  await scheduler.tick();assert.equal(state.calls.length,0);
+  await scheduler.setLiveFullWhenEmpty(true);
+  await scheduler.tick();assert.equal(state.calls.length,1);assert.equal(state.calls[0].options.ranges,undefined);
+  assert.equal(store.setting('liveFullWhenEmpty'),true);
+  assert.equal(scheduler.row('live').live_auto,1);
+  assert.equal(scheduler.row('finished')?.live_auto??0,0);
+  await scheduler.setLiveFullWhenEmpty(false);
+  assert.equal(scheduler.status('live').reason,'selection');
+  await scheduler.setLiveFullWhenEmpty(true);await scheduler.setScope('live','selection');
+  await scheduler.tick();assert.equal(state.calls.length,1);
+  assert.equal(scheduler.row('live').live_auto,-1);
+  await scheduler.setScope('live','full');await scheduler.setLiveFullWhenEmpty(false);
+  assert.equal(scheduler.status('live').scope,'full');
+  await assert.rejects(scheduler.setLiveFullWhenEmpty('yes'),/布尔值/);
+});
+
+test('manual live opt-in honors new ranges, a pause, and stop without scheduling another whole-file job',async t=>{
+  const f=await fixture(t,{selected:false});
+  await f.scheduler.setLiveFullWhenEmpty(true);await f.scheduler.tick();
+  f.store.saveEdit('live',{revision:0,ranges:[{start:65,end:70}]});
+  await f.scheduler.selectionChanged('live');await f.scheduler.tick();
+  assert.deepEqual(f.state.calls.at(-1).options.ranges,[{start:65,end:70}]);
+  const {scheduler,state,store}=await fixture(t,{selected:false});
+  await scheduler.pause('live');await scheduler.setLiveFullWhenEmpty(true);await scheduler.tick();
+  assert.equal(state.calls.length,0);assert.equal(scheduler.status('live').status,'paused');
+  scheduler.resume('live');await scheduler.tick();assert.equal(state.calls.length,1);
+  store.run("UPDATE sessions SET status='finished' WHERE id='live'");
+  store.run("UPDATE sources SET closed=2 WHERE session='live'");state.busy='';
+  await scheduler.tick();assert.equal(state.calls.length,1);
+  assert.equal(scheduler.status('live').reason,'selection');assert.equal(scheduler.row('live').live_auto,0);
+});
+
+test('a temporary full opt-in yields during disable but authorized automatic publication keeps its own scope',async t=>{
+  const {scheduler,state,media}=await fixture(t,{selected:false});
+  const gate=deferred();let signal;
+  state.prepare=async(_id,options)=>{signal=options.signal;await gate.promise;return complete;};
+  await scheduler.setLiveFullWhenEmpty(true);
+  const running=scheduler.tick();await until(()=>signal);
+  const disabling=scheduler.setLiveFullWhenEmpty(false);
+  await until(()=>signal.aborted);gate.resolve();await Promise.all([running,disabling]);
+  assert.equal(scheduler.status('live').reason,'selection');assert.equal(scheduler.status('live').preparedSeconds,0);
+  media.automaticLiveTargets=()=>['live'];
+  await scheduler.setLiveFullWhenEmpty(true);await scheduler.setLiveFullWhenEmpty(false);
+  assert.equal(scheduler.status('live').scope,'full');
+});
+
+test('the scheduler carries the CPU pace through one admitted block and immediately yields to interactive work',async t=>{
+  const {scheduler,state}=await fixture(t);
+  const resources=()=>({supported:true,sampledAt:state.now,acPower:true,lowPowerMode:false,source:'windows-native',cores:4,
+    totalMemoryBytes:8*1024**3,availableMemoryBytes:4*1024**3,cpuUsage:.14});
+  scheduler.livePolicy=new LivePreparationPolicy({resources,now:()=>state.now,healthyMs:0});
+  Object.assign(state.context,{hardwareAvailable:false,softwareAvailable:true,recordingWriteHealthy:true,loopDelayMs:20,ingestLagMs:0,writeLatencyMs:5,indexWriteLatencyMs:2});
+  const gate=deferred();let signal;
+  state.prepare=async(_id,options)=>{signal=options.signal;await gate.promise;return complete;};
+  const task=scheduler.tick();await until(()=>signal);
+  assert.equal(scheduler.snapshot().live.mode,'software');
+  assert.deepEqual(state.calls[0].options.live,{tailSeconds:90,pace:{mode:'software',readRate:1,maxPixels:1280*720}});
+  state.foreground=true;const stop=scheduler.tick();await until(()=>signal.aborted);
+  gate.resolve();await Promise.all([task,stop]);assert.equal(scheduler.status('live').preparedSeconds,0);
+  assert.equal(scheduler.snapshot().live.mode,undefined);
+  assert.equal(scheduler.livePolicy.state('run').failures,0);
+});
+
+test('a real software probe uses the recording lane and rejects missing or untested encoders',async()=>{
+  const media=new Media({root:'/private/tmp/caibao-live-cpu-probe'},{exportAcceleration:'software'});
+  media.isRecording=()=>true;
+  let trial=0;
+  media.processInternal=async args=>{
+    trial++;assert.equal([...media.scheduler.active][0].kind,'live-background');
+    assert.ok(args.includes('libx264')&&args.includes('-readrate'));
+    assert.equal(args[args.indexOf('-threads')+1],'1');
+    if(trial>1)throw Error('encoder unavailable');
+  };
+  try{
+    assert.equal(await media.liveHardwareAvailable(),false);assert.equal(trial,0);
+    assert.equal(await media.liveEncoderMode(),'software');assert.equal(trial,1);
+    assert.equal(await media.liveEncoderMode(),null);assert.equal(trial,2);
+    media.exportEncoder=Promise.resolve({id:'unknown',hardware:false});
+    assert.equal(await media.liveEncoderMode(),null);assert.equal(trial,2);
+    media.exportEncoder=Promise.resolve({id:'h264_qsv',hardware:true,maxSessions:1});
+    assert.equal(await media.liveEncoderMode(),'hardware');assert.equal(trial,2);
+  }finally{media.close();}
+});
+
+test('a single lagging metadata sample does not reset the previously verified duration or byte count',async t=>{
+  const {scheduler,state}=await fixture(t);
+  await scheduler.tick();
+  state.prepare=async()=>({done:false,waiting:'metadata',bytes:0,preparedSeconds:0,totalSeconds:0});
+  await scheduler.tick();const waiting=scheduler.status('live');
+  assert.equal(waiting.reason,'metadata');assert.equal(waiting.preparedSeconds,60);assert.equal(waiting.bytes,100);
+  assert.equal(waiting.totalSeconds,180);
+});
+
+test('one recording summary is logged before its temporary scope is restored, without chat or paths',async t=>{
+  const {scheduler,state,store}=await fixture(t,{selected:false});
+  const log=[];store.diagnostics={record:(_event,message)=>log.push(message)};
+  state.decisions.pace={mode:'software',readRate:1,maxPixels:1280*720};
+  await scheduler.setLiveFullWhenEmpty(true);await scheduler.tick();
+  store.run("UPDATE sessions SET status='finishing' WHERE id='live'");state.busy='indexing';
+  await scheduler.tick();await scheduler.tick();
+  const summaries=log.filter(value=>value.includes('录制时预处理结束'));
+  assert.equal(summaries.length,1);
+  assert.match(summaries[0],/整场，软件限速，已提前处理 60 秒，录像时长 180 秒/);
+  assert.ok(!summaries[0].includes(store.root));
+  assert.equal(scheduler.status('live').reason,'selection');
+});
+
+test('an empty recording scope is explicit in diagnostics and never starts a worker',async t=>{
+  const {scheduler,store,state}=await fixture(t,{selected:false});const log=[];
+  store.diagnostics={record:(_event,message)=>log.push(message)};
+  await scheduler.tick();store.run("UPDATE sessions SET status='finished' WHERE id='live'");state.busy='';
+  await scheduler.tick();
+  assert.equal(state.calls.length,0);assert.equal(log.length,1);
+  assert.match(log[0],/未启动，已提前处理 0 秒.*未选择片段/);
+});
+
+test('a new preview between the load check and the actual start keeps the grant unused',async t=>{
+  const {scheduler,media,state}=await fixture(t);
+  let preview=false;
+  media.hasForegroundWork=({includeInteractive})=>preview&&includeInteractive;
+  scheduler.reconcileExports=async()=>{preview=true;};
+  await scheduler.tick();assert.equal(state.calls.length,0);assert.equal(state.started.length,0);
+  assert.equal(scheduler.snapshot().live.reason,'foreground');
+});
+
+test('a measured hardware grant keeps its half-minute grid even without input pacing',async t=>{
+  const {scheduler,state}=await fixture(t);state.decisions.blockSeconds=30;
+  await scheduler.tick();assert.deepEqual(state.calls[0].options.live,{tailSeconds:90,blockSeconds:30});
+});
+
+async function stoppingUnit(t,frames=94) {
+  const f=await fixture(t,{selected:false}),finish=deferred(),started=deferred();
+  const {state,store,scheduler}=f;
+  await scheduler.setLiveFullWhenEmpty(true);
+  state.prepare=async(_id,{signal,onLiveFrames})=>{
+    state.now+=8500;onLiveFrames(frames,100);started.resolve(signal);
+    await finish.promise;return {...complete,preparedSeconds:30,done:false};
+  };
+  const running=scheduler.tick(),signal=await started.promise;
+  store.run("UPDATE sessions SET status='finishing' WHERE id='live'");state.busy='indexing';
+  t.after(()=>finish.resolve());
+  return {...f,running,signal,finish};
+}
+
+test('a natural stop can finish one nearly complete live block, then restores the empty scope without another pass',async t=>{
+  const {scheduler,state,signal,finish,running}=await stoppingUnit(t);
+  const stop=scheduler.tick();
+  await turn();
+  assert.equal(signal.aborted,false);assert.ok(scheduler.active.finishTimer);
+  finish.resolve();await Promise.all([stop,running]);
+  assert.equal(scheduler.status('live').preparedSeconds,30);assert.equal(state.finishes[0].outcome,'success');
+  await scheduler.tick();
+  assert.equal(state.calls.length,1);assert.equal(scheduler.status('live').reason,'selection');
+  assert.equal(scheduler.active,null);
+});
+
+test('no grace for an early or stale frame, another recording, interactive work or a lost deadline',async t=>{
+  for(const reason of ['early','stale','another','preview','deadline','disable']){
+    const f=await stoppingUnit(t,reason==='early'?30:94);
+    const {scheduler,state,signal,finish,running}=f;
+    if(reason==='stale')state.now+=1500;
+    if(reason==='another')f.add('other');
+    if(reason==='preview')state.foreground=true;
+    const stop=scheduler.tick();await turn();
+    let other;
+    if(['deadline','disable'].includes(reason)){
+      assert.equal(signal.aborted,false);
+      state.now+=2100;
+      other=reason==='disable'?scheduler.setLiveEnabled(false):scheduler.tick();
+    }
+    await until(()=>signal.aborted);
+    finish.resolve();await Promise.all([stop,running,other]);
+    assert.equal(state.calls.length,1);assert.equal(state.finishes[0].outcome,'interrupted');
+    assert.equal(scheduler.status('live').preparedSeconds,0);
+  }
+});
+
+test('only a matching final export may adopt a near-complete live unit',async t=>{
+  const {scheduler,media,store,state,signal,finish,running}=await stoppingUnit(t);
+  store.run("UPDATE sessions SET status='finished' WHERE id='live'");
+  store.run("UPDATE sources SET closed=2 WHERE session='live'");
+  media.renderer={matchesPreparation:async jobs=>jobs[0].id==='same'};
+  state.busy='export';state.foreground=true;
+  const handle=await scheduler.yieldForExport('live',[{id:'same'}]);
+  assert.ok(handle);
+  const tick=scheduler.tick();await turn();assert.equal(signal.aborted,false);
+  finish.resolve();await Promise.all([tick,running,handle.done]);await handle.release('same');
+  assert.equal(state.calls.length,1);assert.equal(state.finishes[0].outcome,'success');
+});
+
+test('a still-early manually scoped recording also yields if stop goes directly to finished',async t=>{
+  const {scheduler,state,store}=await fixture(t);
+  const finish=deferred(),started=deferred();
+  state.prepare=async(_id,options)=>{
+    options.onLiveFrames(4,100);started.resolve(options.signal);
+    await finish.promise;return complete;
+  };
+  const run=scheduler.tick();const signal=await started.promise;
+  state.busy='';store.run("UPDATE sessions SET status='finished' WHERE id='live'");
+  store.run("UPDATE sources SET closed=2 WHERE session='live'");
+  const stop=scheduler.tick();await turn();const cancelled=signal.aborted;
+  finish.resolve();await Promise.all([run,stop]);assert.equal(cancelled,true);
+  assert.equal(scheduler.status('live').preparedSeconds,0);
+});
+
+test('catch-up reports only published encoding work for the current selection, never cache-only hits',async t=>{
+  const {scheduler,state,store}=await fixture(t,{selected:false}),log=[],ready=deferred(),end=deferred();
+  store.diagnostics={record:(_event,message)=>log.push(message)};
+  state.decisions={allowed:true,catchUp:true,blockSeconds:30,budgetMs:22000,
+    pace:{mode:'hardware',readRate:6,maxPixels:1920*1080}};
+  const checkpoint={...complete,done:false,pendingSeconds:60,completedSeconds:30};
+  state.prepare=async()=>{ready.resolve();await end.promise;return {...checkpoint,performance:{stages:{render:{count:1}}}};};
+  await scheduler.setLiveFullWhenEmpty(true);
+  const work=scheduler.tick();await ready.promise;
+  const snapshot=scheduler.snapshot().live;end.resolve();await work;
+  assert.equal(snapshot.catchUp,true);
+  assert.equal(state.contexts.at(-1).generation,scheduler.row('live').generation);
+  assert.equal(state.calls[0].options.live.catchUp,true);
+  assert.equal(state.finishes[0].completedSeconds,30);assert.equal(state.finishes[0].pendingSeconds,60);
+  state.prepare=async()=>({...checkpoint,performance:{stages:{probe:{count:1}}}});
+  await scheduler.tick();assert.equal(state.finishes.at(-1).completedSeconds,undefined);
+  store.run("UPDATE sessions SET status='finishing' WHERE id='live'");state.busy='indexing';
+  await scheduler.tick();assert.ok(log.some(row=>row.includes('取样时待处理最多 60 秒，加速任务累计处理 30 秒')));
+});
+
+test('a new room, reconnect or edit between resource sample and launch voids even a faster grant',async t=>{
+  for(const change of ['room','reconnect','edit','error']){
+    const {scheduler,state,store,add}=await fixture(t);
+    state.context.writerSource=store.sources('live')[0].id;
+    state.decisions.catchUp=true;
+    scheduler.reconcileExports=async()=>{
+      if(change==='room')add('new-room');
+      if(change==='reconnect')store.run("UPDATE sources SET closed=1 WHERE session='live'");
+      if(change==='edit')store.run("UPDATE preparation_jobs SET generation=generation+1 WHERE session='live'");
+      if(change==='error')store.run("UPDATE sources SET error='broken' WHERE session='live'");
+    };
+    await scheduler.tick();
+    assert.equal(state.started.length,0,change);assert.equal(state.calls.length,0);
+  }
+});
+
+test('a stale writer poll finishing late cannot supersede a newer foreground observation',async t=>{
+  const {scheduler,state}=await fixture(t),late=deferred();let polls=0;
+  scheduler.liveContext=()=>++polls===1?late.promise:{...state.context,foreground:true};
+  scheduler.livePolicy.evaluate=async context=>({allowed:!context.foreground,reason:'foreground'});
+  const old=scheduler.tick();await until(()=>polls===1);await scheduler.tick();
+  late.resolve(state.context);await old;
+  assert.equal(state.started.length,0);assert.equal(scheduler.snapshot().live.reason,'foreground');
+});
+
+test('render time overlaps a tail deadline but cannot unlock a block before the media watermark',async t=>{
+  const {scheduler,state,store}=await fixture(t);
+  state.prepare=async()=>{
+    state.now+=8000;
+    return {...complete,done:false,waiting:'tail',nextEligibleAt:210,retryAfterMs:30000};
+  };
+  const start=state.now;await scheduler.tick();
+  assert.equal(scheduler.row('live').next_retry,start+30000);
+  state.now=start+30000;await scheduler.tick();assert.equal(state.calls.length,1);
+  store.run("UPDATE sessions SET duration=210 WHERE id='live'");
+  await scheduler.tick();assert.equal(state.calls.length,2);
+});
+
+test('live disk pressure keeps earlier progress and never credits an unfinished faster unit',async t=>{
+  for(const capacity of [true,false]){
+    const {scheduler,state}=await fixture(t);
+    await scheduler.tick();assert.equal(scheduler.status('live').preparedSeconds,60);
+    state.decisions.catchUp=true;
+    state.prepare=async()=>{throw Object.assign(Error('space limited'),{code:'PREP_SPACE',capacity});};
+    await scheduler.tick();const status=scheduler.status('live');
+    assert.equal(status.preparedSeconds,60);assert.equal(status.bytes,100);
+    assert.equal(status.reason,capacity?'capacity':'space');assert.equal(state.finishes.at(-1).outcome,'failure');
+    assert.equal(state.finishes.at(-1).completedSeconds,undefined);
+    state.now+=29999;await scheduler.tick();assert.equal(state.calls.length,2);
+    state.now+=1000;await scheduler.tick();assert.equal(state.calls.length,capacity?2:3);
+  }
+});
+
+test('a paced software stop counts recent frame speed, excludes decoder startup and keeps the two-second limit',async t=>{
+  for(const reason of ['steady','slowing','stale','burst','reset','foreground']){
+    const {scheduler,state,store,policy}=await fixture(t,{selected:false});
+    state.decisions={allowed:true,tailSeconds:90,blockSeconds:12,catchUp:true,
+      pace:{mode:'software',readRate:1.25,maxPixels:1280*720}};
+    policy.start=()=>({blockSeconds:12});
+    await scheduler.setLiveFullWhenEmpty(true);
+    const started=deferred(),finish=deferred();
+    state.prepare=async(_id,{signal,onLiveFrames})=>{
+      const begin=state.now;
+      onLiveFrames(0,720);
+      for(let i=0;i<=30;i++){
+        state.now=begin+2200+i*250;
+        let frames=34+Math.round(i*18.75);
+        if(reason==='slowing')frames=i<25?34+i*23:586+(i-24)*6;
+        // Buffered frames appear faster than the 75 fps input allowance.
+        if(reason==='burst')frames=2+Math.round(i*19.4);
+        onLiveFrames(frames,720);
+      }
+      if(reason==='reset')onLiveFrames(0,720);
+      if(reason==='stale')state.now+=1300;
+      started.resolve(signal);
+      await finish.promise;
+      return {...complete,preparedSeconds:12,completedSeconds:12,done:false};
+    };
+    const running=scheduler.tick(),signal=await started.promise;
+    store.run("UPDATE sessions SET status='finishing' WHERE id='live'");
+    state.busy='indexing';state.foreground=reason==='foreground';
+    const stop=scheduler.tick();
+    await turn();
+    try{
+      assert.equal(signal.aborted,reason!=='steady',reason);
+      if(reason==='steady')assert.equal(scheduler.active.finishBy-state.now,2000);
+    }finally{
+      finish.resolve();await Promise.all([stop,running]);
+    }
+    assert.equal(state.calls.length,1);
+  }
+});
+
+test('the recording summary distinguishes observed waits, completed work and a safety stop without counting sleep',async t=>{
+  const {scheduler,state,store}=await fixture(t,{selected:false}),log=[];
+  store.diagnostics={record:(_event,message)=>log.push(message)};
+  await scheduler.setLiveFullWhenEmpty(true);
+  const poll=async(reason,elapsed=1000,options={})=>{
+    state.now+=elapsed;state.decisions={allowed:false,reason,...options};await scheduler.tick();
+  };
+  await poll('thermal-warm');await poll('cpu-busy',4500);await poll('already-processing',2600);
+  await poll('work-budget');await poll('work-budget');await poll('work-budget',600000);
+  await poll('foreground');await poll('foreground',2000);await poll('recovery-cooldown');
+  await poll('disabled-for-recording',4000,{disabledBy:'index-pressure'});
+  await poll('disabled-for-recording',3000);await poll('disabled-for-recording',1000,{disabledBy:'index-pressure'});
+  assert.equal(log.length,0);
+  store.run("UPDATE sessions SET status='finishing' WHERE id='live'");state.busy='indexing';
+  await scheduler.tick();await scheduler.tick();
+  assert.equal(log.length,1);
+  for(const item of ['编码间歇约 2 秒','前台占用约 3 秒','异常冷却约 4 秒','保护停用约 4 秒','触发保护 索引写入延迟',
+    '等待降温约 5 秒','CPU 忙碌约 3 秒','后台处理约 1 秒'])
+    assert.ok(log[0].includes(item),item);
+});
+
+test('the stop report counts only verified work with shorter rests, and records the pressure downgrade once',async t=>{
+  const {scheduler,state,store,policy}=await fixture(t,{selected:false}),log=[];
+  store.diagnostics={record:(_event,message)=>log.push(message)};
+  state.decisions={allowed:true,catchUp:true,blockSeconds:30,budgetMs:26000,
+    pace:{mode:'software',readRate:3.25,maxPixels:1920*1080}};
+  policy.start=()=>({blockSeconds:30,shortened:true});
+  await scheduler.setLiveFullWhenEmpty(true);
+  const done={...complete,done:false,pendingSeconds:180,completedSeconds:30};
+  state.prepare=async()=>({...done,performance:{stages:{render:{count:1}}}});
+  await scheduler.tick();
+  state.prepare=async()=>({...done,performance:{stages:{probe:{count:1}}}});
+  await scheduler.tick();
+  const started=deferred();
+  state.prepare=async(_id,{signal})=>new Promise((_,reject)=>{
+    signal.addEventListener('abort',()=>reject(Object.assign(Error('interrupt'),{name:'AbortError'})),{once:true});
+    started.resolve();
+  });
+  const active=scheduler.tick();await started.promise;scheduler.active.token.pressure=true;
+  state.decisions={allowed:false,urgent:true,reason:'index-pressure'};
+  await Promise.all([scheduler.tick(),active]);state.busy='indexing';
+  store.run("UPDATE sessions SET status='finishing' WHERE id='live'");await scheduler.tick();
+  const report=log.find(x=>x.includes('录制时预处理结束'));
+  assert.match(report,/加速任务累计处理 30 秒，其中缩短间歇的任务处理 30 秒/);
+  assert.match(report,/因压力让路 1 次，本场已因压力停止缩短间歇/);
+});
+
+test('only a published, complete startup trial can restore the same live preparation job',async t=>{
+  for(const success of [true,false]){
+    const {scheduler,state,store}=await fixture(t,{selected:false});
+    const log=[];store.diagnostics={record:(_event,s)=>log.push(s)};
+    const livePolicy=new LivePreparationPolicy({now:()=>state.now,resources:async()=>({
+      supported:true,source:'windows-native',cores:8,totalMemoryBytes:16*1024**3,
+      availableMemoryBytes:6*1024**3,acPower:true,lowPowerMode:false,cpuUsage:.15,sampledAt:state.now})});
+    scheduler.livePolicy=livePolicy;
+    const source=store.sources('live')[0].id;
+    const origin=state.now;
+    await scheduler.setLiveFullWhenEmpty(true);
+    const set=time=>{
+      state.now=origin+time*1000;
+      const bad=[16,29,41].includes(time);
+      Object.assign(state.context,{writerSource:source,generation:scheduler.row('live').generation,
+        hardwareAvailable:false,softwareAvailable:true,recordingState:'healthy',writerAdvancedAt:state.now-20,
+        writeLatencyMs:bad?525:1,indexWriteLatencyMs:bad?717:5,recordingWriteHealthy:!bad,
+        loopDelayMs:22,ingestLagMs:0,sourceReady:time>=120,sourceSeconds:time});
+    };
+    set(1);await scheduler.tick();
+    for(let n=2;n<641;n++){
+      set(n);assert.equal((await livePolicy.evaluate(state.context)).allowed,false);
+    }
+    assert.equal(livePolicy.state('run').disabled,true);
+    state.prepare=async(_id,options)=>{
+      assert.ok(!options.live.catchUp);
+      assert.equal(options.live.pace.readRate,2);assert.equal(options.live.tailSeconds,90);
+      for(let n=642;n<=657;n++){
+        set(n);assert.equal((await livePolicy.evaluate(state.context)).reason,'already-processing');
+      }
+      return {done:false,preparedSeconds:30,totalSeconds:540,completedSeconds:30,pendingSeconds:510,
+        performance:{stages:success?{render:{count:1}}:{probe:{count:1}}}};
+    };
+    set(641);await scheduler.tick();
+    assert.equal(state.calls.length,1);assert.equal(livePolicy.state('run').disabled,!success);
+    store.run("UPDATE sessions SET status='finishing' WHERE id='live'");state.busy='indexing';
+    await scheduler.tick();
+    assert.ok(log.some(line=>line.includes(success?'低速试跑通过':'低速试跑未通过')));
+  }
+});
+
+test('a reduced hardware block updates live progress once and never double counts a shared rest or cache hit',async t=>{
+  const {scheduler,state,store,policy}=await fixture(t,{selected:false}),log=[];
+  store.diagnostics={record:(_event,message)=>log.push(message)};
+  await scheduler.setLiveFullWhenEmpty(true);
+  state.decisions={allowed:false,reason:'work-budget',overlap:true};
+  await scheduler.tick();
+  state.now+=2000;
+  state.decisions={allowed:false,reason:'cpu-busy'};
+  await scheduler.tick();
+  state.now+=1000;
+  state.decisions={allowed:true,tempered:true,blockSeconds:30,budgetMs:18000,
+    pace:{mode:'hardware',readRate:3,maxPixels:1920*1080}};
+  policy.start=()=>({blockSeconds:30,tempered:{readRate:3}});
+  const block=deferred(),done={...complete,done:false,pendingSeconds:90,completedSeconds:30};
+  state.prepare=async()=>{await block.promise;return {...done,performance:{stages:{render:{count:1}}}};};
+  const running=scheduler.tick();
+  await until(()=>state.calls.length);
+  const live=scheduler.snapshot().live;
+  block.resolve();await running;
+  assert.equal(live.tempered,true);assert.equal(live.readRate,3);assert.equal(live.mode,'hardware');
+  assert.ok(!live.catchUp);assert.ok(!scheduler.snapshot().live.tempered);
+  state.prepare=async()=>({...done,performance:{stages:{probe:{count:1}}}});
+  await scheduler.tick();
+  assert.equal(state.finishes.at(-1).completedSeconds,undefined);
+  store.run("UPDATE sessions SET status='finishing' WHERE id='live'");state.busy='indexing';
+  await scheduler.tick();
+  const report=log.find(x=>x.includes('录制时预处理结束'));
+  assert.match(report,/降速续做累计处理 30 秒/);
+  assert.match(report,/编码间歇约 2 秒/);
+  assert.match(report,/编码间歇中约 2 秒与前次编码负载采样重叠/);
+  assert.match(report,/CPU 忙碌约 1 秒/);
+  assert.doesNotMatch(report,/等待降温|加速任务|因压力停止降速/);
+});

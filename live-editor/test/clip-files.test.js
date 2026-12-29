@@ -5,7 +5,6 @@ import path from 'node:path';
 import os from 'node:os';
 import {execFileSync} from 'node:child_process';
 import {createApp,fetch} from './helpers/authenticated-app.js';
-import {Ingestor} from '../server/ingest.js';
 
 test('HTTP export of three clips produces six independent dual-mode MP4s in selection order',async t=>{
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-clip-files-'));
@@ -16,8 +15,14 @@ test('HTTP export of three clips produces six independent dual-mode MP4s in sele
   const app=await createApp({data:path.join(root,'data'),projectRoot:root,port:0,noRecorder:true,ffmpeg,ffprobe,preparation:false,compact:false,exportAcceleration:'software'});
   t.after(async()=>{await app.close();await fs.rm(root,{recursive:true,force:true});});
   const session=app.store.createSession({status:'finished',title:'三个片段'});
-  app.store.addSource(session.id,file,0,new Date().toISOString(),true);
-  const ingestor=new Ingestor(app.store);for(let i=0;i<10;i++)await ingestor.tick();
+  // createApp already owns the ingest loop. A second writer can replace a
+  // sealed chunk while the first export is reading it.
+  const source=app.store.addSource(session.id,file,0,new Date().toISOString(),true);
+  const ready=()=>app.store.get('SELECT closed FROM sources WHERE id=?',source.id)?.closed===2&&
+    !!app.store.get('SELECT 1 FROM danmaku WHERE session=? AND text=?',session.id,'独立选段测试');
+  const deadline=Date.now()+15000;
+  while(!ready()&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,20));
+  assert.ok(ready(),app.ingestor.lastError||'Timed out waiting for video and chat ingestion');
   const ranges=[{start:6,end:7},{start:0,end:2},{start:3,end:5}];
   const seen=[];let active=0,peak=0;const exportJob=app.media.exportJob.bind(app.media);
   app.media.exportJob=async job=>{seen.push(job.ranges[0]);active++;peak=Math.max(active,peak);try{return await exportJob(job);}finally{active--;}};

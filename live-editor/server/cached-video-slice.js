@@ -1,17 +1,32 @@
-// Cached videos are H.264, constant-frame-rate and have no B frames. Only
-// positively verified random-access intervals may be copied into a precise cut.
-export function cachedVideoIndex(info,packets,fps){
-  if(info.codec!=='h264'||info.bFrames!==0||info.fps!==fps||!info.encodingSignature||
+import {PREPARED_REORDER, preparedVideoClock} from './export-encoding.js';
+
+const timestamp=value=>typeof value==='number'||typeof value==='string'&&value.trim()?Number(value):NaN;
+
+// Only the app's closed-GOP preparation profile opts into reordering.
+// DTS must advance in decode order. PTS must be a permutation of exactly
+// the same presentation frames, with no pictures crossing a cut boundary.
+export function cachedVideoIndex(info,packets,fps,reorder=0){
+  if(info?.codec!=='h264'||info.bFrames!==reorder||!Number.isFinite(fps)||fps<=0||info.fps!==fps||!info.encodingSignature||
     !Number.isInteger(info.frames)||info.frames<1||info.frames>36000||
-    !Array.isArray(packets)||packets.length!==info.frames)return null;
-  const keys=[];
+    !Array.isArray(packets)||packets.length!==info.frames||
+    reorder!==0&&(reorder!==PREPARED_REORDER||![30,60].includes(fps)||info.audioStreams!==0||
+      !preparedVideoClock(info,info.frames,fps,reorder)))return null;
+  const keys=[],seen=new Uint8Array(info.frames);
+  let highest=-1;
   for(let frame=0;frame<packets.length;frame++){
-    const p=packets[frame],pts=Number(p.pts_time),dts=Number(p.dts_time);
-    if(!Number.isFinite(pts)||!Number.isFinite(dts)||Math.abs(pts-frame/fps)>.00001||
-      Math.abs(pts-dts)>.00001||typeof p.flags!=='string'||/[DC]/.test(p.flags))return null;
-    if(p.flags.includes('K'))keys.push(frame);
+    const p=packets[frame];
+    const pts=timestamp(p?.pts_time),dts=timestamp(p?.dts_time),shown=Math.round(pts*fps);
+    if(!Number.isFinite(pts)||!Number.isFinite(dts)||Math.abs(dts-(frame-reorder)/fps)>.00001||
+      (!reorder&&Math.abs(pts-dts)>.00001)||Math.abs(pts-shown/fps)>.00001||shown<0||shown>=info.frames||seen[shown]||
+      shown<frame-reorder||shown>frame+reorder||typeof p.flags!=='string'||/[DC]/.test(p.flags))return null;
+    if(p.flags.includes('K')){
+      if(shown!==frame||highest>=frame)return null;
+      keys.push(frame);
+    }
+    if(!keys.length||reorder&&frame-keys.at(-1)>=120)return null;
+    seen[shown]=1;
+    highest=Math.max(highest,shown);
   }
-  if(keys[0]!==0)return null;
   return {keys,frames:info.frames,signature:info.encodingSignature};
 }
 

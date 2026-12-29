@@ -28,9 +28,9 @@ $editorAssetPaths = @(
     'live-editor/desktop/app.ico',
     'live-editor/desktop/assets/app-original.png',
     'live-editor/src/assets/app-icon.png',
-    'live-editor/src/assets/danmaku-style-preview.webp',
-    'live-editor/src/assets/sample-gift-lantern.png',
-    'live-editor/src/assets/sample-gift-snack.png'
+    'live-editor/src/assets/new-year-2027/bao.png',
+    'live-editor/src/assets/new-year-2027/greeting.webp', # REMOVE_AFTER_2027_01_10
+    'live-editor/src/assets/danmaku-style-preview.webp'
 )
 $textExtensions = @('.swift','.plist','.py','.cs','.csproj','.sln','.props','.targets','.json','.md','.txt','.yml','.yaml','.xml','.xaml','.config','.conf','.resx','.nuspec','.sh','.ps1','.js','.mjs','.cjs','.ts','.tsx','.jsx','.vue','.html','.css','.scss','.less','.svg','.toml','.manifest','.cmd','.bat','.iss','.isl')
 $textNames = @('LICENSE','NOTICE','COPYING','AUTHORS','Dockerfile','.editorconfig','.gitattributes','.gitignore','.gitmodules','.nojekyll','.dockerignore','.npmrc','.prettierrc','.browserslistrc')
@@ -66,7 +66,7 @@ function Add-Source([string]$source, [string]$relative, [string]$origin) {
          $relative.StartsWith('BililiveRecorder.Web/Models/Rest/Logs/'))) {
         $policyPath = $relative.Replace('/Runtime/', '/SourceRuntime/').Replace('/Logs/', '/LogModels/')
     }
-    $rendererPatch = $relative -ceq 'live-editor/scripts/ass-mask.patch'
+    $rendererPatch = $relative -cin @('live-editor/scripts/ass-mask.patch','live-editor/scripts/x264-mp4.patch')
     if ((!$syntheticFixture -and $policyPath -match $forbidden) -or (!$allowedAsset -and !$rendererPatch -and $extension -notin $textExtensions -and $name -notin $textNames -and $name -notlike 'Dockerfile.*')) {
         $excluded.Add([ordered]@{path=$relative;reason='Private/runtime/build/binary path excluded by source allowlist'})
         return

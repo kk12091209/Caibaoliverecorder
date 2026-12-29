@@ -21,7 +21,7 @@ export function selectUserRoom(body,uid){
 export function isDouyinMonitorLink(input){
   try{return ['www.douyin.com','douyin.com','v.douyin.com','www.iesdouyin.com','live.douyin.com','m.douyin.com','webcast.amemv.com'].includes(new URL(String(input).match(/https?:\/\/[^\s<>]+/)?.[0]).hostname);}catch{return false;}
 }
-export async function resolveMonitorInput(input,{request=fetch,signal,allowRoom=true}={}){
+async function resolveMonitorInput(input,{request=fetch,signal,allowRoom=true}={}){
   const text=String(input??'');if(text.length>4096)throw Error('分享内容过长。');
   let url;try{url=new URL(text.match(/https:\/\/[^\s<>]+/)?.[0]?.replace(/[，。；！）】]+$/u,''));}catch{throw Error('请粘贴抖音个人主页或个人分享链接。');}
   for(let hop=0;hop<6;hop++){

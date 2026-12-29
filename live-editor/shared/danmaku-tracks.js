@@ -1,9 +1,9 @@
 import { horizontalConflict } from './danmaku-collision.js';
 import {highlightPresentation} from './highlight-style.js';
 
-export const DANMAKU_SECONDS = 6;
+const DANMAKU_SECONDS = 6;
 export const danmakuText = text => String(text).replace(/[{}\\\r\n]/g, ' ').slice(0, 200);
-export const danmakuGap = size => Math.max(12, Math.ceil(size * 0.6));
+const danmakuGap = size => Math.max(12, Math.ceil(size * 0.6));
 
 // Reserve more than a glyph's advance, including outline and font overhang.
 // Imported fonts supply their maximum horizontal advance in em units.
@@ -80,7 +80,63 @@ function collisionStart(active, entry, speed, width, gap, slowest, widest, delay
   return lo;
 }
 
-export function* scrollingTrackEvents(messages, { width, height, clipTop = 0, clipBottom = height, lanes, top, lineHeight, size, font, measure, highlightStyle, duration = DANMAKU_SECONDS, previous = new Map(), ordered = false, state = {} }) {
+// A local correction is a replacement at a reserved time. A manual line is
+// an extra participant, never an input to the captured track's row counters.
+// Keep the raw track immutable so edits cannot reshuffle the rest of a replay.
+function originalMessage(m) {
+  if(!m.edited)return m;
+  const {originalText,originalUser,edited,...rest}=m;
+  return {...rest,text:originalText??m.text,user:originalUser??m.user};
+}
+
+export function* scrollingTrackEvents(messages,options) {
+  const localMessage=m=>m.custom===true||m.edited===true||(options.localHighlights&&m.highlighted===true);
+  if(options.legacyPlacement||!messages.some(localMessage)){
+    yield* placeTracks(messages,options);
+    return;
+  }
+  const feed=options.ordered?messages:orderedMessages(messages);
+  const raw=feed.filter(m=>!m.custom).map(m=>{
+    const captured=originalMessage(m);
+    return options.localHighlights&&captured.highlighted?{...captured,highlighted:false}:captured;
+  });
+  const previous=options.previous;
+  const positions=previous?.size?new Map([...previous].filter(([,m])=>!localMessage(m))):previous;
+  const base=[...placeTracks(raw,{...options,previous:positions,ordered:true})];
+  yield* localTrackEvents(base,feed.filter(localMessage),options);
+}
+
+// Both the workbench and export use the same placement. Reserve the future
+// trajectories too, so a long correction cannot hide a short following line.
+export function* localTrackEvents(base,changes,options) {
+  const ordered=orderedMessages(changes);
+  const replaced=new Set(ordered.filter(m=>!m.custom).map(m=>m.id));
+  const originals=new Map();
+  if(replaced.size)for(const m of base)if(replaced.has(m.id))originals.set(m.id,m);
+  const fixed={base,originals};
+  let at=0;
+  for(const next of placeTracks(ordered,{...options,ordered:true,state:{},previous:new Map(),fixed})){
+    while(at<base.length&&byTime(base[at],next)<0){
+      const m=base[at++];if(!originals.has(m.id))yield m;
+    }
+    yield next;
+  }
+  while(at<base.length){const m=base[at++];if(!originals.has(m.id))yield m;}
+}
+
+// Base events are sorted and have a common duration. Advance two cursors
+// once per local pass, never scan a multi-hour recording for each edit.
+function nearby(fixed,active,time,end){
+  const {base,originals}=fixed;
+  let first=fixed.first??0;
+  while(first<base.length&&base[first].end<=time)first++;
+  fixed.first=first;
+  const rows=active.slice();
+  for(let i=first;i<base.length&&base[i].time<end;i++)if(!originals.has(base[i].id))rows.push(base[i]);
+  return rows;
+}
+
+function* placeTracks(messages, { fixed, width, height, clipTop = 0, clipBottom = height, lanes, top, lineHeight, size, font, measure, highlightStyle, duration = DANMAKU_SECONDS, previous = new Map(), ordered = false, state = {} }) {
   const active = state.active ??= [], gap = danmakuGap(size), rowOrder = trackOrder(lanes);
   const rowUses = state.rowUses ??= Array(lanes).fill(0), glyphHeight = size * 1.4 + 4;
   // Dense traffic can use intermediate positions instead of stacking every
@@ -133,12 +189,13 @@ export function* scrollingTrackEvents(messages, { width, height, clipTop = 0, cl
     const step=slots>1?(currentLast-currentFirst)/(slots-1):lineHeight,slotY=slot=>currentFirst+slot*step;
     const painted = measure?.(text,fontSize);
     // Browser measurement only sizes a sprite; layout and velocity are shared.
-    const textWidth = textAdvance(text, fontSize, font), old = previous.get(message.id);
+    const textWidth = textAdvance(text, fontSize, font), old = fixed?.originals.get(message.id)??previous.get(message.id);
     // Integer timestamps can put an entire second's messages on one instant.
     // Spread that burst by 10 ms per comment, capped at half a second. Keep
     // the original timestamp and end, so no delay backlog or extra video tail.
     const entry = Math.min(message.time + maxDelay, Math.max(message.time, previousEntry + entryStep));
-    const entryDelay = old && old.time === message.time && old.textWidth === textWidth &&
+    const anchor=fixed?.originals.get(message.id);
+    const entryDelay = anchor ? anchor.entryDelay : old && old.time === message.time && old.textWidth === textWidth &&
       Math.abs(old.end - old.time - duration) < 1e-8 && Number.isFinite(old.entryDelay) && old.entryDelay >= 0 && old.entryDelay <= maxDelay ? old.entryDelay : entry === message.time ? 0 : Number((entry - message.time).toFixed(6));
     state.previousEntry = previousEntry = message.time + entryDelay;
     const speed = (width + textWidth) / (duration - entryDelay);
@@ -148,7 +205,7 @@ export function* scrollingTrackEvents(messages, { width, height, clipTop = 0, cl
       (old.fontSize??size)===fontSize&&(old.entryDelay || 0) === entryDelay && Number.isFinite(old.y) && old.y >= currentFirst - .001 && old.y <= currentLast + .001 ? old.y : null;
     if (fixedY !== null) {
       const comment = { ...message, text, textWidth, paintWidth: painted ?? textWidth,
-        ...(message.highlighted?{glyphHeight:currentHeight}:{}),lane: Math.max(0, Math.min(lanes - 1, Math.round((fixedY - top) / lineHeight))), y: fixedY, entryDelay, speed, end: message.time + duration };
+        ...(message.highlighted?{glyphHeight:currentHeight}:{}),lane: anchor?.lane??Math.max(0, Math.min(lanes - 1, Math.round((fixedY - top) / lineHeight))), y: fixedY, entryDelay, speed, end: message.time + duration };
       rowUses[comment.lane]++; remember(comment); yield comment; continue;
     }
     if(chronological) {
@@ -162,12 +219,21 @@ export function* scrollingTrackEvents(messages, { width, height, clipTop = 0, cl
       active.length=remaining;
     }
     if(!active.length){slowest=Infinity;widest=0;longestDelay=0;chronological=true;}
-    const start=chronological ? collisionStart(active,previousEntry,speed,width,gap,slowest,widest,longestDelay) : 0;
+    const neighbors=fixed?nearby(fixed,active,message.time,message.time+duration):active;
+    const start=!fixed&&chronological ? collisionStart(active,previousEntry,speed,width,gap,slowest,widest,longestDelay) : 0;
+    // Local placement must forget unrelated earlier changes. Retain an
+    // unchanged anchor if it still fits, otherwise score the same safe lanes.
+    if(fixed)rowUses.fill(0);
+    const current=fixed?{time:message.time,entryDelay,textWidth,speed,end:message.time+duration}:null;
     scores.fill(0); peaks.fill(0);
     const regular = overlaps && currentHeight === glyphHeight && currentFirst === firstY && step === normalStep;
-    for(let i=start;i<active.length;i++){
-      const before=active[i];
-      const weight = horizontalConflict(before, previousEntry, textWidth, speed, width, gap, message.time + duration, collisionScratch);
+    for(let i=start;i<neighbors.length;i++){
+      const before=neighbors[i];
+      if(fixed)rowUses[before.lane]++;
+      const otherEntry=before.time+(before.entryDelay||0);
+      const weight = fixed&&otherEntry>previousEntry
+        ? horizontalConflict(current,otherEntry,before.textWidth,before.speed,width,gap,before.end,collisionScratch)
+        : horizontalConflict(before, previousEntry, textWidth, speed, width, gap, message.time + duration, collisionScratch);
       if (!weight) continue;
       const y = before.y;
       const beforeHeight=before.glyphHeight??glyphHeight;
@@ -202,6 +268,7 @@ export function* scrollingTrackEvents(messages, { width, height, clipTop = 0, cl
     for (const candidate of rowOrder) {
       if (scores[rowSlot(candidate)] < 1e-9 && (lane < 0 || rowUses[candidate] < rowUses[lane])) lane = candidate;
     }
+    if(anchor&&scores[rowSlot(anchor.lane)]<1e-9)lane=anchor.lane;
     if (lane >= 0) slot = rowSlot(lane);
     else {
       // Balance total obscured area/time against the worst pair. A single brief

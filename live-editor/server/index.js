@@ -81,6 +81,7 @@ async function createManagedApp(options,runtime) {
   store.projectRoot=path.resolve(options.projectRoot??(options.data?path.dirname(root):projectRoot));
   const ingestor=new Ingestor(store),media=new Media(store,{ffmpeg,ffprobe}),storage=new CompactStorage(store),jobDeletion=new JobDeletion(store,media);
   store.giftIcons=new GiftIcons(store,{ffmpeg});
+  setImmediate(()=>store.giftIcons.archive.backfill());
   const waveform=new WaveformService(store,media),density=new DensityService(store),stylePreview=new DanmakuStylePreview(media);
   store.density=density;
   const policy=!options.noRecorder||options.recordingPolicyOptions ? new RecordingPolicy(store,{
@@ -98,6 +99,7 @@ async function createManagedApp(options,runtime) {
   const deletingSessions=new SessionDeletion({store,storage,waveform,media,density,idleMs:options.deletionIdleMs??30000,retryMs:options.deletionRetryMs??1000});
   let autoUpdate,autoPost;
   const liveOptions=options.preparationOptions?.liveOptions||{},liveResources=liveOptions.resources||liveSystemResources();
+  media.livePreparationResources=liveResources;
   const liveHealth=new LiveRecordingHealth({store,recorder,ingestor,media,resources:liveResources,
     blocked:()=>closing||store.recovery.recovering||autoUpdate?.applying||storage.busy||
       (!options.noRecorder&&recorder.connectionPending)||media.hasForegroundWork?.()||
@@ -178,6 +180,7 @@ async function createManagedApp(options,runtime) {
   };
   media.automaticMediaAllowed=()=>!publicationUnavailable()&&!storage.busy&&automaticRecordingSafe();
   autoPost=new AutoPost(store,credentials,media,recorder,publicationUnavailable,publisher);
+  media.automaticLiveTargets=()=>autoPost.liveTargets();
   function activity(){
     return appActivity({store,media,recorder,preparation,storage,ingestor,deletingSessions,
       publishing:publisher.hasWork(),pendingPublication:autoPost?.hasPendingExport()});
@@ -315,9 +318,10 @@ async function createManagedApp(options,runtime) {
 
       if(p==='/api/preparation/settings'&&req.method==='POST'){
         const input=await body(req);
-        if(!input||Array.isArray(input)||typeof input!=='object'||!Object.keys(input).length||Object.keys(input).some(key=>!['enabled','liveEnabled','cacheWarningGiB','cacheWarningGB','cacheWarningEnabled'].includes(key)))throw new Error('预处理设置无效。');
+        if(!input||Array.isArray(input)||typeof input!=='object'||!Object.keys(input).length||Object.keys(input).some(key=>!['enabled','liveEnabled','liveFullWhenEmpty','cacheWarningGiB','cacheWarningGB','cacheWarningEnabled'].includes(key)))throw new Error('预处理设置无效。');
         if('enabled' in input&&typeof input.enabled!=='boolean')throw new Error('请选择是否开启录制完成后的自动预处理。');
         if('liveEnabled' in input&&typeof input.liveEnabled!=='boolean')throw new Error('请选择是否开启录制时的自动提前处理。');
+        if('liveFullWhenEmpty' in input&&typeof input.liveFullWhenEmpty!=='boolean')throw new Error('请选择未选片段时是否提前处理整场。');
         if('cacheWarningGiB' in input&&(!validCacheWarningGiB(input.cacheWarningGiB)||'cacheWarningGB' in input))throw new Error(ui.cacheWarning.阈值无效);
         if('cacheWarningGB' in input&&!validCacheWarningGB(input.cacheWarningGB))throw new Error(ui.cacheWarning.阈值无效);
         if('cacheWarningEnabled' in input&&typeof input.cacheWarningEnabled!=='boolean')throw new Error(ui.cacheWarning.开关无效);
@@ -326,6 +330,7 @@ async function createManagedApp(options,runtime) {
         if('cacheWarningEnabled' in input)store.setting('preparationCacheWarningEnabled',input.cacheWarningEnabled);
         if('enabled' in input)await preparation.setEnabled(input.enabled);
         if('liveEnabled' in input)await preparation.setLiveEnabled(input.liveEnabled);
+        if('liveFullWhenEmpty' in input)await preparation.setLiveFullWhenEmpty(input.liveFullWhenEmpty);
         return json(res,preparation.snapshot());
       }
       if(p==='/api/preparation/cache/acknowledge'&&req.method==='POST'){

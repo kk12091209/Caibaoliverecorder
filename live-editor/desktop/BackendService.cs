@@ -261,6 +261,7 @@ internal sealed class BackendService : IDisposable
         start.EnvironmentVariables["EDITOR_DATA"] = data; start.EnvironmentVariables["EDITOR_PROJECT_ROOT"] = root;
         start.EnvironmentVariables["EDITOR_PORT"] = "0"; start.EnvironmentVariables["RECORDER_PORT"] = "0";
         start.EnvironmentVariables["EDITOR_DESKTOP_MANAGED"] = "1";
+        start.EnvironmentVariables["CAIBO_WIN_POWER_HELPER"] = typeof(BackendService).Assembly.Location;
         start.EnvironmentVariables["RECORDER_PATH"] = RuntimeDependencies.Resolve(root, "recorder", "BililiveRecorder.Cli.exe", "RECORDER_PATH", "录制核心");
         start.EnvironmentVariables["FFMPEG_PATH"] = RuntimeDependencies.Resolve(root, "ffmpeg", "ffmpeg.exe", "FFMPEG_PATH", "FFmpeg");
         start.EnvironmentVariables["FFPROBE_PATH"] = RuntimeDependencies.Resolve(root, "ffmpeg", "ffprobe.exe", "FFPROBE_PATH", "FFprobe");

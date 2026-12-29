@@ -33,7 +33,7 @@ export function useExcludedMessages(props) {
     const controller = new AbortController();
     onCleanup(() => controller.abort());
     try {
-      const result = await api('sessions/' + props.session + '/excluded-messages', {ids: pending}, {
+      const result = await api('sessions/' + props.session + '/excluded-messages', {ids: pending, includeGiftId: true}, {
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)])
       });
       if (controller.signal.aborted) return;

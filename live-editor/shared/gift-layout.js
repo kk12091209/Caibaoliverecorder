@@ -8,6 +8,17 @@ const PALETTES = [
   ['#f5d6e1','#702440','#ffffff',12,15],
 ];
 const CUTS = [30,50,100,500,1000,2000];
+export const superChatTiers = PALETTES.map(([header,background,ink,short,long],index)=>({
+  header,background,ink,short,long,minimum:CUTS[index-1]??0,maximum:CUTS[index]??Infinity,
+}));
+export function superChatTier(entry){
+  const amount=giftYuan(entry)??0;
+  return superChatTiers.find(t=>amount<t.maximum);
+}
+export function chatColors(item,choice,hasImage){
+  const header=hasImage?'#ffffff':item.headerInk;
+  return {nickname:choice?.nickname??header,price:choice?.price??header,body:choice?.body??item.ink};
+}
 const HEX = /^#[a-f0-9]{6}$/i;
 export const MAX_GIFT_SECONDS = 15;
 export const GIFT_FADE_SECONDS = .2;
@@ -89,15 +100,15 @@ export function giftRegions(metrics, style, obstacle) {
 function card(entry, m, outlineSuperChats) {
   if (entry.type === 'sc') {
     const lines = wrap(entry.text, (m.column - 2 * m.pad) / m.size);
-    const amount = giftYuan(entry);
-    const [head, color, legacyInk, short, long] = PALETTES[amount === null ? 0 : CUTS.filter(value=>amount>=value).length];
+    const tier=superChatTier(entry);
+    const {header:head,background:color,ink:legacyInk,short,long}=tier;
     const background = HEX.test(entry.bodyColor || '') ? entry.bodyColor : color;
     const header = HEX.test(entry.headColor || '') ? entry.headColor : head;
     const price = giftPrice(entry);
     const priceWidth = Array.from(price).reduce((sum,c)=>sum+glyphSize(c),0)*m.size;
     const title = shorten(entry.user, (m.column-3*m.pad-priceWidth)/m.size);
     const duration = Math.min(lines.length >= 3 ? long : short, entry.platformSeconds > 0 ? entry.platformSeconds : Infinity);
-    return { entry, title, price, lines, header, background, headerInk:contrastingText(header),
+    return { entry, tier:tier.minimum, title, price, lines, header, background, headerInk:contrastingText(header),
       ink:outlineSuperChats ? '#ffffff' : background===color ? legacyInk : contrastingText(background),
       bodyOutline:outlineSuperChats ? Math.round(m.size * .55) / 10 : 0, duration };
   }
@@ -238,14 +249,23 @@ export function giftOpacity(item,time) {
   return Math.max(0,Math.min(1,(time-item.start)/.12,(item.end-time)/GIFT_FADE_SECONDS));
 }
 
-export function giftTimeline(events, width, height, style, { cameraEvents = [], recordingStyle, cameraSizeAt, outlineSuperChats = true } = {}) {
+export function giftTimeline(...args) {
+  const steps=giftTimelineSteps(...args);
+  for(;;){const result=steps.next();if(result.done)return result.value;}
+}
+
+// Preview drains immediately. Server renders can yield between batches so a
+// large gift history cannot monopolize the thread that also services writers.
+export function* giftTimelineSteps(events, width, height, style, { cameraEvents = [], recordingStyle, cameraSizeAt, outlineSuperChats = true } = {}) {
   const metrics = giftMetrics(width,height,style);
   const changes = new Map();
   const add = (time, item) => {
     if (!changes.has(time)) changes.set(time,[]);
     if (item) changes.get(time).push(item);
   };
+  let scanned=0;
   for (const event of events) {
+    if(++scanned%256===0)yield;
     if (!['gift','sc','guard'].includes(event.type) || !Number.isFinite(event.time)) continue;
     const normalized = card(event, metrics, outlineSuperChats);
     const middle = event.type === 'guard' && event.platform === 'bilibili' && style.guardPosition === 'top-center';
@@ -269,6 +289,7 @@ export function giftTimeline(events, width, height, style, { cameraEvents = [], 
   const queue = {gift:[],sc:[],guard:[]}, track = [];
   const cuts = [...changes.keys()].sort((a,b)=>a-b);
   for (let index=0;index+1<cuts.length;index++) {
+    if(index&&index%256===0)yield;
     const start = cuts[index], end = cuts[index+1];
     for (const key of Object.keys(queue)) queue[key] = queue[key].filter(item=>item.end>start);
     for (const item of changes.get(start).sort((a,b)=>String(a.entry.id).localeCompare(String(b.entry.id)))) {

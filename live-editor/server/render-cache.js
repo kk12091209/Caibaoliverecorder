@@ -18,6 +18,21 @@ function normalized(spec) {
   return Object.fromEntries(['version', 'sessionId', 'sourceId', 'startMs', 'endMs', 'sourceFingerprint', 'profileHash', 'assHash'].map(name => [name, spec[name]]));
 }
 export function renderCacheKey(spec) { return createHash('sha256').update(JSON.stringify(normalized(spec))).digest('hex'); }
+// Optional per-second visual summaries are bound to the existing full cache
+// key. Missing or corrupt summaries cannot be used to splice another version.
+const windowProof=(key,windows)=>createHash('sha256').update(JSON.stringify(['comment-windows-v1',key,windows])).digest('hex');
+function validCommentIndex(record,key) {
+  const windows=record?.windows;
+  if(!windows||!Array.isArray(windows.cells)||windows.cells.length<1||windows.cells.length>120||
+    ![windows.fixed,...windows.cells].every(s=>typeof s==='string'&&/^[0-9a-f]{64}$/.test(s)))return;
+  if(record.proof!==windowProof(key,windows))return;
+  return windows;
+}
+
+function sealCommentIndex(windows,key) {
+  if(windows)return {windows,proof:windowProof(key,windows)};
+}
+
 function fileIdentity(stat) { return Object.fromEntries(['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].map(name => [name, String(stat[name])])); }
 const matchIdentity = (stat, identity) => stat && ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].every(name => String(stat[name]) === identity?.[name]);
 // Deletion checks ownership, not whether a block is still eligible for reuse.
@@ -183,7 +198,7 @@ export class RenderCache {
             }
             const record = await readJson(this.root, path.join(directory, 'manifest.json')), value = record.value;
             if (owner.value.format !== OWNER_FORMAT || owner.value.token !== token || owner.value.sessionId !== id || owner.value.key !== key || value.format !== FORMAT || value.token !== token || value.key !== key || value.spec?.sessionId !== id || renderCacheKey(value.spec) !== key || !Number.isSafeInteger(value.bytes) || value.bytes <= 0 || value.fileIdentity?.size !== String(value.bytes)) continue;
-            this.revision++; this.entries.set(entryId, { id: entryId, directory, file: path.join(directory, 'video.mp4'), spec: normalized(value.spec), key, bytes: value.bytes, fileIdentity: value.fileIdentity, manifestIdentity: record.identity, ownerIdentity: owner.identity, created: Number(value.created) || 0, lastUsed: Number(value.created) || 0, leases: 0, deleting: false });
+            this.revision++; this.entries.set(entryId, { id: entryId, directory, file: path.join(directory, 'video.mp4'), spec: normalized(value.spec), windows:validCommentIndex(value.commentIndex,key), legacyIndex:!Object.hasOwn(value,'commentIndex'), key, bytes: value.bytes, fileIdentity: value.fileIdentity, manifestIdentity: record.identity, ownerIdentity: owner.identity, created: Number(value.created) || 0, lastUsed: Number(value.created) || 0, leases: 0, deleting: false });
           } catch { /* Corrupt or unknown generations are preserved, never hits. */ }
         }
       }
@@ -211,6 +226,27 @@ export class RenderCache {
     const owner = await readJson(this.root, path.join(entry.directory, 'owner.json'));
     return matchIdentity(manifest.identity, entry.manifestIdentity) && matchIdentity(owner.identity, entry.ownerIdentity) && recordMatches(entry, 'manifest.json', manifest.value) && recordMatches(entry, 'owner.json', owner.value);
   }
+  // The caller must still acquire the chosen entry and validate its MP4
+  // before use. These are candidates, never leases or trusted file paths.
+  commentSources(spec) {
+    const result=[];
+    for(const entry of this.entries.values()){
+      const s=entry.spec;
+      if(entry.deleting||s.sessionId!==spec.sessionId||s.sourceId!==spec.sourceId||
+         s.startMs!==spec.startMs||s.endMs!==spec.endMs||s.profileHash!==spec.profileHash||
+         s.sourceFingerprint!==spec.sourceFingerprint||s.assHash===spec.assHash)continue;
+      if(entry.windows&&entry.windows.fixed===spec.fixedHash)
+        result.push({spec:s,windows:entry.windows,created:entry.created});
+      else if(entry.legacyIndex&&s.assHash===spec.originalHash)
+        result.push({spec:s,legacy:true,created:entry.created});
+    }
+    return result.sort((a,b)=>b.created-a.created);
+  }
+  hasCommentIndex(sessionId,block,allowLegacy=false) {
+    for(const e of this.entries.values())if(!e.deleting&&(e.windows||allowLegacy&&e.legacyIndex)&&e.spec.sessionId===sessionId&&
+      e.spec.sourceId===block.source.id&&e.spec.startMs===block.startMs&&e.spec.endMs===block.endMs)return true;
+    return false;
+  }
   async acquire(spec) {
     spec = normalized(spec); this.assertAllowed(spec.sessionId); const key = renderCacheKey(spec);
     await this.loadSession(spec.sessionId); this.assertAllowed(spec.sessionId);
@@ -221,6 +257,26 @@ export class RenderCache {
       lease.release();
     }
     return null;
+  }
+  // Fast negative lookups for a growing recording. A positive lookup still
+  // requires a fresh source check and a validated lease via acquire().
+  async candidateBlocks(sessionId,profileHash) {
+    this.assertAllowed(sessionId);
+    await this.loadSession(sessionId);
+    this.assertAllowed(sessionId);
+    const blocks=new Set();
+    for(const {spec:s,deleting} of this.entries.values())if(!deleting&&s.sessionId===sessionId&&s.profileHash===profileHash)
+      blocks.add(s.sourceId+':'+s.startMs+':'+s.endMs);
+    for(const {spec:s} of this.pending.values())if(s.sessionId===sessionId&&s.profileHash===profileHash)
+      blocks.add(s.sourceId+':'+s.startMs+':'+s.endMs);
+    return blocks;
+  }
+  async emptySession(sessionId) {
+    this.assertAllowed(sessionId);
+    await this.loadSession(sessionId);
+    this.assertAllowed(sessionId);
+    for(const entry of this.entries.values())if(entry.spec.sessionId===sessionId&&!entry.deleting)return false;
+    return true;
   }
   async hasReady(sessionId) {
     if (!ID.test(sessionId || '') || this.closed || this.blocked.has(sessionId)) return false;
@@ -293,14 +349,14 @@ export class RenderCache {
     },Math.max(1,entry.expires-this.now()));entry.timer.unref?.();
     this.pending.set(entry.key,entry);return true;
   }
-  async build(spec, render, { signal, estimatedBytes = 0, verifySource } = {}) {
+  async build(spec, render, { signal, estimatedBytes = 0, verifySource, commentWindows } = {}) {
     spec = normalized(spec); this.assertAllowed(spec.sessionId);
     if (signal?.aborted) throw cancelled();
     if (typeof render !== 'function' || !Number.isFinite(estimatedBytes) || estimatedBytes < 0) throw error('PREP_SPEC', '缓存生成参数无效。');
     const hit = await this.acquire(spec); if (hit) { if (signal?.aborted) { hit.release(); throw cancelled(); } return hit; }
     const key = renderCacheKey(spec); let work = this.building.get(key);
     if (!work) {
-      work = { key, spec, controller: new AbortController(), users: new Set(), settled: false, estimate: Math.ceil(estimatedBytes), render, verifySource };
+      work = { key, spec, controller: new AbortController(), users: new Set(), settled: false, estimate: Math.ceil(estimatedBytes), render, verifySource, commentIndex:sealCommentIndex(commentWindows,key) };
       this.building.set(key, work);
       // Start after registering this caller, so cancellation has a consumer.
       work.promise = Promise.resolve().then(() => this.produce(work)).finally(() => { work.settled = true; this.notify(); });
@@ -356,12 +412,12 @@ export class RenderCache {
       finalIdentity = fileIdentity(finalStat);
       const handle = await fs.open(final, 'r+'); try { await handle.sync(); } finally { await handle.close(); }
       check();
-      const manifest = { format: FORMAT, token, key: work.key, spec: work.spec, bytes: Number(finalStat.size), fileIdentity: finalIdentity, created: this.now() };
+      const manifest = { format: FORMAT, token, key: work.key, spec: work.spec, commentIndex:work.commentIndex, bytes: Number(finalStat.size), fileIdentity: finalIdentity, created: this.now() };
       await durableJson(path.join(directory, 'manifest.json'), manifest); check();
       const record = await readJson(this.root, path.join(directory, 'manifest.json'));
       if (!matchIdentity(await checkedFile(this.root, final), finalIdentity)) throw error('PREP_STALE', '预处理结果保存时发生变化。');
       if (matchIdentity(await checkedFile(this.root, partial), partialIdentity)) await fs.unlink(partial);
-      const entry = { id: pathKey(directory), directory, file: final, spec: work.spec, key: work.key, bytes: manifest.bytes, fileIdentity: finalIdentity, manifestIdentity: record.identity, ownerIdentity, created: manifest.created, lastUsed: this.now(), leases: 0, deleting: false };
+      const entry = { id: pathKey(directory), directory, file: final, spec: work.spec, windows:validCommentIndex(manifest.commentIndex,work.key), key: work.key, bytes: manifest.bytes, fileIdentity: finalIdentity, manifestIdentity: record.identity, ownerIdentity, created: manifest.created, lastUsed: this.now(), leases: 0, deleting: false };
       this.revision++; this.entries.set(entry.id, entry); return entry;
     } catch (failure) {
       if (directory&&!retained) await this.discardBuild(directory, ownerIdentity, { partialIdentity, finalIdentity, pendingIdentity });

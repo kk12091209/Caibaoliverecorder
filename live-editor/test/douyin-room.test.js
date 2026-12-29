@@ -169,3 +169,19 @@ test('only the stream paired with validated independent-camera geometry carries 
   const candidates = douyinStreamCandidates({pull_datas:{camera:entry},flv_pull_url:{FULL_HD1:mixed}});
   assert.deepEqual(candidates.map(c => [c.url, Boolean(c.cameraLayout)]), [[mixed, false], [url, true]]);
 });
+
+test('cancelling one room lookup does not cancel a shared visitor refresh',async()=>{
+ const ready=Promise.withResolvers();
+ let count=0;
+ const resolver=new DouyinResolver({request:async()=>{
+  count++;await ready.promise;
+  return new Response('page',{headers:{'set-cookie':'ttwid=guest; Secure'}});
+ }});
+ const first=new AbortController();
+ const cancelled=resolver.cookie(first.signal),other=resolver.cookie();
+ first.abort();ready.resolve();
+ await assert.rejects(cancelled,{name:'AbortError'});
+ assert.equal((await other).cookie,'ttwid=guest');
+ assert.equal(count,1);
+ await assert.rejects(resolver.cookie(first.signal),{name:'AbortError'});
+});

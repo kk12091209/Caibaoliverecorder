@@ -15,13 +15,16 @@ test('live preparation settings are opt-in and validate the complete request bef
     return {status:response.status,body:await response.json()};
   };
   assert.equal(app.preparation.snapshot().liveEnabled,false);
-  let result=await request({liveEnabled:true});assert.equal(result.status,200);assert.equal(result.body.liveEnabled,true);assert.equal(result.body.enabled,true);
-  for(const input of [{enabled:false,liveEnabled:'yes'},{enabled:0,liveEnabled:false},{liveEnabled:false,unknown:true},{},null,[]]){
+  assert.equal(app.preparation.snapshot().liveFullWhenEmpty,false);
+  let result=await request({liveEnabled:true,liveFullWhenEmpty:true});assert.equal(result.status,200);assert.equal(result.body.liveEnabled,true);assert.equal(result.body.enabled,true);
+  for(const input of [{liveEnabled:false,liveFullWhenEmpty:1},{enabled:false,liveEnabled:'yes'},{enabled:0,liveEnabled:false},{liveEnabled:false,unknown:true},{},null,[]]){
     assert.equal((await request(input)).status,400);
+    assert.equal(app.preparation.snapshot().liveFullWhenEmpty,true);
+    assert.equal(app.store.setting('liveFullWhenEmpty'),true);
     assert.equal(app.preparation.snapshot().enabled,true);assert.equal(app.preparation.snapshot().liveEnabled,true);
   }
-  result=await request({enabled:false,liveEnabled:false});assert.equal(result.status,200);
-  assert.equal(result.body.enabled,false);assert.equal(result.body.liveEnabled,false);
+  result=await request({enabled:false,liveEnabled:false,liveFullWhenEmpty:false});assert.equal(result.status,200);
+  assert.equal(result.body.liveFullWhenEmpty,false);assert.equal(result.body.enabled,false);assert.equal(result.body.liveEnabled,false);
   assert.equal(app.store.setting('livePreparationEnabled'),false);assert.equal(app.store.setting('backgroundPreparationEnabled'),false);
   assert.equal(app.media.children.size,0);
 });

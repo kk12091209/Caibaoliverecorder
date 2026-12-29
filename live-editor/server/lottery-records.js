@@ -38,7 +38,7 @@ export function normalizeLottery(data,room,now=Date.now()){
     drawAt:data.lot_status===0&&remaining>0?(current+remaining)*1000:null,resultSeen:data.lot_status===2?now:null};
 }
 
-export function lotteryPosition(store,session,wall){
+function lotteryPosition(store,session,wall){
   const sources=store.sources(session.id).filter(s=>Number.isFinite(Date.parse(s.wall))).sort((a,b)=>Date.parse(a.wall)-Date.parse(b.wall));
   const source=sources.findLast(s=>Date.parse(s.wall)<=wall)||sources[0];
   return Math.max(0,source?source.start+(wall-Date.parse(source.wall))/1000:(wall-Date.parse(session.created))/1000);

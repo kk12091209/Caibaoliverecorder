@@ -8,7 +8,9 @@ const GiB = 1024 ** 3;
 const incompatible = new WeakSet();
 const unavailable = new WeakSet();
 const upstream = fileURLToPath(new URL('../../.tools/runtime/ffmpeg/ffmpeg', import.meta.url));
-const localRenderer = fileURLToPath(new URL('../../.tools/ass-9.0.2-v1/ffmpeg', import.meta.url));
+const combinedRenderer = fileURLToPath(new URL('../../.tools/ass-9.0.2-v3/ffmpeg', import.meta.url));
+const localRenderer = fileURLToPath(new URL('../../.tools/ass-9.0.2-v2/ffmpeg', import.meta.url));
+const legacyRenderer = fileURLToPath(new URL('../../.tools/ass-9.0.2-v1/ffmpeg', import.meta.url));
 const bundled = fileURLToPath(new URL('../../runtime/ffmpeg/ffmpeg', import.meta.url));
 const bundledRenderer = fileURLToPath(new URL('../../runtime/ffmpeg/ass/ffmpeg', import.meta.url));
 
@@ -83,18 +85,25 @@ function overlayDensity({encoder, events, from, to, width, height, fps, size}) {
 
 // Each helper belongs to exactly one stock runtime. Never derive an
 // executable from a user-supplied FFmpeg path or a recording directory.
-function assTool(media, source) {
+function assTool(media, source,withIcons=false) {
   if (process.platform !== 'darwin' || process.arch !== 'arm64' ||
       unavailable.has(media) ||
       source?.codec !== 'h264' || source.pixelFormat !== 'yuv420p' || source.videoStreams !== 1 ||
       !(source.audioStreams === 0 || (source.audioStreams === 1 && source.audioCodec === 'aac'))) return;
-  const renderer=media.ffmpeg===bundled ? bundledRenderer : media.ffmpeg===upstream ? localRenderer : null;
-  if (!renderer) return;
-  try {
+  const tools=media.ffmpeg===bundled?[bundledRenderer]:
+    media.ffmpeg===upstream?(withIcons?[combinedRenderer,localRenderer]:[combinedRenderer,localRenderer,legacyRenderer]):[];
+  for(const renderer of tools)try {
     const tool=lstatSync(renderer,{throwIfNoEntry:false});
     if (tool?.isFile() && (tool.mode & 0o100) &&
         (renderer===bundledRenderer || tool.mtimeMs>=lstatSync(upstream).mtimeMs)) return renderer;
   } catch { /* The stock renderer remains available. */ }
+}
+
+// Older development tools do not contain the matching software encoder.
+// Bundles own both their script version and signed runtime.
+export function cooperativeRenderer(media,source) {
+  const tool=assTool(media,source,true);
+  if(tool===combinedRenderer||tool===bundledRenderer)return tool;
 }
 
 // Reducing the cost of a single subtitle pass does not grant another
@@ -139,9 +148,13 @@ export function parallelAssGraph(lanes, before, ass, after, fps) {
 export async function renderAss(media, spec, render) {
   if (!spec) return render();
   const workers=batchCapacity(media);
-  const density=overlayDensity(spec);
+  // The optional image-capable helper accelerates the existing mask loop
+  // inside one renderer. Do not duplicate the artwork graph across workers.
+  const icons=spec.giftLayer===true&&spec.encoder?.hardware&&spec.encoder.id==='h264_videotoolbox'&&
+    [30,60].includes(spec.fps)&&spec.width*spec.height>=640*360;
+  const density=spec.giftLayer?0:overlayDensity(spec);
   const lanes=await lanesFor(media,spec,workers,density);
-  const tool=density>=1200 && assTool(media,spec.fullSource);
+  const tool=(icons||density>=1200)&&assTool(media,spec.fullSource,!!icons);
   const run=!tool ? render : async (graph,permit)=>{
     if (unavailable.has(media)) return render(graph,permit);
     try { return await render(graph,permit,tool); }

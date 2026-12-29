@@ -3,6 +3,7 @@ import { ui } from '../shared/ui-copy.js';
 import { latestPreviewPosition } from './video-time.js';
 import {previewFrameAt,nextPreviewPosition,stepPreviewPosition} from '../shared/preview-position.js';
 import { previewStream } from './preview-stream.js';
+import { createScrubDecoder, supportsScrubAvc } from './scrub-decoder.js';
 
 /** Owns playback, transport invalidation and audio for one workbench window. */
 export function usePreview({
@@ -11,7 +12,7 @@ export function usePreview({
   const video=ref(null),previewUrl=ref(''),position=ref(0),previewBase=ref(0),isPlaying=ref(false),loading=ref(false),previewEnded=ref(false),scrubbing=ref(false);
   let previewTransport,previewSourceId;
   const previewClient=crypto.randomUUID();
-  const scrubFrame=ref(null),scrubGap=ref(false);
+  const scrubCanvas=ref(null),scrubFrame=ref(null),scrubGap=ref(false);
   let scrub,handoffTimer;
   const previewVolume=ref(1),previewMuted=ref(false);
   try{const saved=JSON.parse(localStorage.getItem('preview-audio')||'null');if(saved&&Number.isFinite(saved.volume))previewVolume.value=Math.min(1,Math.max(0,saved.volume));if(saved&&typeof saved.muted==='boolean')previewMuted.value=saved.muted;}catch{}
@@ -75,7 +76,7 @@ export function usePreview({
   function clearScrubFrame(){
     clearTimeout(handoffTimer);
     handoffTimer=undefined;
-    if(scrubFrame.value)URL.revokeObjectURL(scrubFrame.value.url);
+    if(scrubFrame.value&&scrubCanvas.value){scrubCanvas.value.width=1;scrubCanvas.value.height=1;}
     scrubFrame.value=null;
   }
   function stopScrub(){
@@ -85,13 +86,14 @@ export function usePreview({
     scrubGap.value=false;
     clearTimeout(current?.timer);
     current?.controller?.abort();
+    current?.decoder?.close();
     return current;
   }
   function startScrub(){
     if(!canPreview.value||scrub)return;
     clearTimeout(handoffTimer);
     handoffTimer=undefined;
-    scrub={session:selected.value,origin:position.value,wasPlaying:isPlaying.value,lastRequest:-Infinity};
+    scrub={session:selected.value,origin:position.value,wasPlaying:isPlaying.value,lastRequest:-Infinity,decoder:supportsScrubAvc()?createScrubDecoder():null};
     scrubbing.value=true;
     applyPreviewAudio();
     pausePreview();
@@ -116,7 +118,55 @@ export function usePreview({
     current.timer=setTimeout(()=>{
       current.timer=null;
       if(scrub===current&&current.pending!==undefined)void loadScrubFrame(current);
-    },Math.max(0,90-(performance.now()-current.lastRequest)));
+    },Math.max(0,(current.decoder?45:90)-(performance.now()-current.lastRequest)));
+  }
+  function drawScrubFrame(current, image, time, signal) {
+    const canvas=scrubCanvas.value;
+    if(!canvas||scrub!==current||scrubGap.value||signal.aborted||selected.value!==current.session)return;
+    const width=image.displayWidth||image.naturalWidth||image.width;
+    const height=image.displayHeight||image.naturalHeight||image.height;
+    if(!width||!height||!Number.isFinite(time))throw new Error('Invalid preview frame');
+    const scale=Math.min(1,720/width,720/height);
+    const w=Math.max(1,Math.round(width*scale)),h=Math.max(1,Math.round(height*scale));
+    if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h;}
+    canvas.getContext('2d',{alpha:false}).drawImage(image,0,0,w,h);
+    scrubFrame.value={time,width,height};
+    // WebView2 may keep the previous progressive MP4 open while paused.
+    // Detach it only once the first replacement picture is ready.
+    if(current.releasedPlayback)previewUrl.value='';
+  }
+  async function readScrubFrame(current,time,controller,native){
+    const sequence=++generation;
+    const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(native?900:3000)]);
+    const response=await fetch(`/api/sessions/${current.session}/preview?frame=1&start=${time.toFixed(4)}&client=${previewClient}&sequence=${sequence}${native?'&codec=avc':''}`,{signal});
+    if(response.status===204)return;
+    if(!response.ok)throw new Error('Preview unavailable');
+    if(native&&response.headers.has('X-Caibo-AVC-Base')){
+      const bytes=new Uint8Array(await response.arrayBuffer());
+      signal.throwIfAborted();
+      const base=Number(response.headers.get('X-Caibo-AVC-Base'));
+      const target=Number(response.headers.get('X-Caibo-AVC-Target'));
+      const picture=await current.decoder.decode(bytes,base,target,signal);
+      try{drawScrubFrame(current,picture.frame,picture.time,signal);}
+      finally{picture.frame.close();}
+      return;
+    }
+    const frameTime=Number(response.headers.get('X-Caibo-Frame-Time')??time);
+    const blob=await response.blob();
+    if(typeof createImageBitmap==='function'){
+      const bitmap=await createImageBitmap(blob).catch(()=>null);
+      if(bitmap){
+        try{drawScrubFrame(current,bitmap,frameTime,signal);}
+        finally{bitmap.close();}
+        return;
+      }
+    }
+    const image=new Image(),url=URL.createObjectURL(blob);
+    try{
+      image.src=url;
+      await image.decode();
+      drawScrubFrame(current,image,frameTime,signal);
+    }finally{URL.revokeObjectURL(url);}
   }
   async function loadScrubFrame(current){
     const time=current.pending,controller=new AbortController();
@@ -129,36 +179,31 @@ export function usePreview({
       previewEnded.value=true;
       loading.value=false;
     }
-    // A window owns one server producer. A frame request also supersedes any
-    // buffered playback that has not finished releasing its decoder yet.
-    const sequence=++generation;
-    let url;
     try{
-      const response=await fetch(`/api/sessions/${current.session}/preview?frame=1&start=${time.toFixed(4)}&client=${previewClient}&sequence=${sequence}`,
-        {signal:AbortSignal.any([controller.signal,AbortSignal.timeout(3000)])});
-      if(!response.ok||response.status===204)return;
-      const frameTime=Number(response.headers.get('X-Caibo-Frame-Time')??time);
-      url=URL.createObjectURL(await response.blob());
-      const image=new Image();
-      image.src=url;
-      await image.decode();
-      if(scrub!==current||scrubGap.value||controller.signal.aborted||selected.value!==current.session)return;
-      clearScrubFrame();
-      scrubFrame.value={url,time:Number.isFinite(frameTime)?frameTime:time,width:image.naturalWidth,height:image.naturalHeight};
-      url=undefined;
+      if(current.decoder){
+        try{await readScrubFrame(current,time,controller,true);return;}
+        catch{
+          if(controller.signal.aborted||scrub!==current)return;
+          current.decoder.close();
+          current.decoder=null;
+        }
+      }
+      // A decoder failure gets one immediate JPEG retry, even if the pointer
+      // has stopped. Never restart a superseded preview on release or cancel.
+      const latest=current.pending??time;
+      current.pending=undefined;
+      await readScrubFrame(current,latest,controller,false);
     }catch{
-      // A live tail or a gap can lack a decodable frame. Keep the last picture
-      // until a later request succeeds or the normal seek handles the release.
+      // Live tails can lack a decodable picture. Keep the last good frame.
     }finally{
-      if(url)URL.revokeObjectURL(url);
       current.controller=null;
       if(scrub===current)queueScrubFrame(current);
     }
   }
-  function commitScrub(time){
+  function commitScrub(time,resume){
     const current=stopScrub();
     if(current&&current.session!==selected.value){clearScrubFrame();return;}
-    void playFrom(time,current?.wasPlaying??isPlaying.value);
+    void playFrom(time,resume??current?.wasPlaying??isPlaying.value);
   }
   function cancelScrub(){
     const current=stopScrub();
@@ -211,7 +256,7 @@ export function usePreview({
   }
   function ended(){if(scrub||!previewTransport)return;updateTime();previewEnded.value=true;loading.value=false;if(isPlaying.value)playNext();}
   return {
-    video, previewUrl, position, previewBase, isPlaying, loading, previewEnded, scrubbing, scrubFrame, scrubGap,
+    video, previewUrl, position, previewBase, isPlaying, loading, previewEnded, scrubbing, scrubCanvas, scrubFrame, scrubGap,
     previewVolume, previewMuted, previewSlider, previewVolumeOpen, setPreviewVolume, togglePreviewMute,
     openPreviewVolume, leavePreviewVolume, previewVolumeDown, previewVolumeUp,
     playFrom, playNext, pausePreview, togglePlay, played, loaded, paused, failed, waiting, updateTime, step, returnToLatest, ended,

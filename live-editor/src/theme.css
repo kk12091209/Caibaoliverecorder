@@ -361,3 +361,33 @@
   --inset-surface: var(--stage);
   --primary-shadow: inset 0 1px #ffffff63, inset 0 -1px #0001, 0 2px 6px #0004;
 }
+
+[data-workbench-theme="newYear2027"] {
+  --panel: #ffe9dc;
+  --frame: #811521;
+  --waveform-peak: #ff9e92;
+  --waveform-rms: #d33a35;
+  --density-bar: #f97268;
+  --stage: #fff8f2;
+  --card: #ffffff;
+  --text: #511814;
+  --muted: #81524a;
+  --line-rgb: 163, 61, 29;
+  --accent: #bd251c;
+  --accent-rgb: 189, 37, 28;
+  --accent-hover: #a61b16;
+  --accent-dark: #941914;
+  --selected: #ffe0d2;
+  --material-start: #8f1217;
+  --material-end: #991e14;
+  --material-edge: #ffdf91;
+  --material-muted: #ffead1;
+  --playhead: #b06b00;
+}
+:root[data-workbench-theme="newYear2027"] {
+  --chrome: linear-gradient(105deg, #8b0d15, #bf201f 31%, #8d0d12 58%, #ac1218 86%, #910912);
+  --primary-fill: linear-gradient(165deg,#e2412a,#b81811);
+  --status-surface: linear-gradient(100deg, #ffe7d8, #fff8f1);
+  --feed-surface: linear-gradient(#ffe2d0, #fff5ee 35%, #fff7f0);
+  --feed-controls-surface: #ffefe5;
+}

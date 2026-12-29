@@ -21,6 +21,7 @@ const fields = usePublicationFields();
 const { description, tags, tagInput, categoryId, categoryValid, copyright, source, account, accountError, accountLabel } = fields;
 const homepage = ref('');
 const mode = ref('danmaku');
+const overlapUpload=ref(false);
 const titleInput = ref(null);
 const enableInput = ref(null);
 const loading = ref(true);
@@ -48,6 +49,7 @@ onMounted(async () => {
     enabled.value = settings.enabled === true;
     titleTemplate.value = settings.titleTemplate || '';
     fields.loadDraft(settings);
+    overlapUpload.value=settings.overlapUpload===true;
     homepage.value = settings.homepage || '';
     mode.value = publicationModes.some(option => option.id === settings.mode) ? settings.mode : 'danmaku';
     copyright.value = [1, 2].includes(Number(settings.copyright)) ? Number(settings.copyright) : '';
@@ -91,6 +93,7 @@ async function save() {
       ...fields.submission(),
       homepage: homepage.value.trim(),
       mode: mode.value,
+      overlapUpload: mode.value==='dual'&&overlapUpload.value,
       accountUid: String(account.value?.uid || ''),
     }, { signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]) });
     saved = true;
@@ -150,6 +153,11 @@ async function save() {
         {{ option.label }}
       </label>
       <p v-if="mode === 'dual'" class="muted">{{ copy.分P预览 }}</p>
+      <label v-if="mode === 'dual'" class="checkbox">
+        <input v-model="overlapUpload" type="checkbox" :disabled="!enabled"/>
+        {{ copy.提前上传纯净版 }}
+      </label>
+      <p v-if="mode === 'dual'&&overlapUpload" class="muted">{{ copy.提前上传说明 }}</p>
     </fieldset>
     <p v-if="validationError || error" class="inline-warning" role="alert">{{ validationError || error }}</p>
     <div class="confirm-actions">

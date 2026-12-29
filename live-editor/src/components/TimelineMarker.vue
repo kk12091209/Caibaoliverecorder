@@ -14,7 +14,7 @@ const percent=computed(()=>Math.max(0,Math.min(100,windowPercent(props.time,prop
 const bounds=()=>({min:Math.max(0,props.min),max:Math.max(props.min,props.max)});
 function change(time){const {min,max}=bounds();const value=Math.max(min,Math.min(max,Math.round(time*1000)/1000));emit('change',value);return value;}
 function down(event){
-  if(props.disabled||event.button!==0)return;
+  if(props.disabled||drag||event.button!==0)return;
   const rect=handle.value.parentElement.getBoundingClientRect();if(!(rect.width>0&&props.to>props.from))return;
   drag={pointer:event.pointerId,x:event.clientX,time:props.time,original:props.time,scale:(props.to-props.from)/rect.width,clientX:event.clientX,last:performance.now()};
   dragging.value=true;handle.value.setPointerCapture(event.pointerId);handle.value.focus({preventScroll:true});emit('start');frame=requestAnimationFrame(tick);
@@ -32,12 +32,14 @@ function tick(now){
 function blur(){if(drag)finish({pointerId:drag.pointer},true);}
 function finish(event,cancel=false){
   if(!drag||event.pointerId!==drag.pointer)return;
+  if(!cancel&&Number.isFinite(event.clientX)&&event.clientX!==drag.x)move(event);
   const current=drag;drag=null;cancelAnimationFrame(frame);dragging.value=false;
   if(cancel)change(current.original);else emit('commit',current.time);
   if(handle.value?.hasPointerCapture(current.pointer))handle.value.releasePointerCapture(current.pointer);
-  emit('end');
+  emit('end',cancel);
 }
 function key(event){
+  if(drag){if(event.key==='Escape'){event.preventDefault();blur();}return;}
   if(props.disabled)return;
   const step=event.shiftKey?.001:1/(props.fps>0?props.fps:30),{min,max}=bounds();
   let time;

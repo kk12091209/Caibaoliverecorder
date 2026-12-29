@@ -3,6 +3,8 @@ import {createHash} from 'node:crypto';
 import {normalizedGiftStyle,giftDescription,giftGeometry,GIFT_SECONDS} from '../shared/gifts.js';
 import {isGiftEvent} from '../shared/lottery-records.js';
 import { MAX_GIFT_SECONDS } from '../shared/gift-layout.js';
+import {bindGiftPreset,pruneGiftDrafts} from './gift-appearance.js';
+import {officialIcon} from './official-gifts.js';
 
 export function safeGiftIcon(value){
   try{const u=new URL(value);if(u.protocol==='http:')u.protocol='https:';
@@ -18,12 +20,20 @@ export function installGifts(store){store.db.exec(`
     time REAL NOT NULL,count INTEGER NOT NULL, PRIMARY KEY(event,time,count));
   CREATE TABLE IF NOT EXISTS super_chat_retractions(session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     platform_id TEXT NOT NULL, PRIMARY KEY(session,platform_id));
+  CREATE TABLE IF NOT EXISTS gift_images(key TEXT PRIMARY KEY,kind TEXT NOT NULL,png BLOB NOT NULL,updated INTEGER NOT NULL) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS gift_icons(key TEXT PRIMARY KEY,png BLOB NOT NULL,updated INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS gift_sources(platform TEXT NOT NULL,type TEXT NOT NULL,gift_id TEXT NOT NULL,
+    name TEXT NOT NULL,icon TEXT NOT NULL,key TEXT NOT NULL,PRIMARY KEY(platform,type,gift_id)) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS gift_icon_jobs(
+    key TEXT PRIMARY KEY,icon TEXT NOT NULL,lookup_id TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,due INTEGER) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS gift_icon_due ON gift_icon_jobs(due) WHERE due IS NOT NULL;
 `);
   const columns=new Set(store.all('PRAGMA table_info(gift_events)').map(column=>column.name));
-  for(const name of ['comment','sender_uid','presentation']){
+  for(const name of ['gift_id','icon','comment','sender_uid','presentation']){
     if(!columns.has(name))store.db.exec(`ALTER TABLE gift_events ADD COLUMN ${name} TEXT NOT NULL DEFAULT ''`);
   }
+  pruneGiftDrafts(store);
 }
 const amount=value=>value!==undefined&&value!==''&&Number.isFinite(Number(value))&&Number(value)>=0&&Number(value)<=1e12?Number(value):null;
 export function giftEventId(type,attributes,source,offset){
@@ -69,17 +79,31 @@ export function giftFromXml(type,attributes,source,offset,comment=''){
       Number(attributes.update_at)>=local && Number(attributes.update_at)<=366*86400 ? source.start+Number(attributes.update_at) : undefined};
 }
 export function saveGift(store,g){
+  // Snapshot the known URL when a new event omits it. A later catalog change
+  // or an icon-less combo update must not replace the recorded edition.
+  const icon=g.icon||((g.type!=='sc'&&store.giftIcons?.resolve?.(g))||'');
   const result=store.run(`INSERT INTO gift_events(id,session,source,time,platform,type,user,name,gift_id,count,total_price,currency,icon,comment,sender_uid,presentation) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(id) DO UPDATE SET count=MAX(gift_events.count,excluded.count),time=MIN(gift_events.time,excluded.time),
     total_price=CASE WHEN excluded.count>=gift_events.count THEN COALESCE(excluded.total_price,gift_events.total_price) ELSE gift_events.total_price END,
-    icon=CASE WHEN excluded.icon!='' THEN excluded.icon ELSE gift_events.icon END,
+    icon=CASE WHEN gift_events.icon='' THEN excluded.icon ELSE gift_events.icon END,
     sender_uid=CASE WHEN gift_events.sender_uid='' THEN excluded.sender_uid ELSE gift_events.sender_uid END,
     presentation=CASE WHEN excluded.presentation<>'' THEN excluded.presentation ELSE gift_events.presentation END`,
-    g.id,g.session,g.source,g.time,g.platform,g.type,g.user,g.name,g.giftId,g.count,g.totalPrice,g.currency,g.icon,g.comment??'',g.senderId||'',g.presentation?JSON.stringify(g.presentation):'');
+    g.id,g.session,g.source,g.time,g.platform,g.type,g.user,g.name,g.giftId,g.count,g.totalPrice,g.currency,icon,g.comment??'',g.senderId||'',g.presentation?JSON.stringify(g.presentation):'');
   if (Number.isFinite(g.updateTime)) store.run('INSERT OR IGNORE INTO gift_updates VALUES(?,?,?)',g.id,g.updateTime,g.count);
+  bindGiftPreset(store,g);
+  if(g.type!=='sc'&&store.giftIcons){
+    const inBatch=store.db.isTransaction;
+    try{store.giftIcons.observe(icon===g.icon?g:{...g,icon});}
+    catch(error){
+      // Only optional metadata may fail. Do not continue a batch if SQLite
+      // itself rolled back (e.g. SQLITE_FULL).
+      if(inBatch&&!store.db.isTransaction)throw error;
+    }
+  }
   return result.changes;
 }
-export function giftDisplayFields(gift,comment,icon){
+export function giftDisplayFields(gift,comment,icon,store){
+  if(!icon&&gift.type!=='sc')icon=store?.giftIcons?.resolve?.(gift)??officialIcon(gift);
   return {
     text:gift.type==='sc'?comment:giftDescription(gift),
     iconUrl:icon?`/api/gift-icons/${createHash('sha256').update(icon).digest('hex')}.png`:''
@@ -115,7 +139,7 @@ export function giftMessages(store,id,{from=0,to=Number.MAX_SAFE_INTEGER,search=
       if (point.time>=g.time && point.count>count) {count=point.count;increments.push(point);}
     }
     return {...g,count:overlay&&sequence[0]?.time===g.time?sequence[0].count:g.count,...metadata,
-      ...(increments.length?{updates:increments}:{}),...giftDisplayFields(g,comment,g.icon),color:'16766069'};
+      ...(increments.length?{updates:increments}:{}),...giftDisplayFields(g,comment,g.icon,store),color:'16766069'};
   });
 }
 export function retractSuperChat(store,session,value) {

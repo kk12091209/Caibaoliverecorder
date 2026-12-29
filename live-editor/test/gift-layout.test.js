@@ -89,3 +89,13 @@ test('SC colors and effective duration, top guard, combo updates and seek are de
   assert.match(render(events,style,7.2).find(i=>i.entry.id==='g').label,/×3$/);
   assert.deepEqual(render(events,style,2),early);
 });
+
+test('incremental server steps and preview share identical gift motion and combo timing',async()=>{
+  const {giftTimelineSteps}=await import('../shared/gift-layout.js');
+  const events=Array.from({length:620},(_,i)=>gift('item-'+i,.17*i,{updates:[{time:.17*i+.32,count:2}]}));
+  const expected=giftTimeline(events,640,360,DEFAULT_GIFT_STYLE);
+  const iter=giftTimelineSteps(events,640,360,DEFAULT_GIFT_STYLE);
+  let next=iter.next(),batches=0;
+  while(!next.done){batches++;next=iter.next();}
+  assert.ok(batches>=3);assert.deepEqual(next.value,expected);
+});

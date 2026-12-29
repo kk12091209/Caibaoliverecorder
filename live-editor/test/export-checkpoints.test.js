@@ -50,3 +50,16 @@ test('a torn current checkpoint falls back to its previous valid record and redo
   await recovered.run('video0',()=>assert.fail('the previous complete block must survive'),['part-0.mp4']);
   let rebuilt=0;await recovered.run('video1',async()=>{rebuilt++;await fs.writeFile(path.join(cp.directory,'part-1.mp4'),minimalMp4);},['part-1.mp4']);assert.equal(rebuilt,1);
 });
+
+test('the new Mac profile persists its key interval before an interrupted render resumes',async t=>{
+  const {media,store,job}=await fixture(t);
+  const details={route:'prepared-v9',profile:{gopFrames:300},segments:[]};
+  const workspace=await media.exportWorkspace(job,details);
+  await workspace.finish();
+  const snapshot=JSON.parse(store.get('SELECT data FROM jobs WHERE id=?',job.id).data);
+  assert.equal(snapshot.processingRecovery.gopFrames,300);
+  const reopened=await media.exportWorkspace(snapshot,details);
+  assert.equal(reopened.directory,workspace.directory);
+  await reopened.finish();
+  await media.checkpoints.discard(snapshot);
+});

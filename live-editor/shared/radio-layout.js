@@ -1,4 +1,4 @@
-export const MAX_RADIO_SEATS=30;
+const MAX_RADIO_SEATS=30;
 export const LEGACY_RADIO_LAYOUT=27;
 export const RADIO_SCENE=5;
 export const CHORUS_SCENE=9;

@@ -224,7 +224,7 @@ export function connectedClip(store,sources,segments,info) {
 
 // Independent reconnects still get separate containers, so a true media gap
 // does not turn into a fabricated sequence of frames.
-export async function copyOriginal(media,plan,workDir,name='final.mp4') {
+export async function copyOriginal(media,plan,workDir,name='final.mp4',spareSignal) {
   if(!plan.canCopyOriginal)throw new Error('原画面复制条件未通过。');
   const groups=[],parts=[];let frames=0,signature;
   for(const entry of plan.entries){
@@ -244,7 +244,7 @@ export async function copyOriginal(media,plan,workDir,name='final.mp4') {
       // Applying -t to these streams would drop retained B frames / final AAC.
       await media.process(['-fflags','+genpts','-threads','2','-f','flv','-i','pipe:0',...(exact?[]:['-t',String(duration)]),
         '-map','0:v:0','-map','0:a:0?','-c','copy',...(single?['-movflags','+faststart']:[]),'-y',file],
-      {cwd:workDir,stage:'copy',input:copyInput(media.store,group,exact,observe)});
+      {cwd:workDir,stage:'copy',input:copyInput(media.store,group,exact,observe),...(spareSignal?{signal:spareSignal,spareCopy:true}:{})});
       const info=await media.probe(path.join(workDir,file));
       const tolerance=Math.max(.1,((info.bFrames||0)+2)/entry.info.fps);
       if(info.codec!==entry.info.codec||info.width!==entry.info.width||info.height!==entry.info.height||info.fps!==entry.info.fps||

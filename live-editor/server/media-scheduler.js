@@ -3,8 +3,8 @@ const aborted = () => Object.assign(new Error('媒体处理已取消。'), { nam
 // Reserve room for interaction while bounding all decoders/encoders together.
 // Recording itself never enters this queue and reduces background CPU demand.
 export class MediaScheduler {
-  constructor({ recording = () => false, automaticAllowed = () => true, backgroundLimit = () => 1, foregroundLimit = () => 2 } = {}) {
-    this.recording=recording;this.automaticAllowed=automaticAllowed;this.backgroundLimit=backgroundLimit;this.foregroundLimit=foregroundLimit;this.queue=[];this.active=new Set();this.closed=false;this.timer=null;
+  constructor({ recording = () => false, automaticAllowed = () => true, backgroundLimit = () => 1, automaticLimit = backgroundLimit, foregroundLimit = () => 2 } = {}) {
+    this.recording=recording;this.automaticAllowed=automaticAllowed;this.backgroundLimit=backgroundLimit;this.automaticLimit=automaticLimit;this.foregroundLimit=foregroundLimit;this.queue=[];this.active=new Set();this.closed=false;this.timer=null;
   }
   run(kind, signal, work, measured) {
     if(this.closed||signal?.aborted)return Promise.reject(aborted());
@@ -30,7 +30,7 @@ export class MediaScheduler {
       const renders=this.active.size-interactive;
       let next=-1;
       for(const kind of ['interactive','foreground','automatic','live-background','background']) {
-        if(kind==='interactive'?interactive>=2:renders>=(kind==='foreground'?foreground:recording?1:2))continue;
+        if(kind==='interactive'?interactive>=2:renders>=(kind==='foreground'||kind==='automatic'?foreground:recording?1:2))continue;
         // Only explicitly admitted live work gets this slot. Interactive and
         // foreground arrivals still win; ordinary background stays blocked.
         if(kind==='live-background'&&(liveBackgrounds||renders||interactive))continue;
@@ -39,7 +39,7 @@ export class MediaScheduler {
         const index=this.queue.findIndex(item=>item.kind===kind);
         if(index<0)continue;
         if (kind === 'automatic') {
-          const automaticLimit = recording ? 1 : Math.min(2, Math.max(1, this.backgroundLimit()));
+          const automaticLimit = recording ? 1 : Math.min(interactive?2:4,foreground,Math.max(1,this.automaticLimit()));
           if (!this.automaticAllowed() || renders >= automaticLimit ||
               renders!==automatic) continue;
         }

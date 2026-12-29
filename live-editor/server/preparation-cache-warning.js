@@ -1,12 +1,12 @@
 import {BYTES_PER_GB,BYTES_PER_GIB as GiB,MAX_CACHE_WARNING_GIB,cacheWarningInGiB} from '../shared/cache-warning-units.js';
-export const DEFAULT_CACHE_WARNING_GIB = cacheWarningInGiB(50);
+const DEFAULT_CACHE_WARNING_GIB = cacheWarningInGiB(50);
 export const validCacheWarningGiB = value => Number.isSafeInteger(value) && value >= 1 && value <= MAX_CACHE_WARNING_GIB;
 
 // Older clients still submit integral GiB. GB inputs are converted to an
 // exact byte count, represented as a fractional GiB in the existing setting.
 export const validCacheWarningThreshold=value=>typeof value==='number'&&Number.isSafeInteger(value*GiB)&&value*GiB>=BYTES_PER_GB&&value<=MAX_CACHE_WARNING_GIB;
 
-export function cacheWarningSettings(store) {
+function cacheWarningSettings(store) {
   const saved = store.setting('preparationCacheWarningGiB');
   // Preserve an explicitly saved quota as a reminder. Unset values use 50 GB.
   const legacy = store.setting('preparationCacheGiB');

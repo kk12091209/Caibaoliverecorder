@@ -14,6 +14,7 @@ import {GiftIntake} from '../server/gift-intake.js';
 import {decodeGift,decodePushFrame} from '../server/douyin-protocol.js';
 import {chatXml} from '../server/douyin-recorder.js';
 import {GiftIcons,giftIconKey} from '../server/gift-icons.js';
+import {builtin} from '../shared/gift-appearance.js';
 
 async function fixture(t){const root=await fs.mkdtemp(path.join(os.tmpdir(),'caibao-gifts-')),store=new Store(root),session=store.createSession({status:'finished'}),source=store.addSource(session.id,path.join(root,'one.flv'),20);t.after(async()=>{store.close();await fs.rm(root,{recursive:true,force:true});});return {root,store,session,source};}
 test('legacy SC colors and duration are recovered by byte offset while retractions leave the detail searchable',async t=>{
@@ -110,8 +111,9 @@ test('artwork only fetches known platform URLs; responses are bounded, decoded a
  const {store,source}=await fixture(t);
  for(const value of ['https://127.0.0.1/a','https://p3-webcast.douyinpic.com.evil.example/a','https://x:y@i0.hdslb.com/a','https://i0.hdslb.com:444/a'])assert.equal(safeGiftIcon(value),'');
  const icon='https://i0.hdslb.com/bfs/live/gift.png';saveGift(store,giftFromXml('gift',{ts:1,icon,giftid:'9'},source,1));
- let calls=0;const icons=new GiftIcons(store,{request:async(url,options)=>{calls++;assert.equal(url,icon);assert.equal(options.redirect,'error');assert.equal(options.headers.Cookie,undefined);return new Response(Buffer.from('png-source'));},normalize:async()=>Buffer.from('normalized-png')});t.after(()=>icons.close());
- assert.equal((await icons.get(giftIconKey(icon))).toString(),'normalized-png');assert.equal((await icons.get(giftIconKey(icon))).toString(),'normalized-png');assert.equal(calls,1);
+ const png=Buffer.from(builtin('flower'),'base64');
+ let calls=0;const icons=new GiftIcons(store,{request:async(url,options)=>{calls++;assert.equal(url,icon);assert.equal(options.redirect,'error');assert.equal(options.headers.Cookie,undefined);return new Response(Buffer.from('png-source'));},normalize:async()=>png});t.after(()=>icons.close());
+ assert.deepEqual(await icons.get(giftIconKey(icon)),png);assert.deepEqual(await icons.get(giftIconKey(icon)),png);assert.equal(calls,1);
  assert.equal(await icons.get('0'.repeat(64)),null);
 });
 test('unavailable artwork has one submission deadline and never blocks gift navigation or starts all downloads',async t=>{

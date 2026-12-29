@@ -1,4 +1,5 @@
 import { Writable } from 'node:stream';
+import { scrubAvcSample } from './scrub-avc.js';
 import { randomUUID } from 'node:crypto';
 import { sourceStream, seekBase } from './source-stream.js';
 import { exportPictureSize } from './export-plan.js';
@@ -9,8 +10,9 @@ import { sourcePlaybackEnd } from '../shared/recording-seams.js';
 import { isRadioStage } from '../shared/linkmic-labels.js';
 import { CHORUS_SCENE } from '../shared/radio-layout.js';
 
+const normal="scale=w='min(1280,iw)':h=-2";
+
 export async function previewVideoGeometry(media, source,start,end,signal) {
-  const normal="scale=w='min(1280,iw)':h=-2";
   if(!media.store.linkmic)return normal;
   const events=media.store.linkmic.events(source.session,start,end).filter(event=>event.source===source.id);
   const stages=events.filter(isRadioStage);
@@ -35,11 +37,13 @@ export async function previewPicture(media, source,start,signal) {
     const base=fromHead?source.start:seekBase(media.store,source.id,target);
     if(base===undefined)return null;
     const to=Math.min(end,start+window);
+    let nearestPts;
     const input=ioSignal=>sourceStream(media.store,source.id,target,to,{
       signal:ioSignal,wholeSource:fromHead,seamEnd,
       onVideoPts(ms) {
         const time=base+ms/1000;
         if(time<target&&time<end)precedingFrame=Math.max(precedingFrame??source.start,time);
+        if(time>=target-.0001&&time<end)nearestPts=Math.min(nearestPts??Infinity,time);
       }
     });
     const chunks=[];
@@ -53,7 +57,7 @@ export async function previewPicture(media, source,start,signal) {
     const from=Math.max(0,target-base-.0001).toFixed(4);
     await media.process(['-loglevel','info','-copyts','-fflags','+genpts','-probesize','1000000','-analyzeduration','1000000',
       '-threads','2','-f','flv','-i','pipe:0','-map','0:v:0',
-      '-vf',`select='gte(t,${from})',showinfo,${geometry},scale=w='min(480,iw)':h=-2`,
+      '-vf',`select='gte(t,${from})',showinfo,${geometry===normal?'':geometry+','}scale=w='min(480,iw)':h=-2`,
       '-frames:v','1','-c:v','mjpeg','-pix_fmt','yuvj420p','-q:v','4','-threads','1','-f','image2pipe','pipe:1'],{
       input,output,signal,interactive:true,
       progress(log){
@@ -62,6 +66,9 @@ export async function previewPicture(media, source,start,signal) {
       }
     });
     if(signal.aborted)throw previewCancelled();
+    // A valid JPEG may arrive without a complete showinfo line on stderr.
+    // Fall back to the nearest eligible presentation timestamp, never the pointer time.
+    frameTime ??= nearestPts;
     const jpeg=Buffer.concat(chunks,length);
     if(!Number.isFinite(frameTime)||frameTime>=end||length<4||jpeg.readUInt16BE(0)!==0xffd8||jpeg.readUInt16BE(length-2)!==0xffd9)return null;
     return {jpeg,time:frameTime};
@@ -100,6 +107,20 @@ export async function previewInternal(media, sessionId, start, response, signal,
     }
     const {source,time}=frame?previewFrameAt(sources,start):previewSourceAt(sources,start,.05);
     if(frame) {
+      if (source && frame === 'avc') {
+        const sample = await scrubAvcSample(media, source, time, signal, normal);
+        if (signal.aborted) throw previewCancelled();
+        media.assertSessionAvailable(sessionId);
+        if (sample) {
+          response.writeHead(200, {
+            'Content-Type':'application/octet-stream', 'Content-Length':sample.bytes.length,
+            'Cache-Control':'no-store','X-Content-Type-Options':'nosniff',
+            'X-Caibo-AVC-Base':String(sample.base),'X-Caibo-AVC-Target':String(sample.start)
+          });
+          response.end(sample.bytes);
+          return;
+        }
+      }
       const picture=source?await media.previewPicture(source,time,signal):null;
       if(signal.aborted)throw previewCancelled();
       media.assertSessionAvailable(sessionId);
