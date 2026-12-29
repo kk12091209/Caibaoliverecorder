@@ -128,7 +128,8 @@ async function createManagedApp(options,runtime) {
   const current={version:packageInfo.version,revision:packageInfo.buildRevision??1};
   if(packageInfo.releaseChannel==='beta')current.channel='beta';
   if(packageInfo.buildRevision!==undefined&&!current.version.includes('-beta.'))current.buildId=buildIdentity(current);
-  const updates=new Updates(store,{current,activity,...options.updateOptions});
+  const installationRoot=runtime.managed?(process.platform==='darwin'?path.resolve(appRoot,'../../..'):projectRoot):undefined;
+  const updates=new Updates(store,{current,activity,installationRoot,...options.updateOptions});
   // Until the normal close handler takes ownership, unwind partial startup
   // in dependency order. A cleanup failure must not hide the original error.
   async function failStartup(error,listener) {

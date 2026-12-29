@@ -242,6 +242,168 @@ internal static class UpgradeAssets
         }
         finally { foreach (var stream in reads) stream.Dispose(); }
     }
+    // The initial digest is compiled into the installer. Do not take paths
+    // from an unauthenticated file, or follow junctions in an old installation.
+    private static void VerifyRelease(string root, string expected)
+    {
+        var rows=Entries(ReadJson(Path.Combine(root,ManifestPath),expected));
+        if (!rows.ContainsKey("录播机.exe") || !rows.ContainsKey(Engine+"BililiveRecorder.Cli.dll"))
+            throw new InvalidDataException("Incomplete recorder manifest");
+        var pins=new List<SafeFileHandle>();
+        var checkedParents=new HashSet<string>(Names);
+        try
+        {
+            foreach (var row in rows.Values)
+            {
+                var file=Path.GetFullPath(Path.Combine(root,row.path));
+                if (!file.StartsWith(root.TrimEnd('\\')+"\\",StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Unsafe component name");
+                var parent=Path.GetDirectoryName(file);
+                if (checkedParents.Add(parent)) PinParents(parent,pins);
+                using (var stream=new FileStream(OpenFile(file),FileAccess.Read))
+                    if (stream.Length!=row.bytes || !Names.Equals(Digest(stream),row.sha256))
+                        throw new InvalidDataException("Component changed: "+row.path);
+            }
+        }
+        finally { foreach (var pin in pins) pin.Dispose(); }
+    }
+
+    // Inno's uninstall rollback can leave *replaced* files at the new
+    // version. Keep verified copies of just the old files this update writes.
+    private static void DeltaFiles(string root,string expected,string nextHash,bool restore)
+    {
+        var dir=Path.GetDirectoryName(typeof(UpgradeAssets).Assembly.Location);
+        var manifest=Path.Combine(root,ManifestPath);
+        var saved=Path.Combine(dir,"old-release.json");
+        var bytes=ReadJson(restore?saved:manifest,expected);
+        if (!restore) using (var f=new FileStream(saved,FileMode.CreateNew)) f.Write(bytes,0,bytes.Length);
+        var rows=Entries(bytes);
+        var next=Entries(ReadJson(Path.Combine(dir,"next-release.json"),nextHash));
+        if (!restore)
+        {
+            // No unowned file can be silently overwritten by a newly added component.
+            foreach (var row in next.Values.Where(e=>!rows.ContainsKey(e.path)))
+            {
+                var destination=Path.GetFullPath(Path.Combine(root,row.path));
+                if (!destination.StartsWith(root.TrimEnd('\\')+"\\",StringComparison.OrdinalIgnoreCase) ||
+                    File.Exists(destination) || Directory.Exists(destination))
+                    throw new IOException("Unexpected existing destination");
+                var parent=Path.GetDirectoryName(destination);
+                while (!Directory.Exists(parent)) parent=Path.GetDirectoryName(parent);
+                var check=new List<SafeFileHandle>();
+                try { PinParents(parent,check); }
+                finally { foreach (var handle in check) handle.Dispose(); }
+            }
+        }
+        rows.Add(ManifestPath,new Entry{path=ManifestPath,bytes=bytes.Length,sha256=expected});
+        next.Add(ManifestPath,new Entry{path=ManifestPath,sha256=nextHash});
+        var pins=new List<SafeFileHandle>();
+        try
+        {
+            var parents=new HashSet<string>(Names);
+            int id=0, failures=0;
+            foreach (var row in rows.Values.OrderBy(e=>e.path,StringComparer.Ordinal))
+            {
+                Entry replacement;
+                if (!next.TryGetValue(row.path,out replacement)) continue;
+                if (row.path!="录播机.exe" && row.path!="程序组件/LICENSE" && row.path!=ManifestPath &&
+                    Names.Equals(replacement.sha256,row.sha256)) continue;
+                var source=Path.GetFullPath(Path.Combine(root,row.path));
+                if (!source.StartsWith(root.TrimEnd('\\')+"\\",StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Unsafe restore path");
+                var parent=Path.GetDirectoryName(source);
+                if (parents.Add(parent)) PinParents(parent,pins);
+                var backup=row.path==ManifestPath?saved:Path.Combine(dir,"old-"+(++id)+".bin");
+                if (!restore)
+                {
+                    if (row.path==ManifestPath) continue;
+                    using (var input=new FileStream(OpenFile(source),FileAccess.Read))
+                    using (var copy=new FileStream(backup,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None))
+                    {
+                        input.CopyTo(copy);
+                        copy.Position=0;
+                        if (!Names.Equals(Digest(copy),row.sha256)) throw new InvalidDataException("Old file changed");
+                    }
+                    continue;
+                }
+                try
+                {
+                    bool exists=File.Exists(source);
+                    if (exists)
+                    {
+                        string hash;
+                        using (var file=new FileStream(OpenFile(source),FileAccess.Read)) hash=Digest(file);
+                        if (Names.Equals(hash,row.sha256)) continue;
+                        if (!Names.Equals(hash,replacement.sha256)) throw new IOException("File changed externally");
+                    }
+                    // Cross-volume installs require a fresh file beside the destination.
+                    var temp=source+"."+Guid.NewGuid().ToString("N")+".restore";
+                    using (var input=new FileStream(OpenFile(backup),FileAccess.Read))
+                    using (var copy=new FileStream(temp,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None))
+                    {
+                        input.CopyTo(copy);
+                        copy.Position=0;
+                        if (!Names.Equals(Digest(copy),row.sha256)) throw new IOException("Invalid recovery file");
+                    }
+                    if (exists) File.Replace(temp,source,null);
+                    else File.Move(temp,source);
+                }
+                catch (Exception e) { failures++; Console.Error.WriteLine("Restore failed: "+e.Message); }
+            }
+            if (failures!=0) throw new IOException("Delta recovery incomplete");
+        }
+        finally { foreach (var pin in pins) pin.Dispose(); }
+    }
+
+    [DataContract] private sealed class Edit
+    {
+        [DataMember(IsRequired=true)] public long offset;
+        [DataMember(IsRequired=true)] public string data;
+    }
+    [DataContract] private sealed class Component
+    {
+        [DataMember(IsRequired=true)] public string name, sha256;
+        [DataMember(IsRequired=true)] public long bytes;
+        [DataMember(IsRequired=true)] public Edit[] edits;
+    }
+    // Reconstruct in private setup scratch only. Inno checks the final SHA
+    // again when copying and retains ownership of rollback and uninstall.
+    private static void PrepareBlocks(string root, List<SafeFileHandle> pins)
+    {
+        var assembly=typeof(UpgradeAssets).Assembly;
+        using (var data=assembly.GetManifestResourceStream("DeltaBlocks"))
+        {
+            if (data==null) return;
+            var folder=Path.Combine(root,"程序组件","runtime","ffmpeg");
+            PinParents(folder,pins);
+            var blocks=(Component[])new DataContractJsonSerializer(typeof(Component[])).ReadObject(data);
+            foreach (var patch in blocks)
+            {
+                if (!Regex.IsMatch(patch.name,@"^[a-zA-Z0-9_.-]+\.(dll|exe)\z") ||
+                    !Regex.IsMatch(patch.sha256,@"^[a-f0-9]{64}\z") || patch.edits.Length>16)
+                    throw new InvalidDataException("Invalid component");
+                var dest=Path.Combine(Path.GetDirectoryName(assembly.Location),"delta-"+patch.sha256+".bin");
+                using (var input=new FileStream(OpenFile(Path.Combine(folder,patch.name)),FileAccess.Read))
+                using (var output=new FileStream(dest,FileMode.CreateNew,FileAccess.ReadWrite,FileShare.None))
+                {
+                    if (input.Length!=patch.bytes) throw new InvalidDataException();
+                    input.CopyTo(output);
+                    foreach (var edit in patch.edits)
+                    {
+                        var bytes=Convert.FromBase64String(edit.data);
+                        if (bytes.Length>4096 || edit.offset<0 || edit.offset>patch.bytes-bytes.Length)
+                            throw new InvalidDataException();
+                        output.Position=edit.offset;
+                        output.Write(bytes,0,bytes.Length);
+                    }
+                    output.Position=0;
+                    if (!Names.Equals(Digest(output),patch.sha256))
+                        throw new InvalidDataException("Delta component mismatch");
+                }
+            }
+        }
+    }
+
     private static int Main(string[] args)
     {
         var pins=new List<SafeFileHandle>();
@@ -251,7 +413,20 @@ internal static class UpgradeAssets
             string root=Path.GetFullPath(args[1]);
             PinParents(Path.GetFullPath(Path.Combine(root,Prefix,"assets")),pins);
             PinParents(Path.GetFullPath(Path.Combine(root,"程序组件","runtime","recorder")),pins);
-            if (args[0]=="capture" && args.Length==3) Capture(root,args[2]);
+            if (args[0]=="prepare" && args.Length==5)
+            {
+                VerifyRelease(root,args[3]);
+                PrepareBlocks(root,pins);
+                DeltaFiles(root,args[3],args[4],false);
+            }
+            else if (args[0]=="restore" && args.Length==5)
+            {
+                DeltaFiles(root,args[3],args[4],true);
+                VerifyRelease(root,args[3]);
+                Console.WriteLine("DELTA_BASE_RESTORED");
+            }
+            else if (args[0]=="verify" && args.Length==4) VerifyRelease(root,args[3]);
+            else if (args[0]=="capture" && args.Length==3) Capture(root,args[2]);
             else if (args[0]=="apply" && args.Length==5) Apply(root,args[2],args[3],args[4]);
             else return 2;
             return 0;

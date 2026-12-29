@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fingerprint } from './storage-files.js';
 import { checkedDownloadFile as checkedFile, directoryIdentity } from './update-download-cache.js';
+import { deltaName, MAC, WIN } from './update-delta.js';
 import { UPDATE_VERSION_PATTERN } from './update-helper.js';
 
 const prefix = 'update-apply-files:';
@@ -15,6 +16,8 @@ function running(pid) {
 }
 function packageName(record) {
   if (!UPDATE_VERSION_PATTERN.test(record.version)) return null;
+  if (record.deltaFrom && ['darwin','win32'].includes(record.platform))
+    return deltaName(record.platform==='darwin'?MAC:WIN,record.deltaFrom,record.candidateKey);
   if (record.platform === 'darwin') return `Caibo-${record.version}-macos-arm64.dmg`;
   if (record.platform === 'win32') return `BiliLiveEditor-${record.version}-win-x64-setup.exe`;
   return null;
@@ -78,6 +81,7 @@ async function removeCopies(updates, directory, record, successful, statusIdenti
   // empty mount point after a verified detach.
   if (await checkedFile(directory,path.join(directory,'mount'),{directory:true,missing:true})) return 'preserved';
   const names = [nodeName(record), packageName(record)];
+  if (record.deltaFrom) names.push('delta.mjs');
   if (successful) names.push('helper.mjs','request.json');
   for (const name of names) {
     const identity = record.files[name];
@@ -142,6 +146,8 @@ async function recoverRecord(updates, record) {
       return;
     }
     if (running(result.data.helperPid)) return 'active';
+    if (result.data.status === 'error' && record.deltaFrom && /^[a-f0-9]{64}$/.test(record.deltaHash) && store.setting('update-application')?.ticket === ticket)
+      store.setting('update-delta-skip',record.deltaHash);
     if (result.data.status === 'error' && store.setting('update-application')?.ticket === ticket)
       updates.error='自动更新未完成：' + String(result.data.error ?? '').slice(0,400);
     clearCurrent(store,ticket,record.candidateKey);

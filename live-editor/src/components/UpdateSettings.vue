@@ -46,6 +46,7 @@ function changeBeta(event){
       <strong>{{ update.candidate.version }}<template v-if="update.candidate.prerelease"> · {{ ui.updates.测试版 }}</template></strong>
       <p v-if="update.ignored" class="muted">{{ ui.updates.延后更新提醒说明 }}</p>
       <ul><li v-for="(note,index) in update.candidate.notes" :key="index">{{ note }}</li></ul>
+      <p v-if="update.candidate.incremental" class="muted">{{ ui.updates.增量更新 }} · {{ ui.updates.完整安装包 }} {{ (update.candidate.fullSize/1048576).toFixed(1) }} MB</p>
       <template v-if="update.status==='downloading'"><progress :value="update.received" :max="update.candidate.size" :aria-label="ui.updates.更新下载进度"/><p>{{ percent }}% · {{ (update.received/1048576).toFixed(1) }} / {{ (update.candidate.size/1048576).toFixed(1) }} MB</p><button class="button small" :disabled="busy" @click="action('cancel')">{{ ui.updates.取消下载 }}</button></template>
       <div v-else class="update-actions">
         <button v-if="update.status==='ready'" class="button primary small" :disabled="working||update.autoInstall||!isDesktop" @click="action('apply')"><Download :size="14"/>{{ update.autoInstall?ui.updates.等待空闲时更新:ui.updates.更新并重启 }}</button>

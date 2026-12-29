@@ -77,6 +77,12 @@ Name: "{app}\导出视频默认路径\完整素材"
 Name: "{app}\导出视频默认路径\导出片段"
 
 [Files]
+#ifdef DeltaBaseSHA
+Source: "{#StageDir}\程序组件\release-manifest.json"; DestName: "next-release.json"; Flags: dontcopy
+#endif
+#ifdef DeltaInclude
+  #include DeltaInclude
+#endif
 Source: "{#AssetHelper}"; DestName: "upgrade-assets.exe"; Flags: dontcopy
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\录播机.exe"; DestName: "maintenance.exe"; Flags: dontcopy
@@ -99,6 +105,9 @@ Type: filesandordirs; Name: "{app}"
 [Code]
 var
   AssetPlanHash: String;
+#ifdef DeltaBaseSHA
+  DeltaPending: Boolean;
+#endif
 
 function NormalizedPath(const Value: String): String;
 begin
@@ -181,15 +190,23 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   Lines: TArrayOfString;
 begin
+#ifdef DeltaBaseSHA
+  if CurStep = ssInstall then DeltaPending := True;
+  if CurStep = ssDone then DeltaPending := False;
+#endif
   if (CurStep = ssInstall) and InstallationOwned then begin
     try
-      ExtractTemporaryFile('upgrade-assets.exe');
+      if not FileExists(ExpandConstant('{tmp}\upgrade-assets.exe')) then ExtractTemporaryFile('upgrade-assets.exe');
       if VerifyUpgradeAssets('capture', '') then AssetPlanHash := GetSHA256OfFile(AssetPlan);
     except
       Log('Old UI inventory unavailable. ' + GetExceptionMessage);
     end;
   end;
   if CurStep = ssPostInstall then begin
+#ifdef DeltaBaseSHA
+    if not VerifyUpgradeAssets('verify', '{#InstalledManifestSHA}') then
+      RaiseException('增量更新后程序校验失败，请使用完整安装包。');
+#endif
     Lines := ['{#SetupAppId}', NormalizedPath(ExpandConstant('{app}'))];
     if not SaveStringsToUTF8File(InstallationMarker, Lines, False) then
       RaiseException('无法保存安装信息，请重新安装。');
@@ -263,8 +280,30 @@ begin
   if DirectoryHasContents(ExpandConstant('{app}')) and not InstallationOwned and
     not (FileExists(ExpandConstant('{app}\程序组件\release-manifest.json')) and
          FileExists(ExpandConstant('{app}\录播机.exe'))) then Exit;
+#ifdef DeltaBaseSHA
+  Result := '增量包只适用于匹配的已安装版本，请使用完整安装包。';
+  if not WizardSilent or not InstallationOwned then Exit;
+  if CompareText(GetSHA256OfFile(ExpandConstant('{app}\程序组件\release-manifest.json')), '{#DeltaBaseSHA}') <> 0 then Exit;
+#endif
   Result := SafeMaintenance;
+#ifdef DeltaBaseSHA
+  if Result <> '' then Exit;
+  if not FileExists(ExpandConstant('{tmp}\upgrade-assets.exe')) then ExtractTemporaryFile('upgrade-assets.exe');
+  ExtractTemporaryFile('next-release.json');
+  if not VerifyUpgradeAssets('prepare', '{#DeltaBaseSHA} {#InstalledManifestSHA}') then
+    Result := '旧版文件不完整或正在使用，未覆盖原安装，请使用完整安装包。';
+#endif
 end;
+
+#ifdef DeltaBaseSHA
+procedure DeinitializeSetup;
+begin
+  if DeltaPending then begin
+    if not VerifyUpgradeAssets('restore', '{#DeltaBaseSHA} {#InstalledManifestSHA}') then
+      Log('Delta recovery incomplete. A verified full installer is required.');
+  end;
+end;
+#endif
 
 function InitializeUninstall: Boolean;
 var

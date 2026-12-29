@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory=$true)][string]$OutputRoot,
     [string]$AppId = 'Caibo.LiveRecorder',
     [string]$BaseName = '',
+    [string]$DeltaBaseSHA = '',
     [switch]$QaFastCompile
 )
 $ErrorActionPreference = 'Stop'
@@ -34,10 +35,20 @@ if (Test-Path -LiteralPath $assetHelper) { throw 'Installer helper output alread
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $assetSource = Join-Path (Split-Path $PSScriptRoot -Parent) 'installer\UpgradeAssets.cs'
 $retiredDlls = Join-Path (Split-Path $PSScriptRoot -Parent) 'installer\retired-recorder-dlls.txt'
-& $csc ("/resource:$retiredDlls,RetiredRecorderDlls") /nologo /target:exe /optimize+ /codepage:65001 /nowarn:0649 /reference:System.Runtime.Serialization.dll ("/out:$assetHelper") $assetSource | Out-Host
+$blocks = Join-Path $OutputRoot 'blocks.json'
+$extra = @()
+if ($DeltaBaseSHA -and (Test-Path -LiteralPath $blocks)) {
+    $extra += "/resource:$blocks,DeltaBlocks"
+}
+& $csc @extra ("/resource:$retiredDlls,RetiredRecorderDlls") /nologo /target:exe /optimize+ /codepage:65001 /nowarn:0649 /reference:System.Runtime.Serialization.dll ("/out:$assetHelper") $assetSource | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'Could not compile the installer asset verifier.' }
 $numericVersion = ($Version -split '-beta\.', 2)[0]
 $compilerArguments = @('/Qp',("/DStageDir=$Stage"),("/DAssetHelper=$assetHelper"),("/DAppVersion=$Version"),("/DAppNumericVersion=$numericVersion"),("/DSetupOutputDir=$OutputRoot"),("/DSetupAppId=$AppId"),("/DSetupBaseName=$BaseName"),("/DInnoLicense=" + (Join-Path $compilerRoot 'LICENSE.TXT')))
+if ($DeltaBaseSHA) {
+    if ($DeltaBaseSHA -cnotmatch '^[a-f0-9]{64}$' -or !$BaseName.EndsWith('.delta')) { throw 'Invalid delta base.' }
+    $compilerArguments += "/DDeltaBaseSHA=$DeltaBaseSHA"
+    if ($extra.Count) { $compilerArguments += ("/DDeltaInclude=" + (Join-Path $OutputRoot 'blocks.iss')) }
+}
 if ($QaFastCompile) { $compilerArguments += '/DQaFastCompile=1' }
 try {
     & $compiler @compilerArguments (Join-Path (Split-Path $PSScriptRoot -Parent) 'installer\setup.iss') | Out-Host

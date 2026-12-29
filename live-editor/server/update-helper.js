@@ -60,31 +60,50 @@ export async function update(requestFile){
       authorized=true;
     }
     if(await digest(request.package)!==request.sha256)throw new Error('更新包校验失败，原版本已保留。');
+    const build=request.version+'-r'+request.revision;
+    const delta=request.delta?await import('./delta.mjs'):null;
+    if(delta){
+      const patch=request.delta,kind=platform==='darwin'?delta.MAC:delta.WIN;
+      if(!request.cleanupTicket||patch.name!==delta.deltaName(kind,patch.from,build)||
+         path.join(root,patch.name)!==request.package||patch.sha256!==request.sha256||
+         (await fs.stat(request.package)).size!==patch.size)throw new Error('增量更新请求无效。');
+      await delta.checkBase(target,kind,patch);
+      if(platform==='win32')await delta.verifyWindows(target,patch.base);
+    }
     if(platform==='darwin'){
       if(!target.endsWith('.app')||target===path.parse(target).root)throw new Error('安装位置无效。');
       await fs.access(path.dirname(target),fs.constants.W_OK);
-      await fs.mkdir(mount);mountId=await directoryId(mount);
-      await run('/usr/bin/hdiutil',['attach','-readonly','-nobrowse','-mountpoint',mount,request.package]);mounted=true;
-      const source=path.join(mount,'菜播·录包机.app');
+      stage=path.join(path.dirname(target),`.Caibo-update-${path.basename(root)}.app`);backup=stage+'.backup';
+      if(!await absent(backup))throw new Error('更新回退目录已存在。');
+      let source;
+      if(delta){
+        await fs.mkdir(stage,{mode:0o755});stageId=await directoryId(stage);
+        await delta.reconstructMac(target,stage,request.package,request.delta,build);
+        source=stage;
+      }else{
+        await fs.mkdir(mount);mountId=await directoryId(mount);
+        await run('/usr/bin/hdiutil',['attach','-readonly','-nobrowse','-mountpoint',mount,request.package]);mounted=true;
+        source=path.join(mount,'菜播·录包机.app');
+      }
       if(await run('/usr/libexec/PlistBuddy',['-c','Print :CFBundleIdentifier',path.join(source,'Contents/Info.plist')]).then(s=>s.trim())!=='io.github.kk12091209.caibo')throw new Error('更新包不是本应用。');
       const info=JSON.parse(await fs.readFile(path.join(source,'Contents/Resources/live-editor/package.json'),'utf8'));
       if(info.version!==request.version||(info.buildRevision??1)!==request.revision)throw new Error('更新包版本不匹配。');
       await run('/usr/bin/codesign',['--verify','--deep','--strict',source]);
-      stage=path.join(path.dirname(target),`.Caibo-update-${path.basename(root)}.app`);backup=stage+'.backup';
-      if(!await absent(backup))throw new Error('更新回退目录已存在。');
-      const bundleMode=(await fs.stat(source)).mode&0o777;
-      await fs.mkdir(stage,{mode:bundleMode});stageId=await directoryId(stage);
-      // Copy the signed bundle without Finder/resource-fork attributes that ditto
-      // can add to a new .app; they invalidate strict bundle verification.
-      await run('/usr/bin/ditto',['--norsrc','--noextattr',source,stage]);
-      await fs.chmod(stage,bundleMode);
-      await run('/usr/bin/codesign',['--verify','--deep','--strict',stage]);
-      await run('/usr/bin/hdiutil',['detach',mount]);mounted=false;
+      if(!delta){
+        const bundleMode=(await fs.stat(source)).mode&0o777;
+        await fs.mkdir(stage,{mode:bundleMode});stageId=await directoryId(stage);
+        // Copy the signed bundle without Finder/resource-fork attributes that ditto
+        // can add to a new .app; they invalidate strict bundle verification.
+        await run('/usr/bin/ditto',['--norsrc','--noextattr',source,stage]);
+        await fs.chmod(stage,bundleMode);
+        await run('/usr/bin/codesign',['--verify','--deep','--strict',stage]);
+        await run('/usr/bin/hdiutil',['detach',mount]);mounted=false;
+      }
     }else{
       // Inno Setup installs over the owned installation and preserves its data.
       const marker=await fs.readFile(path.join(target,'程序组件','installation-owner.txt'),'utf8');
       if(!marker.split(/\r?\n/)[1]||path.resolve(marker.split(/\r?\n/)[1]).toLowerCase()!==target.toLowerCase())throw new Error('请先使用安装包安装一次，之后即可在软件内自动更新。');
-      if(!request.package.endsWith('-win-x64-setup.exe'))throw new Error('安装包类型无效。');
+      if(!delta&&!request.package.endsWith('-win-x64-setup.exe'))throw new Error('安装包类型无效。');
     }
     await status({status:'ready'});
     await waitForExit([request.guiPid,request.backendPid],{cancelled});
@@ -94,7 +113,13 @@ export async function update(requestFile){
     if(platform==='darwin'){
       backupId=await directoryId(target);
       await atomicReplace(target,stage,backup,{validate:bundle=>run('/usr/bin/codesign',['--verify','--deep','--strict',bundle])});swapped=true;
-    }else{await run(request.package,['/VERYSILENT','/SUPPRESSMSGBOXES','/SP-','/NORESTART','/NOCANCEL','/DIR='+target,'/LOG='+path.join(root,'installer.log')]);}
+    }else{
+      await run(request.package,['/VERYSILENT','/SUPPRESSMSGBOXES','/SP-','/NORESTART','/NOCANCEL','/DIR='+target,'/LOG='+path.join(root,'installer.log')]);
+      if(delta){
+        await delta.verifyWindows(target,request.delta.result);
+        if(await delta.installedId(target,delta.WIN)!==build)throw new Error('增量安装版本不匹配。');
+      }
+    }
     await relaunch();launched=true;outcome={status:'done',version:request.version,revision:request.revision};
     if(backup)await removeOwnedBundle(backup,backupId).catch(()=>{});
   }catch(error){

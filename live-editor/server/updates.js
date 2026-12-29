@@ -1,3 +1,4 @@
+import { checkBase, deltaName, validDelta } from './update-delta.js';
 import { UPDATE_VERSION_PATTERN } from './update-helper.js';
 import { recoverApplications } from './update-application-cleanup.js';
 import fs from 'node:fs/promises';
@@ -20,6 +21,7 @@ const COS_ORIGIN = 'https://caibao-releases-1393257344.cos.ap-singapore.myqcloud
 const DAY = 86400000, MAX_PACKAGE = 512 * 1024 * 1024;
 const CHECK_CACHE_MS = 60000, FAILED_CHECK_RETRY_MS = 10000;
 const RATE_LIMIT_MESSAGE = '更新服务暂时限制请求，请等待恢复后重试。';
+const storageError=error=>['EACCES','EPERM','ENOSPC','EROFS','EDQUOT','EMFILE','ENFILE'].includes(error?.code);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const fail = message => { throw Object.assign(new Error(message),{updateError:true}); };
 export const buildIdentity = ({version,revision}) => `${version}-r${revision}`;
@@ -48,6 +50,10 @@ export function newerRelease(candidate, current) {
 export function packageName(version, platform) {
   return platform==='win32-x64' ? `BiliLiveEditor-${version}-win-x64-setup.exe` : platform==='darwin-arm64' ? `Caibo-${version}-macos-arm64.dmg` : '';
 }
+function receiptName(saved,platform) {
+  return saved.deltaFrom===undefined ? packageName(saved.version,platform) :
+    deltaName(platform,saved.deltaFrom,saved.buildId);
+}
 function macOnlyPreview(manifest) {
   const platforms=manifest.platforms;
   return manifest.channel==='beta' && platforms && Object.hasOwn(platforms,'darwin-arm64') &&
@@ -70,7 +76,7 @@ function releaseAsset(release, name) {
   if(asset.state!=='uploaded'||asset.browser_download_url!==expected||!/^sha256:[a-f0-9]{64}$/.test(asset.digest)||!Number.isSafeInteger(asset.size)||asset.size<=0)fail('发布附件校验信息无效。');
   return asset;
 }
-export function validateUpdate(release, manifest, current, platform, { beta = false, observeBuild } = {}) {
+export function validateUpdate(release, manifest, current, platform, { beta = false, observeBuild, mirror = false } = {}) {
   const key=releaseIdentity(manifest), tag=publicationTag(manifest), prerelease=isPrerelease(tag.slice(1));
   if(manifest.schema!==1||release.draft||release.prerelease!==prerelease||(prerelease&&!beta)||release.tag_name!==tag)fail('更新渠道信息无效。');
   const sameBuild=!!manifest.buildId&&manifest.buildId===current.buildId;
@@ -84,6 +90,20 @@ export function validateUpdate(release, manifest, current, platform, { beta = fa
   if(!Array.isArray(manifest.notes)||manifest.notes.length>12||manifest.notes.some(note=>typeof note!=='string'||note.length>500))fail('更新说明无效。');
   const candidate={key,version:manifest.version,prerelease,revision:manifest.revision??1,notes:manifest.notes,name,size:item.size,sha256:item.sha256,url:asset.browser_download_url};
   if(manifest.buildId)Object.assign(candidate,{buildId:manifest.buildId,channel:manifest.channel});
+  // A patch is optional. Its identity is bound to this exact signed full
+  // package, including the revision when both releases share a version.
+  if(newer&&manifest.buildId&&Array.isArray(item.deltas)&&item.deltas.length<=8){
+    const deltas=item.deltas.filter(d=>validDelta(d,platform,key,item));
+    if(deltas.length&&new Set(deltas.map(d=>d.from)).size===deltas.length){
+      candidate.deltas=deltas.filter(d=>{
+        if(mirror)return true;
+        try{
+          const patch=releaseAsset(release,d.name);
+          return patch.digest==='sha256:'+d.sha256&&patch.size===d.size;
+        }catch{return false;}
+      });
+    }
+  }
   if(sameBuild)observeBuild?.(candidate);
   return newer?candidate:null;
 }
@@ -98,7 +118,7 @@ export function validateMirrorUpdate(envelope, current, platform, publicKey = UP
     if (!item || item.name !== packageName(manifest.version, id) || !/^[a-f0-9]{64}$/.test(item.sha256) || !Number.isSafeInteger(item.size) || item.size <= 0 || item.size > MAX_PACKAGE) fail('菜包更新文件信息无效。');
     return { ...item, state: 'uploaded', digest: `sha256:${item.sha256}`, browser_download_url: `https://github.com/${UPDATE_REPOSITORY}/releases/download/${tag}/${item.name}` };
   });
-  const next = validateUpdate({ tag_name:tag, draft:false, prerelease:beta, assets },manifest,current,platform,{beta,observeBuild});
+  const next = validateUpdate({ tag_name:tag, draft:false, prerelease:beta, assets },manifest,current,platform,{beta,observeBuild,mirror:true});
   return next && { ...next, url: `${DOWNLOAD_ORIGIN}/caibo-recorder${beta?'/beta':''}/${tag.slice(1)}/${next.name}`, fallbackUrl: next.url };
 }
 
@@ -168,11 +188,12 @@ async function boundedBytes(response,limit) {
 }
 
 export class Updates {
-  constructor(store,{current,platform=`${process.platform}-${process.arch}`,fetcher=fetch,now=Date.now,activity=()=>({}),checkTimeoutMs=15000,downloadTimeoutMs=1800000,idleMs=45000,mirror=true,mirrorTimeoutMs=5000,mirrorPublicKey=UPDATE_PUBLIC_KEY,historicalSignatures}={}) {
+  constructor(store,{current,platform=`${process.platform}-${process.arch}`,fetcher=fetch,now=Date.now,activity=()=>({}),checkTimeoutMs=15000,downloadTimeoutMs=1800000,idleMs=45000,mirror=true,mirrorTimeoutMs=5000,mirrorPublicKey=UPDATE_PUBLIC_KEY,installationRoot,historicalSignatures}={}) {
     releaseIdentity(current);
     Object.assign(this,{store,current,platform,fetcher,now,activity,checkTimeoutMs,downloadTimeoutMs,idleMs,mirror,mirrorTimeoutMs,mirrorPublicKey});
     this.root=path.join(store.root,'updates');this.status='idle';this.error='';this.candidate=null;this.ready=null;this.received=0;this.closed=false;
     this.checkedAt=store.setting('update-checked-at')||0;
+    this.installationRoot=installationRoot;
     this.historicalSignatures=historicalSignatures;
     this.observedHistoricalFiles=new Map();
     const retryAt=store.setting('update-retry-at');
@@ -185,7 +206,7 @@ export class Updates {
     const deferred=this.store.setting('update-deferred');
     const build=this.installedBuild();
     const current=build?{...this.current,channel:build.channel}:this.current;
-    return {current,platform:this.platform,betaEnabled:this.betaEnabled,enabled:this.store.setting('update-enabled')!==false,status:this.applying?'installing':this.status,error:this.error,checkedAt:this.checkedAt,checkNotice:this.checkNotice,retryAt:this.retryAt>this.now()?this.retryAt:0,hasCache:!!this.store.setting('update-download'),candidate:this.candidate&&(({url,fallbackUrl,sha256,...visible})=>visible)(this.candidate),received:this.received,deferred:!!(this.candidate&&deferred?.key===this.candidate.key&&deferred.until>this.now()),ignored:!!this.candidate&&this.store.setting('update-ignored-version')===this.candidate.key,autoInstall:!!this.candidate&&this.store.setting('update-auto-install')===this.candidate.key,installBlocked:(this.activity().updateBusy??this.activity().requiresExitConfirmation)?'等待当前录制、导出或素材处理完成后自动更新。':''};
+    return {current,platform:this.platform,betaEnabled:this.betaEnabled,enabled:this.store.setting('update-enabled')!==false,status:this.applying?'installing':this.status,error:this.error,checkedAt:this.checkedAt,checkNotice:this.checkNotice,retryAt:this.retryAt>this.now()?this.retryAt:0,hasCache:!!this.store.setting('update-download'),candidate:this.candidate&&(({url,fallbackUrl,sha256,delta,full,...visible})=>delta?{...visible,incremental:true,fullSize:full.size}:visible)(this.candidate),received:this.received,deferred:!!(this.candidate&&deferred?.key===this.candidate.key&&deferred.until>this.now()),ignored:!!this.candidate&&this.store.setting('update-ignored-version')===this.candidate.key,autoInstall:!!this.candidate&&this.store.setting('update-auto-install')===this.candidate.key,installBlocked:(this.activity().updateBusy??this.activity().requiresExitConfirmation)?'等待当前录制、导出或素材处理完成后自动更新。':''};
   }
   installedBuild(){
     if(!this.current.buildId)return null;
@@ -197,7 +218,7 @@ export class Updates {
     signal.throwIfAborted();
     if(candidate.buildId!==this.current.buildId)return;
     const installed=this.installedBuild();
-    if(installed&&installed.sha256!==candidate.sha256)fail('同一构建编号的安装包不一致，请等待重新发布。');
+    if(installed&&(installed.fullSha256??installed.sha256)!==candidate.sha256)fail('同一构建编号的安装包不一致，请等待重新发布。');
     if(installed?.channel==='stable'&&candidate.channel==='beta')return;
     if(installed?.channel!==candidate.channel||this.store.setting('update-installed-build')?.buildId!==candidate.buildId)
       this.store.setting('update-installed-build',{buildId:candidate.buildId,platform:this.platform,channel:candidate.channel,sha256:candidate.sha256});
@@ -274,11 +295,13 @@ export class Updates {
       }
     }
     signal.throwIfAborted();
+    next=await this.transferCandidate(next);
+    signal.throwIfAborted();
     this.acceptCandidate(next);
     const saved=this.store.setting('update-download');
     if(next&&saved?.key===next.key&&saved.sha256===next.sha256&&saved.name===next.name){
       try{
-        const file=downloadPath(this.root,saved,packageName(next.version,this.platform));
+        const file=downloadPath(this.root,saved,next.name);
         await this.directory();
         const stat=await checkedDownloadFile(this.root,file);
         if(!signal.aborted&&stat.nlink===1n&&Number(stat.size)===next.size&&(!saved.identity||saved.identity===fingerprint(stat)))this.ready={...next,file};
@@ -312,6 +335,26 @@ export class Updates {
       }
     }
     return beta?this.githubBetaCandidate(signal,baseline,observeBuild):this.githubCandidate(signal,observeBuild);
+  }
+  async transferCandidate(next){
+    if(!next?.deltas)return next;
+    const {deltas,...full}=next;
+    const delta=deltas.find(d=>d.from===this.current.buildId);
+    if(!delta||!this.installationRoot||this.store.setting('update-delta-skip')===delta.sha256||
+       this.store.setting('update-download')?.sha256===full.sha256)return full;
+    try{await checkBase(this.installationRoot,this.platform,delta);}catch{return full;}
+    // Never accept an arbitrary URL from the manifest or the renderer.
+    const url='https://github.com/'+UPDATE_REPOSITORY+'/releases/download/'+publicationTag(full)+'/'+delta.name;
+    return {...full,full,delta,url,fallbackUrl:undefined,name:delta.name,size:delta.size,sha256:delta.sha256};
+  }
+  useFullPackage(){
+    const {full,delta}=this.candidate;
+    this.store.setting('update-delta-skip',delta.sha256);
+    this.received=0;
+    this.ready=null;
+    this.candidate=full;
+    this.checkNotice='增量包不可用，已切换为完整安装包。';
+    return full;
   }
   acceptCandidate(next){
     if(this.candidate?.key!==next?.key||this.candidate?.sha256!==next?.sha256)this.ready=null;
@@ -368,10 +411,20 @@ export class Updates {
     return this.snapshot();
   }
   async downloadFile(candidate,cancelSignal){
+    if(candidate.delta){
+      try{
+        await checkBase(this.installationRoot,this.platform,candidate.delta);
+        await this.downloadAttempt(candidate,candidate.url,cancelSignal);
+        return;
+      }catch(error){
+        if(cancelSignal.aborted||this.closed||storageError(error)||!this.candidate?.delta)throw error;
+        candidate=this.useFullPackage();
+      }
+    }
     const urls = [...new Set([candidate.url, candidate.fallbackUrl].filter(Boolean))];
     for (let index = 0; index < urls.length; index++) {
       try { await this.downloadAttempt(candidate, urls[index], cancelSignal); return; }
-      catch (error) { if (cancelSignal.aborted || this.closed || index === urls.length - 1) throw error; }
+      catch (error) { if (cancelSignal.aborted || this.closed || storageError(error) || index === urls.length - 1) throw error; }
     }
   }
   async downloadAttempt(candidate,url,cancelSignal){
@@ -383,7 +436,7 @@ export class Updates {
     const idle=new AbortController();let idleTimer;
     this.received = 0;
     const primary = new URL(url).origin === DOWNLOAD_ORIGIN;
-    const pulse=()=>{clearTimeout(idleTimer);idleTimer=setTimeout(()=>idle.abort(),primary?Math.min(this.idleMs,15000):this.idleMs);idleTimer.unref?.();};
+    const pulse=()=>{clearTimeout(idleTimer);idleTimer=setTimeout(()=>idle.abort(),(primary||candidate.delta)?Math.min(this.idleMs,15000):this.idleMs);idleTimer.unref?.();};
     const signal=AbortSignal.any([cancelSignal,idle.signal,AbortSignal.timeout(this.downloadTimeoutMs)]);
     let handle,partial;
     try{
@@ -409,7 +462,7 @@ export class Updates {
       await handle.sync();const written=await handle.stat({bigint:true});await handle.close();handle=null;
       const existing=this.store.setting('update-download');
       if(existing?.identity&&existing.sha256===candidate.sha256&&existing.name===candidate.name&&existing.key===candidate.key){
-        const file=downloadPath(directory,existing,packageName(candidate.version,this.platform));
+        const file=downloadPath(directory,existing,candidate.name);
         const stat=await checkedDownloadFile(directory,file,{missing:true}).catch(()=>null);
         if(stat?.nlink===1n&&fingerprint(stat)===existing.identity){
           this.ready={...candidate,file};this.status='ready';this.error='';return;
@@ -420,9 +473,10 @@ export class Updates {
       const saved={key:candidate.key,version:candidate.version,revision:candidate.revision,name:candidate.name,
         sha256:candidate.sha256,platform:this.platform};
       if(candidate.buildId)Object.assign(saved,{buildId:candidate.buildId,channel:candidate.channel});
+      if(candidate.delta)Object.assign(saved,{deltaFrom:candidate.delta.from,fullSha256:candidate.full.sha256});
       const original=await checkedDownloadFile(directory,temporary),payloadIdentity=this.payloadIdentity(written);
       if(original.nlink!==1n||fingerprint(original)!==fingerprint(written))fail('更新下载临时文件已变化，已保留。');
-      let file=downloadPath(directory,saved,packageName(saved.version,this.platform));
+      let file=downloadPath(directory,saved,receiptName(saved,this.platform));
       this.store.setting('update-publishing',{saved,payloadIdentity});
       let linked=false;
       try{
@@ -436,7 +490,7 @@ export class Updates {
         await fs.mkdir(folder,{mode:0o700});
         saved.directoryIdentity=directoryIdentity(await checkedDownloadFile(directory,folder,{directory:true}));
         this.store.setting('update-publishing',{saved,payloadIdentity});
-        file=downloadPath(directory,saved,packageName(saved.version,this.platform));
+        file=downloadPath(directory,saved,receiptName(saved,this.platform));
         await fs.rename(temporary,file);
       }
       if(linked&&!await this.releasePartial(partial))fail('更新下载临时文件已变化，已保留。');
@@ -512,7 +566,7 @@ export class Updates {
       const pending=this.store.setting('update-publishing');
       if(stat.nlink!==2n||!pending||this.payloadIdentity(stat)!==pending.payloadIdentity)return false;
       releaseIdentity(pending.saved);
-      const dest=downloadPath(this.root,pending.saved,packageName(pending.saved.version,this.platform));
+      const dest=downloadPath(this.root,pending.saved,receiptName(pending.saved,this.platform));
       const published=await checkedDownloadFile(this.root,dest,{missing:true});
       if(!published||directoryIdentity(published)!==partial.identity)return false;
     }
@@ -539,7 +593,7 @@ export class Updates {
     let file;
     try{
       releaseIdentity(saved);
-      file=downloadPath(this.root,saved,packageName(saved.version,this.platform));
+      file=downloadPath(this.root,saved,receiptName(saved,this.platform));
     }catch{
       // An invalid intent proves no ownership of a file.
       this.store.setting('update-publishing',null);return;
@@ -615,13 +669,13 @@ export class Updates {
     for(const record of history){
       try{
         releaseIdentity(record);
-        const file=downloadPath(this.root,record,packageName(record.version,this.platform));
-        if((!record.platform||record.platform===this.platform)&&newerRelease(this.current,record))
+        const file=downloadPath(this.root,record,receiptName(record,this.platform));
+        if((!record.platform||record.platform===this.platform)&&(record.deltaFrom||newerRelease(this.current,record)))
           retired.push({record,file});
       }catch{ /* Retain records we cannot identify. */ }
     }
     // A missing or replaced file cannot serve as the one rollback copy.
-    const stable=retired.filter(({record})=>!isPrerelease(record.version)&&record.channel!=='beta')
+    const stable=retired.filter(({record})=>!record.deltaFrom&&!isPrerelease(record.version)&&record.channel!=='beta')
       .sort((a,b)=>newerRelease(a.record,b.record)?-1:newerRelease(b.record,a.record)?1:0);
     let rollback=null;
     for(const item of stable){
@@ -639,7 +693,7 @@ export class Updates {
       if(!this.downloadCleanupAllowed())return;
       const stillUnreferenced=()=>{
         const saved=this.store.setting('update-download');
-        return this.downloadCleanupAllowed()&&(!saved||item.file!==downloadPath(this.root,saved,packageName(saved.version,this.platform)));
+        return this.downloadCleanupAllowed()&&(!saved||item.file!==downloadPath(this.root,saved,receiptName(saved,this.platform)));
       };
       if(item.file===rollback?.file||item.preserve)continue;
       try{
@@ -660,7 +714,7 @@ export class Updates {
     const saved=this.store.setting('update-download');
     if(saved){
       releaseIdentity(saved);
-      const file=downloadPath(this.root,saved,packageName(saved.version,this.platform));
+      const file=downloadPath(this.root,saved,receiptName(saved,this.platform));
       if(!await removeDownload(this.root,file,saved,()=>!this.applying&&!this.store.setting('update-application')))
         fail('更新缓存文件已变化，已保留原文件。');
       this.store.setting('update-download',null);

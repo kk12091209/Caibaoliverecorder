@@ -103,6 +103,26 @@ python3 live-editor/scripts/create-macos-build-report.py "$out" "$qa"
 
 此入口自行枚举编辑器全部测试文件，运行完整核心单元测试项目并保存原始日志和 TRX。它分别解开 ZIP、只读挂载 DMG，对两份 App 核对逐文件清单、签名与运行时授权，比较包内源码和构建提交，并从已验收的 ZIP 启动窗口，确认页面和服务就绪、隔离路径正确以及退出后服务已关闭。验收完毕后从 `$qa/macos-build.json` 上传报告原件，保留同目录的测试及原生检查记录。
 
+## 可选的增量更新
+
+首次安装、修复、旧版升级器及没有匹配补丁的设备继续使用完整安装包。第一次带有增量升级器的构建仍需通过完整包安装。后续版本可按实际安装的构建编号选择一跳补丁。每个平台最多登记八个来源。补丁必须小于等于完整包的 85%，并且不超过 256 MiB。
+
+在原生构建机上准备已核对的、未运行过的两个发行目录和目标版本的完整包。Windows 使用 ZIP 解压后直接包含 `录播机.exe` 的目录，并使用 PowerShell 7 与现有固定版本的 Inno Setup 工具。Mac 使用从 DMG 复制出来的完整签名应用，保留文件权限。以下命令均从 `live-editor` 目录执行，参数中的目录应换成当次验收路径。
+
+```sh
+node scripts/create-update-delta.mjs win32-x64 OLD_DIR NEW_DIR FULL_SETUP.exe OUTPUT TOOLS_ROOT
+node scripts/create-update-delta.mjs darwin-arm64 OLD.app NEW.app FULL.dmg OUTPUT
+```
+
+生成器读取实际版本号，完整包文件名必须符合该版本的发布命名。Windows 先验证两个发布目录的清单和全部文件。发生变化的 FFmpeg 大文件可用少量区块重建，安装器会再次核对成品。Mac 在相邻空目录还原目标文件、目录和权限，完全验证后才交换应用。生成器拒绝的目标继续走全量流程。
+
+1. 在隔离安装中验证正常升级、占用拒绝、中途失败的旧版恢复、损坏包回退、数据保留和重启。比较升级结果和完整安装的目标文件。在签名前把通过验证的补丁登记到一份新的原生报告中。保留原报告，输出目录需预先建立。
+2. 运行 `node scripts/attach-update-deltas.mjs ORIGINAL/windows-build.json UPLOAD/windows-build.json OUTPUT/PATCH.delta.exe.json`。Mac 对应使用 `macos-build.json` 和 `.cbdelta.json`。同平台的其他来源描述文件可继续追加在参数末尾。工具会逐个读取同目录下的补丁并核对字节数和摘要。
+3. 按原流程将完整包、登记后的同名原生报告以及补丁本体放入同一 GitHub 发布草稿，补丁描述 JSON 仅供构建使用。根据这份草稿重新获取发布元数据，再走下面的清单生成和签名步骤。双端测试版还需生成 Mac 专用视图。转正式版应原样沿用测试版的全部附件和报告。未登记增量包时保持原流程。
+4. 客户端仅接受通过签名校验、匹配平台、起止构建和完整包摘要的增量包。补丁从当前仓库对应标签下载。补丁不存在、下载校验失败或基线不匹配时可转入原完整包下载通道。用户取消时停止下载。安装前检查失败后若重新下载了完整包，需用户重新确认安装。安装中失败会在下次启动后跳过该补丁。不要对正在录制或导出的实例强制结束进程。
+
+本地回归可运行 `node --test test/update-delta.test.js`。历史验收脚本 `scripts/test-windows-delta.ps1` 仅允许在一次性 GitHub Windows 托管环境执行。`scripts/test-delta-history.mjs` 用临时密钥签署演练清单并经回环 HTTP 下载，来源和目标限定为 0.5.0 测试版构建 1 和 2。Mac 在全新临时目录内生成补丁，把旧版副本命名为 `Recorder.app`。运行 `node scripts/test-delta-history.mjs OUTPUT NEW.app FULL.dmg fallback` 验证损坏回退，再去掉末尾的 `fallback` 参数执行真实替换并启动隔离副本。仅使用专门的测试目录，验收后退出该副本。
+
 ## 更新清单与版本号
 
 `live-editor/package.json` 的 `version` 是目标产品版本，`buildRevision` 是该版本的构建序号。自 0.4.3 起，同一序号绑定同一源码和两端原始安装包。修改源码或打包输入后递增序号并重新验证。已验收的同一构建转正时沿用原安装包和序号。流程见[开发规范](DEVELOPMENT.md)。

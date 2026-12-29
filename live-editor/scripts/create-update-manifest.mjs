@@ -5,6 +5,8 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isPrerelease, newerRelease, packageName, publicationTag } from '../server/updates.js';
+import { isDeepStrictEqual } from 'node:util';
+import { validDelta } from '../server/update-delta.js';
 import { readSignedManifest } from '../server/update-trust.js';
 
 function requireChecks(report, keys, platform) {
@@ -27,6 +29,28 @@ function uploadedReport(release, name) {
   if (matches.length !== 1 || asset.state !== 'uploaded' || !Number.isSafeInteger(asset.size) ||
       asset.size < 1 || !/^sha256:[a-f0-9]{64}$/.test(asset.digest)) throw new Error(`Missing uploaded native report: ${name}`);
   return {size:asset.size,sha256:asset.digest.slice(7)};
+}
+
+// Only include patches whose target, size and hash the native build report
+// AND the uploaded release agree on. Full packages remain mandatory.
+export function withDeltas(release,report,platform,full) {
+  const {deltas,version,buildRevision:revision,buildId}=report;
+  if(deltas===undefined)return full;
+  if(!buildId||!Array.isArray(deltas)||!deltas.length||deltas.length>8)
+    throw new Error('Invalid delta inventory.');
+  const seen=new Set();
+  for(const item of deltas){
+    if(!validDelta(item,platform,buildId,full)||seen.has(item.from))
+      throw new Error('Invalid or duplicated delta.');
+    const [base,build]=item.from.split('-r');
+    if(!newerRelease({version,revision,buildId},{version:base,revision:Number(build),buildId:item.from}))
+      throw new Error('Delta must target a newer build.');
+    seen.add(item.from);
+    const uploaded=uploadedReport(release,item.name);
+    if(uploaded.size!==item.size||uploaded.sha256!==item.sha256)
+      throw new Error('Uploaded delta differs from native report.');
+  }
+  return {...full,deltas};
 }
 
 function requireFullMacAcceptance(mac, sourceRevision) {
@@ -68,7 +92,7 @@ function macBetaManifest(release,mac,notes,preview) {
   const verified=mac.assets?.[name];
   if(size>512*1024*1024||verified?.bytes!==size||verified?.sha256!==sha256)
     throw new Error('Installer differs from the native build report: darwin-arm64');
-  return {schema:1,...identity,sourceRevision,notes,platforms:{'darwin-arm64':{name,size,sha256}},
+  return {schema:1,...identity,sourceRevision,notes,platforms:{'darwin-arm64':withDeltas(release,mac,'darwin-arm64',{name,size,sha256})},
     reports:{'macos-build.json':uploadedReport(release,'macos-build.json')}};
 }
 
@@ -109,7 +133,7 @@ export function createUpdateManifest(release, windows, mac, notes, preview, prev
       if(verified?.bytes!==asset.size||verified.sha256!==asset.digest.slice(7))
         throw new Error(`Installer differs from the native build report: ${name}`);
     }
-    platforms[platform]={name,size:asset.size,sha256:asset.digest.slice(7)};
+    platforms[platform]=withDeltas(release,report,platform,{name,size:asset.size,sha256:asset.digest.slice(7)});
   }
   // Keep the legacy wire field so installed 0.1.6 updaters accept this release.
   const reports=Object.fromEntries(reportNames.map(name=>[name,uploadedReport(release,name)]));
@@ -124,7 +148,7 @@ export function verifyPromotion(preview, stable, previewRelease) {
     throw new Error('The stable release must use the same tested build.');
   for(const platform of ['win32-x64','darwin-arm64']){
     const before=preview.platforms?.[platform],after=stable.platforms?.[platform];
-    if(!before||!after||before.name!==after.name||before.size!==after.size||before.sha256!==after.sha256)
+    if(!before||!after||before.name!==after.name||before.size!==after.size||before.sha256!==after.sha256||!isDeepStrictEqual(before.deltas,after.deltas))
       throw new Error(`Promotion changed the tested installer: ${platform}`);
   }
   // Older signed manifests identified only the installers. Recover the exact
