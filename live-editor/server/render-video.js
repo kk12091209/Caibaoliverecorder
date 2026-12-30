@@ -154,7 +154,7 @@ export async function renderSequence(pipeline, plan,source,parts,options={}) {
       if(timing?.onLiveFrames)timing.onLiveFrames(0,span.frames);
       return m.processExportVideo(['-copyts','-fflags','+genpts','-threads',simpleInput?'1':threads,...inputRate,...report,'-f','flv','-i','pipe:0',...filters,
         ...(options.assisted?.arguments??args),'-frames:v',String(span.frames),'-r',String(fps),...output],
-      {cwd:workDir,parallelAss,assTool,onFrame,input:input.open(options.signal),signal:options.signal,background:options.background,stage:'render'});
+      {cwd:workDir,parallelAss,assTool,onFrame,input:input.open(options.signal),signal:options.signal,background:options.background,stage:options.cleanRepair?'clean':'render'});
     };
     const render=options.assisted?encode(undefined,undefined,options.assisted.tool):renderAss(m,spec,encode);
     await render.catch(error=>{

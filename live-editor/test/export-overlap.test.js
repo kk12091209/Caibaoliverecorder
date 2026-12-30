@@ -81,7 +81,7 @@ test('two local MP4s preserve every packet through concurrent packaging, interru
   const render=async (mode,single=false)=>{
     let spare=0,started=0,cancellation;
     const cancelled=Promise.withResolvers(),complete=Promise.withResolvers(),mux=Promise.withResolvers();
-    const early=['overlap','cancel','reject'].includes(mode);
+    const early=['overlap','cancel','reject','mismatch'].includes(mode);
     // Force both orders without assuming the tiny clips take longer than
     // disk I/O. Keep the real copy and encoding processes concurrent.
     renderer.renderForegroundParts=async(plan,parts,dir,options)=>{
@@ -89,7 +89,16 @@ test('two local MP4s preserve every packet through concurrent packaging, interru
         const result=await draw(...args);
         if(early){
           assert.ok(await options.overlap.clean());
-          if(path.basename(args[4])==='part-5.mp4')await mux.promise;
+          if(path.basename(args[4])==='part-5.mp4'){
+            await mux.promise;
+            if(mode==='mismatch'){
+              // A late block has exactly the same pictures on a different MP4 clock.
+              const temp=path.join(dir,'clock.mp4');
+              exec(ffmpeg,'-i',args[4],'-map','0:v:0','-an','-c:v','copy','-video_track_timescale','90000','-movie_timescale','60000','-y',temp);
+              await fs.rename(temp,args[4]);
+              renderer.encodedInfo.delete(args[4]);
+            }
+          }
         }
         return result;
       };
@@ -135,11 +144,21 @@ test('two local MP4s preserve every packet through concurrent packaging, interru
     const data=JSON.parse(row.data);
     assert.equal(data.preparationFallback,undefined);
     assert.equal(started,6,'an optional packaging miss must never re-encode video');
+    if(mode==='mismatch'){
+      assert.equal(data.performance.prefixRestarted,true);
+      assert.equal(data.performance.remuxedBlocks,1);
+      assert.equal(data.performance.conflicts.count,1);
+      assert.equal(data.performance.conflicts.samples[0].block,6);
+      assert.deepEqual(data.performance.conflicts.samples[0].fields,['时间基']);
+      assert.equal(data.performance.blockFallback,undefined);
+      assert.equal(data.performance.compatibilityRepairs,undefined);
+      assert.equal(data.performance.route,'prepared-v9');
+    }
     if(mode==='reference')assert.equal(spare,0);
     else assert.ok(spare>0);
     assert.equal(!!data.performance.parallelMux,mode==='overlap',JSON.stringify(data.performance));
     if(single)assert.equal(!!data.performance.parallelAudio,mode==='overlap',JSON.stringify(data.performance));
-    else assert.equal(!!data.performance.parallelClean,['overlap','reject','late'].includes(mode));
+    else assert.equal(!!data.performance.parallelClean,['overlap','reject','late','mismatch'].includes(mode));
     assert.ok(!media.spareCopy);
     assert.equal(media.children.size,0);
     return (single?[row.file]:[row.file,data.output.danmakuFile]).map(packets);
@@ -149,7 +168,7 @@ test('two local MP4s preserve every packet through concurrent packaging, interru
   assert.equal(ordinary.length,faster.length);
   assert.equal(faster.findIndex((p,i)=>p!==ordinary[i]),-1);
   const expected=await render('reference');
-  for(const mode of ['overlap','pressure','reject','late']){
+  for(const mode of ['overlap','mismatch','pressure','reject','late']){
     const actual=await render(mode);
     for(let i=0;i<expected.length;i++){
       assert.equal(actual[i].length,expected[i].length);

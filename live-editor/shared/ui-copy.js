@@ -997,7 +997,7 @@ export const ui = Object.freeze({
     纯净版纯净版: "纯净版：",
     重试保存: "重试保存",
     更换保存位置更换保存位置: "更换保存位置…",
-    本次导出详情: ({elapsedMs,cacheRatio,cleanCopy,renderedSeconds,assistedSeconds}) => {
+    本次导出详情: ({elapsedMs,cacheRatio,cleanCopy,renderedSeconds,assistedSeconds,video,audio,cleanSeconds,cleanCause}) => {
       const seconds=Math.max(1,Math.round(elapsedMs/1000));
       const duration=elapsedMs<1000?'不到 1 秒':seconds>=60?Math.floor(seconds/60)+' 分 '+(seconds%60)+' 秒':seconds+' 秒';
       const text=[(elapsedMs<1000?'本次用时':'本次用时 ')+duration];
@@ -1010,6 +1010,11 @@ export const ui = Object.freeze({
       else if(cacheRatio>0&&cacheRatio<1)text.push('弹幕画面复用 '+Math.max(1,Math.min(99,Math.round(cacheRatio*100)))+'%');
       if(assistedSeconds>0)text.push('硬件与 CPU 协同编码');
       if(cleanCopy)text.push('纯净版直接封装');
+      else if(video==='encode')text.push(cleanCause?'纯净版重新编码（'+cleanCause+'）':'纯净版重新编码');
+      else if(video==='partial')text.push(cleanSeconds?'纯净版局部重画 '+Math.round(cleanSeconds*100)/100+' 秒':'纯净版局部重画');
+      if(audio==='copy')text.push('音频直接复用');
+      else if(audio==='encode')text.push('音频重新处理');
+      else if(audio==='none')text.push('无音轨');
       return text.join(' · ');
     },
     导出步骤可复用: (count) => "已暂存 " + count + " 个完成步骤，继续导出时会先校验并复用。",

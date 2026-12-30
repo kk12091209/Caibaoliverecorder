@@ -68,6 +68,7 @@ import { useClipMarkers } from './use-clip-markers.js';
 import CustomMessageEditor from './components/CustomMessageEditor.vue';
 import { usePreviewLayout } from './use-preview-layout.js';
 import { useMessageBrowser } from './use-message-browser.js';
+import ExportPlan from './components/ExportPlan.vue';
 import { useExportDialog } from './use-export-dialog.js';
 import { useSettingsNavigation } from './use-settings-navigation.js';
 import { MessageSquareText, Gift, MessagesSquare, CalendarDays, Link2, AudioLines, CircleCheck, Video, Radio, Film, Play, Pause, StepBack, StepForward, RotateCcw, Undo2, Settings, Plus, Minus, MoreHorizontal, Search, Trash2, Download, X, ChevronUp, ChevronDown, Check, AlertCircle, LoaderCircle, Target, Scissors, Pencil, Trophy, FolderOpen, Volume2, Volume1, VolumeX, Flag, Send, Expand, Shrink, Maximize, Minimize } from 'lucide-vue-next';
@@ -205,7 +206,7 @@ const {
   refreshLotteryDetail: () => refreshLotteryDetail(), tell, visibleMessages
 });
 const {
-  exportMode, exportGifts, exportSC, exportDirectory, savedExportDirectory, exportScope, exportTarget,
+  exportMode, exportForecast, exportGifts, exportSC, exportDirectory, savedExportDirectory, exportScope, exportTarget,
   exportRanges, exportExcluded, versionDescription, exportCategory, exportDuration, exportBlock,
   fullExportBlock, openExport, openFullExport, browseFolder, commitExportDirectory, openFolder, exportClip
 }=useExportDialog({
@@ -932,7 +933,7 @@ onBeforeUnmount(() => {
           <section v-if="myJobs.length" class="jobs-panel" tabindex="-1"><h2><Download :size="16"/>{{ ui.workbench.导出任务 }} <span class="panel-count">({{ myJobs.length }})</span></h2><div v-if="!myJobs.length" class="panel-empty">{{ ui.workbench.暂无导出任务 }}</div>
             <div v-for="job in myJobs" :key="job.id" class="job-row" tabindex="0" role="group" aria-haspopup="menu" :aria-label="ui.workbench.导出任务导出任务+jobDescription(job)" :data-job-id="job.id" :title="ui.workbench.右键管理导出任务" @contextmenu.prevent.stop="showJobContext($event,job)" @keydown.shift.f10.prevent.stop="showJobContext($event,job)" @keydown.context-menu.prevent.stop="showJobContext($event,job)">
               <div><LoaderCircle v-if="['running','queued','finalizing','saving','cancelling'].includes(job.status)" class="spin job-ok" :size="15"/><Check v-else-if="job.status==='done'" class="job-ok" :size="15"/><AlertCircle v-else class="job-bad" :size="15"/><span><template v-if="job.clipCount>1">{{ ui.workbench.选段 }} {{ job.clipIndex }}/{{ job.clipCount }} · </template>{{ jobStatusText(job) }}</span><small>{{ date(job.created) }}</small></div>
-              <progress v-if="job.status==='running'" :value="job.progress" max="1"/><p v-if="job.status==='running'" class="job-progress-text">{{ ui.workbench.处理进度 }} {{ Math.round(job.progress*100) }}%</p>
+              <progress v-if="job.status==='running'" :value="job.cleanPercent!=null?job.cleanPercent/100:job.progress" max="1"/><p v-if="job.status==='running'" class="job-progress-text">{{ job.phase ? job.phase+' · '+(job.cleanPercent!=null?'本阶段':'总进度') : ui.workbench.处理进度 }} {{ job.cleanPercent!=null?job.cleanPercent:Math.round(job.progress*100) }}%</p>
               <p v-if="job.status==='saving'" class="job-save-hint">{{ ui.workbench.成片已编码正在写入目标文件夹 }}</p><p v-else-if="job.status==='save_failed'&&job.canRetrySave" class="job-save-hint">{{ ui.workbench.成片已暂存重试保存无需重新编码 }}</p>
               <p v-if="job.error" class="job-error">{{ job.error }}</p><p v-if="jobRetryErrors[job.id]&&jobRetryErrors[job.id]!==job.error&&job.status==='save_failed'" class="job-error" role="alert">{{ jobRetryErrors[job.id] }}</p>
               <p v-if="job.status==='done'&&job.timing" class="job-save-hint">{{ ui.workbench.本次导出详情(job.timing) }}</p>
@@ -1136,7 +1137,7 @@ onBeforeUnmount(() => {
       :action-text="ui.credentials.前往Cookie设置" :dismiss-text="ui.credentials.我已知晓"
       :busy="cookieWarningBusy" :error="cookieWarningError" @acknowledge="acknowledgeCookieWarning"/>
     <UpdatePrompt :state="state.updates" :blocked="!!modal||!!sessionMenu||!!jobMenu||cacheWarningVisible||cookieWarningVisible" @changed="state.updates=$event" @started="tell($event,'success')" @manage="openUpdateSettings"/>
-    <div v-if="modal" class="modal-backdrop" @pointerdown.capture="modalBackdropClick.pointerDown" @pointermove.capture="modalBackdropClick.pointerMove" @pointerup.capture="modalBackdropClick.pointerUp" @pointercancel.capture="modalBackdropClick.reset" @click.self="dismissModalFromBackdrop"><section class="modal" :class="{'custom-modal':modal==='custom-message','danmaku-style-modal':modal==='danmaku-style'||modal==='gift-appearance','settings-modal':modal==='settings'}" :role="confirmation?'alertdialog':'dialog'" aria-modal="true" :aria-label="modalTitle"><button class="icon-button close-modal" :aria-label="ui.workbench.关闭窗口" :disabled="modalBusy" @click="closeModal"><X :size="20"/></button>
+    <div v-if="modal" class="modal-backdrop" @pointerdown.capture="modalBackdropClick.pointerDown" @pointermove.capture="modalBackdropClick.pointerMove" @pointerup.capture="modalBackdropClick.pointerUp" @pointercancel.capture="modalBackdropClick.reset" @click.self="dismissModalFromBackdrop"><section class="modal" :class="{'custom-modal':modal==='custom-message','danmaku-style-modal':modal==='danmaku-style'||modal==='gift-appearance','settings-modal':modal==='settings','export-modal':modal==='export'}" :role="confirmation?'alertdialog':'dialog'" aria-modal="true" :aria-label="modalTitle"><button class="icon-button close-modal" :aria-label="ui.workbench.关闭窗口" :disabled="modalBusy" @click="closeModal"><X :size="20"/></button>
       <template v-if="confirmation"><h2><Trash2 :size="22"/>{{ modalTitle }}</h2>
         <template v-if="modal==='remove-room'"><p>{{ ui.workbench.确认移除 }}{{ confirmTarget.name||ui.workbench.这位主播 }}{{ ui.workbench.的监控 }}</p><p>{{ ui.workbench.移除主播影响 }}</p></template>
         <template v-else-if="modal==='delete-job'">
@@ -1308,7 +1309,9 @@ onBeforeUnmount(() => {
           <label class="export-mode" :class="{chosen:exportMode==='clean'}"><input v-model="exportMode" type="radio" name="export-mode" value="clean"/><span><strong>{{ ui.workbench.纯净版本 }}</strong><small>{{ ui.workbench.无弹幕的MP4 }}</small></span></label>
           <label class="export-mode" :class="{chosen:exportMode==='danmaku'}"><input v-model="exportMode" type="radio" name="export-mode" value="danmaku"/><span><strong>{{ ui.workbench.弹幕版本 }}</strong><small>{{ ui.workbench.叠加弹幕的MP4 }}</small></span></label>
           <label class="export-mode" :class="{chosen:exportMode==='dual'}"><input v-model="exportMode" type="radio" name="export-mode" value="dual"/><span><strong>{{ ui.workbench.纯净弹幕双文件版本 }}</strong><small>{{ ui.workbench.分别生成两份MP4 }}</small></span></label>
-        </fieldset><label class="checkbox"><input v-model="exportGifts" type="checkbox" :disabled="exportMode==='clean'"/>{{ ui.workbench.本次弹幕版展示礼物 }}</label><label class="checkbox"><input v-model="exportSC" type="checkbox" :disabled="exportMode==='clean'"/>本次弹幕版展示醒目留言</label><p class="muted">{{ ui.workbench.导出礼物筛选说明 }}</p><p v-if="!exportBlock&&exportMode!=='clean'&&(exportScope==='full'||exportExcluded>0)" class="muted"><template v-if="exportScope==='full'">{{ ui.workbench.弹幕版沿用这份素材的弹幕排除设置 }}</template><template v-else>{{ ui.workbench.已排除的 }} {{ exportExcluded }} {{ ui.workbench.条弹幕不会进入弹幕版 }}</template></p><p v-if="exportBlock" class="inline-warning" role="alert">{{ exportBlock }}</p><button class="button primary wide" :disabled="modalBusy||saving||!!exportBlock" @click="exportClip"><LoaderCircle v-if="modalBusy" class="spin" :size="16"/>{{ ui.workbench.开始导出 }}</button></template>
+        </fieldset>
+        <ExportPlan :plan="exportForecast" :mode="exportMode" :scope="exportScope" :changed="exportMode!=='clean'&&(exportGifts!==!!state.giftStyle?.export||exportSC!==!!state.giftStyle?.scExport)"/>
+        <label class="checkbox"><input v-model="exportGifts" type="checkbox" :disabled="exportMode==='clean'"/>{{ ui.workbench.本次弹幕版展示礼物 }}</label><label class="checkbox"><input v-model="exportSC" type="checkbox" :disabled="exportMode==='clean'"/>本次弹幕版展示醒目留言</label><p class="muted">{{ ui.workbench.导出礼物筛选说明 }}</p><p v-if="!exportBlock&&exportMode!=='clean'&&(exportScope==='full'||exportExcluded>0)" class="muted"><template v-if="exportScope==='full'">{{ ui.workbench.弹幕版沿用这份素材的弹幕排除设置 }}</template><template v-else>{{ ui.workbench.已排除的 }} {{ exportExcluded }} {{ ui.workbench.条弹幕不会进入弹幕版 }}</template></p><p v-if="exportBlock" class="inline-warning" role="alert">{{ exportBlock }}</p><button class="button primary wide" :disabled="modalBusy||saving||!!exportBlock" @click="exportClip"><LoaderCircle v-if="modalBusy" class="spin" :size="16"/>{{ ui.workbench.开始导出 }}</button></template>
     </section></div>
   </div>
 </template>

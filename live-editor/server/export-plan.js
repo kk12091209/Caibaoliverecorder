@@ -1,11 +1,11 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {sourceStream,seekBase} from './ingest.js';
-import {canCopyFullSource} from './export-encoding.js';
-import {codecHeaderSignature,stableSourceRangeStatus} from './source-range-identity.js';
-import {cameraLayout} from '../shared/recording-style.js';
+import {cleanWindows} from './clean-windows.js';
+import {trackDecisions,sameOriginalVideo} from './source-tracks.js';
+import {stableSourceRangeStatus} from './source-range-identity.js';
 import {videoReadStart} from './render-sequence.js';
-import {hasLinkmicOverlay,isRadioStage} from '../shared/linkmic-labels.js';
+import {isRadioStage} from '../shared/linkmic-labels.js';
 import {CHORUS_SCENE} from '../shared/radio-layout.js';
 
 // Select by the saved wall clock. Only a proved media overlap can bridge a
@@ -123,7 +123,7 @@ export async function sourceExportPlan(media,job,sources,firstInfo) {
   // invalidate the original AAC track in an otherwise compatible full export.
   const keepUnspecifiedAspect=segments.some(segment=>segment.seamEnd)||job.linkmicEvents?.some(isRadioStage)===true;
   for(const segment of segments){
-    const {source,from,to}=segment;
+    const {source,from}=segment;
     const info=entries.length?await media.probeSource(source,from):firstInfo||await media.probeSource(source,from);
     const base=seekBase(media.store,source.id,from);
     const key=media.store.get('SELECT seq FROM keyframes WHERE source=? ORDER BY time LIMIT 1',source.id);
@@ -131,33 +131,15 @@ export async function sourceExportPlan(media,job,sources,firstInfo) {
     // Only a small verified startup offset is eligible; sourceStream also
     // checks that the first stored video packet is a random-access frame.
     const wholeFromSource=base>source.start+.001&&base-source.start<=.1&&key?.seq===0;
-    // A verified tail can be omitted without breaking decode dependencies.
-    // All other whole-source requirements (closed, compatible, starts at IDR) still apply.
-    const originalEnd=segment.seamEnd ? source.start+source.duration : to;
-    entries.push({...segment,info,base,wholeFromSource,whole:canCopyFullSource({scope:'full',ranges:[{start:from,end:originalEnd}]},[source],info,wholeFromSource?source.start:base,{keepUnspecifiedAspect})});
+    entries.push({...segment,info,base,wholeFromSource});
   }
-  let reason='';
-  if(job.scope!=='full'||job.ranges.length!==1)reason='精确剪辑沿用逐帧处理。';
-  else if(!entries.length||entries.some(e=>!e.whole))reason='来源不是完整、兼容且从首个关键帧开始的片段。';
-  if(!reason){
-    // A sample at the beginning cannot certify a later codec epoch. Require
-    // sealed header history and matching decoder configuration across sources.
-    let signature;
-    for(const entry of entries){
-      const rows=media.store.all('SELECT DISTINCT header FROM chunk_identities WHERE source=?',entry.source.id);
-      const headers=new Set(rows.map(row=>codecHeaderSignature(row.header)));
-      const current=JSON.stringify([entry.info.encodingSignature,entry.info.fps,...headers]);
-      if(headers.size>1||(entries.length>1||entry.wholeFromSource)&&(!entry.info.encodingSignature||!rows.length||headers.size!==1||signature&&current!==signature)){reason='来源的编码参数或编码头不一致，沿用完整编码。';break;}
-      signature=current;
-    }
-  }
-  const canCopyStreams=!reason;
-  if(!reason&&(job.linkmicEvents||[]).some(hasLinkmicOverlay))reason='需要把连麦标注绘入画面。';
-  if(!reason&&job.recordingStyle&&job.recordingStyle.cameraPosition!=='original'&&(job.cameraEvents||[]).some(e=>cameraLayout(e.layout)&&segments.some(s=>s.source.id===e.source&&s.from<e.end&&s.to>e.time)))reason='需要按录制样式调整独立摄像头。';
+  const decisions=trackDecisions(media.store,job,entries,{keepUnspecifiedAspect});
   // A clean re-encode uses one output clock across all selected sources.
   // A lower first rate would discard distinct frames after a reconnect.
   const cleanFps=entries.reduce((rate,entry)=>Math.max(rate,entry.info.fps),0);
-  return {entries,segments,cleanFps,duration:segments.reduce((sum,e)=>sum+e.to-e.from,0),canCopyStreams,canCopyOriginal:!reason,reason};
+  const plan={entries,segments,cleanFps,duration:segments.reduce((sum,e)=>sum+e.to-e.from,0),...decisions};
+  plan.cleanWindows=cleanWindows(media.store,job,plan);
+  return plan;
 }
 
 const concatPath=file=>path.resolve(file).replace(/\\/g,'/').replace(/'/g,"'\\''");
@@ -224,8 +206,9 @@ export function connectedClip(store,sources,segments,info) {
 
 // Independent reconnects still get separate containers, so a true media gap
 // does not turn into a fabricated sequence of frames.
-export async function copyOriginal(media,plan,workDir,name='final.mp4',spareSignal) {
-  if(!plan.canCopyOriginal)throw new Error('原画面复制条件未通过。');
+export async function copyOriginal(media,plan,workDir,name='final.mp4',spareSignal,{videoOnly=false}={}) {
+  if(videoOnly?!plan.separatePicture:!plan.canCopyOriginal)throw new Error('原画面复制条件未通过。');
+  const audioMap=videoOnly?['-an']:['-map','0:a:0?'];
   const groups=[],parts=[];let frames=0,signature;
   for(const entry of plan.entries){
     const group=groups.at(-1);
@@ -243,13 +226,14 @@ export async function copyOriginal(media,plan,workDir,name='final.mp4',spareSign
       // For a verified chain sourceStream enforces the exact per-track bounds.
       // Applying -t to these streams would drop retained B frames / final AAC.
       await media.process(['-fflags','+genpts','-threads','2','-f','flv','-i','pipe:0',...(exact?[]:['-t',String(duration)]),
-        '-map','0:v:0','-map','0:a:0?','-c','copy',...(single?['-movflags','+faststart']:[]),'-y',file],
+        '-map','0:v:0',...audioMap,'-c','copy',...(single?['-movflags','+faststart']:[]),'-y',file],
       {cwd:workDir,stage:'copy',input:copyInput(media.store,group,exact,observe),...(spareSignal?{signal:spareSignal,spareCopy:true}:{})});
       const info=await media.probe(path.join(workDir,file));
       const tolerance=Math.max(.1,((info.bFrames||0)+2)/entry.info.fps);
       if(info.codec!==entry.info.codec||info.width!==entry.info.width||info.height!==entry.info.height||info.fps!==entry.info.fps||
         (exact && info.sampleAspectRatio!==entry.info.sampleAspectRatio)||
-        info.audioStreams!==entry.info.audioStreams||!Number.isFinite(info.frames)||!Number.isFinite(info.duration)||
+        ((entry.preserveAspect||videoOnly)&&!sameOriginalVideo(info,entry.info))||
+        info.audioStreams!==(videoOnly?0:entry.info.audioStreams)||!Number.isFinite(info.frames)||!Number.isFinite(info.duration)||
         Math.abs(info.duration-duration)>tolerance||
         !info.encodingSignature||signature&&info.encodingSignature!==signature)throw new Error('原画面封装后的时长或编码信息不一致。');
       const part={file,duration};
@@ -276,7 +260,7 @@ export async function copyOriginal(media,plan,workDir,name='final.mp4',spareSign
         }
       }
       await fs.writeFile(path.join(workDir,'original-concat.txt'),'ffconcat version 1.0\n'+parts.map(p=>`file '${concatPath(path.join(workDir,p.file))}'\nduration ${p.duration}`).join('\n'));
-      await media.process(['-f','concat','-safe','0',...(exact?['-auto_convert','0']:[]),'-i','original-concat.txt','-map','0:v:0','-map','0:a:0?','-c','copy',
+      await media.process(['-f','concat','-safe','0',...(exact||videoOnly?['-auto_convert','0']:[]),'-i','original-concat.txt','-map','0:v:0',...audioMap,'-c','copy',
         ...(exact?[]:['-t',String(plan.duration)]),'-movflags','+faststart','-y',name],{cwd:workDir,stage:'mux'});
       const info=await media.probe(path.join(workDir,name));
       if(info.frames!==frames||!Number.isFinite(info.duration)||Math.abs(info.duration-muxDuration)>Math.max(.1,((info.bFrames||0)+2)/plan.entries[0].info.fps))throw new Error('多段原画面拼接后的帧数或时长不一致。');

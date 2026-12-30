@@ -1,3 +1,4 @@
+import { exportForecast } from './export-forecast.js';
 import { stopChild } from './child-stop.js';
 import fs from 'node:fs/promises';
 import { DanmakuFonts } from './danmaku-font.js';
@@ -126,6 +127,7 @@ export class Media {
     this.store.run("UPDATE jobs SET status='cancelled',error='' WHERE id=? AND status='cancelling'",id);
     return {ok:true,status:this.store.get('SELECT status FROM jobs WHERE id=?',id)?.status};
   }
+  exportForecast(id){return exportForecast(this,id);}
   exportJob(job) {
     if(this.exportOperations.has(job.id))throw new Error('这个导出任务正在执行。');
     const operation={job,controller:new AbortController(),done:null,started:performance.now(),stages:{}};

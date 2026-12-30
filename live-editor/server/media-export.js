@@ -7,6 +7,8 @@ import { softwareEncoder } from './export-encoding.js';
 import { CPU_EXPORT_ROUTE, CPU_CHECKPOINT_SECONDS } from './render-plan.js';
 import { restoreLinkmicEvents } from './export-linkmic-snapshot.js';
 import { avatarBudgetExceeded } from './linkmic-avatars.js';
+import { speedClass } from './export-forecast.js';
+import { recordPreparationFallback } from './export-metrics.js';
 import { mediaFailure } from './media-retry.js';
 import { GIFT_LAYOUT_VERSION } from '../shared/gifts.js';
 
@@ -81,7 +83,15 @@ export async function performExportJob(media, job) {
   const sourcePlan=await sourceExportPlan(media,job,sources,info);
   const copyClean=sourcePlan.canCopyOriginal;
   const operation=media.exportContext?.getStore();
-  if(operation){operation.duration=sourcePlan.duration;operation.hasAudio=sourcePlan.entries.some(e=>e.info.audioStreams>0);}
+  if(operation){
+    operation.duration=sourcePlan.duration;
+    operation.hasAudio=sourcePlan.entries.some(e=>e.info.audioStreams>0);
+    if(!copyClean&&job.mode!=='danmaku')operation.copyRestriction=sourcePlan.reason;
+    operation.audioRestriction=sourcePlan.audioIssue;
+    operation.headerChanges=sourcePlan.entries.reduce((n,e)=>n+(e.changes||0),0);
+    if(job.scope==='full'&&!job.processingRecovery&&!job.autoPost&&!media.isRecording?.())
+      operation.speedClass=speedClass(info,job.mode,media.exportAcceleration,job.danmakuStyle?.fps??60);
+  }
   if(job.scope==='full'&&job.mode!=='danmaku'){
     job.cleanStreamCopy=false;
     job.cleanStreamCopyEligible=copyClean;
@@ -126,21 +136,27 @@ export async function performExportJob(media, job) {
   const exportCpu=async(plan=sourcePlan)=>{
     job.output??=await media.reserveOutput(job,media.store.session(job.session),sources);
     Object.assign(job.output,{namingVersion:2,sidecars:false});
+    const started=performance.now();
     try {return await media.renderer.exportJob(job,encoder,plan,{cpuCheckpoints:true});}
     catch(error) {
       if(!requireRegular(error)&&![avatarBudgetExceeded,'EXPORT_OVERLAY_EXPRESSION','CAMERA_LAYOUT_COMPLEX'].includes(error.code))throw error;
       media.assertExportActive();
+      recordPreparationFallback(operation,error,started);
       return media.encodeJob(job,encoder,{first,info,copyClean,sourcePlan:plan});
     }
   };
   const immediateParallel=encoder.hardware&&(selectedDuration>=60||encoder.maxSessions===1&&job.mode==='dual'&&!copyClean);
   const prepareSelected = finished && media.selectedExportPreparation(job);
-  const prepared=!legacyGifts&&!legacyRecovery&&!cleanOnly&&finished&&(prepareSelected||immediateParallel||job.processingRecovery?.route==='prepared-v9'||await media.renderCache.hasReady(job.session));
+  const separate=job.mode!=='danmaku'&&(!media.isRecording?.()&&sourcePlan.cleanWindows||
+    sourcePlan.separatePicture&&!copyClean||!cleanOnly&&sourcePlan.entries[0]?.preserveAspect&&sourcePlan.entries[0].wholeFromSource);
+  const prepared=!legacyGifts&&!legacyRecovery&&finished&&(separate||job.processingRecovery?.route==='prepared-v9'||
+    !cleanOnly&&(prepareSelected||immediateParallel||await media.renderCache.hasReady(job.session)));
   // Keep existing prepared blocks when available. A cold CPU export gets its
   // regular foreground budget and persists each minute independently instead
   // of silently returning to a whole-source encode after a failed block.
   if(cpuCheckpointed()&&(job.processingRecovery?.route===CPU_EXPORT_ROUTE||!prepared&&!(copyClean&&cleanOnly)))return await exportCpu();
   if(prepared) {
+    const started=performance.now();
     try {
       job.output??=await media.reserveOutput(job,media.store.session(job.session),sources);
       Object.assign(job.output,{namingVersion:2,sidecars:false});
@@ -154,6 +170,7 @@ export async function performExportJob(media, job) {
          (!requireRegular(error)&&['action','temporary'].includes(mediaFailure(error))))throw error;
       // Missing, changed or incompatible cache is only an optimization miss.
       // A publication failure must keep its finished video and never re-encode.
+      recordPreparationFallback(operation,error,started);
       job.preparationFallback=error.message;
       if(encoder.hardware&&error.hardwareEncoderFailure)fallBackToSoftware();
     }
@@ -166,7 +183,7 @@ export async function performExportJob(media, job) {
     if(e.originalCopyFailure&&!e.savePending&&!media.closed){
       job.streamCopyFallback=true;job.cleanStreamCopy=false;job.cleanEncodingReason=e.message;
       encoder=await media.selectExportEncoder();recordEncoder();
-      const fallbackPlan={...sourcePlan,canCopyOriginal:false,canCopyStreams:false};
+      const fallbackPlan={...sourcePlan,canCopyOriginal:false,canCopyVideo:false,canCopyStreams:false};
       if(cpuCheckpointed())return await exportCpu(fallbackPlan);
       const withoutCopy={first,info,sourcePlan:fallbackPlan,disableStreamCopy:true};
       try{return await media.encodeJob(job,encoder,withoutCopy);}

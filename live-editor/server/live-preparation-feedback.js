@@ -78,7 +78,7 @@ export function openingTrial(opening,c,r,at,revision) {
     indexAt:w.advancedAt,writerAt:c.writerAdvancedAt,cpuAt:r.sampledAt};
 }
 
-export function verifiedOpening(token,at,duration,completed,pending) {
+export function verifiedTrial(token,at,duration,completed,pending) {
   return !token.pressure&&token.proof?.measured&&within(at-token.proof.checked,2000)&&
     at-token.startedAt>=8000&&duration<=20000&&completed===token.blockSeconds&&
     Number.isFinite(pending)&&pending>=0;
@@ -186,11 +186,11 @@ export class LivePreparationFeedback {
       this.baseAfter=at+[30000,90000,300000,900000][this.baseStrikes-1];
     }
   }
-  recoverOpening(){
+  recoverTrial(){
     this.reset();
     this.transientFailures=Math.max(0,this.transientFailures-1);
     this.shortRestStopped=true;
-    this.baseStrikes=1;this.baseWins=0;
+    this.baseStrikes=Math.max(1,this.baseStrikes);this.baseWins=0;
   }
   pace(normal,catchUp,startupTrial=false){
     if(this.baseStrikes||startupTrial)return adjustPace(normal,'slower');

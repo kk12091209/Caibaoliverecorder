@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { sameOriginalVideo } from './source-tracks.js';
 import { sourceStream } from './source-stream.js';
 import { frontIndexBytes, preparedVideoClock } from './export-encoding.js';
 import { mediaFailure } from './media-retry.js';
@@ -11,7 +12,7 @@ const step='prepared-pair-v1';
 async function checkPair(media,dir,entry,first,fps,duration,reorder){
   const names=['final.mp4','final-danmaku.mp4'].map(file=>path.join(dir,file));
   const clean=await media.probe(names[0]),overlay=await media.probe(names[1]),raw=entry.info;
-  if(!clean.encodingSignature||clean.codec!==raw.codec||clean.width!==raw.width||clean.height!==raw.height||
+  if((entry.preserveAspect&&!sameOriginalVideo(clean,raw))||!clean.encodingSignature||clean.codec!==raw.codec||clean.width!==raw.width||clean.height!==raw.height||
     clean.fps!==raw.fps||clean.videoStreams!==1||clean.audioStreams!==raw.audioStreams||!Number.isFinite(clean.frames)||
     !Number.isFinite(clean.duration)||Math.abs(clean.duration-(entry.to-entry.from))>Math.max(.1,2/raw.fps)||
     overlay.encodingSignature!==first.encodingSignature||overlay.audioStreams!==raw.audioStreams||

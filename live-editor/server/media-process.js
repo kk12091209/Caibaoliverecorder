@@ -186,7 +186,30 @@ function runProbe(media,file,{signal,background=false,kind='video'},register){
     const timeout=mediaDeadline(media,15000,late=>{timedOut=true;lateDeadline=late;stopChild(child);});
     timeout.refresh();
     child.once('error',e=>{spawnError=e;});
-    child.once('close', code => { timeout.stop();media.children.delete(child);media.backgroundChildren.delete(child);signal?.removeEventListener('abort',abort);if(signal?.aborted)return reject(Object.assign(new Error('处理已取消。'),{name:'AbortError'}));if(oversized)return reject(new Error('媒体索引超过安全读取范围。'));if(timedOut)return reject(Object.assign(new Error('读取视频信息超时，请检查素材文件是否可正常访问。'),{code:'MEDIA_STALLED',lateDeadline}));if(spawnError)return reject(new Error(`无法启动视频信息读取工具：${spawnError.message}`));if(code)return reject(new Error(`读取视频信息失败：${log.trim()||'工具退出码 '+code}`));try {const data=JSON.parse(output);if(kind==='packets')resolve(data.packets);else if(kind==='audio'){const audio=data.streams?.filter(s=>s.codec_type==='audio');if(audio?.length!==1)throw new Error('需要一条完整音轨。');resolve(audio[0]);}else resolve(videoMetadata(data.streams));}catch(e){reject(e);} });
+    child.once('close',code=>{
+      timeout.stop();
+      media.children.delete(child);media.backgroundChildren.delete(child);
+      signal?.removeEventListener('abort',abort);
+      if(signal?.aborted)return reject(Object.assign(new Error('处理已取消。'),{name:'AbortError'}));
+      if(oversized)return reject(new Error('媒体索引超过安全读取范围。'));
+      if(timedOut)return reject(Object.assign(new Error('读取视频信息超时，请检查素材文件是否可正常访问。'),{code:'MEDIA_STALLED',lateDeadline}));
+      if(spawnError)return reject(new Error('无法启动视频信息读取工具：'+spawnError.message));
+      if(code){
+        const error=new Error('读取视频信息失败：'+(log.trim()||'工具退出码 '+code));
+        if(kind==='video'&&/Invalid data found when processing input|moov atom not found/i.test(log))error.code='INVALID_VIDEO_PART';
+        return reject(error);
+      }
+      try{
+        const data=JSON.parse(output);
+        if(kind==='packets')return resolve(data.packets);
+        if(kind==='audio'){
+          const audio=data.streams?.filter(s=>s.codec_type==='audio');
+          if(audio?.length!==1)throw new Error('需要一条完整音轨。');
+          return resolve(audio[0]);
+        }
+        resolve(videoMetadata(data.streams));
+      }catch(error){reject(error);}
+    });
   });
 }
 

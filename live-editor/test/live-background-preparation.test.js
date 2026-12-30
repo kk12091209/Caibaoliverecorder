@@ -667,6 +667,49 @@ test('only a published, complete startup trial can restore the same live prepara
   }
 });
 
+test('the live scheduler only releases a loop stop after a real low-rate render, never a cache hit',async t=>{
+  for(const render of [true,false]){
+    const {scheduler,state,store}=await fixture(t,{selected:false});
+    const log=[];store.diagnostics={record:(_event,s)=>log.push(s)};
+    const now=()=>state.now;
+    const policy=scheduler.livePolicy=new LivePreparationPolicy({now,resources:async()=>({
+      supported:true,source:'windows-native',cores:8,totalMemoryBytes:16*1024**3,
+      availableMemoryBytes:6*1024**3,acPower:true,lowPowerMode:false,cpuUsage:.15,
+      sampledAt:Math.floor(now()/10000)*10000})});
+    await scheduler.setLiveFullWhenEmpty(true);
+    const writerSource=store.sources('live')[0].id;
+    const update=(second,delay=21)=>{
+      state.now=100000+second*1000;
+      Object.assign(state.context,{writerSource,recordingState:'healthy',recordingWriteHealthy:true,
+        sourceSeconds:second,sourceReady:second>=120,loopDelayMs:delay,indexPending:false,ingestLagMs:0,
+        writeLatencyMs:4,indexWriteLatencyMs:9,writerAdvancedAt:now()-80,writerCheckedAt:now()});
+    };
+    for(let i=1;i<401;i++){
+      update(i,[16,29,41].includes(i)?550:21);
+      await scheduler.tick();
+    }
+    assert.equal(state.calls.length,0);assert.equal(policy.state('run').disabled,true);
+    const block=deferred();
+    state.prepare=async(_id,{live})=>{
+      assert.equal(live.pace.mode,'hardware');assert.equal(live.pace.readRate,2);
+      assert.equal(live.catchUp,undefined);assert.equal(live.blockSeconds,30);
+      return block.promise;
+    };
+    update(401);const pending=[scheduler.tick()];
+    await until(()=>state.calls.length);
+    for(let i=402;i<=417;i++){
+      update(i);pending.push(scheduler.tick());await turn();
+    }
+    block.resolve({done:false,preparedSeconds:30,totalSeconds:300,completedSeconds:30,
+      pendingSeconds:270,performance:{stages:render?{render:{count:1}}:{probe:{count:1}}}});
+    await Promise.all(pending);
+    assert.equal(state.calls.length,1);assert.equal(policy.state('run').disabled,!render);
+    store.run("UPDATE sessions SET status='finishing' WHERE id='live'");state.busy='indexing';
+    await scheduler.tick();
+    assert.equal(log.filter(line=>line.includes(render?'主线程恢复后低速试跑通过':'主线程恢复后试跑未通过')).length,1);
+  }
+});
+
 test('a reduced hardware block updates live progress once and never double counts a shared rest or cache hit',async t=>{
   const {scheduler,state,store,policy}=await fixture(t,{selected:false}),log=[];
   store.diagnostics={record:(_event,message)=>log.push(message)};

@@ -23,20 +23,31 @@ export function videoGeometryFilter(info, width, height) {
   return `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1`;
 }
 
-export function canCopyFullSource(job, sources, info, base, {keepUnspecifiedAspect=false}={}) {
-  if (job.scope !== 'full' || sources.length !== 1 || job.ranges?.length !== 1) return false;
-  const source = sources[0], range = job.ranges[0];
-  return source.closed === 2 && Math.abs(range.start - source.start) < .001 &&
-    Math.abs(range.end - source.start - source.duration) < .001 && Math.abs(base - range.start) < .001 &&
-    info.metadataVersion >= 2 && info.codec === 'h264' && info.pixelFormat === 'yuv420p' &&
-    info.videoStreams === 1 && info.audioStreams <= 1 && (info.audioStreams === 0 || info.audioCodec === 'aac') &&
-    info.width % 2 === 0 && info.height % 2 === 0 && (info.sampleAspectRatio === '1:1' || keepUnspecifiedAspect && info.sampleAspectRatio == null);
+// One decision for the copy path and its diagnostic. Only fixed descriptions
+// leave this function. Never include a stream header, user data or path.
+export function fullCopyIssue(job,sources,info,base,{keepUnspecifiedAspect=false,videoOnly=false}={}) {
+  if(job.scope!=='full'||sources.length!==1||job.ranges?.length!==1)return '精确剪辑或多个选段';
+  const source=sources[0],range=job.ranges[0];
+  if(source.closed!==2||!(Math.abs(range.start-source.start)<.001&&Math.abs(range.end-source.start-source.duration)<.001))
+    return '来源未封口或范围不完整';
+  if(!(Math.abs(base-range.start)<.001))return '首帧与关键帧未对齐';
+  if(!(info.metadataVersion>=2))return '来源探测信息不完整';
+  if(info.codec!=='h264'||info.pixelFormat!=='yuv420p')return '视频编码或像素格式不支持直封';
+  if(info.videoStreams!==1||!videoOnly&&!(info.audioStreams<=1&&(info.audioStreams===0||info.audioCodec==='aac')))
+    return '音视频轨数量或音频编码不支持直封';
+  if(!(info.width%2===0&&info.height%2===0))return '画面尺寸不符合直封条件';
+  if(info.sampleAspectRatio!=='1:1'&&!(keepUnspecifiedAspect&&info.sampleAspectRatio==null))return '像素宽高比不符合直封条件';
+  return '';
+}
+
+export function canCopyFullSource(...args) {
+  return !fullCopyIssue(...args);
 }
 
 export function videoMetadata(streams) {
   const videos = streams.filter(s => s.codec_type === 'video'), audio = streams.filter(s => s.codec_type === 'audio');
   const video = videos[0];
-  if (!video?.width || !video?.height) throw new Error('素材中没有可识别的视频画面。');
+  if (!video?.width || !video?.height) throw Object.assign(new Error('素材中没有可识别的视频画面。'),{code:'INVALID_VIDEO_PART'});
   const [a, b] = (video.r_frame_rate || '30/1').split('/').map(Number);
   const result = { metadataVersion: 2, width: video.width, height: video.height,
     fps: b && a / b > 0 ? a / b : 30, codec: video.codec_name,

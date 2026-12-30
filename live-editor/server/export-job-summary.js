@@ -28,7 +28,23 @@ function detailsFrom(id, data) {
         THEN json_array(json_extract(document,'$.performance.elapsedMs'),
           json_extract(document,'$.performance.cacheRatio'),json_extract(document,'$.cleanStreamCopy'),
           CASE WHEN json_extract(document,'$.performance.patchCount')>0 THEN json_extract(document,'$.renderedVideoSeconds') END,
-          json_extract(document,'$.performance.assistedSeconds')) END,
+          json_extract(document,'$.performance.assistedSeconds'),
+          CASE json_extract(document,'$.performance.clean') WHEN '直接封装' THEN 'copy' WHEN '重编码' THEN 'encode'
+            WHEN '局部重编码' THEN 'partial' WHEN '无' THEN 'none' END,
+          CASE json_extract(document,'$.performance.audio') WHEN '直接复用' THEN 'copy'
+            WHEN '处理音轨' THEN 'encode' WHEN '无' THEN 'none' END,
+          json_extract(document,'$.performance.cleanRenderedSeconds'),
+          json_extract(document,'$.performance.durationSeconds'),
+          substr(json_extract(document,'$.performance.speedClass'),1,96),
+          CASE
+            WHEN json_extract(document,'$.performance.cleanWindowMiss')=1 THEN '局部拼接校验未通过'
+            WHEN json_extract(document,'$.streamCopyFallback')=1 THEN '原片复制未通过校验'
+            WHEN json_extract(document,'$.performance.cleanReason') LIKE '%像素宽高比%' THEN '需要调整像素宽高比'
+            WHEN json_extract(document,'$.performance.cleanReason') LIKE '%编码头%' THEN '编码参数发生变化'
+            WHEN json_extract(document,'$.performance.cleanReason') LIKE '%连麦标注%' THEN '需要绘制连麦标注'
+            WHEN json_extract(document,'$.performance.cleanReason') LIKE '%摄像头%' THEN '需要调整摄像头布局'
+            WHEN json_extract(document,'$.performance.cleanReason') LIKE '%关键帧%' THEN '首帧与关键帧未对齐'
+          END) END,
       'outputRoot', document -> '$.outputRoot'
     ) END FROM (
       WITH parsed AS MATERIALIZED (
@@ -45,7 +61,7 @@ export function installExportJobSummaries(db) {
   // payloads again. Old summaries remain valid and gain timing on their next write.
   const legacy=db.prepare(`SELECT 1 FROM sqlite_master WHERE type='trigger'
     AND name IN ('export_job_summary_insert','export_job_summary_update')
-    AND instr(sql,'$.performance.patchCount')=0 LIMIT 1`).get();
+    AND instr(sql,'$.performance.cleanWindowMiss')=0 LIMIT 1`).get();
   if(legacy)db.exec('DROP TRIGGER IF EXISTS export_job_summary_insert; DROP TRIGGER IF EXISTS export_job_summary_update;');
   // A covering index also avoids reading overflow pages of the large data
   // column just to reach small fields near the end of the original row.
@@ -93,6 +109,10 @@ export function jobSummaries(store, rows) {
     return {
       ...job,...(completed?{timing:{elapsedMs:timing[0],cacheRatio:Number.isFinite(timing[1])?timing[1]:null,cleanCopy:timing[2]===1,
         ...(Number.isFinite(timing[3])&&timing[3]>0?{renderedSeconds:timing[3]}:{}),
+        ...(['encode','partial','copy','none'].includes(timing[5])?{video:timing[5]}:{}),
+        ...(['encode','copy','none'].includes(timing[6])?{audio:timing[6]}:{}),
+        ...(timing[5]==='encode'&&timing[10]?{cleanCause:timing[10]}:{}),
+        ...(timing[5]==='partial'&&Number.isFinite(timing[7])&&timing[7]>0?{cleanSeconds:timing[7]}:{}),
         ...(Number.isFinite(timing[4])&&timing[4]>0?{assistedSeconds:timing[4]}:{})}}:{}),
       ...(details.autoPost ? {autoPostExport:true} : {}), scope:scope||'clips', clipIndex:clipIndex??undefined,
       clipCount:clipCount??undefined, danmaku_file:exportedJobFile({...job,data:details},'danmaku')||'',

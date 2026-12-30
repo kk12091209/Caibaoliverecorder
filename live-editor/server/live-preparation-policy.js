@@ -1,8 +1,9 @@
 import { GiB, limitedLiveDevice, liveSystemResources, measuredLoad, minimumLiveMemory, smallLiveDevice, warmHardwareWait } from './live-system-resources.js';
+import { noteLoopIncident, loopTrial, observeLoopTrial } from './live-loop-recovery.js';
 import { LiveHardwarePacing } from './live-hardware-pacing.js';
 import { liveBlockSeconds } from './render-live-state.js';
 import { catchUpPressure, LivePreparationFeedback, observeSoftwareBlock,
-  openingPressure, openingTrial, verifiedOpening } from './live-preparation-feedback.js';
+  openingPressure, openingTrial, verifiedTrial } from './live-preparation-feedback.js';
 
 // Only a separate recorder clock can prove that the original stream kept
 // advancing while the editor and the index were briefly slow together.
@@ -36,7 +37,8 @@ export class LivePreparationPolicy {
     return this.history.reduce((sum,interval)=>sum+Math.max(0,Math.min(at,interval.end)-Math.max(at-this.windowMs,interval.start)),0)+
       (this.active?Math.max(0,at-Math.max(at-this.windowMs,this.active.startedAt)):0);
   }
-  fault(state,reason,at) {
+  fault(state,reason,at,context) {
+    noteLoopIncident(state,reason,context);
     state.foregroundStall=null;
     state.healthySince=null;
     if(state.fault)return;
@@ -48,7 +50,8 @@ export class LivePreparationPolicy {
     const revision=++this.evaluation,at=this.now(),identity=String(context.recordingIdentity||context.sessionId||'');
     this.grant=null;
     const result=(reason,{allowed=false,urgent=false,retryAfterMs=null}={})=>{
-      if(urgent&&this.active?.startupTrial)this.active.proof=null;
+      if(this.active?.loopTrial&&reason!=='already-processing')urgent=true;
+      if(urgent&&(this.active?.startupTrial||this.active?.loopTrial))this.active.proof=null;
       return {allowed,reason,urgent,retryAfterMs,tailSeconds:this.tailSeconds,
         budgetMs:this.active?.budgetMs??this.budgetMs,usedMs:this.used(this.now())};
     };
@@ -78,7 +81,7 @@ export class LivePreparationPolicy {
       if(this.active)this.active.safetyStop=true;
       if(this.active?.catchUp)this.active.pressure=true;
       state.opening=this.adaptive&&!this.active?openingPressure(state,context,reason,at,this.tailSeconds):null;
-      this.fault(state,reason,this.now());
+      this.fault(state,reason,this.now(),context);
       if(state.disabled&&!state.opening)return {...result('disabled-for-recording',{urgent:true}),disabledBy:state.disabledBy};
       return result(reason,{urgent:true,retryAfterMs:Math.max(0,state.cooldownUntil-this.now())});
     };
@@ -240,19 +243,29 @@ export class LivePreparationPolicy {
       return pause('cpu-busy',false);
     }
     state.fault=null;
-    let restart=null;
+    let restart=null,trial=null;
     if(state.disabled){
+      if(this.active?.loopTrial){
+        if(!observeLoopTrial(this.active,context,resource,checked)||checked-this.active.startedAt>=20000)
+          return pause('disabled-for-recording');
+        return result('already-processing',{retryAfterMs:1000});
+      }
       if(this.active?.startupTrial){
         observeSoftwareBlock(this.active,context,resource,checked);
         if(!this.active.proof||checked-this.active.startedAt>=20000)return pause('disabled-for-recording');
         return result('already-processing',{retryAfterMs:1000});
       }
-      if(!state.opening||state.failures!==3||!software)
+      const recovery=this.adaptive&&!state.loopTried&&state.loopRecovery;
+      const opening=software&&state.opening;
+      if(state.failures!==3||(!opening&&!recovery))
         return {...result('disabled-for-recording',{urgent:!!this.active}),disabledBy:state.disabledBy};
-      if(checked>=state.cooldownUntil)restart=openingTrial(state.opening,context,resource,checked,revision);
-      if(!restart)return {...result('recovery-cooldown',{retryAfterMs:Math.max(1000,state.cooldownUntil-checked)}),
+      if(checked>=state.cooldownUntil){
+        if(recovery)trial=loopTrial(recovery,context,resource,checked,revision,software);
+        else restart=openingTrial(opening,context,resource,checked,revision);
+      }
+      if(!restart&&!trial)return {...result('recovery-cooldown',{retryAfterMs:Math.max(1000,state.cooldownUntil-checked)}),
         disabledBy:state.disabledBy};
-      state.healthySince=state.opening.window.quiet;
+      state.healthySince=trial?recovery.window.start:opening.window.quiet;
     }
     if(checked<state.cooldownUntil){state.healthySince=null;return result('recovery-cooldown',{retryAfterMs:state.cooldownUntil-checked});}
     if(state.healthySince===null){state.healthySince=checked;feedback.reset();}
@@ -277,11 +290,11 @@ export class LivePreparationPolicy {
       return result('source-not-ready',{retryAfterMs:1000});
     const last=this.history.at(-1);
     // Step back through the normal rate before returning to 6x.
-    const catchUp=!tempered&&!restart&&!(warm&&last?.tempered)&&this.adaptive&&feedback.canCatchUp(context,resource,checked,{software,small});
+    const catchUp=!tempered&&!restart&&!trial&&!(warm&&last?.tempered)&&this.adaptive&&feedback.canCatchUp(context,resource,checked,{software,small});
     // Neither the last nor the next grant can borrow a larger allowance
     // from its neighbour. A shrinking backlog or rising load reinstates
     // the longer rest before the next block, even after a fast success.
-    const proof=restart||(catchUp&&software?feedback.softwareTrial(context,resource,checked):null);
+    const proof=trial||restart||(catchUp&&software?feedback.softwareTrial(context,resource,checked):null);
     const standard=catchUp?(small?20000:software||warm?22000:24000):this.budgetMs;
     const budgetMs=standard+(proof?.bonus||tempered?.bonus||0);
     const used=this.used(checked);
@@ -291,10 +304,12 @@ export class LivePreparationPolicy {
       const windowWait=used>=budgetMs?Math.max(1000,(this.history[0]?.start??checked)+this.windowMs-checked+1000):0;
       return {...result('work-budget',{retryAfterMs:Math.max(1000,notBefore-checked,windowWait)}),budgetMs};
     }
-    const selected=tempered?{...pace,readRate:tempered.readRate}:feedback.pace(pace,catchUp,!!restart);
+    const damped=!software&&(trial||state.loopTried&&feedback.baseStrikes);
+    const selected=damped?{mode:'hardware',readRate:2,maxPixels:1920*1080}:
+      tempered?{...pace,readRate:tempered.readRate}:feedback.pace(pace,catchUp,!!restart||!!trial);
     const shortened=!!proof?.bonus;
     this.grant={identity,at:writerAt,writerSource:context.writerSource,notBefore,blockSeconds,budgetMs,catchUp,small,
-      thermal:resource.thermal,proof,shortened,startupTrial:!!restart,tempered,startSeconds:context.sourceSeconds};
+      thermal:resource.thermal,proof,shortened,startupTrial:!!restart,loopTrial:!!trial,tempered,startSeconds:context.sourceSeconds};
     return {...result('ready',{allowed:true,retryAfterMs:0}),blockSeconds,budgetMs,
       ...(catchUp?{catchUp:true}:{}),...(tempered?{tempered:true}:{}),...(selected?{pace:selected}:{})};
   }
@@ -303,10 +318,12 @@ export class LivePreparationPolicy {
     if(this.active||!grant||grant.identity!==identity||at<grant.at||at-grant.at>1000||
       at<grant.notBefore||this.used(at)>=grant.budgetMs)return null;
     if(grant.tempered&&at>grant.tempered.expires)return null;
+    if(grant.loopTrial&&at>grant.proof.expires)return null;
     if((grant.shortened||grant.startupTrial)&&
        (at-grant.proof.writerAt>1000||at-grant.proof.indexAt>3000||at-grant.proof.cpuAt>12000))return null;
     const state=this.state(identity);
     state.attempted=true;state.opening=null;
+    if(grant.loopTrial){state.loopTried=true;state.loopRecovery=false;}
     const token={...grant,startedAt:at};this.active=token;this.grant=null;return token;
   }
   finish(token,{outcome='success',elapsedMs,completedSeconds,pendingSeconds}={}) {
@@ -319,13 +336,13 @@ export class LivePreparationPolicy {
     this.nextStartAt=Math.max(this.nextStartAt,at,token.startedAt+duration*this.windowMs/this.budgetMs);
     const state=this.state(token.identity);
     state.hardware.finish(token,at,outcome,completedSeconds,pendingSeconds,duration);
-    if(token.startupTrial){
+    if(token.startupTrial||token.loopTrial){
       // The stop stays latched during the trial. Only one whole published
-      // block can retire a single opening incident. No shortened rests.
+      // block can retire one incident. No shortened rests.
       if(outcome==='success'&&state.disabled&&state.failures===3&&!state.fault&&
-         verifiedOpening(token,at,duration,completedSeconds,pendingSeconds)){
+         verifiedTrial(token,at,duration,completedSeconds,pendingSeconds)){
         state.disabled=false;state.disabledBy=null;state.failures--;state.healthySince=null;
-        state.feedback.recoverOpening();token.recovered=true;
+        state.feedback.recoverTrial();token.recovered=true;
       }
       this.nextCatchUpAt=this.nextStartAt;this.used(at);return true;
     }

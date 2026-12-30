@@ -72,6 +72,11 @@ export async function foregroundParts(pipeline, plan,segments,leases,prepareSele
 export async function renderForegroundParts(pipeline, plan,parts,workDir,{onProgress,checkpoint,overlap}={}) {
   const prepared=parts.map((part,index)=>({...part,file:part.file||path.join(workDir,`part-${index}${plan.cleanVideo?'-danmaku':''}.mp4`),duration:frameSpan(part.from,part.to,plan.profile?.fps).duration}));
   const missing=prepared.filter(part=>!part.cached),cachedDuration=prepared.filter(part=>part.cached).reduce((sum,part)=>sum+part.duration,0),completedParts=new Set();
+  const operation=pipeline.media.exportContext?.getStore();
+  if(operation&&!plan.cleanVideo&&!operation.foregroundBlocks){
+    operation.cachedInputSeconds=cachedDuration;
+    operation.foregroundBlocks=prepared.length;
+  }
   const capacity=await foregroundRenderConcurrency(plan,missing,{recording:pipeline.media.isRecording?.()===true,
     resources:pipeline.media.idlePolicy?.resources,power:plan.power});
   const assist=capacity>=2?plan.assist:null;
@@ -211,8 +216,8 @@ export async function renderForegroundParts(pipeline, plan,parts,workDir,{onProg
       reusedSeconds:prepared.reduce((sum,p)=>sum+(p.patch?.reusedSeconds??(p.cached||p.reusedSlice?p.duration:0)),0),
       renderedSeconds:prepared.reduce((sum,p)=>sum+(p.patch?.renderedSeconds??(p.cached||p.reusedSlice?0:p.duration)),0)};
   };
-  const cannotRetry=error=>pipeline.media.closed||error?.name==='AbortError'||
-    ['PREP_INCOMPATIBLE','EXPORT_CANCELLED','PREP_CANCELLED','ABORT_ERR','EXPORT_OVERLAY_EXPRESSION','CAMERA_LAYOUT_COMPLEX',avatarBudgetExceeded].includes(error?.code)||['action','temporary'].includes(mediaFailure(error));
+  const cannotRetry=error=>pipeline.media.closed||error?.name==='AbortError'||error?.savePending||error?.automaticYield||
+    ['PREP_INCOMPATIBLE','MEDIA_STALLED','EXPORT_CANCELLED','PREP_CANCELLED','ABORT_ERR','EXPORT_OVERLAY_EXPRESSION','CAMERA_LAYOUT_COMPLEX',avatarBudgetExceeded].includes(error?.code)||['action','temporary'].includes(mediaFailure(error));
   const attempt=capacity=>pipeline.media.withForegroundBatch?pipeline.media.withForegroundBatch(capacity,()=>renderAttempt(capacity)):renderAttempt(capacity);
   try{return {...result(await attempt(concurrency)),workers:concurrency};}
   catch(error) {

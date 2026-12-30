@@ -80,14 +80,22 @@ export function workbenchLibrary(store, recorder) {
   };
 }
 
-export function workbenchSnapshot({store,recorder,diagnostics,updates,preparation,deletingSessions,root,settingsSnapshot,cleanupBusyReason,
+export function workbenchSnapshot({store,recorder,media,diagnostics,updates,preparation,deletingSessions,root,settingsSnapshot,cleanupBusyReason,
   credentialWarnings,library=workbenchLibrary(store,recorder),summary=false}) {
   const following = recorder.douyin.following.describeTargets(!summary);
   const anchors = recorder.anchorsFor(following);
   const materials = library();
+  // Include transient stage progress without rewriting job snapshots or
+  // mutating the cached library on every encoder frame.
+  const jobs=media?.exportOperations?.size?materials.jobs.map(job=>{
+    const op=media.exportOperations.get(job.id);
+    if(job.status!=='running'||!op?.renderPhase||op.route==='regular-v1')return job;
+    return {...job,phase:op.renderPhase,...(op.renderPhase==='纯净版编码'&&Number.isFinite(op.cleanPercent)?
+      {cleanPercent:op.cleanPercent}:{})};
+  }):materials.jobs;
   return {
     credentialWarnings, recovery:{...store.recovery,isolatedRecords:store.recoveryCount},
-    diagnostics:{error:diagnostics.lastError}, updates:updates.snapshot(), ...materials,
+    diagnostics:{error:diagnostics.lastError}, updates:updates.snapshot(), ...materials,jobs,
     deferredCleanup:{...materials.deferredCleanup,busyReason:materials.deferredCleanup.count ? cleanupBusyReason() : ''},
     materialListVersion:store.materialListVersion, rooms:recorder.rooms,
     anchors:summary ? anchors.map(({history,...anchor}) => anchor) : anchors,

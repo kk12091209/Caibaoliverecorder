@@ -191,7 +191,7 @@ async function createManagedApp(options,runtime) {
   recorder.observeRecordings((session,key)=>autoPost.capture(session,key),(previous,key)=>autoPost.moveAnchor(previous,key));
   const library=workbenchLibrary(store,recorder);
   const snapshot=(summary=false)=>({
-    ...workbenchSnapshot({store,recorder,diagnostics,updates,preparation,deletingSessions,root,
+    ...workbenchSnapshot({store,recorder,media,diagnostics,updates,preparation,deletingSessions,root,
       settingsSnapshot,credentialWarnings:credentials.warnings(),library,summary,cleanupBusyReason}),
     autoPost:autoPost.snapshot(),
     bilibiliPublisher:publisher.snapshot(),

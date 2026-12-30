@@ -1211,6 +1211,31 @@ svg { flex-shrink: 0; }
 .export-mode input { flex-shrink: 0; width: 15px; height: 15px; }.export-mode>span { min-width: 0; }
 .export-mode strong { color: var(--text); font-size: 13px; }.export-mode small { display: block; color: var(--faint); font-size: 12px; line-height: 1.5; margin-top: 3px; }
 .export-mode.chosen { border-color: rgba(var(--accent-rgb), .33); background: rgba(var(--accent-rgb), .07); }.export-mode.chosen strong { color: var(--accent-dark); }
+/* Keep the selected output and its cost visible together on small laptops. */
+.modal.export-modal {width:min(652px, calc(100vw - 32px));}
+.export-modal .export-versions {display:grid;grid-template-columns:1fr 1fr 1.32fr;gap:6px;margin-top:10px;padding:6px;border-color:var(--line);background:transparent;}
+.export-modal .export-mode {gap:8px;min-width:0;padding:10px 8px;}
+.export-modal .export-mode:not(.chosen):hover {background:var(--hover);}
+.export-modal .export-mode:focus-within {outline:2px solid var(--accent);outline-offset:-1px;}
+.export-modal .checkbox + .checkbox {margin-left:18px;}
+.export-modal .button.primary.wide {color:var(--primary-ink, var(--on-solid-action));margin-top:12px;}
+.export-modal .export-target {margin-bottom:0;}
+.export-modal .field-label {margin:10px 0;}
+@media (max-height:740px) {
+  .modal.export-modal {padding:16px 22px;}
+  .export-modal h2 {margin-bottom:5px;}
+  .export-modal .muted,.export-modal .export-destinations {margin:5px 0;}
+  .export-modal .path-picker, .export-modal .field-label {gap:5px;}
+  .export-modal .export-versions {margin-top:4px;}
+  .export-modal .button.primary.wide {margin-top:5px;}
+}
+@media (max-width:615px) {
+  .export-modal .export-versions {grid-template-columns:1fr;gap:2px;}
+  .export-modal .export-mode {padding:6px;}
+  .export-modal .export-mode>span {display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;}
+  .export-modal .checkbox + .checkbox {margin-left:0;}
+  .export-modal .checkbox {display:flex;}
+}
 .room-choice-options { display: grid; gap: 10px; margin: 16px 0; }
 .room-choice-option { display: flex; align-items: center; gap: 12px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-card); cursor: pointer; }
 .room-choice-option.chosen { border-color: var(--rose); background: rgba(var(--accent-rgb), .07); }

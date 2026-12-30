@@ -19,10 +19,11 @@ const packets=(file,stream)=>JSON.parse(run(ffprobe,['-v','error','-select_strea
 const inspect=file=>JSON.parse(run(ffprobe,['-v','error','-count_frames','-show_entries','stream=codec_type,r_frame_rate,nb_read_frames,start_time,duration:format=duration','-of','json',file]));
 const frameHashes=file=>run(ffmpeg,['-v','error','-i',file,'-map','0:v:0','-f','framemd5','-']).split('\n').filter(line=>line&&!line.startsWith('#')).map(line=>line.split(',').at(-1).trim());
 
-async function fixture(t,{mismatch=false,silent=false,count=2,bframes=2,delay=.12,managed=false,radio=false}={}){
+async function fixture(t,{mismatch=false,silent=false,count=2,bframes=2,delay=.12,managed=false,radio=false,audioSwitch=false,origin,identicalSource}={}){
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'bili-source-export-'));
   const store=new Store(path.join(root,'data'));store.projectRoot=root;
-  const session=store.createSession({status:'finished'}),ingest=new Ingestor(store);
+  const session=store.createSession({status:'finished',room:origin==='bilibili'?123:0}),ingest=new Ingestor(store);
+  if(origin==='douyin')store.setting('douyin-session:'+session.id,{platform:origin,roomId:'101',webRid:'123'});
   const media=new Media(store,{ffmpeg,ffprobe,exportAcceleration:'software',renderBlockSeconds:2,renderCacheOptions:{minFreeBytes:0,maxBytes:512*1024*1024}});media.work=async()=>{};
   t.after(async()=>{media.close();await media.waitForSaves();store.close();assert.ok(path.basename(root).startsWith('bili-source-export-'));await fs.rm(root,{recursive:true,force:true});});
   const files=[];
@@ -30,8 +31,9 @@ async function fixture(t,{mismatch=false,silent=false,count=2,bframes=2,delay=.1
     const directory=managed?path.join(store.root,'originals'):root;await fs.mkdir(directory,{recursive:true});
     const file=path.join(directory,`source-${i}.flv`);files.push(file);
     const size=radio?'256x256':mismatch&&i?'192x108':'160x90';
-    run(ffmpeg,['-v','error','-f','lavfi','-i',`testsrc2=size=${size}:rate=30`,
-      ...(!silent?['-itsoffset',String(delay),'-f','lavfi','-i',`sine=frequency=${440+i*220}:sample_rate=48000`]:[]),
+    if(identicalSource)await fs.copyFile(identicalSource,file);
+    else run(ffmpeg,['-v','error','-f','lavfi','-i',`testsrc2=size=${size}:rate=30`,
+      ...(!silent?['-itsoffset',String(delay),'-f','lavfi','-i',`sine=frequency=${440+i*220}:sample_rate=${audioSwitch&&i?44100:48000}`]:[]),
       ...(radio?['-vf','setsar=0']:[]),'-t','3.4','-c:v','libx264','-preset','veryfast','-g','30','-bf',String(bframes),'-pix_fmt','yuv420p',...(!silent?['-c:a','aac']:['-an']),'-y',file]);
     const source=store.addSource(session.id,file,i?store.session(session.id).duration+5:0,session.created,true);
     await fs.writeFile(source.xml,'<i><d p="0.3,1,25,16777215,0,0,0,0">reconnect boundary</d></i>');
@@ -43,6 +45,22 @@ async function fixture(t,{mismatch=false,silent=false,count=2,bframes=2,delay=.1
   return {root,store,session,media,files,calls,process,exported,prepare};
 }
 
+test('identical FLV and comments retain the same cached frames and original packets for Douyin and Bilibili',async t=>{
+  const a=await fixture(t,{count:1,origin:'bilibili'});
+  const b=await fixture(t,{count:1,origin:'douyin',identicalSource:a.files[0]});
+  const check=async f=>{
+    await f.prepare();
+    const {file,job}=await f.exported('dual');
+    assert.equal(job.cleanStreamCopy,true);assert.equal(job.audioStreamCopy,true);
+    assert.equal(job.performance.route,'prepared-v9');
+    assert.ok(job.performance.reusedVideoSeconds>=2);
+    assert.equal(job.performance.blockFallback,undefined);
+    return {reused:job.performance.reusedVideoSeconds,original:packets(file,'v:0'),
+      audio:packets(file,'a:0'),overlay:frameHashes(clipFile(file,'danmaku'))};
+  };
+  assert.deepEqual(await check(a),await check(b));
+});
+
 test('a square radio source without declared video SAR redraws its portrait stage while retaining original AAC packets',async t=>{
   const f=await fixture(t,{count:1,radio:true}),[source]=f.store.sources(f.session.id);
   const info=await f.media.probeSource(source);
@@ -50,7 +68,8 @@ test('a square radio source without declared video SAR redraws its portrait stag
   const event={source:source.id,time:0,end:source.duration,mode:'radio',layout:'douyin-radio',seatCount:8,
     participants:[{position:1,name:'Radio',audioOnly:true}]};
   f.store.linkmic={ensure:async()=>{},events:()=>[event]};
-  const {file}=await f.exported('clean');
+  const {file,job}=await f.exported('clean');
+  assert.match(job.performance.cleanReason,/连麦标注/);
   const video=JSON.parse(run(ffprobe,['-v','error','-select_streams','v:0','-show_entries','stream=width,height','-of','json',file])).streams[0];
   assert.deepEqual(video,{width:720,height:1280});
   const expected=packets(f.files[0],'a:0');
@@ -164,10 +183,24 @@ test('an explicit AAC mux rejection repairs only audio and retains the prepared 
   const f=await fixture(t,{count:1});await f.prepare();f.calls.length=0;let fail=true;
   f.media.process=async(args,options)=>{f.calls.push(args);if(fail&&args.includes('final.mp4')&&args.includes('copy')){fail=false;throw new Error('malformed AAC bitstream');}return f.process(args,options);};
   const result=await f.exported('dual');assert.equal(result.job.audioStreamCopyFallback,true);
+  assert.equal(result.job.cleanStreamCopy,true);
+  assert.equal(result.job.performance.stages.clean,undefined);
+  assert.deepEqual(frameHashes(result.file),frameHashes(f.files[0]));
   assert.ok(result.job.preparedBlocks>0);assert.equal(result.job.preparationFallback,undefined);
   assert.equal(f.calls.some(args=>args.includes('-frames:v')),false);
   assert.ok(f.calls.some(args=>args.includes('flac')));
   for(const file of [result.file,clipFile(result.file,'danmaku')])run(ffmpeg,['-v','error','-xerror','-i',file,'-f','null','-']);
+});
+
+test('a reconnect changing only the AAC rate keeps both original H.264 sections',async t=>{
+  const f=await fixture(t,{audioSwitch:true,bframes:0});
+  const {file,job}=await f.exported('clean');
+  assert.ok(job.cleanStreamCopy,JSON.stringify(job.performance));
+  assert.equal(job.performance.audio,'处理音轨');
+  assert.equal(job.performance.stages.clean,undefined);
+  assert.deepEqual(frameHashes(file),f.files.flatMap(frameHashes));
+  assert.ok(packets(file,'a:0').length>0);
+  run(ffmpeg,['-v','error','-xerror','-i',file,'-f','null','-']);
 });
 
 test('silent multi-source clean and prepared dual exports keep both outputs video-only',async t=>{
@@ -186,7 +219,8 @@ test('source plan rejects exact clips, overlays and an internal codec epoch even
   const header=JSON.parse(f.store.get('SELECT header FROM chunk_identities WHERE source=? LIMIT 1',sources[1].id).header);
   const tag=Buffer.from(header.video,'base64');tag[13]^=1;header.video=tag.toString('base64');
   f.store.run('UPDATE chunk_identities SET header=? WHERE source=? AND seq=(SELECT MAX(seq) FROM chunk_identities WHERE source=?)',JSON.stringify(header),sources[1].id,sources[1].id);
-  assert.equal((await sourceExportPlan(f.media,job,sources,info)).canCopyOriginal,false);
+  const changed=await sourceExportPlan(f.media,job,sources,info);
+  assert.equal(changed.canCopyOriginal,false);assert.match(changed.reason,/编码头/);
 });
 
 test('verified partial GOP reconnect keeps each original H.264 and AAC packet once in full clean export',async t=>{

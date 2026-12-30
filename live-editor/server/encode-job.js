@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import { danmakuAssSize } from './danmaku-font.js';
 import path from 'node:path';
 import { sourceStream, seekBase } from './source-stream.js';
+import { sameOriginalVideo } from './source-tracks.js';
 import { sourceExportPlan, copyOriginal, clipDecodeInput, exportPictureSize } from './export-plan.js';
 import { clipFile } from './output-names.js';
 import { encoderArguments, videoGeometryFilter, canCopyFullSource } from './export-encoding.js';
@@ -144,7 +145,7 @@ export async function encodeJob(media, job,encoder,prepared={}) {
   const checkpoint=await media.exportWorkspace(job,{route:'regular-v1',encoder,profile,comments:commentSignature(chatLayout||[]),segments});
   const workDir=checkpoint.directory;
   try {
-    if(job.mode==='clean'&&sourcePlan.canCopyOriginal&&(segments.length>1||sourcePlan.entries[0].wholeFromSource)){
+    if(job.mode==='clean'&&sourcePlan.canCopyOriginal&&(segments.length>1||sourcePlan.entries[0].wholeFromSource||sourcePlan.entries[0].preserveAspect)){
       await checkpoint.run('original',()=>copyOriginal(media,sourcePlan,workDir),['final.mp4']);
       job.cleanStreamCopy=true;job.audioStreamCopy=sourcePlan.entries[0].info.audioStreams===1;
       return await media.publishFiles(job,workDir,[{temporary:'final.mp4',file:output}]);
@@ -170,9 +171,11 @@ export async function encodeJob(media, job,encoder,prepared={}) {
       if(base===undefined)throw new Error('选段没有可用关键帧。');
       const fps=normalizedDanmakuStyle(job.danmakuStyle).fps;
       const labels=(job.linkmicEvents||[]).filter(event=>event.source===source.id&&hasLinkmicOverlay(event)&&event.time<to&&event.end>from);
-      const compatibleFull=!prepared.disableStreamCopy&&sourcePlan.canCopyStreams&&singlePart&&canCopyFullSource(job,sources,sourceInfo,base,{keepUnspecifiedAspect:labels.some(isRadioStage)});
+      const entry=sourcePlan.entries[0];
+      const whole=!prepared.disableStreamCopy&&singlePart&&job.scope==='full'&&Math.abs(base-from)<.001;
+      const compatibleFull=whole&&sourcePlan.canCopyStreams&&canCopyFullSource(job,sources,sourceInfo,base,{keepUnspecifiedAspect:entry.preserveAspect||labels.some(isRadioStage)});
       let copyClean=!bakedOnly&&!labels.length&&compatibleFull&&sourcePlan.canCopyOriginal;
-      let copyAudio=compatibleFull&&sourceInfo.audioStreams===1&&sourceInfo.audioCodec==='aac'&&!job.audioStreamCopyFallback;
+      let copyAudio=whole&&(compatibleFull||entry.checkedAudio&&sourcePlan.canCopyAudio)&&sourceInfo.audioStreams===1&&sourceInfo.audioCodec==='aac'&&!job.audioStreamCopyFallback;
       const splitKey=hashRender([source.id,from,to]);
       const frameCount=(start,end,rate)=>joined?frameSpan(start,end,rate).frames:Math.round((end-from)*rate)-Math.round((start-from)*rate);
       let lastProgress=0;
@@ -383,7 +386,11 @@ export async function encodeJob(media, job,encoder,prepared={}) {
       if(wasSplit){copyClean=false;copyAudio=false;}
       await checkpoint.run('part-'+number,async()=>{
         if(wasSplit)return renderSplit();
-        try {await renderWithAudioFallback();}
+        try {
+          await renderWithAudioFallback();
+          if(copyClean&&entry.preserveAspect&&!sameOriginalVideo(await media.probe(path.join(workDir,out)),sourceInfo))
+            throw new Error('原片画面参数校验未通过。');
+        }
         catch(error) {
           media.assertExportActive();
           if(media.closed||mediaFailure(error)==='action'||mediaFailure(error)==='temporary')throw error;

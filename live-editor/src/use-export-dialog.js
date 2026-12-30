@@ -1,4 +1,4 @@
-import { ref, computed } from 'vue';
+import { ref, computed, watch } from 'vue';
 import { ui } from '../shared/ui-copy.js';
 import { api } from './api.js';
 import { pickExportFolder } from './desktop.js';
@@ -11,6 +11,26 @@ export function useExportDialog({
   const exportMode=ref('dual'),exportGifts=ref(false),exportSC=ref(false);
   const exportDirectory=ref(''),savedExportDirectory=ref('');
   const exportScope=ref('clips'),exportTarget=ref(null),exportRanges=ref([]),exportExcluded=ref(0);
+  const exportForecast=ref(null);
+  // Do not delay the confirmation path, and do not attach a late reply
+  // to a different recording or a reopened export dialog.
+  watch([modal,exportTarget,exportScope],([visible,target,scope],_,onCleanup)=>{
+    exportForecast.value=null;
+    if(visible!=='export'||scope!=='full'||!target?.id)return;
+    const controller=new AbortController();
+    let retry;
+    onCleanup(()=>{controller.abort();clearTimeout(retry);});
+    const load=async second=>{
+      try{
+        const data=await api('sessions/'+target.id+'/export-forecast',undefined,
+          {signal:AbortSignal.any([controller.signal,AbortSignal.timeout(5000)])});
+        if(controller.signal.aborted||exportTarget.value!==target||modal.value!=='export')return;
+        exportForecast.value=data;
+        if(data.pending&&!second)retry=setTimeout(()=>load(true),1200);
+      }catch{ /* The exporter independently verifies its final snapshot. */ }
+    };
+    void load(false);
+  });
   const versionDescription=computed(()=>({clean:ui.workbench.选项一个纯净版MP4,danmaku:ui.workbench.选项一个弹幕版MP4,dual:ui.workbench.纯净版和弹幕版两个MP4})[exportMode.value]);
   const exportSession=computed(()=>state.value.sessions.find(s=>s.id===exportTarget.value?.id));
   const exportCategory=computed(()=>exportScope.value==='full'?'完整素材':'导出片段');
@@ -90,7 +110,7 @@ export function useExportDialog({
     }finally{modalBusy.value=false;}
   }
   return {
-    exportMode, exportGifts, exportSC, exportDirectory, savedExportDirectory, exportScope, exportTarget,
+    exportMode, exportForecast, exportGifts, exportSC, exportDirectory, savedExportDirectory, exportScope, exportTarget,
     exportRanges, exportExcluded, versionDescription, exportCategory, exportDuration, exportBlock,
     fullExportBlock, openExport, openFullExport, browseFolder, commitExportDirectory, openFolder, exportClip
   };

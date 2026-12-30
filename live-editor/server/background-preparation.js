@@ -175,7 +175,7 @@ export class BackgroundPreparation {
         ...Array.from(liveWaitLabels,([key,label])=>report[key]>=500&&`${label}约 ${Math.round(report[key]/1000)} 秒`),
         report.sharedRest>=500 && `编码间歇中约 ${Math.round(report.sharedRest/1000)} 秒与前次编码负载采样重叠`,
         report.disabledBy && `触发保护 ${liveWaitLabels.get(report.disabledBy)??report.disabledBy}`,
-        report.startupTrial
+        report.startupTrial,report.loopTrial
       ].filter(Boolean);
       this.store.diagnostics?.record('预处理',
         `录像 ${id}，录制时预处理${this.enabled&&this.liveEnabled?'结束':'关闭'}，${row.scope==='full'?'整场':'选段'}，${mode}，已提前处理 ${Math.round(row.prepared_seconds)} 秒，录像时长 ${Math.round(source.duration)} 秒，${[...progress,`末次状态 ${reason}`].join('，')}`,
@@ -558,6 +558,8 @@ export class BackgroundPreparation {
           if(active.token.tempered)report.temperStopped=true;
         }
         this.livePolicy.finish(active.token,{outcome,...feedback,elapsedMs:Math.max(0,this.now()-active.startedAt)});
+        if(report&&active.token.loopTrial)
+          report.loopTrial=active.token.recovered?'主线程恢复后低速试跑通过，逐步恢复处理':'主线程恢复后试跑未通过，本场保持暂停';
         if(report&&active.token.startupTrial)
           report.startupTrial=active.token.recovered?'写入恢复后低速试跑通过，本场不再缩短间歇':'低速试跑未通过，本场保持暂停';
       }

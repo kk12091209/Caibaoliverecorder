@@ -17,7 +17,7 @@ export function keyframe(b) { return videoData(b) && b[11] >> 4 === 1; }
 // modifying the decoding timestamp, including signed AVC composition offsets.
 function setMediaTimestamp(tag,global,base,onVideoPts) {
   const outputMs=Math.round((global-base)*1000);
-  if (onVideoPts && videoData(tag)) onVideoPts(outputMs+tag.readIntBE(13,3));
+  if (onVideoPts && videoData(tag)) onVideoPts(outputMs+tag.readIntBE(13,3),tag);
   writeTimestamp(tag,outputMs);
 }
 

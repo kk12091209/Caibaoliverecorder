@@ -104,6 +104,16 @@ for (const persistent of [false,true]) test(
     assert.equal(saved.resumedExportSteps,3);
     assert.equal(saved.performance.route,persistent?'regular-v1':'prepared-v9');
     assert.deepEqual(renders,[2]);
+    assert.equal(saved.performance.foregroundBlocks,3);
+    const conflicts=saved.performance.conflicts;
+    assert.equal(conflicts.count,1);assert.equal(conflicts.seconds,2);
+    assert.deepEqual(conflicts.samples,[{block:2,from:2,to:4,origin:'导出',fields:['级别','编码头']}]);
+    if(persistent){
+      const fallback=saved.performance.blockFallback;
+      assert.equal(fallback.phase,'弹幕分片修复');
+      assert.equal(fallback.renders,1);
+      assert.ok(fallback.elapsedMs>0&&fallback.elapsedMs<saved.performance.elapsedMs);
+    }else assert.equal(saved.performance.blockFallback,undefined);
     if(!persistent)assert.equal(saved.performance.compatibilityRepairs,1);
     else assert.equal(saved.requireRegularExport,true);
     assert.equal(saved.publishedFiles.length,2);

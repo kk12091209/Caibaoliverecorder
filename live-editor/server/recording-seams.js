@@ -20,7 +20,7 @@ export function recordingSeamKey(sources) {
   return cuts.length?createHash('sha256').update(JSON.stringify(cuts)).digest('hex'):null;
 }
 
-function nalLengthWidth(videoHeader) {
+export function nalLengthWidth(videoHeader) {
   const header=Buffer.from(videoHeader,'base64'),end=header.length-4;
   if(end<23||header[12]!==0||header[16]!==1)return 0;
   const width=1+(header[20]&3);
@@ -37,7 +37,7 @@ function nalLengthWidth(videoHeader) {
   }
   return width===3?0:width;
 }
-function hasIdr(tag,width) {
+export function hasIdr(tag,width) {
   const end=tag.length-4;
   let idr=false;
   for(let at=16;at<end;){

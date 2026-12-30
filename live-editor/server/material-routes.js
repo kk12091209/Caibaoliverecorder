@@ -37,6 +37,10 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
     if(!created||!id||created.length>64||!/^[-\w]{1,100}$/.test(id))return json(res,{error:'素材分页位置无效。'},400);
     return json(res,{sessions:recorder.materialOrigins(store.sessions({created,id})),materialListVersion:store.materialListVersion});
   }
+  if((match=/^\/api\/sessions\/([\w-]+)\/export-forecast$/.exec(p))&&req.method==='GET'){
+    if(!store.session(match[1]))return json(res,{error:'录像不存在。'},404);
+    return json(res,await media.exportForecast(match[1]));
+  }
   if((match=/^\/api\/sessions\/([\w-]+)\/export-history$/.exec(p))&&req.method==='GET'){
     const id=match[1],cursor=Number(url.searchParams.get('before')||0);
     if(!Number.isSafeInteger(cursor)||cursor<0)return json(res,{error:'导出历史位置无效。'},400);

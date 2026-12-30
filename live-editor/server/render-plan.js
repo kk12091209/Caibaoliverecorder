@@ -26,6 +26,7 @@ import { layout } from './render-session-layout.js';
 import { renderVideo, renderSequence } from './render-video.js';
 import { prepareNext } from './render-preparation.js';
 import { foregroundParts, renderForegroundParts } from './render-foreground.js';
+import { spliceClean } from './clean-splice.js';
 import { audio, cleanVideos, mux } from './render-output.js';
 
 export {
@@ -350,7 +351,9 @@ export class RenderPipeline {
     return mux(this, files, audio, name, workDir, listName, fps, prefix);
   }
   async exportJob(job,encoder,sourcePlan,{cpuCheckpoints=false,prepareSelected}={}) {
-    const m=this.media,plan=await this.describe(job.session,job,encoder,{cpuCheckpoints});
+    const m=this.media,op=m.exportContext?.getStore();
+    if(op)op.renderPhase='分片规划';
+    const plan=await this.describe(job.session,job,encoder,{cpuCheckpoints});
     plan.fullExport=job.scope==='full';
     let segments=exportSegments(plan.sources,job.ranges,job.scope);
     sourcePlan??=await sourceExportPlan(m,job,plan.sources,segments[0]?.source.id===plan.sources[0].id?plan.info:undefined);
@@ -382,11 +385,13 @@ export class RenderPipeline {
       const workDir=checkpoint.directory;
       if(cpuCheckpoints)job.cpuCheckpointSeconds=CPU_CHECKPOINT_SECONDS;
       if(parallelCopy)overlap=new ExportOverlap(this,plan,parts.length,workDir,job.mode==='dual');
+      if(op)op.renderPhase='分片渲染';
       const {files,reused,reusedSeconds,renderedSeconds,workers,parallelRetry,serialRetry,serialReason}=cleanOnly?{files:[],reused:0,reusedSeconds:0,renderedSeconds:0}:await this.renderForegroundParts(plan,parts,workDir,{checkpoint,overlap,onProgress:processed=>
         this.store.run('UPDATE jobs SET progress=MAX(progress,?) WHERE id=?',Math.min(.8,.05+.75*processed/total),job.id)});
       if(workers)job.foregroundRenderWorkers=workers;
       if(serialRetry||parallelRetry){job.parallelRenderFallback=true;job.parallelRenderFallbackReason=serialReason;}
       if(!cleanOnly&&!files.length)throw new Error('选段中没有完整视频帧。');
+      if(op)op.renderPhase='原片和音轨处理';
       const dual=job.mode==='dual';let audio,cleanReady=false;
       const assembled=dual&&plan.fullExport&&!overlap&&reusedSeconds>0&&
         await muxPreparedPair(this,sourcePlan,files,plan.profile.fps,checkpoint,resuming);
@@ -417,6 +422,7 @@ export class RenderPipeline {
           audio=info.audioStreams?'final.mp4':null;
         }
       }
+      if(op&&!cleanReady)op.renderPhase='音频处理';
       if(!cleanReady)audio=await checkpoint.run('audio',async()=>{
         if(!dual&&await overlap?.clean()){
           if(overlap.audio)job.audioStreamCopy=true;
@@ -425,12 +431,25 @@ export class RenderPipeline {
         return this.audio(segments,plan,workDir,job,checkpoint);
       },name=>name?[name]:[]);
       this.store.run('UPDATE jobs SET progress=MAX(progress,?) WHERE id=?',cleanOnly?.1:.85,job.id);
+      if(op)op.renderPhase='弹幕封装';
       const bakedName=dual?'final-danmaku.mp4':'final.mp4';
       if(!cleanOnly&&!assembled)await checkpoint.run('baked-final',async()=>{
         if(await overlap?.finish(files))return;
         return this.mux(files,audio,bakedName,workDir,'video-concat-danmaku.txt',plan.profile.fps);
       },[bakedName]);
-      if((dual||cleanOnly)&&!cleanReady)await checkpoint.run('clean-final',async()=>this.mux(await this.cleanVideos(videoSegments,plan,encoder,workDir,job,checkpoint),audio,'final.mp4',workDir,'video-concat.txt'),['final.mp4']);
+      if(op)op.renderPhase='纯净版处理';
+      if((dual||cleanOnly)&&!cleanReady){
+        const outcome=await checkpoint.run('clean-final',async()=>{
+          const partial=await spliceClean(this,plan,job,workDir,audio);
+          if(partial)return partial;
+          if(op)op.renderPhase='纯净版编码';
+          const clean=await this.cleanVideos(videoSegments,plan,encoder,workDir,job,checkpoint);
+          if(op)op.renderPhase='纯净版封装';
+          await this.mux(clean,audio,'final.mp4',workDir,'video-concat.txt');
+        },['final.mp4']);
+        if(outcome?.videoOnly)job.cleanStreamCopy=true;
+        if(outcome?.partial&&op)op.cleanWindows=outcome;
+      }
       this.store.run("UPDATE jobs SET status='finalizing',progress=.95 WHERE id=?",job.id);
       const results=dual?[{temporary:'final.mp4',file:job.output.file},{temporary:'final-danmaku.mp4',file:clipFile(job.output.file,'danmaku')}]:[{temporary:'final.mp4',file:cleanOnly?job.output.file:clipFile(job.output.file,'danmaku')}];
       if(cleanOnly)delete job.output.danmakuFile;else job.output.danmakuFile=clipFile(job.output.file,'danmaku');

@@ -91,7 +91,11 @@ export class ExportOverlap {
     if(!this.ready||this.prefix||completed.size<this.gate||completed.size===prepared.length||
       this.controller.signal.aborted||busy(this.media))return;
     const first=prepared.slice(0,this.gate);
-    if(!first.every(p=>completed.has(p)&&this.renderer.encodedInfo.get(p.file)?.bFrames===0))return;
+    const signature=this.renderer.encodedInfo.get(first[0]?.file)?.encodingSignature;
+    if(!signature||!first.every(p=>{
+      const info=this.renderer.encodedInfo.get(p.file);
+      return completed.has(p)&&info?.bFrames===0&&info.encodingSignature===signature;
+    }))return;
     this.prefix=this.renderer.mux(prepared,this.audio,this.name,this.workDir,'video-overlap.txt',this.fps,{
       gate:this.gate,signal:this.controller.signal,input:signal=>this.pipe(prepared[this.gate].file,signal)
     }).then(()=>({ok:true}),failed);
@@ -112,6 +116,17 @@ export class ExportOverlap {
     this.media.assertExportActive();
     if(result.error&&fatal(result.error))throw result.error;
     return !!result.ok;
+  }
+  // beginPrefix only runs after the original picture/audio copy has settled.
+  // Abort before opening the pipe. Never reuse an output containing old bytes.
+  async discardPrefix(){
+    const prefix=this.prefix;
+    if(!prefix)return;
+    await this.stop();
+    this.prefix=null;
+    const result=await prefix;
+    this.media.assertExportActive();
+    if(result.error&&fatal(result.error))throw result.error;
   }
   async finish(files){
     if(!this.prefix)return false;

@@ -1,4 +1,5 @@
 import { isUtf8 } from 'node:buffer';
+import { startTrackScan, observeHeader, observePacket, finishTrackScan } from './recording-track-scan.js';
 import { audioGrid } from './bili-clock-continuity.js';
 import { insertChunkIndex, liveRangeIndex, rememberRange, sealedDraft, commitSealedDraft } from './original-index.js';
 import { cleanFinishedBiliChat } from './bili-chat-cleanup.js';
@@ -362,7 +363,7 @@ export class Ingestor {
     let state = this.states.get(source.id);
     if (!state) {
       const max = this.store.get('SELECT MAX(seq) AS seq FROM chunks WHERE source=?', source.id);
-      state = { pos: source.pos, seq: (max.seq ?? -1) + 1, header: JSON.parse(source.header), parts: [], keys: [], bytes: 0, start: null, end: source.duration, boundary: 0, clock: new RecordingClock(source.duration * 1000), mediaTime: null, mediaProgressAt: this.now() };
+      state = { scan:source.pos===13&&max.seq==null?startTrackScan():null, pos: source.pos, seq: (max.seq ?? -1) + 1, header: JSON.parse(source.header), parts: [], keys: [], bytes: 0, start: null, end: source.duration, boundary: 0, clock: new RecordingClock(source.duration * 1000), mediaTime: null, mediaProgressAt: this.now() };
       this.states.set(source.id, state);
     }
     const file = await fs.open(source.path, 'r');
@@ -408,8 +409,10 @@ export class Ingestor {
               const name=type===9?'video':'audio',next={...state.header,[name]:tag.toString('base64')};
               // Do not attach a newly arrived SPS/PPS or AAC config to media
               // buffered under the previous codec epoch.
-              if ((state.bytes || state.draft && state.seq) &&
-                  codecHeaderSignature(next)!==codecHeaderSignature(state.header)) {
+              const changed=(state.bytes || state.draft && state.seq) &&
+                codecHeaderSignature(next)!==codecHeaderSignature(state.header);
+              if(state.scan)observeHeader(state.scan,tag,changed,state.end);
+              if (changed) {
                 if (state.draft) state.draft.unsupported=true;
                 await this.flush(source,state);
               }
@@ -417,6 +420,7 @@ export class Ingestor {
             }
             else {
               const milliseconds = state.clock.read(tag), time = (milliseconds ?? state.clock.latest) / 1000;
+              if(state.scan)observePacket(state.scan,tag,milliseconds);
               if (type===8 && !state.seq && state.audioGrid!==null) audioGrid(this,source,state,tag,milliseconds);
               if(state.mediaTime===null||state.clock.latest>state.mediaTime){state.mediaTime=state.clock.latest;state.mediaProgressAt=this.now();}
               else if(this.now()-state.mediaProgressAt>=this.stalledMediaMs)throw new Error('素材持续收到数据但时间戳长时间未推进，已暂停索引并保留原始录制。');
@@ -466,6 +470,7 @@ export class Ingestor {
             return;
           }
         } else this.store.run('UPDATE sources SET closed=2,pos=?,header=? WHERE id=?', state.pos, JSON.stringify(state.header), source.id);
+        finishTrackScan(this.store,source,state);
         this.states.delete(source.id);
         await this.store.indexRecordingSeams?.(source.session,source.id);
       } else if (source.closed === 1 && incompleteTail) {
