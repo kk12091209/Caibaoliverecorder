@@ -448,7 +448,7 @@ node --test --test-concurrency=2 test/live-recording-health.test.js test/live-lo
 2. 注入写入停滞、索引积压、事件循环延迟、多房间中一间异常、热压力、内存不足和重连。核对停止额外解码、释放缓存占用、保留已完成凭据、等待期间可取消或安全退出。恢复后重新检查同一块的素材、样式、文件身份、内容和时钟。真正损坏或不匹配的块只局部处理，硬错误、数据变更和主动取消不得伪装成未命中。
 3. 写入与索引正常时持续录制，不等停播也能限速完成核验。低配置和缺少额外负载样本时只给保守额度，不能用资源空闲替代写入健康。录制结束后按新的资源证据提高核验速度，手动硬编在片段边界恢复并发。复测自动任务让位、断点、回退和防重复投稿。
 4. 分别实测无录制、核验中开录、持续录制、压力解除、停录后重导。记录实际等待、让位次数、限速核验秒数、旧缓存恢复与实际复用、补画范围及并发峰值。限速秒数是已恢复时间的子集，不能重复加总。核验阶段与成片交付时间分别记录。检查写入方没有额外丢包、重复和时间戳倒退，输出端完整解码并核对帧数、音画、旧成片与源文件。
-5. Windows 和 Mac 分别运行 `node --test test/cache-verification.test.js test/render-cache-recovery.test.js test/clean-tracks.test.js test/foreground-rendering.test.js`，另用两端安装程序的媒体组件做并行写入和升级重导验收。明确区分合成媒体、状态注入与真实平台并发录制。旧权限失效仅在 Windows 按实际权限传播验证，Mac 不放宽历史缓存信任条件。
+5. Windows 和 Mac 分别运行 `node --test test/cache-verification.test.js test/render-cache-recovery.test.js test/clean-tracks.test.js test/foreground-rendering.test.js test/media-pipeline-performance.test.js`。三核设备要同时断言上传仍让位、健康时缓存仅限速核验、多房间中任意一路写入变慢都暂停核验。另用两端安装程序的媒体组件做并行写入和升级重导验收。明确区分合成媒体、状态注入与真实平台并发录制。旧权限失效仅在 Windows 按实际权限传播验证，Mac 不放宽历史缓存信任条件。
 
 ### 12.7 从测试版到正式版
 

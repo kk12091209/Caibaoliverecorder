@@ -166,14 +166,15 @@ async function createManagedApp(options,runtime) {
   const publicationUnavailable=()=>closing||store.recovery.recovering||autoUpdate.applying||
     (!options.noRecorder&&recorder.connectionPending);
   let writerHealth;
-  const publicationRecordingState=()=>{
+  const recordingWriterState=()=>{
     if(!media.isRecording()) {writerHealth=null;return {state:'idle'};}
     const now=performance.now();
-    if(!writerHealth||now-writerHealth.at>=500)writerHealth={at:now,health:liveHealth.publicationState()};
+    if(!writerHealth||now-writerHealth.at>=500)writerHealth={at:now,health:liveHealth.writerState()};
     return writerHealth.health;
   };
   // The same all-room writer evidence protects uploads and cache audits.
-  media.cacheWriterHealth=publicationRecordingState;
+  media.cacheWriterHealth=recordingWriterState;
+  const publicationRecordingState=()=>liveHealth.publicationState(recordingWriterState());
   const automaticRecordingSafe=()=>{
     const evidence=publicationRecordingState();
     return evidence.state==='idle'||liveHealth.automaticWorkHealthy(evidence);

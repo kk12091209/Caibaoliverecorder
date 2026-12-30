@@ -87,7 +87,11 @@ export class LiveRecordingHealth {
     return evidence.state==='healthy' && os.availableParallelism()>=4;
   }
 
-  publicationState() {
+  publicationState(evidence=this.writerState()) {
+    return evidence.state==='limited'?{state:'observing',reason:'录制期间保守上传'}:evidence;
+  }
+
+  writerState() {
     const at=this.now();
     const sessions=this.store.all(liveSessions),rooms=this.recorder.rooms.filter(room=>room.recording);
     if (!sessions.length && !rooms.length) {
@@ -132,7 +136,7 @@ export class LiveRecordingHealth {
     } else if(os.freemem()<768*MiB)return {state:'pressure',reason:'可用内存偏低'};
     // Small hosts still defer uploads. A single low-rate cache reader can
     // proceed only after all writer, index, memory and loop checks above.
-    if (os.availableParallelism()<4) return {state:'observing',reason:'录制期间保守上传',cacheOnly:true};
+    if (os.availableParallelism()<4) return {state:'limited'};
     return {state:'healthy'};
   }
   samplePublicationMemory(at) {

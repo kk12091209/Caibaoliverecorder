@@ -10,6 +10,7 @@ import { Store } from '../server/store.js';
 import { Media } from '../server/media.js';
 import { MediaScheduler } from '../server/media-scheduler.js';
 import { LiveRecordingHealth } from '../server/live-recording-health.js';
+import { VerificationBudget } from '../server/cache-verification.js';
 import { transportFixture, flvTag } from './helpers/source-stream-fixture.js';
 
 async function workspace(t) {
@@ -93,6 +94,16 @@ test('multiple recording rooms preserve old source errors, writer stalls, aliase
   assert.equal(calls.mock.callCount(),2);
   cores=3;
   assert.deepEqual(poll(),{state:'observing',reason:'录制期间保守上传'});
+  const evidence=health.writerState();
+  assert.equal(evidence.state,'limited');
+  assert.equal(health.automaticWorkHealthy(health.publicationState(evidence)),false);
+  const budget=new VerificationBudget({isRecording:()=>true,cacheWriterHealth:()=>health.writerState()});
+  await budget.admit();
+  assert.equal(budget.rate.threads,1);assert.equal(budget.rate.readRate,6);
+  lag.add('s4-3');
+  assert.equal(health.publicationState().state,'pressure');
+  assert.throws(()=>budget.check(),{code:'CACHE_VERIFY_DEFERRED'});
+  lag.clear();
   cores=4;
   assert.equal(poll().state,'healthy');
   lag.add('s4-3');assert.equal(poll().state,'pressure');lag.clear();

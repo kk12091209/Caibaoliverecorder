@@ -36,7 +36,7 @@ export class VerificationBudget {
     if(!this.media.isRecording?.())return 'idle';
     try{
       const evidence=this.media.cacheWriterHealth?.();
-      return evidence?.state==='healthy'?'live':evidence?.cacheOnly===true?'limited':'wait';
+      return evidence?.state==='healthy'?'live':evidence?.state==='limited'?'limited':'wait';
     }
     catch{return 'wait';}
   }
