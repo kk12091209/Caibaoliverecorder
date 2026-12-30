@@ -9,9 +9,15 @@ import { ExportPublication } from '../server/export-publication.js';
 import { clipFile } from '../server/output-names.js';
 import { minimalMp4 } from './helpers/mp4-fixture.js';
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'bili-publication-test-'));
+const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'bili-publication-test-'));
 const OWNER = '.bili-temp-owner.json', MANIFEST = '.bili-export-publication.json', deadPid = 400000001;
 const fields = ['dev', 'ino', 'size', 'mtimeNs'];
+// Windows file IDs can exceed Number.MAX_SAFE_INTEGER. Compare the same
+// exact identity as the publication receipt, including the volume.
+const fileId = async file => {
+  const { dev, ino } = await fs.stat(file, { bigint: true });
+  return [dev, ino];
+};
 const missing = file => assert.rejects(fs.access(file), error => error.code === 'ENOENT');
 const hash = async file => createHash('sha256').update(await fs.readFile(file)).digest('hex');
 const readJson = file => fs.readFile(file, 'utf8').then(JSON.parse);
@@ -60,7 +66,7 @@ for (const mode of ['clean', 'danmaku', 'dual']) {
     for (const [index, result] of f.results.entries()) {
       assert.equal(await hash(result.file), before[index]);
       assert.equal((await fs.stat(result.file)).nlink, 2);
-      assert.equal((await fs.stat(f.sources[index])).ino, (await fs.stat(result.file)).ino);
+      assert.deepEqual(await fileId(f.sources[index]), await fileId(result.file));
     }
     await retained(f);
     const committed = await f.publication.commit(f.job.id, f.directory, published.publishedFiles);
@@ -108,7 +114,7 @@ test('跨卷 EXDEV 退回排他 copyFile，保存结果和凭据正确且 commit
   finally { mock.mock.restore(); }
   assert.equal(calls, 1);
   assert.equal((await fs.stat(f.results[0].file)).nlink, 1);
-  assert.notEqual((await fs.stat(f.results[0].file)).ino, (await fs.stat(f.sources[0])).ino);
+  assert.notDeepEqual(await fileId(f.results[0].file), await fileId(f.sources[0]));
   assert.equal(await hash(f.results[0].file), await hash(f.sources[0]));
   assert.deepEqual(published.publishedFiles, [await receipt(f.results[0].file)]);
   await f.publication.commit(f.job.id, f.directory, published.publishedFiles);
@@ -356,6 +362,6 @@ test('部分 commit 后唯一成片不能被失败重试回滚：source1 缺失�
   await fs.access(path.join(f.directory, MANIFEST));
 });
 test.after(async () => {
-  if (path.dirname(root) !== path.resolve(os.tmpdir()) || !path.basename(root).startsWith('bili-publication-test-')) throw new Error('Unexpected publication test directory');
+  if (path.dirname(root) !== await fs.realpath(os.tmpdir()) || !path.basename(root).startsWith('bili-publication-test-')) throw new Error('Unexpected publication test directory');
   await fs.rm(root, { recursive: true, force: true });
 });
