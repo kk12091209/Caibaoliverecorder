@@ -256,6 +256,14 @@ export class BilibiliPublisher {
     return { identity: fingerprint(stat), bytes: Number(stat.size) };
   }
 
+  hasAutoSubmission(session,uid) {
+    // 'staged' alone is unarmed. A queued or later task, including a
+    // submission without a response, must never be recreated by export retry.
+    return !!this.store.get(`SELECT 1 FROM bilibili_publisher_jobs WHERE owner_kind='auto'
+      AND owner_id=? AND uid=? AND status IN ('queued','uploading','submitting','submitted','uncertain') LIMIT 1`,
+      session,uid);
+  }
+
   async submit({ owner, uid, config, parts, beforeSend, preuploadId }) {
     if (!['auto', 'quick'].includes(owner?.kind) || !validId(owner.id)) throw new Error('投稿任务来源无效。');
     const account = await this.account();

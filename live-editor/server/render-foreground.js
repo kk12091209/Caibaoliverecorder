@@ -4,7 +4,7 @@ import { repairCommentBlock } from './comment-patch.js';
 import { cachedVideoIndex, splitCachedVideo } from './cached-video-slice.js';
 import { mediaFailure } from './media-retry.js';
 import { automaticExtraWorkers, foregroundRenderConcurrency, preparedCpuWorker } from './foreground-render-policy.js';
-import { preparedVideoClock } from './export-encoding.js';
+import { compatibleForegroundFiles } from './render-compatibility.js';
 import { avatarBudgetExceeded } from './linkmic-avatars.js';
 import { splitForCache, frameSpan, balancedSpans, checkpointSpans } from './render-timeline.js';
 import { hashRender, assertRenderActive } from './render-layout.js';
@@ -194,27 +194,7 @@ export async function renderForegroundParts(pipeline, plan,parts,workDir,{onProg
     // Even if a late CPU miss returned after both hardware slots had
     // drained, there is still one ordinary worker to claim its block.
     if(cursor<remaining.length)await worker(null,0);
-    let signature;
-    const files=[],{fps,reorderFrames}=plan.profile;
-    // Snapshot hits before probing any misses. A new insertion could
-    // otherwise evict the next item, forcing a probe for every block.
-    const previous=reorderFrames&&prepared.map(part=>pipeline.encodedInfo.get(part.file));
-    for(const [i,part] of prepared.entries()) {
-      if(pipeline.media.closed)throw new Error('视频服务已关闭。');
-      const info=previous?.[i]||await pipeline.inspect(part.file);
-      if(!info.encodingSignature||signature&&signature!==info.encodingSignature||
-        reorderFrames&&(info.audioStreams!==0||!preparedVideoClock(info,Math.round(part.duration*fps),fps,reorderFrames)))
-        throw Object.assign(new Error('缓存视频编码参数不同，将使用常规导出。'),{code:'PREP_INCOMPATIBLE'});
-      signature=info.encodingSignature;
-      // The shared probe cache holds only 512 entries. Keep this job's
-      // checked format until muxing even for thousands of short blocks.
-      // A one- or two-picture standalone CPU file can omit the usual
-      // negative DTS. Remember this even when resuming older checkpoints.
-      const tiny=plan.cpuCheckpoints&&info.bFrames>0&&info.frames<=info.bFrames;
-      files.push({file:part.file,duration:part.duration,...(reorderFrames?{verified:info}:{}),
-        ...(tiny?{shortClock:{fps,lead:info.bFrames}}:{})});
-    }
-    return files;
+    return compatibleForegroundFiles(pipeline,plan,prepared,workDir,checkpoint,overlap);
   };
   const result=files=>{
     const repairs=prepared.filter(p=>p.patch),operation=pipeline.media.exportContext?.getStore();

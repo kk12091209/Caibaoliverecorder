@@ -213,3 +213,18 @@ test('找不到旧任务的提交结果时，不自动重投', async t => {
   await assert.rejects(restarted.submit(exportJobId, form), { status: 409 });
   assert.equal(calls.length, 1);
 });
+
+test('同账号整场自动投稿已接管后，另一份手动导出不能并发投第二次，选段不受影响',async t=>{
+  const {store,session,service,calls}=await setup(t);
+  store.db.exec('CREATE TABLE auto_post_jobs(session TEXT,status TEXT,config TEXT,result TEXT)');
+  store.run("INSERT INTO auto_post_jobs VALUES(?,'submitting',?,NULL)",session.id,JSON.stringify({uid:form.accountUid}));
+  store.run("UPDATE jobs SET data=json_set(data,'$.scope','full') WHERE id=?",exportJobId);
+  for(const status of ['submitting','uploading','uncertain','submitted']){
+    store.run('UPDATE auto_post_jobs SET status=?',status);
+    await assert.rejects(service.submit(exportJobId,form),{status:409});
+  }
+  assert.equal(calls.length,0);
+  store.run("UPDATE jobs SET data=json_set(data,'$.scope','clips') WHERE id=?",exportJobId);
+  await service.submit(exportJobId,form);
+  assert.equal(calls.length,1);
+});

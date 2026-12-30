@@ -1,4 +1,4 @@
-import { publicationFiles } from './publication-files.js';
+import { hasFullPublication, publicationFiles } from './publication-files.js';
 import { normalizePublicationTags } from '../shared/publication-tags.js';
 
 const unknownSubmission = '无法确认稿件是否已提交，请在 B站创作中心核对。';
@@ -142,6 +142,9 @@ export class QuickPublish {
     if (!isSameJob(job.row, this.job(id).row)) throw new Error('导出任务已变化，请重新打开。');
     if (this.closed || uid !== String(this.publisher.snapshot().accountUid)) {
       throw new Error('当前投稿账号已变更或程序正在退出，请稍后重试。');
+    }
+    if (job.data.scope === 'full' && hasFullPublication(this.store,job.row.session,uid,'auto')) {
+      throw Object.assign(new Error('这场录像已有自动投稿记录，请先在 B站创作中心核对。'), { status:409 });
     }
     const result = this.store.run(`INSERT INTO quick_publish_jobs(export_job,session,uid,title,status,form,updated)
       VALUES(?,?,?,?,'submitting',?,?) ON CONFLICT(export_job) DO UPDATE SET uid=excluded.uid,title=excluded.title,

@@ -33,6 +33,7 @@ export function exportMetrics(job,operation,now=performance.now()) {
     operation.delayedTimers?'媒体超时计时器延迟后复查 '+operation.delayedTimers+' 次':'',
     operation.combinedMux?'双版本共用一次原片读取':'',operation.combinedFallback?'双版本分开封装':'',
     operation.parallelClean?'同步封装纯净版':'',operation.parallelAudio?'同步提取音轨':'',operation.parallelMux?'提前合并弹幕版':'',
+    operation.compatibilityRepairs?'编码不兼容分片已修复 '+operation.compatibilityRepairs+' 块':'',
     operation.patchCount?'弹幕局部修补 '+operation.patchCount+' 块，重画 '+seconds(operation.patchSeconds)+' 秒':'',
     operation.frontIndexBytes?'预留 MP4 索引 '+operation.frontIndexBytes+' 字节':'',
     operation.indexFallback?'MP4 索引回退':'',
@@ -50,6 +51,7 @@ export function exportMetrics(job,operation,now=performance.now()) {
     ...(operation.delayedTimers?{delayedTimers:operation.delayedTimers}:{}),
     ...(operation.combinedMux?{combinedMux:true}:{}),...(operation.combinedFallback?{combinedFallback:true}:{}),
     ...(operation.parallelClean?{parallelClean:true}:{}),...(operation.parallelAudio?{parallelAudio:true}:{}),...(operation.parallelMux?{parallelMux:true}:{}),
+    ...(operation.compatibilityRepairs?{compatibilityRepairs:operation.compatibilityRepairs}:{}),
     ...(operation.patchCount?{patchCount:operation.patchCount,patchSeconds:seconds(operation.patchSeconds)}:{}),
     ...(operation.frontIndexBytes?{frontIndexBytes:operation.frontIndexBytes}:{}),
     ...(operation.indexFallback?{indexFallback:true}:{}),reusedVideoSeconds:reuse,cacheRatio:total?reuse/total:null};

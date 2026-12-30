@@ -1,6 +1,6 @@
 import { renderAutoPostDescription, renderAutoPostTitle } from '../shared/auto-post-template.js';
 import { normalizePublicationTags } from '../shared/publication-tags.js';
-import { publicationFiles } from './publication-files.js';
+import { hasFullPublication, publicationFiles } from './publication-files.js';
 import { missingAutoExport } from './publication-cleanup.js';
 import { isDouyinMonitorLink } from './douyin-user-discovery.js';
 import { isXiaohongshuLink } from './xiaohongshu-room.js';
@@ -12,6 +12,7 @@ const sourceAnchor = value => /^\d+$/.test(value) ? `bilibili:${value}` : value;
 const settingsKey = key => `bilibili-auto-post:${storedAnchor(key)}`;
 const defaults = { enabled: false, titleTemplate: '', description: '', homepage: '', tags: [], categoryId: '', mode: 'danmaku', copyright: '', source: '' };
 const unknownSubmission = '无法确认稿件是否已提交，请在 B站创作中心核对。';
+const hasReceipt = result => !!(result?.taskId || result?.bvid || result?.aid);
 const pausedBeforeSubmission = Symbol('paused before submission');
 const unfinishedSource = "EXISTS(SELECT 1 FROM sources WHERE session=s.id AND closed<>2)";
 
@@ -178,7 +179,7 @@ export class AutoPost {
 
   retry(session) {
     const row = this.store.get("SELECT * FROM auto_post_jobs WHERE session=? AND status='failed'", session);
-    if (!this.store.session(session) || !row || !JSON.parse(row.config).live || (row.result && JSON.parse(row.result).taskId)) {
+    if (!this.store.session(session) || !row || !JSON.parse(row.config).live || (row.result && hasReceipt(JSON.parse(row.result)))) {
       throw new Error('这项投稿现在无法重试，请在 B站创作中心核对。');
     }
     this.store.diagnostics?.record('自动投稿',
@@ -236,7 +237,7 @@ export class AutoPost {
       return { id: row.session, session: row.session, room: sourceAnchor(row.room), exportJob: row.export_job,
         title, mode, status: row.status, stage, retry, error: row.error,
         parts: result?.parts?.map(part => ({ title: part.title })), progress: transfer?.progress ?? result?.progress, transfer,
-        aid: result?.aid, bvid: result?.bvid, canRetry: live === true && row.status === 'failed' && !result?.taskId };
+        aid: result?.aid, bvid: result?.bvid, canRetry: live === true && row.status === 'failed' && !hasReceipt(result) };
     });
     return { cookieConfigured: this.configured, simulation: false, jobs };
   }
@@ -406,6 +407,16 @@ export class AutoPost {
 
   async submit(row, config, exportJob, parts) {
     if (!this.canSubmit(row, config, exportJob)) return;
+    // An old failed export can be resumed while a manual copy of this
+    // recording already has a receipt. Never clear an existing claim.
+    if (hasFullPublication(this.store,row.session,config.uid,'quick')) {
+      this.status(row.session,'blocked','同场整场录像已有快速发布记录，自动投稿已暂停，请在 B站创作中心核对。');
+      return;
+    }
+    if (hasReceipt(JSON.parse(row.result || '{}')) || this.publisher.hasAutoSubmission?.(row.session,config.uid)) {
+      this.status(row.session,'uncertain',unknownSubmission);
+      return;
+    }
     const result = { parts: parts.map(({ title, path }) => ({ title, path })) };
     const uploaderConfig = {
       title: config.title,
@@ -414,10 +425,11 @@ export class AutoPost {
       ...(config.copyright === 2 ? { source: config.source } : {}), dolby: 0, hires: 0,
     };
     const claimed = this.store.run(`UPDATE auto_post_jobs SET status='submitting',export_job=?,error='',result=?
-      WHERE session=? AND status IN ('queued','exporting','blocked')`, exportJob.id, JSON.stringify(result), row.session);
+      WHERE session=? AND export_job=? AND config=? AND result IS ? AND status IN ('queued','exporting','blocked')`,
+      exportJob.id, JSON.stringify(result), row.session, exportJob.id, row.config, row.result);
     if (!claimed.changes) return;
     try {
-      const { taskId } = await this.publisher.submit({ uid: config.uid, config: uploaderConfig, parts,
+      const receipt = await this.publisher.submit({ uid: config.uid, config: uploaderConfig, parts,
         owner: { kind: 'auto', id: row.session },
         ...(config.overlapUpload===true&&this.store.setting(settingsKey(sourceAnchor(row.room)))?.overlapUpload===true?
           {preuploadId:exportJob.id}:{}),
@@ -425,6 +437,11 @@ export class AutoPost {
           if (!this.canSubmit(row, config, exportJob)) throw pausedBeforeSubmission;
         },
       });
+      const taskId = receipt?.taskId;
+      if (typeof taskId !== 'string' || !taskId.trim()) {
+        this.saveResult(row.session, 'uncertain', result, unknownSubmission);
+        return;
+      }
       this.saveResult(row.session, 'uploading', { ...result, taskId, waitingUpload: true });
       this.store.diagnostics?.record('自动投稿', `${sourceAnchor(row.room)}；录像 ${row.session}；导出 ${exportJob.id}；尝试 ${taskId}：已加入投稿队列，共 ${parts.length} P。`);
     } catch (error) {
@@ -468,7 +485,9 @@ export class AutoPost {
   }
 
   status(id, status, error = '') {
-    this.store.run("UPDATE auto_post_jobs SET status=?,error=? WHERE session=? AND status<>'cancelled' AND (status<>? OR error<>?)", status, error, id, status, error);
+    this.store.run(`UPDATE auto_post_jobs SET status=?,error=? WHERE session=?
+      AND (status IN ('queued','exporting','blocked') OR (status='uploading' AND ?='cancelled'))
+      AND (status<>? OR error<>?)`, status, error, id, status, status, error);
   }
 
   async close() {

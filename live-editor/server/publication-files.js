@@ -31,3 +31,20 @@ export async function publicationFiles(store, row, data) {
   }
   return files;
 }
+
+// Both publishers claim synchronously after the last async file check.
+// A second full export of the same recording must not race that claim.
+// Clips and exports without a publication remain independent.
+export function hasFullPublication(store, session, uid, kind) {
+  const table = kind === 'quick' ? 'quick_publish_jobs' : 'auto_post_jobs';
+  if (!store.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",table)) return false;
+  if (kind === 'quick') return !!store.get(`SELECT 1 FROM quick_publish_jobs q
+    LEFT JOIN jobs j ON j.id=q.export_job AND j.session=q.session
+    WHERE q.session=? AND q.uid=? AND (q.status IN ('submitting','uploading','submitted','uncertain')
+      OR (q.status='failed' AND q.remote_task IS NOT NULL) OR q.aid<>'' OR q.bvid<>'')
+      AND COALESCE(CASE WHEN json_valid(j.data) THEN json_extract(j.data,'$.scope') END,'full')='full' LIMIT 1`,
+    session,uid);
+  return !!store.get(`SELECT 1 FROM auto_post_jobs WHERE session=? AND json_extract(config,'$.uid')=?
+    AND (status IN ('submitting','uploading','submitted','uncertain')
+      OR (status='failed' AND json_extract(result,'$.taskId') IS NOT NULL))`,session,uid);
+}

@@ -90,7 +90,7 @@ export async function performExportJob(media, job) {
   const cleanOnly=job.mode==='clean';
   // Older versions may already have finished an entire regular-path source.
   // Finish that existing job without discarding its validated large files.
-  const legacyRecovery=job.processingRecovery?.route==='regular-v1';
+  const legacyRecovery=job.processingRecovery?.route==='regular-v1'||job.requireRegularExport===true;
   let encoder;
   if(copyClean&&cleanOnly||job.processingRecovery?.route===CPU_EXPORT_ROUTE||legacyRecovery&&job.encoder==='libx264')encoder=softwareEncoder();
   else {
@@ -109,13 +109,26 @@ export async function performExportJob(media, job) {
   const legacyGifts=job.gifts?.length&&job.giftLayoutVersion!==GIFT_LAYOUT_VERSION;
   const selectedDuration=sourcePlan.segments.reduce((sum,segment)=>sum+segment.to-segment.from,0);
   const finished=media.store.session(job.session)?.status==='finished'&&sources.every(source=>source.closed===2);
-  const cpuCheckpointed=()=>!legacyGifts&&!legacyRecovery&&!encoder.hardware&&finished&&(selectedDuration>=CPU_CHECKPOINT_SECONDS||job.processingRecovery?.route===CPU_EXPORT_ROUTE);
+  // A mixed set is terminal inside a block (never retry the same concat),
+  // but recoverable here after the renderer released its readers and leases.
+  // This also handles pre-upgrade failures without matching translated errors.
+  const requireRegular=error=>{
+    if(error.code!=='PREP_INCOMPATIBLE')return false;
+    media.assertExportActive();
+    if(media.closed||error.savePending||job.pendingPublication||job.publishedFiles?.length||
+      error.name==='AbortError'||error.automaticYield)throw error;
+    job.requireRegularExport=true;
+    job.preparationFallback=error.message;
+    media.persistExportJob?.(job);
+    return true;
+  };
+  const cpuCheckpointed=()=>!job.requireRegularExport&&!legacyGifts&&!legacyRecovery&&!encoder.hardware&&finished&&(selectedDuration>=CPU_CHECKPOINT_SECONDS||job.processingRecovery?.route===CPU_EXPORT_ROUTE);
   const exportCpu=async(plan=sourcePlan)=>{
     job.output??=await media.reserveOutput(job,media.store.session(job.session),sources);
     Object.assign(job.output,{namingVersion:2,sidecars:false});
     try {return await media.renderer.exportJob(job,encoder,plan,{cpuCheckpoints:true});}
     catch(error) {
-      if(![avatarBudgetExceeded,'EXPORT_OVERLAY_EXPRESSION','CAMERA_LAYOUT_COMPLEX'].includes(error.code))throw error;
+      if(!requireRegular(error)&&![avatarBudgetExceeded,'EXPORT_OVERLAY_EXPRESSION','CAMERA_LAYOUT_COMPLEX'].includes(error.code))throw error;
       media.assertExportActive();
       return media.encodeJob(job,encoder,{first,info,copyClean,sourcePlan:plan});
     }
@@ -136,7 +149,9 @@ export async function performExportJob(media, job) {
       media.assertExportActive();
       // A stalled process says nothing about block compatibility. Keep its
       // verified checkpoints for retry instead of re-encoding both versions.
-      if(error.savePending||media.closed||error.code==='MEDIA_STALLED'||['action','temporary'].includes(mediaFailure(error)))throw error;
+      if(error.savePending||media.closed||error.name==='AbortError'||error.automaticYield||
+         ['MEDIA_STALLED','PREP_CANCELLED','EXPORT_CANCELLED','ABORT_ERR'].includes(error.code)||
+         (!requireRegular(error)&&['action','temporary'].includes(mediaFailure(error))))throw error;
       // Missing, changed or incompatible cache is only an optimization miss.
       // A publication failure must keep its finished video and never re-encode.
       job.preparationFallback=error.message;

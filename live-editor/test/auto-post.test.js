@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { QuickPublish } from '../server/quick-publish.js';
 import { AutoPost } from '../server/auto-post.js';
 import { BackgroundPreparation } from '../server/background-preparation.js';
 import { BilibiliPlatform } from '../server/bilibili-platform.js';
@@ -722,3 +723,48 @@ test('polling a running automatic export avoids loading its gift bitmaps; comple
   assert.ok(full>0);assert.equal(f.submitted.length,0,'a missing file still blocks submission');
   await f.post.close();
 });
+
+for (const prior of ['uploading','uncertain','submitted','receipt','publisher','no-response','clips','other-uid']) {
+  test('恢复旧导出时核对同场投稿记录 '+prior,async t=>{
+    const f=await scheduledExport(t);
+    const {store,session,post,publisher,jobId}=f;
+    const clean=path.join(f.root,'saved.mp4');
+    await fs.writeFile(clean,'fixture');
+    store.run("UPDATE jobs SET status='failed',error='缓存视频编码参数不同，将使用常规导出。' WHERE id=?",jobId);
+    await post.tick();
+    assert.equal(post.snapshot().jobs[0].status,'blocked');
+    store.run("UPDATE jobs SET status='done',file=?,error='' WHERE id=?",clean,jobId);
+    new QuickPublish(store,publisher);
+    let attempts=0;
+    const submit=publisher.submit;
+    publisher.submit=async input=>{
+      attempts++;
+      if (prior!=='no-response') return submit(input);
+    };
+    if(prior==='receipt')store.run("UPDATE auto_post_jobs SET result=? WHERE session=?",JSON.stringify({taskId:'previous'}),session.id);
+    else if(prior==='publisher')publisher.hasAutoSubmission=()=>true;
+    else if(prior!=='no-response'){
+      const scope=prior==='clips'?'clips':'full';
+      store.run("INSERT INTO jobs(id,session,created,status,data,file,mode) VALUES('second',?,?,'done',?,?,'clean')",
+        session.id,session.created,JSON.stringify({scope}),clean);
+      store.run("INSERT INTO quick_publish_jobs(export_job,session,uid,title,status,form,updated) VALUES('second',?,?,'test',?,'{}',1)",
+        session.id,prior==='other-uid'?'456':'123',['clips','other-uid'].includes(prior)?'submitted':prior);
+    }
+    await post.tick();await post.close();
+    f.reopen();
+    const restored=f.service();
+    await restored.tick();await restored.tick();
+    const row=restored.snapshot().jobs[0];
+    assert.equal(row.exportJob,jobId);
+    if(['clips','other-uid'].includes(prior)){
+      assert.equal(attempts,1);
+      assert.equal(row.status,'submitted');
+    }else{
+      assert.equal(attempts,prior==='no-response'?1:0);
+      assert.equal(row.status,['receipt','publisher','no-response'].includes(prior)?'uncertain':'blocked');
+      assert.match(row.error,/核对/);
+      assert.throws(()=>restored.retry(session.id));
+    }
+    assert.equal(f.history.length,1);
+  });
+}

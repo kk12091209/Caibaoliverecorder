@@ -674,3 +674,18 @@ test('提前上传在账号撤销时可中止且从未创建可提交任务',asy
   authorized=false;publisher.updateRecording({state:'idle'});await work;
   assert.equal(publisher.hasWork(),false);assert.equal(requests.some(r=>r[0]==='commit'),false);
 });
+
+test('auto export recovery recognizes armed, uncertain and completed uploader jobs after restart',async t=>{
+  const {publisher,files,store,restart}=await fixture(t);
+  const id='session-compat';
+  const {taskId}=await publisher.submit({...request(files),owner:{kind:'auto',id}});
+  assert.equal(publisher.hasAutoSubmission(id,uid),false);
+  await publisher.task(taskId);
+  const restored=await restart();
+  for(const status of ['queued','uploading','submitting','uncertain','submitted','cancelled','failed']){
+    store.run('UPDATE bilibili_publisher_jobs SET status=? WHERE id=?',status,taskId);
+    assert.equal(restored.hasAutoSubmission(id,uid),!['cancelled','failed'].includes(status));
+    assert.equal(restored.hasAutoSubmission(id,'1234'),false);
+    assert.equal(restored.hasAutoSubmission('different',uid),false);
+  }
+});
