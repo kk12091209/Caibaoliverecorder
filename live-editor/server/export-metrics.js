@@ -49,6 +49,11 @@ function recoveryDetails(job,op,clean){
     data.cacheAudit=audit.stats;
     notes.push(...audit.notes);
   }
+  if(op.cacheWaits){
+    data.cacheWaits=op.cacheWaits;
+    data.cacheWaitMs=millis(op.cacheWaitMs);
+    notes.push('核验让位 '+data.cacheWaits+' 次，等待 '+data.cacheWaitMs+' ms');
+  }
   if(op.foregroundBlocks){
     data.foregroundBlocks=op.foregroundBlocks;
     data.cachedInputSeconds=seconds(op.cachedInputSeconds);

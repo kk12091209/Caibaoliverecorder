@@ -4,7 +4,7 @@ import { renderAssisted, renderPreparedCpu } from './cooperative-encoding.js';
 import { repairCommentBlock } from './comment-patch.js';
 import { cachedVideoIndex, splitCachedVideo } from './cached-video-slice.js';
 import { mediaFailure } from './media-retry.js';
-import { automaticExtraWorkers, foregroundRenderConcurrency, preparedCpuWorker } from './foreground-render-policy.js';
+import { automaticExtraWorkers, foregroundRenderConcurrency, preparedCpuWorker, resumeHardwarePair } from './foreground-render-policy.js';
 import { compatibleForegroundFiles } from './render-compatibility.js';
 import { avatarBudgetExceeded } from './linkmic-avatars.js';
 import { splitForCache, frameSpan, balancedSpans, checkpointSpans } from './render-timeline.js';
@@ -85,12 +85,15 @@ export async function renderForegroundParts(pipeline, plan,parts,workDir,{onProg
     operation.cachedInputSeconds=cachedDuration;
     operation.foregroundBlocks=prepared.length;
   }
-  const capacity=await foregroundRenderConcurrency(plan,missing,{recording:pipeline.media.isRecording?.()===true,
+  const recording=pipeline.media.isRecording?.()===true;
+  const capacity=await foregroundRenderConcurrency(plan,missing,{recording,
     resources:pipeline.media.idlePolicy?.resources,power:plan.power});
   const assist=capacity>=2?plan.assist:null;
   const extra=!assist&&capacity===2&&plan.automatic?await automaticExtraWorkers(pipeline.media,plan,parts):undefined;
   const spare=capacity===1?await preparedCpuWorker(pipeline.media,plan,parts):null;
-  const concurrency=spare?2:assist?Math.max(3,capacity):extra?4:plan.automatic?Math.min(2,capacity):capacity;
+  let concurrency=spare?2:assist?Math.max(3,capacity):extra?4:plan.automatic?Math.min(2,capacity):capacity;
+  let mayResume=recording&&concurrency===1&&!plan.automatic&&plan.profile.encoder.hardware&&
+    plan.profile.encoder.maxSessions!==1&&!plan.cpuCheckpoints;
   let reported=0;
   const progress=value=>{reported=Math.max(reported,value);onProgress?.(reported);};
   const renderAttempt=async concurrency=>{
@@ -101,6 +104,7 @@ export async function renderForegroundParts(pipeline, plan,parts,workDir,{onProg
       // Keep its independent bounded workers; idle preparation may batch.
       if(concurrency===1&&!plan.cpuCheckpoints&&!plan.profile.encoder.hardware&&pipeline.sequenceAllowed(plan,pair)){remaining.push(pair);i++;}else remaining.push([pending[i]]);
     }
+    let widen=false;
     const controller=new AbortController();let cursor=0,completed=cachedDuration+[...completedParts].reduce((sum,part)=>sum+part.duration,0),firstError;
     progress(completed);
     // Hardware takes blocks in chronological order. One optional software
@@ -190,6 +194,12 @@ export async function renderForegroundParts(pipeline, plan,parts,workDir,{onProg
           }
           assertRenderActive(controller.signal);for(const part of unit){completedParts.add(part);completed+=part.duration;}progress(completed);
           overlap?.beginPrefix(prepared,completedParts);
+          // Re-enter through the normal batch and checkpoint path at most once.
+          // A new recording still caps the scheduler at one foreground process.
+          if(mayResume&&remaining.length-cursor>=2&&!pipeline.media.isRecording?.()&&
+             await resumeHardwarePair(pipeline.media,plan,remaining.slice(cursor))){
+            mayResume=false;widen=true;return;
+          }
         }catch(error){
           if((cpu||secondCpu)&&unit&&error.code==='COOPERATIVE_MISS'&&!controller.signal.aborted){
             const op=pipeline.media.exportContext?.getStore();
@@ -204,6 +214,7 @@ export async function renderForegroundParts(pipeline, plan,parts,workDir,{onProg
     const results=await Promise.allSettled(Array.from({length:Math.min(concurrency,Math.max(1,remaining.length))},worker));
     const failed=firstError||results.find(result=>result.status==='rejected')?.reason;
     if(failed)throw failed;
+    if(widen)return null;
     // Even if a late CPU miss returned after both hardware slots had
     // drained, there is still one ordinary worker to claim its block.
     if(cursor<remaining.length)await worker(null,0);
@@ -227,7 +238,15 @@ export async function renderForegroundParts(pipeline, plan,parts,workDir,{onProg
   const cannotRetry=error=>pipeline.media.closed||error?.name==='AbortError'||error?.savePending||error?.automaticYield||
     ['PREP_INCOMPATIBLE','MEDIA_STALLED','EXPORT_CANCELLED','PREP_CANCELLED','ABORT_ERR','EXPORT_OVERLAY_EXPRESSION','CAMERA_LAYOUT_COMPLEX',avatarBudgetExceeded].includes(error?.code)||['action','temporary'].includes(mediaFailure(error));
   const attempt=capacity=>pipeline.media.withForegroundBatch?pipeline.media.withForegroundBatch(capacity,()=>renderAttempt(capacity)):renderAttempt(capacity);
-  try{return {...result(await attempt(concurrency)),workers:concurrency};}
+  try{
+    let files=await attempt(concurrency);
+    if(files===null){
+      pipeline.media.assertExportActive?.();
+      concurrency=2;
+      files=await attempt(concurrency);
+    }
+    return {...result(files),workers:concurrency};
+  }
   catch(error) {
     pipeline.media.assertExportActive?.();
     if(concurrency===1||cannotRetry(error))throw error;

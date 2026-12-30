@@ -239,21 +239,22 @@ export class RenderCache {
     // A catalog scan, UI preview or live recording must never start a read
     // of every MP4. Revalidate only a requested block after the key matches.
     if(!options.recover)return false;
+    const expected=entry.contentSha256??proof?.sha256;
+    if(!expected&&!legacyAclWave(entry.fileIdentity,stat,entry.ownerIdentity,entry.manifestIdentity))return false;
+    if(options.budget)await options.budget.admit();
     if(!options.available()){options.reason='unavailable';return false;}
     const check=()=>{
       this.assertAllowed(entry.spec.sessionId);
       if(options.signal?.aborted)throw cancelled();
       if(!options.available()){options.reason='unavailable';throw error('PREP_STALE','录制优先，暂缓复核。');}
     };
-    const expected=entry.contentSha256??proof?.sha256;
     if(!expected){
-      if(!legacyAclWave(entry.fileIdentity,stat,entry.ownerIdentity,entry.manifestIdentity))return false;
       await completeMp4(entry.file,entry.bytes);
       check();
       options.reason='legacyFailed';
       if(!await options.recover(entry.file))return false;
     }
-    const digest=await cacheBytes(this.root,entry.file,stat,check);
+    const digest=await cacheBytes(this.root,entry.file,stat,check,undefined,undefined,options.budget);
     if(expected&&digest!==expected){options.reason='digestMismatch';return false;}
     if(!await records())return false;
     const after=await checkedFile(this.root,entry.file);
@@ -291,7 +292,13 @@ export class RenderCache {
     const entries = [...this.entries.values()].filter(entry => entry.key === key && !entry.deleting).sort((a, b) => b.created - a.created);
     for (const entry of entries) {
       const lease = this.lease(entry); if (!lease) continue;
-      try { if (await this.valid(entry,options)) { this.assertAllowed(spec.sessionId); return lease; } } catch (failure) { if (failure.code === 'PREP_CANCELLED') { lease.release(); throw failure; } }
+      try {
+        if(await this.valid(entry,options)){this.assertAllowed(spec.sessionId);return lease;}
+      }catch(failure){
+        if(options.signal?.aborted||failure.code==='PREP_CANCELLED'||failure.code==='CACHE_VERIFY_DEFERRED'){
+          lease.release();throw failure;
+        }
+      }
       lease.release();
     }
     return null;

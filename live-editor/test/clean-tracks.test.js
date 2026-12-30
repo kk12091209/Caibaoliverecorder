@@ -266,3 +266,20 @@ test('optional full-session cache backfill gives way to a writer or low disk wit
     run(ffmpeg,'-xerror','-i',file,'-f','null','-');
   }
 });
+
+test('one real low-rate verifier can decode a block while another writer stays healthy',async t=>{
+  const {validateLegacyVideo}=await import('../server/cache-integrity.js');
+  const {VerificationBudget}=await import('../server/cache-verification.js');
+  const f=await fixture(t,{aspect:'0',seconds:5,blockSeconds:5});
+  await f.prepare();
+  const file=[...f.media.renderCache.entries.values()][0].file;
+  const plan=await f.media.renderer.describe(f.session.id,f.store.edit(f.session.id));
+  f.media.isRecording=()=>true;
+  f.media.cacheWriterHealth=()=>({state:'healthy'});
+  f.media.livePreparationResources=async()=>({supported:false});
+  const budget=new VerificationBudget(f.media);
+  await budget.admit();assert.equal(budget.rate.threads,1);
+  assert.equal(await validateLegacyVideo(f.media.renderer,plan,file,
+    Math.round(plan.profile.fps*f.source.duration),undefined,false,budget),true);
+  assert.equal(f.media.children.size,0);
+});

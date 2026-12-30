@@ -116,3 +116,24 @@ test('cache audit accepts only numeric reasons and never serializes user text',(
   assert.deepEqual(notes.stats,{inventory:180,source:30,profile:60,layout:30,legacy:60});
   assert.doesNotMatch(notes.notes.join(' '),/private message/);
 });
+
+test('real cache leases are released during pressure and a paced retry authenticates only the interrupted block', {timeout:10000},async t=>{
+  const f=await setup(t),key=spec(),file=await f.create(key);
+  await delay(80);await changed(file);await f.reopen();
+  const {acquireForExport}=await import('../server/export-cache-audit.js');
+  const op={controller:new AbortController()},audit={};
+  let live=true,pressure=true,reads=0;
+  const pipeline={media:{renderCache:f.cache,exportSignal:()=>op.controller.signal,exportContext:{getStore:()=>op},
+    isRecording:()=>live,cacheWriterHealth:()=>({state:pressure?'pressure':'healthy'})},
+    spec:async()=>{reads++;return key;}};
+  const plan={id,profile:{fps:60}},part={source,startMs:0,endMs:30000,from:0,to:30};
+  const pending=acquireForExport(pipeline,plan,part,key,audit);
+  for(let i=0;!op.cacheWaits&&i<100;i++)await delay(10);
+  assert.equal(op.cacheWaits,1);assert.equal(f.cache.busySession(id),false);
+  pressure=false;
+  const lease=await pending;
+  assert.equal(lease.file,file);assert.equal(reads,1);
+  assert.deepEqual(audit,{digest:30,paced:30});
+  lease.release();live=false;await f.reopen();
+  const again=await f.cache.acquire(key);assert.ok(again);again.release();
+});

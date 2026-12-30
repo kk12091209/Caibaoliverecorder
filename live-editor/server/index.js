@@ -172,6 +172,8 @@ async function createManagedApp(options,runtime) {
     if(!writerHealth||now-writerHealth.at>=500)writerHealth={at:now,health:liveHealth.publicationState()};
     return writerHealth.health;
   };
+  // The same all-room writer evidence protects uploads and cache audits.
+  media.cacheWriterHealth=publicationRecordingState;
   const automaticRecordingSafe=()=>{
     const evidence=publicationRecordingState();
     return evidence.state==='idle'||liveHealth.automaticWorkHealthy(evidence);

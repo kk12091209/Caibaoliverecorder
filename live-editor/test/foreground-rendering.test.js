@@ -247,3 +247,19 @@ test('renderer 的 hardwareEncoderFailure 触发 CPU 分块导出', async () => 
   assert.equal(f.calls.renderSelections[1].selected.id, 'libx264');assert.equal(f.calls.renderSelections[1].options.cpuCheckpoints,true); assert.equal(f.job.encoderFallback, true);
   assert.equal((await f.media.exportEncoder).id, 'libx264');
 });
+
+test('after recording stops, manual hardware export resumes two workers on measured headroom without repeating completed blocks',async()=>{
+  const {media,pipeline,plan}=fixture(),calls=[];
+  let recording=true,active=0,peak=0;
+  media.isRecording=()=>recording;
+  media.livePreparationResources=async()=>({supported:true,source:'windows-native',sampledAt:Date.now(),
+    cores:8,cpuUsage:.4,acPower:true,lowPowerMode:false,totalMemoryBytes:16*1024**3,availableMemoryBytes:5*1024**3});
+  pipeline.renderVideo=async(_plan,_source,from)=>{
+    peak=Math.max(peak,++active);calls.push(from);
+    if(recording)assert.equal(active,1);
+    await delay(5);recording=false;active--;
+  };
+  const result=await pipeline.renderForegroundParts(plan,spans(5),workDir);
+  assert.deepEqual(calls.toSorted((a,b)=>a-b),[0,10,20,30,40]);
+  assert.equal(peak,2);assert.equal(result.workers,2);assert.equal(result.files.length,5);
+});

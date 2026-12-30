@@ -11,7 +11,7 @@ const same = (stat, expected) => stat.isFile() && stat.nlink===1n &&
 
 // One bounded pass. New blocks are hashed as they are copied, without a second
 // disk read or a shared inode with a checkpoint or an encoder's output.
-export async function cacheBytes(root, file, expected, check, destination, created) {
+export async function cacheBytes(root, file, expected, check, destination, created, budget) {
   check();
   const input=await fs.open(file,'r');
   let output;
@@ -26,7 +26,9 @@ export async function cacheBytes(root, file, expected, check, destination, creat
     }
     for(let pos=0;pos<size;){
       check();
-      const {bytesRead}=await input.read(buf,0,Math.min(buf.length,size-pos),pos);
+      const length=Math.min(buf.length,size-pos);
+      if(budget)await budget.pace(length);
+      const {bytesRead}=await input.read(buf,0,length,pos);
       if(!bytesRead)throw changed();
       const chunk=buf.subarray(0,bytesRead);
       hash.update(chunk);
@@ -57,24 +59,34 @@ export function legacyAclWave(saved, video, owner, manifest, platform=process.pl
   }catch{return false;}
 }
 
-export async function validateLegacyVideo(pipeline,plan,file,frames,signal,background=false) {
+export async function validateLegacyVideo(pipeline,plan,file,frames,signal,background=false,budget) {
   const {media}=pipeline,{fps,width,height,reorderFrames=0}=plan.profile;
-  if(media.isRecording?.()||media.closed||signal?.aborted)return false;
+  // Passive preparation never borrows the foreground verification slot.
+  const allowed=()=>budget?budget.check():!media.isRecording?.()&&!media.closed&&!signal?.aborted;
+  if(!allowed())return false;
   const info=await media.probe(file,{signal,background});
-  if(info.width!==width||info.height!==height||info.pixelFormat!=='yuv420p'||info.audioStreams!==0||
+  if(!allowed()||info.width!==width||info.height!==height||info.pixelFormat!=='yuv420p'||info.audioStreams!==0||
      !preparedVideoClock(info,frames,fps,reorderFrames))return false;
   const stop=new AbortController();
   const cancel=signal?AbortSignal.any([signal,stop.signal]):stop.signal;
-  let decoded=0;
-  if(media.isRecording?.()||media.closed||cancel.aborted)return false;
-  await media.process(['-xerror','-err_detect','explode','-threads','3','-i',file,
-    '-map','0:v:0','-an','-fps_mode','passthrough','-f','null','-'],{
-    signal:cancel,background,stage:'cacheCheck',onFrame:n=>{
-      decoded=n;
-      if(media.isRecording?.()||media.closed)stop.abort();
-    }
-  });
-  if(cancel.aborted||decoded!==frames||media.isRecording?.()||media.closed)return false;
+  let decoded=0,interrupted;
+  const monitor=()=>{
+    if(cancel.aborted)return;
+    try{if(!allowed())stop.abort();}
+    catch(error){interrupted=error;stop.abort();}
+  };
+  const {threads=3,readRate=0}=budget?.rate??{};
+  const timer=budget&&setInterval(monitor,350);
+  try{
+    await media.process(['-xerror','-err_detect','explode','-threads',String(threads),
+      ...(readRate?['-readrate',String(readRate)]:[]),'-i',file,
+      '-map','0:v:0','-an','-fps_mode','passthrough','-f','null','-'],{
+      signal:cancel,background,stage:'cacheCheck',onFrame:n=>{decoded=n;monitor();}
+    });
+  }catch(error){throw interrupted??error;}
+  finally{clearInterval(timer);}
+  if(interrupted)throw interrupted;
+  if(!allowed()||cancel.aborted||decoded!==frames)return false;
   pipeline.encodedInfo.set(file,info);
   while(pipeline.encodedInfo.size>512)pipeline.encodedInfo.delete(pipeline.encodedInfo.keys().next().value);
   return true;

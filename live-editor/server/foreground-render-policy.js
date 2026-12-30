@@ -60,6 +60,19 @@ export async function automaticExtraWorkers(media,plan,parts) {
   return appleWorkerBudget(media,plan.profile,false);
 }
 
+export async function resumeHardwarePair(media,plan,remaining) {
+  if(remaining.length<2||userNeedsMedia(media))return false;
+  try{
+    const sample=await media.livePreparationResources?.();
+    if(!sample?.supported||!measuredLoad(sample)||sample.acPower!==true||sample.lowPowerMode!==false||
+       !Number.isFinite(sample.sampledAt)||Math.abs(Date.now()-sample.sampledAt)>20000||
+       sample.cpuUsage>.65||sample.source==='macos-native'&&sample.thermal!=='nominal'||
+       !(sample.totalMemoryBytes>=8*GiB&&sample.availableMemoryBytes>=2*GiB))return false;
+    const limit=await foregroundRenderConcurrency(plan,remaining,{resources:media.idlePolicy?.resources,power:'normal'});
+    return limit>=2&&!userNeedsMedia(media);
+  }catch{return false;}
+}
+
 export function userNeedsMedia(media){
   return media.closed||media.isRecording?.()||media.canStartAutomaticMedia?.()===false||
     media.previews?.size||media.interactiveChildren?.size||

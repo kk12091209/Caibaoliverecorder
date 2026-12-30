@@ -130,7 +130,9 @@ export class LiveRecordingHealth {
       if (!sample||at-sample.at>35000||!finite(sample.bytes))return {state:'observing',reason:'等待系统资源观测'};
       if (sample.bytes<768*MiB)return {state:'pressure',reason:'可用内存偏低'};
     } else if(os.freemem()<768*MiB)return {state:'pressure',reason:'可用内存偏低'};
-    if (os.availableParallelism()<4) return {state:'observing',reason:'录制期间保守上传'};
+    // Small hosts still defer uploads. A single low-rate cache reader can
+    // proceed only after all writer, index, memory and loop checks above.
+    if (os.availableParallelism()<4) return {state:'observing',reason:'录制期间保守上传',cacheOnly:true};
     return {state:'healthy'};
   }
   samplePublicationMemory(at) {
