@@ -1,5 +1,6 @@
 // Diagnostics are deliberately aggregate. Never log filenames, chat content,
 // source URLs, custom artwork, account details or unfiltered error strings.
+import {cacheNotes} from './export-cache-audit.js';
 const millis=n=>Math.max(0,Math.round(n||0));
 const seconds=n=>Math.round((n||0)*1000)/1000;
 const encoderNames=new Set(['h264_videotoolbox','h264_nvenc','h264_qsv','h264_amf','libx264']);
@@ -42,6 +43,11 @@ function recoveryDetails(job,op,clean){
     data.audioReason=job.audioCopyFallback||job.audioStreamCopyFallback?'音轨时间或封装校验未通过':
       op.audioRestriction||'需要统一音频时间轴';
     notes.push('音频处理原因 '+data.audioReason);
+  }
+  if(op.cacheAudit){
+    const audit=cacheNotes(op.cacheAudit);
+    data.cacheAudit=audit.stats;
+    notes.push(...audit.notes);
   }
   if(op.foregroundBlocks){
     data.foregroundBlocks=op.foregroundBlocks;
@@ -101,7 +107,7 @@ export function exportMetrics(job,operation,now=performance.now()) {
     operation.splits?'局部分段 '+operation.splits+' 次':'',job.resumedExportSteps?'断点复用 '+job.resumedExportSteps+' 步':'',
     job.encoderFallback?'硬编回退':'',job.streamCopyFallback?'原片复制回退':'',job.preparationFallback?'分块回退':'',
     '累计排队 '+waiting+' ms','各任务累计耗时（可并行） '+[
-      ['probe','探测'],['media','媒体'],['clean','纯净版编码'],['render','渲染'],['copy','复制'],['audio','音频'],['mux','封装'],['save','保存']
+      ['probe','探测'],['cacheCheck','旧缓存核验'],['media','媒体'],['clean','纯净版编码'],['render','渲染'],['copy','复制'],['audio','音频'],['mux','封装'],['save','保存']
     ].filter(([key])=>stages[key]).map(([key,title])=>title+' '+millis(stages[key].workMs)+' ms').join('，')];
   const comparable=operation.speedClass&&!operation.failed&&!job.preparationFallback&&!job.streamCopyFallback&&
     !job.encoderFallback&&!operation.cleanWindowMiss&&!job.resumedExportSteps;

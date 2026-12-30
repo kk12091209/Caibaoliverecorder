@@ -26,6 +26,8 @@ import { layout } from './render-session-layout.js';
 import { renderVideo, renderSequence } from './render-video.js';
 import { prepareNext } from './render-preparation.js';
 import { foregroundParts, renderForegroundParts } from './render-foreground.js';
+import {validateLegacyVideo} from './cache-integrity.js';
+import {backfillPermit,backfillExport} from './export-backfill.js';
 import { spliceClean } from './clean-splice.js';
 import { audio, cleanVideos, mux } from './render-output.js';
 
@@ -290,7 +292,13 @@ export class RenderPipeline {
   }
   async acquire(plan,block,options={},knownSpec) {
     const spec=knownSpec??await this.spec(plan,block),cache=this.media.renderCache,span=frameSpan(block.startMs/1000,block.endMs/1000,plan.profile?.fps);
-    let lease=await cache.acquire(spec);if(lease)return {...lease,spec};
+    // A closed-session background turn may recover just the block it would
+    // have rendered. Never decode a whole inventory or compete with live input.
+    const recovery=!plan.live&&options.background?{
+      signal:options.signal,available:()=>!this.media.isRecording?.()&&!this.media.closed&&!options.signal?.aborted,
+      recover:file=>validateLegacyVideo(this,plan,file,span.frames,options.signal,true)
+    }:undefined;
+    let lease=await cache.acquire(spec,recovery);if(lease)return {...lease,spec};
     const windows=commentWindows(plan,spec);
     let patch,verified;
     lease=await cache.build(spec,async(file,{signal}={})=>{
@@ -355,6 +363,7 @@ export class RenderPipeline {
     if(op)op.renderPhase='分片规划';
     const plan=await this.describe(job.session,job,encoder,{cpuCheckpoints});
     plan.fullExport=job.scope==='full';
+    plan.backfill=backfillPermit(m,plan,job);
     let segments=exportSegments(plan.sources,job.ranges,job.scope);
     sourcePlan??=await sourceExportPlan(m,job,plan.sources,segments[0]?.source.id===plan.sources[0].id?plan.info:undefined);
     plan.sourceExport=sourcePlan;
@@ -386,7 +395,7 @@ export class RenderPipeline {
       if(cpuCheckpoints)job.cpuCheckpointSeconds=CPU_CHECKPOINT_SECONDS;
       if(parallelCopy)overlap=new ExportOverlap(this,plan,parts.length,workDir,job.mode==='dual');
       if(op)op.renderPhase='分片渲染';
-      const {files,reused,reusedSeconds,renderedSeconds,workers,parallelRetry,serialRetry,serialReason}=cleanOnly?{files:[],reused:0,reusedSeconds:0,renderedSeconds:0}:await this.renderForegroundParts(plan,parts,workDir,{checkpoint,overlap,onProgress:processed=>
+      const {files,reused,reusedSeconds,renderedSeconds,workers,parallelRetry,serialRetry,serialReason,backfillParts}=cleanOnly?{files:[],reused:0,reusedSeconds:0,renderedSeconds:0}:await this.renderForegroundParts(plan,parts,workDir,{checkpoint,overlap,onProgress:processed=>
         this.store.run('UPDATE jobs SET progress=MAX(progress,?) WHERE id=?',Math.min(.8,.05+.75*processed/total),job.id)});
       if(workers)job.foregroundRenderWorkers=workers;
       if(serialRetry||parallelRetry){job.parallelRenderFallback=true;job.parallelRenderFallbackReason=serialReason;}
@@ -452,6 +461,7 @@ export class RenderPipeline {
       }
       this.store.run("UPDATE jobs SET status='finalizing',progress=.95 WHERE id=?",job.id);
       const results=dual?[{temporary:'final.mp4',file:job.output.file},{temporary:'final-danmaku.mp4',file:clipFile(job.output.file,'danmaku')}]:[{temporary:'final.mp4',file:cleanOnly?job.output.file:clipFile(job.output.file,'danmaku')}];
+      if(backfillParts)await backfillExport(this,plan,backfillParts,checkpoint,results);
       if(cleanOnly)delete job.output.danmakuFile;else job.output.danmakuFile=clipFile(job.output.file,'danmaku');
       job.preparedBlocks=reused;job.reusedVideoSeconds=reusedSeconds;job.renderedVideoSeconds=renderedSeconds;
       return await m.publishFiles(job,workDir,results);

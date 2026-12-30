@@ -112,7 +112,13 @@ export class ExportCheckpoints {
         await write(NAME,text);lastGood=text;
       });writing=next;return next;
     };
-    const checkpoint={directory,resumed:0,hasStep:key=>Object.hasOwn(records,key),async run(key,work,files=[]){
+    const checkpoint={directory,resumed:0,hasStep:key=>Object.hasOwn(records,key),
+      ownsRendered(file,stat) {
+        const name=path.basename(file);
+        return path.dirname(file)===directory&&basename(name)&&Object.values(records).some(record=>
+          record.files?.some(saved=>saved.name===name&&same(stat,saved)));
+      },
+      async run(key,work,files=[]){
       m.assertExportActive();
       const prior=Object.hasOwn(records,key)?records[key]:null;
       if(prior&&Array.isArray(prior.files)&&prior.files.every(f=>basename(f.name))){

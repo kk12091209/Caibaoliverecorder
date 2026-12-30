@@ -28,7 +28,7 @@ function sameSound(file,expected){
 const soundOf=f=>packets(f.file,'a:0').filter(p=>Number(p.pts_time)<f.source.duration);
 const frames=file=>run(ffmpeg,'-xerror','-i',file,'-map','0:v:0','-f','framemd5','-').toString().split('\n').filter(s=>s&&!s.startsWith('#')).map(s=>s.split(',').at(-1).trim());
 async function fixture(t,{aspect='1',camera=false,other=false,epoch=false,seconds=12,blockSeconds=2}={}){
-  const root=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-track-'));
+  const root=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'caibo-track-'));
   const store=new Store(path.join(root,'data'));store.projectRoot=root;
   const session=store.createSession({status:'finished',room:123});
   const ingest=new Ingestor(store),file=path.join(root,'recording.flv');
@@ -212,4 +212,57 @@ test('a one-minute camera change cannot force three minutes of clean rendering',
     assert.ok(Math.abs(frame.pts_time-i/30)<.0011);
   }
   run(ffmpeg,'-xerror','-i',result.file,'-f','null','-');
+});
+test('opted-in full export backfills verified missing blocks once and leaves older exports intact',async t=>{
+  const f=await fixture(t,{aspect:'0',seconds:31,blockSeconds:10}),id=f.session.id;
+  for(let i=0;i<6;i++)if((await f.media.prepareNext(id,{ranges:[{start:0,end:30}]})).done)break;
+  f.media.preparation={enabled:true,row:()=>({scope:'full',generation:1}),wake(){},yieldForForeground(){}};
+  const a=await f.exportNow('dual'),before=await fs.readFile(a.overlay);
+  assert.equal(a.job.performance.reusedVideoSeconds,30);
+  const realTail=Math.round((Math.round(f.source.duration*60)-1800)*1000/60)/1000;
+  assert.ok(realTail>0);
+  assert.equal(a.job.performance.cacheAudit.promoted,realTail,JSON.stringify(a.job.performance));
+  const b=await f.exportNow('dual');
+  assert.equal(b.job.performance.cacheRatio,1);
+  assert.equal(b.job.performance.stages.render,undefined);
+  assert.deepEqual(await fs.readFile(a.overlay),before);
+  sameSound(b.overlay,soundOf(f));
+});
+
+test('legacy audit decodes exactly the expected output frames and yields during a recording',async t=>{
+  const {validateLegacyVideo}=await import('../server/cache-integrity.js');
+  const f=await fixture(t,{aspect:'0',seconds:5,blockSeconds:5});
+  await f.prepare();
+  const file=[...f.media.renderCache.entries.values()][0].file;
+  const plan=await f.media.renderer.describe(f.session.id,f.store.edit(f.session.id));
+  const frames=Math.round(plan.profile.fps*f.source.duration);
+  assert.equal(await validateLegacyVideo(f.media.renderer,plan,file,frames),true);
+  assert.equal(await validateLegacyVideo(f.media.renderer,plan,file,frames+1),false);
+  f.media.isRecording=()=>true;
+  assert.equal(await validateLegacyVideo(f.media.renderer,plan,file,frames),false);
+});
+
+test('optional full-session cache backfill gives way to a writer or low disk without delaying publication',async t=>{
+  const f=await fixture(t,{aspect:'0',seconds:8,blockSeconds:4});
+  f.media.preparation={enabled:true,row:()=>({scope:'full',generation:1}),wake(){},yieldForForeground(){}};
+  f.media.isRecording=()=>true;
+  const during=await f.exportNow('dual');
+  assert.equal(f.media.renderCache.entries.size,0);
+  assert.equal(during.job.preparationFallback,undefined);
+  const old=await fs.readFile(during.overlay);
+  f.media.isRecording=()=>false;
+  // Use a real prepared route on software encoders as well as hardware.
+  await f.media.prepareNext(f.session.id,{ranges:[{start:0,end:4}]});
+  assert.equal(f.media.renderCache.entries.size,1);
+  f.media.renderCache.statfs=async()=>({bavail:0n,bsize:4096n});
+  const low=await f.exportNow('dual');
+  assert.equal(low.job.preparationFallback,undefined);
+  assert.ok(low.job.performance.cacheAudit.skipped>0);
+  assert.equal(f.media.renderCache.entries.size,1);
+  assert.equal(low.job.performance.reusedVideoSeconds,4);
+  assert.deepEqual(await fs.readFile(during.overlay),old);
+  for(const file of [low.file,low.overlay]){
+    sameSound(file,soundOf(f));
+    run(ffmpeg,'-xerror','-i',file,'-f','null','-');
+  }
 });

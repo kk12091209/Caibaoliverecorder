@@ -150,7 +150,8 @@ export async function performExportJob(media, job) {
   const separate=job.mode!=='danmaku'&&(!media.isRecording?.()&&sourcePlan.cleanWindows||
     sourcePlan.separatePicture&&!copyClean||!cleanOnly&&sourcePlan.entries[0]?.preserveAspect&&sourcePlan.entries[0].wholeFromSource);
   const prepared=!legacyGifts&&!legacyRecovery&&finished&&(separate||job.processingRecovery?.route==='prepared-v9'||
-    !cleanOnly&&(prepareSelected||immediateParallel||await media.renderCache.hasReady(job.session)));
+    !cleanOnly&&(prepareSelected||immediateParallel||await media.renderCache.hasReady(job.session)||
+      (media.renderCache.emptySession&&!await media.renderCache.emptySession(job.session))));
   // Keep existing prepared blocks when available. A cold CPU export gets its
   // regular foreground budget and persists each minute independently instead
   // of silently returning to a whole-source encode after a failed block.

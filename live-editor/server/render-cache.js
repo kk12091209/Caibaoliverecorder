@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import {cacheBytes, legacyAclWave, validDigest} from './cache-integrity.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { checkedFile, fingerprint, isDesktopMetadata, pathKey } from './storage-files.js';
 
@@ -35,10 +36,9 @@ function sealCommentIndex(windows,key) {
 
 function fileIdentity(stat) { return Object.fromEntries(['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].map(name => [name, String(stat[name])])); }
 const matchIdentity = (stat, identity) => stat && ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].every(name => String(stat[name]) === identity?.[name]);
-// Deletion checks ownership, not whether a block is still eligible for reuse.
-// chmod/ACL and other metadata changes update ctime without replacing a file.
-// Retain the inode, device, size and content-write-time guards, plus the path,
-// link-count and manifest checks below. Playback/cache hits stay strict.
+// chmod/ACL propagation changes ctime. The following ownership test alone
+// permits neither playback nor deletion. Hits require receipts and either
+// the full five fields, a previously verified identity, or a fresh audit.
 const matchRemovalIdentity = (stat, identity) => stat && ['dev', 'ino', 'size', 'mtimeNs'].every(name => String(stat[name]) === identity?.[name]);
 const publicEntry = (entry, reason = '缓存身份发生变化，已保留') => ({ path: entry.directory, reason });
 const cacheFailure = (path, error) => ({
@@ -128,13 +128,13 @@ async function completeMp4(file, bytes) {
 }
 
 export class RenderCache {
-  constructor(dataRoot, { minFreeBytes = 2 * GiB, maxBytes = Infinity, pendingTtlMs = 120000, maxPendingBytes = 256 * 1024 ** 2, statfs = directory => fs.statfs(directory, { bigint: true }), now = Date.now, deferOrphanCleanup = () => false } = {}) {
+  constructor(dataRoot, { receipts, minFreeBytes = 2 * GiB, maxBytes = Infinity, pendingTtlMs = 120000, maxPendingBytes = 256 * 1024 ** 2, statfs = directory => fs.statfs(directory, { bigint: true }), now = Date.now, deferOrphanCleanup = () => false } = {}) {
     if (typeof dataRoot !== 'string' || !path.isAbsolute(dataRoot)) throw error('PREP_PATH', '缓存数据目录必须使用完整路径。');
     // Production has no cache quota. A finite budget remains available to
     // isolated consumers/tests; physical free space is always checked.
     if (![minFreeBytes, maxPendingBytes, pendingTtlMs].every(value => Number.isFinite(value) && value >= 0) || !(maxBytes === Infinity || Number.isFinite(maxBytes) && maxBytes >= 0)) throw error('PREP_SPACE', '缓存容量设置无效。');
     this.root = path.join(path.resolve(dataRoot), 'render-cache', 'v1'); this.minFreeBytes = minFreeBytes; this.maxBytes = maxBytes; this.statfs = statfs; this.now = now;
-    this.deferOrphanCleanup = deferOrphanCleanup;
+    this.receipts=receipts; this.deferOrphanCleanup = deferOrphanCleanup;
     this.entries = new Map(); this.revision = 0; this.loaded = new Set(); this.loading = new Map(); this.building = new Map(); this.blocked = new Set(); this.waiters = new Set(); this.closed = false; this.reserved = 0; this.spaceQueue = Promise.resolve(); this.inventoryReady = false;
     this.pending = new Map(); this.pendingCleanup = new Set(); this.pendingQueue=Promise.resolve(); this.pendingTtlMs = pendingTtlMs; this.maxPendingBytes = maxPendingBytes;
   }
@@ -198,7 +198,7 @@ export class RenderCache {
             }
             const record = await readJson(this.root, path.join(directory, 'manifest.json')), value = record.value;
             if (owner.value.format !== OWNER_FORMAT || owner.value.token !== token || owner.value.sessionId !== id || owner.value.key !== key || value.format !== FORMAT || value.token !== token || value.key !== key || value.spec?.sessionId !== id || renderCacheKey(value.spec) !== key || !Number.isSafeInteger(value.bytes) || value.bytes <= 0 || value.fileIdentity?.size !== String(value.bytes)) continue;
-            this.revision++; this.entries.set(entryId, { id: entryId, directory, file: path.join(directory, 'video.mp4'), spec: normalized(value.spec), windows:validCommentIndex(value.commentIndex,key), legacyIndex:!Object.hasOwn(value,'commentIndex'), key, bytes: value.bytes, fileIdentity: value.fileIdentity, manifestIdentity: record.identity, ownerIdentity: owner.identity, created: Number(value.created) || 0, lastUsed: Number(value.created) || 0, leases: 0, deleting: false });
+            this.revision++; this.entries.set(entryId, { id: entryId, directory, file: path.join(directory, 'video.mp4'), spec: normalized(value.spec), contentHash:owner.value.contentHash,contentSha256:value.contentSha256,windows:validCommentIndex(value.commentIndex,key), legacyIndex:!Object.hasOwn(value,'commentIndex'), key, bytes: value.bytes, fileIdentity: value.fileIdentity, manifestIdentity: record.identity, ownerIdentity: owner.identity, created: Number(value.created) || 0, lastUsed: Number(value.created) || 0, leases: 0, deleting: false });
           } catch { /* Corrupt or unknown generations are preserved, never hits. */ }
         }
       }
@@ -216,15 +216,53 @@ export class RenderCache {
     entry.leases++; let released = false; entry.lastUsed = this.now();
     return { file: entry.file, bytes: entry.bytes, key: entry.key, release: () => { if (released) return; released = true; entry.leases--; this.notify(); } };
   }
-  async valid(entry) {
+  async valid(entry,options={}) {
     if (entry.removing) return false;
     const stat = await checkedFile(this.root, entry.file);
-    if (stat.nlink !== 1n || !matchIdentity(stat, entry.fileIdentity)) return false;
-    // Same-size rewrites can retain the observed NTFS timestamps. Check the
-    // small records themselves as well as their filesystem identities.
-    const manifest = await readJson(this.root, path.join(entry.directory, 'manifest.json'));
-    const owner = await readJson(this.root, path.join(entry.directory, 'owner.json'));
-    return matchIdentity(manifest.identity, entry.manifestIdentity) && matchIdentity(owner.identity, entry.ownerIdentity) && recordMatches(entry, 'manifest.json', manifest.value) && recordMatches(entry, 'owner.json', owner.value);
+    if (stat.nlink!==1n||!matchRemovalIdentity(stat,entry.fileIdentity))return false;
+    // File ownership and both receipts must still match even on the fast path.
+    const records=async()=>{
+      const manifest=await readJson(this.root,path.join(entry.directory,'manifest.json'));
+      const owner=await readJson(this.root,path.join(entry.directory,'owner.json'));
+      return matchIdentity(manifest.identity,entry.manifestIdentity)&&matchIdentity(owner.identity,entry.ownerIdentity)&&
+        recordMatches(entry,'manifest.json',manifest.value)&&recordMatches(entry,'owner.json',owner.value)&&
+        manifest.value.contentSha256===entry.contentSha256&&owner.value.contentHash===entry.contentHash&&
+        (entry.contentHash===undefined||entry.contentHash==='sha256'&&validDigest(entry.contentSha256))&&
+        (entry.contentSha256===undefined||validDigest(entry.contentSha256));
+    };
+    if(!await records())return false;
+    if(matchIdentity(stat,entry.fileIdentity))return true;
+    const current=fingerprint(stat);
+    const proof=entry.verified??this.receipts?.read(entry);
+    if(proof&&entry.contentSha256&&entry.contentSha256!==proof.sha256)return false;
+    if(proof?.identity===current){entry.verified=proof;return true;}
+    // A catalog scan, UI preview or live recording must never start a read
+    // of every MP4. Revalidate only a requested block after the key matches.
+    if(!options.recover)return false;
+    if(!options.available()){options.reason='unavailable';return false;}
+    const check=()=>{
+      this.assertAllowed(entry.spec.sessionId);
+      if(options.signal?.aborted)throw cancelled();
+      if(!options.available()){options.reason='unavailable';throw error('PREP_STALE','录制优先，暂缓复核。');}
+    };
+    const expected=entry.contentSha256??proof?.sha256;
+    if(!expected){
+      if(!legacyAclWave(entry.fileIdentity,stat,entry.ownerIdentity,entry.manifestIdentity))return false;
+      await completeMp4(entry.file,entry.bytes);
+      check();
+      options.reason='legacyFailed';
+      if(!await options.recover(entry.file))return false;
+    }
+    const digest=await cacheBytes(this.root,entry.file,stat,check);
+    if(expected&&digest!==expected){options.reason='digestMismatch';return false;}
+    if(!await records())return false;
+    const after=await checkedFile(this.root,entry.file);
+    if(after.nlink!==1n||fingerprint(after)!==current)return false;
+    check();
+    this.receipts?.save(entry,after,digest);
+    entry.verified={identity:current,sha256:digest};
+    options.recovered=expected?'digest':'legacy';
+    return true;
   }
   // The caller must still acquire the chosen entry and validate its MP4
   // before use. These are candidates, never leases or trusted file paths.
@@ -247,13 +285,13 @@ export class RenderCache {
       e.spec.sourceId===block.source.id&&e.spec.startMs===block.startMs&&e.spec.endMs===block.endMs)return true;
     return false;
   }
-  async acquire(spec) {
+  async acquire(spec, options={}) {
     spec = normalized(spec); this.assertAllowed(spec.sessionId); const key = renderCacheKey(spec);
     await this.loadSession(spec.sessionId); this.assertAllowed(spec.sessionId);
     const entries = [...this.entries.values()].filter(entry => entry.key === key && !entry.deleting).sort((a, b) => b.created - a.created);
     for (const entry of entries) {
       const lease = this.lease(entry); if (!lease) continue;
-      try { if (await this.valid(entry)) { this.assertAllowed(spec.sessionId); return lease; } } catch (failure) { if (failure.code === 'PREP_CANCELLED') { lease.release(); throw failure; } }
+      try { if (await this.valid(entry,options)) { this.assertAllowed(spec.sessionId); return lease; } } catch (failure) { if (failure.code === 'PREP_CANCELLED') { lease.release(); throw failure; } }
       lease.release();
     }
     return null;
@@ -300,7 +338,7 @@ export class RenderCache {
   snapshot() {
     return {path:this.root,usedBytes:[...this.entries.values()].reduce((sum,entry)=>sum+entry.bytes,0),inventoryReady:this.inventoryReady,reservedBytes:this.reserved,maxBytes:Number.isFinite(this.maxBytes)?this.maxBytes:null,minFreeBytes:this.minFreeBytes,...this.space};
   }
-  async reserveSpace(bytes) {
+  async reserveSpace(bytes,keepFree=0) {
     let resolve; const previous = this.spaceQueue; this.spaceQueue = new Promise(done => { resolve = done; }); await previous;
     try {
       await plainDirectory(this.root, true); await this.loadAll();
@@ -308,7 +346,7 @@ export class RenderCache {
       if (used + this.reserved + bytes > this.maxBytes) await this.prune({ targetBytes: Math.max(0, this.maxBytes - this.reserved - bytes) });
       const remaining = [...this.entries.values()].reduce((sum, entry) => sum + entry.bytes, 0);
       if (remaining + this.reserved + bytes > this.maxBytes) throw Object.assign(error('PREP_SPACE', '预处理缓存已达到软件容量上限，可清理缓存或调高上限后重试。'), { capacity: true,spaceReason:'capacity' });
-      await this.freeSpace(this.reserved + bytes); this.reserved += bytes;
+      await this.freeSpace(this.reserved + bytes + keepFree); this.reserved += bytes;
     } finally { resolve(); }
   }
   takePending(key) {
@@ -349,14 +387,14 @@ export class RenderCache {
     },Math.max(1,entry.expires-this.now()));entry.timer.unref?.();
     this.pending.set(entry.key,entry);return true;
   }
-  async build(spec, render, { signal, estimatedBytes = 0, verifySource, commentWindows } = {}) {
+  async build(spec, render, { signal, rendered, estimatedBytes = 0, verifySource, commentWindows } = {}) {
     spec = normalized(spec); this.assertAllowed(spec.sessionId);
     if (signal?.aborted) throw cancelled();
-    if (typeof render !== 'function' || !Number.isFinite(estimatedBytes) || estimatedBytes < 0) throw error('PREP_SPEC', '缓存生成参数无效。');
+    if ((!rendered&&typeof render !== 'function') || !Number.isFinite(estimatedBytes) || estimatedBytes < 0) throw error('PREP_SPEC', '缓存生成参数无效。');
     const hit = await this.acquire(spec); if (hit) { if (signal?.aborted) { hit.release(); throw cancelled(); } return hit; }
     const key = renderCacheKey(spec); let work = this.building.get(key);
     if (!work) {
-      work = { key, spec, controller: new AbortController(), users: new Set(), settled: false, estimate: Math.ceil(estimatedBytes), render, verifySource, commentIndex:sealCommentIndex(commentWindows,key) };
+      work = { key, spec, controller: new AbortController(), users: new Set(), settled: false, estimate: Math.ceil(estimatedBytes), render, rendered, verifySource, commentIndex:sealCommentIndex(commentWindows,key) };
       this.building.set(key, work);
       // Start after registering this caller, so cancellation has a consumer.
       work.promise = Promise.resolve().then(() => this.produce(work)).finally(() => { work.settled = true; this.notify(); });
@@ -368,12 +406,16 @@ export class RenderCache {
     finally { signal?.removeEventListener('abort', abort); work.users.delete(user); if (work.settled && !work.users.size && this.building.get(key) === work) this.building.delete(key); this.notify(); if(user.cancelled)await this.dropPending(entry=>entry.key===key); }
   }
   async produce(work) {
-    const check = () => { this.assertAllowed(work.spec.sessionId); if (work.controller.signal.aborted) throw cancelled(); };
+    const source=work.rendered;
+    const check = () => {
+      this.assertAllowed(work.spec.sessionId);
+      if(work.controller.signal.aborted||source&&!source.allowed())throw cancelled();
+    };
     let directory, reservation = false, ownerIdentity, partialIdentity, finalIdentity, pendingIdentity, retained=false, expires;
     try {
       check();
       await this.dropPending(entry=>entry.key!==work.key&&entry.spec.sessionId===work.spec.sessionId&&entry.spec.sourceId===work.spec.sourceId&&entry.spec.startMs===work.spec.startMs&&entry.spec.endMs===work.spec.endMs);
-      let candidate=this.takePending(work.key);
+      let candidate=!source&&this.takePending(work.key);
       if(candidate){
         let valid=false;
         try{valid=candidate.expires>this.now()&&matchIdentity(await checkedFile(this.root,candidate.file),candidate.partialIdentity)&&matchIdentity(await checkedFile(this.root,path.join(candidate.directory,'owner.json')),candidate.ownerIdentity)&&matchIdentity(await checkedFile(this.root,path.join(candidate.directory,'pending.json')),candidate.pendingIdentity);}catch{}
@@ -382,42 +424,47 @@ export class RenderCache {
       if(candidate){
         ({directory,ownerIdentity,partialIdentity,pendingIdentity,expires}=candidate);work.estimate=candidate.estimate;reservation=true;
       }else{
-      await this.reserveSpace(work.estimate); reservation = true; check();
+      await this.reserveSpace(work.estimate,source?.reserve); reservation = true; check();
       const parent = path.join(this.root, work.spec.sessionId, work.key); await plainDirectory(parent, true);
       const token = randomUUID(); directory = path.join(parent, token); await fs.mkdir(directory);
-      const owner = { format: OWNER_FORMAT, token, key: work.key, sessionId: work.spec.sessionId, ownerPid: process.pid };
+      const owner = { format: OWNER_FORMAT, contentHash:'sha256', token, key: work.key, sessionId: work.spec.sessionId, ownerPid: process.pid };
       await durableJson(path.join(directory, 'owner.json'), owner); ownerIdentity = fileIdentity(await checkedFile(this.root, path.join(directory, 'owner.json')));
-      const partial = path.join(directory, 'partial.mp4');
-      await work.render(partial, { signal: work.controller.signal }); check();
-      const stat=await checkedFile(this.root,partial);if(stat.nlink!==1n)throw error('PREP_INVALID','预处理视频不是独占文件。');partialIdentity=fileIdentity(stat);
+      const partial = source?.file??path.join(directory, 'partial.mp4');
+      if(!source)await work.render(partial, { signal: work.controller.signal });
+      check();
+      const stat=await checkedFile(source?.root??this.root,partial);
+      if(source&&fingerprint(source.stat)!==fingerprint(stat))throw error('PREP_STALE','待保存分片已变化。');
+      if(stat.nlink!==1n)throw error('PREP_INVALID','预处理视频不是独占文件。');partialIdentity=fileIdentity(stat);
       await completeMp4(partial,Number(stat.size));expires=this.now()+this.pendingTtlMs;
       }
-      check();const partial=path.join(directory,'partial.mp4'),token=path.basename(directory),stat=await checkedFile(this.root,partial);
+      check();
+      const inputRoot=source?.root??this.root,partial=source?.file??path.join(directory,'partial.mp4');
+      const token=path.basename(directory),stat=await checkedFile(inputRoot,partial);
       if(!matchIdentity(stat,partialIdentity)||stat.nlink!==1n)throw error('PREP_STALE','预处理结果已变化。');
       if(Number(stat.size)>work.estimate){const extra=Number(stat.size)-work.estimate;await this.reserveSpace(extra);work.estimate+=extra;}
       const verified=work.verifySource?await work.verifySource():true;check();
-      if(verified?.pending===true){
+      if(!source&&verified?.pending===true){
         const entry={key:work.key,spec:work.spec,directory,file:partial,ownerIdentity,partialIdentity,pendingIdentity,bytes:Number(stat.size),estimate:work.estimate,expires};
         try{retained=await this.retainPending(entry);}finally{pendingIdentity=entry.pendingIdentity;}
         if(retained){reservation=false;throw error('PREP_PENDING','正在等待弹幕索引，已保留绘制结果。');}
         throw error('PREP_STALE','预处理验证等待已超过限额。');
       }
       if(verified!==true)throw error('PREP_STALE','素材或弹幕已更新，已放弃过期预处理。');check();
-      if (!matchIdentity(await checkedFile(this.root, partial), partialIdentity)) throw error('PREP_STALE', '预处理结果写入期间发生变化。');
+      if (!matchIdentity(await checkedFile(inputRoot, partial), partialIdentity)) throw error('PREP_STALE', '预处理结果写入期间发生变化。');
       if(pendingIdentity){if(!matchIdentity(await checkedFile(this.root,path.join(directory,'pending.json')),pendingIdentity))throw error('PREP_STALE','等待验证记录已变化。');await fs.unlink(path.join(directory,'pending.json'));pendingIdentity=undefined;}
-      await this.freeSpace(Number(stat.size)); check();
+      await this.freeSpace(Number(stat.size)+(source?.reserve??0)); check();
       const final = path.join(directory, 'video.mp4');
-      await fs.copyFile(partial, final, fs.constants.COPYFILE_EXCL);
-      const finalStat = await checkedFile(this.root, final); if (finalStat.nlink !== 1n || finalStat.size !== stat.size) throw error('PREP_INVALID', '预处理结果保存不完整。');
+      const contentSha256=await cacheBytes(inputRoot,partial,stat,check,final,initial=>{ finalIdentity=fileIdentity(initial); });
+      const finalStat = await checkedFile(this.root, final); if (finalStat.nlink !== 1n || finalStat.size !== stat.size ||
+        finalIdentity.dev!==String(finalStat.dev)||finalIdentity.ino!==String(finalStat.ino)) throw error('PREP_INVALID', '预处理结果保存不完整。');
       finalIdentity = fileIdentity(finalStat);
-      const handle = await fs.open(final, 'r+'); try { await handle.sync(); } finally { await handle.close(); }
       check();
-      const manifest = { format: FORMAT, token, key: work.key, spec: work.spec, commentIndex:work.commentIndex, bytes: Number(finalStat.size), fileIdentity: finalIdentity, created: this.now() };
+      const manifest = { format: FORMAT, contentSha256, token, key: work.key, spec: work.spec, commentIndex:work.commentIndex, bytes: Number(finalStat.size), fileIdentity: finalIdentity, created: this.now() };
       await durableJson(path.join(directory, 'manifest.json'), manifest); check();
       const record = await readJson(this.root, path.join(directory, 'manifest.json'));
       if (!matchIdentity(await checkedFile(this.root, final), finalIdentity)) throw error('PREP_STALE', '预处理结果保存时发生变化。');
-      if (matchIdentity(await checkedFile(this.root, partial), partialIdentity)) await fs.unlink(partial);
-      const entry = { id: pathKey(directory), directory, file: final, spec: work.spec, windows:validCommentIndex(manifest.commentIndex,work.key), key: work.key, bytes: manifest.bytes, fileIdentity: finalIdentity, manifestIdentity: record.identity, ownerIdentity, created: manifest.created, lastUsed: this.now(), leases: 0, deleting: false };
+      if (!source&&matchIdentity(await checkedFile(this.root, partial), partialIdentity)) await fs.unlink(partial);
+      const entry = { id: pathKey(directory), directory, file: final, spec: work.spec, contentHash:"sha256",contentSha256,windows:validCommentIndex(manifest.commentIndex,work.key), key: work.key, bytes: manifest.bytes, fileIdentity: finalIdentity, manifestIdentity: record.identity, ownerIdentity, created: manifest.created, lastUsed: this.now(), leases: 0, deleting: false };
       this.revision++; this.entries.set(entry.id, entry); return entry;
     } catch (failure) {
       if (directory&&!retained) await this.discardBuild(directory, ownerIdentity, { partialIdentity, finalIdentity, pendingIdentity });
@@ -434,7 +481,7 @@ export class RenderCache {
       for (const [name, expected] of [['partial.mp4', partialIdentity], ['video.mp4', finalIdentity]]) {
         const file = path.join(directory, name), stat = await checkedFile(this.root, file, { missing: true });
         if (!stat) continue;
-        if (stat.nlink !== 1n || (expected && !matchIdentity(stat, expected))) return;
+        if (stat.nlink !== 1n || (name==='video.mp4'&&!expected) || (expected && !matchIdentity(stat, expected))) return;
         await fs.unlink(file);
       }
       const manifest = path.join(directory, 'manifest.json');
@@ -487,7 +534,9 @@ export class RenderCache {
       control?.check();
       await fs.unlink(path.join(entry.directory, REMOVAL));
       control?.progress();
-      await removeEmptyDirectory(entry.directory,control); this.revision++; this.entries.delete(entry.id);
+      await removeEmptyDirectory(entry.directory,control);
+      if(entry.verified||!entry.contentSha256||entry.fileIdentity.ctimeNs!==String(existingVideo?.ctimeNs))this.receipts?.remove(entry);
+      this.revision++; this.entries.delete(entry.id);
       control?.progress();
       for (const parent of [path.dirname(entry.directory), path.dirname(path.dirname(entry.directory))]) try { await plainDirectory(parent); control?.check(); await fs.rmdir(parent); control?.progress(); } catch (failure) { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(failure.code)) throw failure; }
       return { freedBytes, deletedFiles, preserved: [] };

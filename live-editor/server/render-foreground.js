@@ -1,4 +1,5 @@
 import path from 'node:path';
+import {acquireForExport, cacheInventory} from './export-cache-audit.js';
 import { renderAssisted, renderPreparedCpu } from './cooperative-encoding.js';
 import { repairCommentBlock } from './comment-patch.js';
 import { cachedVideoIndex, splitCachedVideo } from './cached-video-slice.js';
@@ -15,8 +16,14 @@ export async function foregroundParts(pipeline, plan,segments,leases,prepareSele
     plan.automatic&&plan.profile.encoder.hardware&&plan.profile.encoder.maxSessions!==1).map(span=>({...span,source:segment.source}));
   // No cache inventory means no per-block lookup. exportWorkspace still
   // authenticates the full input and no checkpoint checks are skipped.
-  if(plan.resumeCooperative||plan.fullExport&&!prepareSelected&&await pipeline.media.renderCache?.emptySession?.(plan.id))
+  if(plan.resumeCooperative)return segments.flatMap(cold);
+  const cache=pipeline.media.renderCache;
+  const empty=plan.fullExport&&!prepareSelected&&await cache?.emptySession?.(plan.id);
+  const audit=plan.fullExport&&cacheInventory(cache,plan.id,pipeline.media.exportContext?.getStore());
+  if(empty&&!plan.backfill){
+    if(audit)audit.missing=segments.reduce((sum,p)=>sum+p.to-p.from,0);
     return segments.flatMap(cold);
+  }
   const result=[];
   let currentPreparation;
   for(const segment of segments) {
@@ -24,7 +31,7 @@ export async function foregroundParts(pipeline, plan,segments,leases,prepareSele
     for(let i=0;i<partition.length;i++) {
       const part=partition[i];if(!frameSpan(part.from,part.to,plan.profile?.fps).frames)continue;
       const spec = await pipeline.spec(plan,part);
-      let lease = await pipeline.media.renderCache.acquire(spec);
+      let lease = await acquireForExport(pipeline,plan,part,spec,audit);
       if (!lease && prepareSelected?.()) {
         try {
           const signal = pipeline.media.exportSignal();
@@ -44,6 +51,7 @@ export async function foregroundParts(pipeline, plan,segments,leases,prepareSele
         }
       }
       if(!lease){
+        if(part.complete&&plan.backfill)part.cacheSpec=spec;
         // Keep canonical boundaries if this is an edit to a prepared block.
         if(part.complete&&pipeline.media.renderCache.commentSources?.(spec).length){part.repairSpec=spec;hits++;}
         continue;
@@ -64,7 +72,7 @@ export async function foregroundParts(pipeline, plan,segments,leases,prepareSele
     }
     // A completely cold interval can be balanced without disturbing the
     // canonical boundaries of any existing sixty-second cache blocks.
-    result.push(...(hits?partition:cold(segment)));
+    result.push(...(hits||plan.backfill?partition:cold(segment)));
   }
   return result.filter(part=>frameSpan(part.from,part.to,plan.profile?.fps).frames>0);
 }
@@ -212,7 +220,7 @@ export async function renderForegroundParts(pipeline, plan,parts,workDir,{onProg
       operation.patchCount=repairs.length;
       operation.patchSeconds=repairs.reduce((sum,p)=>sum+p.patch.renderedSeconds,0);
     }
-    return {files,reused:prepared.filter(p=>p.cached||p.reusedSlice).length,
+    return {files,...(plan.backfill?{backfillParts:prepared}:{}),reused:prepared.filter(p=>p.cached||p.reusedSlice).length,
       reusedSeconds:prepared.reduce((sum,p)=>sum+(p.patch?.reusedSeconds??(p.cached||p.reusedSlice?p.duration:0)),0),
       renderedSeconds:prepared.reduce((sum,p)=>sum+(p.patch?.renderedSeconds??(p.cached||p.reusedSlice?0:p.duration)),0)};
   };

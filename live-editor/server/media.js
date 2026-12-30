@@ -16,6 +16,7 @@ import { ExportPublication } from './export-publication.js';
 import { exportMetrics } from './export-metrics.js';
 import { stopAutoPostExport } from './publication-cleanup.js';
 import { RenderCache } from './render-cache.js';
+import { recoveryReceipts } from './cache-integrity.js';
 import { RenderPipeline, hashRender } from './render-plan.js';
 import { PreviewRequests } from './preview-requests.js';
 import { hasLinkmicOverlay } from '../shared/linkmic-labels.js';
@@ -174,7 +175,7 @@ export class Media {
     this.exportEncoder = null;
     this.closed = false;
     this.idlePolicy=new IdleRenderPolicy(idleRenderOptions);
-    this.renderCache=new RenderCache(store.root,{...renderCacheOptions,deferOrphanCleanup:id=>deferOrphanCleanup(store,id)});
+    this.renderCache=new RenderCache(store.root,{receipts:recoveryReceipts(store),...renderCacheOptions,deferOrphanCleanup:id=>deferOrphanCleanup(store,id)});
     this.renderer=new RenderPipeline(this,assText,{blockSeconds:renderBlockSeconds});
   }
   prepareNext(id,options={}){
