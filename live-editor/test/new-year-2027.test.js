@@ -9,13 +9,14 @@ import { greetingActive, greetingDeadline, greetingStart, themeAvailable } from 
 import { WORKBENCH_THEME_SETTING } from '../shared/workbench-theme.js';
 import { claimNewYearGreeting } from '../server/new-year-2027.js';
 
-test('2027 welcome • beta opens early and the stable package waits for midnight in Beijing', () => {
-  for(const t of [Date.parse('2026-12-30T16:00:00Z'),greetingStart-1]){
+test('2027 welcome • 0.5.1 opens on December 31 in Beijing and still stops on January 11', () => {
+  for(const t of [Date.parse('2026-12-29T16:00:00Z'),greetingStart-1]){
     assert.equal(greetingActive(t,'beta'),true);
     assert.equal(greetingActive(t,'stable'),false);
     assert.equal(themeAvailable(t,'stable'),false);
   }
-  assert.equal(greetingStart,Date.parse('2026-12-31T16:00:00Z'));
+  assert.equal(greetingStart,Date.parse('2026-12-30T16:00:00Z'));
+  assert.equal(greetingDeadline,Date.parse('2027-01-10T16:00:00Z'));
   for(const channel of ['stable','beta']){
     assert.equal(greetingActive(greetingStart,channel),true);
     assert.equal(greetingActive(greetingDeadline-1,channel),true);
@@ -56,6 +57,22 @@ test('2027 welcome • migrate each existing palette once and only once', async 
   assert.equal(app.snapshot().workbenchTheme,'green');
   app.store.setting(WORKBENCH_THEME_SETTING,'newYear2027');
   assert.deepEqual(claimNewYearGreeting(app.store,greetingDeadline+1),{play:false,theme:'newYear2027'});
+});
+
+test('0.5.1 replays once after a previous welcome without overwriting the chosen palette', async t => {
+  const data=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-ny-upgrade-'));
+  const start=()=>createApp({data,port:0,noRecorder:true,updatesAutoCheck:false,preparation:false,compact:false});
+  let app=await start();
+  t.after(async()=>{await app.close();await fs.rm(data,{recursive:true,force:true});});
+  app.store.setting('new-year-2027-welcome-seen',true);
+  app.store.setting(WORKBENCH_THEME_SETTING,'blue');
+  await app.close();app=await start();
+  const now=Date.parse('2026-12-31T02:00:00+08:00');
+  assert.deepEqual(claimNewYearGreeting(app.store,now),{play:true,theme:'blue'});
+  assert.deepEqual(claimNewYearGreeting(app.store,now+1),{play:false,theme:'blue'});
+  await app.close();app=await start();
+  assert.deepEqual(claimNewYearGreeting(app.store,Date.parse('2027-01-01T00:00:00+08:00')),{play:false,theme:'blue'});
+  assert.equal(app.store.setting('new-year-2027-welcome-seen'),true);
 });
 
 test('2027 welcome • the single-play WebP is paced at 0.8× with a matching dismiss timer', async () => {

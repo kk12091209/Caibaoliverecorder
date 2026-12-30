@@ -2,7 +2,9 @@
 import { greetingActive } from '../shared/new-year-2027.js';
 import { WORKBENCH_THEME_SETTING, savedWorkbenchTheme } from '../shared/workbench-theme.js';
 
-const seenKey = 'new-year-2027-welcome-seen';
+// One extra welcome for 0.5.1, even for users who saw the preview.
+const previousWelcome = 'new-year-2027-welcome-seen';
+const seenKey = 'new-year-2027-welcome-seen-0.5.1';
 
 export function claimNewYearGreeting(store, now = Date.now()) {
   // User settings live in SQLite. The local port (and hence localStorage) can change.
@@ -11,8 +13,12 @@ export function claimNewYearGreeting(store, now = Date.now()) {
   }
   return store.transaction(() => {
     if (store.setting(seenKey) === true) return { play: false, theme: savedWorkbenchTheme(store) };
-    store.setting(WORKBENCH_THEME_SETTING, 'newYear2027');
+    // A repeat greeting must not undo a later palette selection.
+    if (store.setting(previousWelcome) !== true) {
+      store.setting(WORKBENCH_THEME_SETTING, 'newYear2027');
+      store.setting(previousWelcome, true);
+    }
     store.setting(seenKey, true);
-    return { play: true, theme: 'newYear2027' };
+    return { play: true, theme: savedWorkbenchTheme(store) };
   });
 }

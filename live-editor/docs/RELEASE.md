@@ -103,7 +103,20 @@ python3 live-editor/scripts/create-macos-build-report.py "$out" "$qa"
 
 此入口自行枚举编辑器全部测试文件，运行完整核心单元测试项目并保存原始日志和 TRX。它分别解开 ZIP、只读挂载 DMG，对两份 App 核对逐文件清单、签名与运行时授权，比较包内源码和构建提交，并从已验收的 ZIP 启动窗口，确认页面和服务就绪、隔离路径正确以及退出后服务已关闭。验收完毕后从 `$qa/macos-build.json` 上传报告原件，保留同目录的测试及原生检查记录。
 
-## 可选的增量更新
+## 正式版增量更新
+
+从 0.5.1 开始，每次发布都读取本仓库已公开的正式发行记录，按版本号从新到旧选取最多三个支持增量更新的较早正式版。跳过测试版、草稿和旧升级器。每个来源各生成一份直达本次目标的增量包，不串联中间版本。0.5.1 首次执行时只有 0.5.0 构建 5 符合条件。0.4.x 客户端继续通过完整包升级。
+
+在已登录项目 GitHub 的构建机执行 `node scripts/stable-deltas.mjs plan stable-bases.json 0.5.1`，目标版本随发行更新。工具逐一核对签名、源码提交及两端安装包摘要。将同一份 `stable-bases.json` 传给双端构建机，与本次 `release.json` 放在同一目录用于签名复核。密钥留在签名机。正式版签名前必须校验两个平台的增量来源和计划一致，不得把缺包静默当成全量更新发布。
+
+按每个构建号准备经原发布凭据核验的旧程序目录。Windows 示例为 `BASES/0.5.0-r5/程序组件`，Mac 示例为 `BASES/0.5.0-r5/Contents`。执行前校验原始 ZIP 或 DMG 及解包后的文件。对每条路径分别做下文的安装、失败恢复、数据保留和重新启动验收，登记全部通过验证的补丁。发布后用旧客户端实查跨版更新、缺少增量时的完整包下载，以及自动回退。测试版仍可单独验证指定的一跳路径。
+
+```sh
+node scripts/stable-deltas.mjs build stable-bases.json win32-x64 BASES NEW_DIR FULL_SETUP.exe OUTPUT TOOLS_ROOT
+node scripts/stable-deltas.mjs build stable-bases.json darwin-arm64 BASES NEW.app FULL.dmg OUTPUT
+```
+
+### 单条路径与补丁登记
 
 首次安装、修复、旧版升级器及没有匹配补丁的设备继续使用完整安装包。第一次带有增量升级器的构建仍需通过完整包安装。后续版本可按实际安装的构建编号选择一跳补丁。每个平台最多登记八个来源。补丁必须小于等于完整包的 85%，并且不超过 256 MiB。
 

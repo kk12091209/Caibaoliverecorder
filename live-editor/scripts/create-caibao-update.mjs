@@ -35,6 +35,11 @@ if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(pr
     macFile=path.join(here,'macos-build.json'),notesFile=path.join(here,'notes.json'),previewFile,previewReleaseFile]=evidenceFiles;
   const [manifest,reports,notes]=await Promise.all([readJson(input),readReleaseReports(releaseFile,windowsFile,macFile,previewFile,previewReleaseFile),readJson(notesFile)]);
   verifyManifestForSigning(manifest,reports,notes);
+  if(manifest.channel==='stable'){
+    const {verifiedBases,checkStableDeltas}=await import('./stable-deltas.mjs');
+    const history=await readJson(path.join(path.dirname(releaseFile),'stable-bases.json'));
+    checkStableDeltas(manifest,verifiedBases(history,manifest.version));
+  }
   const envelope = signUpdateManifest(macView?macBetaUpdateView(manifest):manifest, await fs.readFile(process.env.CAIBAO_UPDATE_SIGNING_KEY_FILE));
   await fs.writeFile(output, JSON.stringify(envelope, null, 2) + '\n', { flag: 'wx' });
   console.log(`Signed Caibao update ${manifest.version}`);
