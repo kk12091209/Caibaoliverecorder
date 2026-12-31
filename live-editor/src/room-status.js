@@ -1,6 +1,8 @@
 import { ui } from '../shared/ui-copy.js';
+import { bilibiliHasOutput } from '../shared/bilibili-status.js';
 // The editor persists start/stop intent separately from automatic recording.
 export function roomAvailable(room, recorder) {
+  if (recorder.platforms) return !!recorder.platforms[room.platform || 'bilibili']?.online;
   if(room.platform==='xiaohongshu')return !!recorder.xiaohongshuOnline;
   return room.platform === 'douyin'
     ? !!recorder.douyinOnline
@@ -31,11 +33,7 @@ export function anchorRecordingControl(anchor) {
 // still be waiting for its first usable stream or for the recorder to start.
 function hasRecordingOutput(anchor) {
   if (!anchor.recording || anchor.platform !== 'bilibili') return !!anchor.recording;
-  if (typeof anchor.recordingHasOutput === 'boolean') return anchor.recordingHasOutput;
-  // Older cores expose only counters. A missing counter cannot establish
-  // zero output; retain their reported status when the sample is incomplete.
-  const output = anchor.recordingStats?.totalOutputBytes;
-  return !Number.isFinite(output) || output > 0 || anchor.ioStats?.diskBytesWritten > 0;
+  return bilibiliHasOutput(anchor);
 }
 
 export function monitoredAnchorStatus(anchor) {

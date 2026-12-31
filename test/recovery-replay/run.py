@@ -267,7 +267,7 @@ class Replay:
 
         return Handler
 
-    def run(self, cli):
+    def run(self, cli, capture=False):
         originals = self.output / 'outputs'
         originals.mkdir()
         with contextlib.ExitStack() as stack:
@@ -289,6 +289,12 @@ class Replay:
                 stop_request = Request(f'{control}/api/room/{ROOM}/stop', method='POST', data=b'',
                                        headers={'Authorization': 'Basic ' + token})
                 args.extend(['--http-bind', control, '--enable-file-browser', 'false'])
+            if capture:
+                originals = self.output / 'outputs' / 'originals'
+                originals.mkdir()
+                args = [str(cli), str(Path(__file__).with_name("capture.mjs").resolve()), str(originals), str(ROOM), api]
+                if stop_request:
+                    args.append(control)
             log = stack.enter_context((self.output / 'recorder.log').open('wb'))
             proc = subprocess.Popen(args, cwd=self.output, stdout=log, stderr=subprocess.STDOUT, env=env)
             sizes = {}
@@ -313,7 +319,9 @@ class Replay:
                         # These audits require the complete sample. At the nominal deadline the
                         # sender can still be waking up for the last AAC packet. Never cancel
                         # its wait early, or relax the packet checks to hide a truncated replay.
-                        if self.scenario in ('first-503', 'short') and not self.sample_sent.wait(2):
+                        finished = self.scenario in ('first-503', 'short') or (
+                            capture and self.scenario not in ('all-down', 'manual-stop'))
+                        if finished and not self.sample_sent.wait(2):
                             raise RuntimeError('replay sender did not deliver the complete sample')
                         self.done.set()
                         with self.lock:
@@ -348,7 +356,9 @@ class Replay:
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--cli', type=Path, required=True)
+    engine = p.add_mutually_exclusive_group(required=True)
+    engine.add_argument('--cli', type=Path)
+    engine.add_argument('--capture', type=Path, help='Node executable for the independent capture engine')
     p.add_argument('--output', type=Path, required=True, help='fresh directory for this run')
     p.add_argument('--scenario', choices=SCENARIOS, required=True)
     p.add_argument('--source', type=Path, help='optional single-epoch AVC/AAC FLV')
@@ -371,7 +381,7 @@ def main():
         for tag in sample.frames:
             f.write(tag)
     replay = Replay(sample, args.scenario, output)
-    replay.run(args.cli.resolve())
+    replay.run((args.capture or args.cli).resolve(), capture=bool(args.capture))
     print(args.scenario, 'reference SHA256', hashlib.sha256(ref.read_bytes()).hexdigest(), output)
 
 

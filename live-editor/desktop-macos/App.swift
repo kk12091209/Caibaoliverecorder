@@ -11,11 +11,18 @@ import Network
     static func acquire(data: URL) throws -> UninstallDataLease {
         var lease = UninstallDataLease()
         do {
-            for (index, name) in ["desktop-recovery.lock.sqlite", "desktop-service.lock.sqlite"].enumerated() {
+            // A capture worker can outlive both the UI and the editor.
+            var names = ["desktop-recovery.lock.sqlite", "desktop-service.lock.sqlite", "bili-capture.lock.sqlite"]
+            let safe = data.appendingPathComponent("recovery/safe-data")
+            if FileManager.default.fileExists(atPath: safe.path) {
+                guard OwnedProcess.samePath(safe.path, safe.resolvingSymlinksInPath().path) else { throw problem("恢复目录异常，卸载已取消。") }
+                names.append("recovery/safe-data/bili-capture.lock.sqlite")
+            }
+            for (index, name) in names.enumerated() {
                 let file = data.appendingPathComponent(name)
-                if let attributes = try? FileManager.default.attributesOfItem(atPath: file.path), attributes[.type] as? FileAttributeType == .typeSymbolicLink { throw problem("后台锁文件异常，卸载已取消，数据保留。") }
+                if let attributes = try? FileManager.default.attributesOfItem(atPath: file.path), attributes[.type] as? FileAttributeType != .typeRegular || (attributes[.referenceCount] as? NSNumber)?.intValue != 1 { throw problem("后台锁文件异常，卸载已取消，数据保留。") }
                 var handle: OpaquePointer?
-                let opened = sqlite3_open_v2(file.path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil)
+                let opened = sqlite3_open_v2(file.path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW, nil)
                 guard opened == SQLITE_OK, let handle else { if let handle { sqlite3_close(handle) }; throw problem("无法核实后台锁，卸载已取消，数据保留。") }
                 lease.handles.append(handle)
                 let result = sqlite3_exec(handle, "PRAGMA busy_timeout=0; BEGIN EXCLUSIVE;", nil, nil, nil)
@@ -504,7 +511,9 @@ enum RecordingPowerStatus {
         repairProgress = "正在检查官方修复包"; showRepairProgress(); logStartup("触发组件自动修复：\(reason)")
         let version = (Bundle.main.object(forInfoDictionaryKey: "CaiboReleaseVersion") as? String)
             ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? ""
-        let repair = ComponentRepair(target: Bundle.main.bundleURL, data: backend.data, version: version, progress: { [weak self] message in
+        let build = RepairBuild(version: version, channel: Bundle.main.object(forInfoDictionaryKey: "CaiboReleaseChannel"),
+                                revision: Bundle.main.object(forInfoDictionaryKey: "CaiboBuildRevision"))
+        let repair = ComponentRepair(target: Bundle.main.bundleURL, data: backend.data, version: build?.version ?? "", build: build, progress: { [weak self] message in
             self?.repairProgress = message; self?.showRepairProgress()
         }, log: { [weak self] message in self?.logStartup(message, forward: false) })
         var staged: URL?

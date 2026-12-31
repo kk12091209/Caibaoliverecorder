@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {resolveRuntimeTool,resolveProjectRoot} from '../server/runtime-paths.js';
+import {resolveRuntimeTool,resolveProjectRoot,recordingRuntime} from '../server/runtime-paths.js';
 
 function fixture(t){
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'recorder-portable-'));
@@ -67,4 +67,15 @@ test('显式项目根优先且不会破坏调用方工具覆盖',t=>{
   assert.equal(resolveProjectRoot(path.join(root,'源码/live-editor'),target),target);
   assert.equal(resolveRuntimeTool(root,'ffmpeg',{platform:'win32',env}),bundled);
   assert.equal(resolveRuntimeTool(root,'ffmpeg',{override:'injected',env}),'injected');
+});
+
+test('desktop only uses the historical executable path for exact ownership checks',()=>{
+  const base=path.resolve('isolated');
+  for(const [platform,archive] of [['darwin','runtime/recorder/BililiveRecorder.Cli'],
+    ['win32','程序组件/runtime/recorder/BililiveRecorder.Cli.exe']]) {
+    assert.deepEqual(recordingRuntime(base,{recorderPort:17861},platform),
+      {bilibiliEngine:'caibo',port:0,executable:path.join(base,archive)});
+  }
+  assert.equal(recordingRuntime(base,{noRecorder:true}).executable,'');
+  assert.throws(()=>recordingRuntime(base,{bilibiliEngine:'script.js'}),/未识别/);
 });

@@ -1,6 +1,6 @@
 import {DouyinResolver,DOUYIN_USER_AGENT,readBoundedResponse,resolveDouyinLink} from './douyin-room.js';
 import {signRoomQuery} from './douyin-signing.js';
-import {parsePlatformJson} from './linkmic-sei.js';
+import {parsePlatformJson} from './platform-http.js';
 
 export function decimal(value){return typeof value==='number'?Number.isSafeInteger(value)&&value>0?String(value):'':typeof value==='string'&&/^[1-9]\d{0,19}$/.test(value)?value:'';}
 // Persist only the two verified identifiers. The page and pull URLs expire.

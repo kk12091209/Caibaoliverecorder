@@ -55,7 +55,8 @@ export function workbenchLibrary(store, recorder) {
   let previous, deferred;
   return () => {
     const {changes, external} = store.get('SELECT total_changes() AS changes, data_version AS external FROM pragma_data_version');
-    const names = JSON.stringify(recorder.bilibili.rooms.map(room => [room.roomId,room.name]));
+    const roomNames = recorder.roomNames;
+    const names = JSON.stringify([...(roomNames ?? [])]);
     if (previous && previous.changes === changes && previous.external === external && previous.names === names) {
       return previous.value;
     }
@@ -63,7 +64,7 @@ export function workbenchLibrary(store, recorder) {
       deferred = {version:store.deferredCleanupVersion,external,value:deferredCleanupSummary(store)};
     }
     const value = {
-      sessions:recorder.materialOrigins(store.sessions()),
+      sessions:recorder.materialOrigins(store.sessions(),roomNames),
       jobs:jobSummaries(store,store.all(`WITH visible AS (
         SELECT ${exportJobListColumns},summary.details FROM jobs INDEXED BY ${exportJobListIndex}
         LEFT JOIN sessions ON sessions.id=jobs.session
@@ -82,7 +83,7 @@ export function workbenchLibrary(store, recorder) {
 
 export function workbenchSnapshot({store,recorder,media,diagnostics,updates,preparation,deletingSessions,root,settingsSnapshot,cleanupBusyReason,
   credentialWarnings,library=workbenchLibrary(store,recorder),summary=false}) {
-  const following = recorder.douyin.following.describeTargets(!summary);
+  const following = recorder.douyin.describeFollowing?.(!summary) ?? [];
   const anchors = recorder.anchorsFor(following);
   const materials = library();
   // Include transient stage progress without rewriting job snapshots or

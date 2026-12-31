@@ -1,6 +1,6 @@
 import {createHash} from 'node:crypto';
 import {launchXhsBrowser} from './xiaohongshu-browser.js';
-import {parsePlatformJson} from './linkmic-sei.js';
+import {parsePlatformJson} from './platform-http.js';
 import {xhsError, xhsFrame, xhsUserStatus, xhsLoginStatus, MAX_XHS_FRAME, XHS_UID, XHS_ROOM} from './xiaohongshu-protocol.js';
 
 const ORIGIN = 'https://www.xiaohongshu.com';

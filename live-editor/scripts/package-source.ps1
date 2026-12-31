@@ -39,7 +39,10 @@ function Git-Read([string]$root, [string[]]$arguments) {
     try {
         [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
         $emptyExcludes = Join-Path $ProjectRoot '.tools\source-empty-excludes'
-        if (!(Test-Path -LiteralPath $emptyExcludes)) { [IO.File]::WriteAllText($emptyExcludes, '') }
+        if (!(Test-Path -LiteralPath $emptyExcludes)) {
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($emptyExcludes))
+            [IO.File]::WriteAllText($emptyExcludes, '')
+        }
         if ((Get-Item -LiteralPath $emptyExcludes).Length -ne 0) { throw 'Expected an empty source-packaging Git excludes file.' }
         $output = & git -c ('safe.directory=' + $root.Replace('\','/')) -c ('core.excludesFile=' + $emptyExcludes.Replace('\','/')) -c core.quotepath=false -C $root @arguments
         if ($LASTEXITCODE -ne 0) { throw "Git read failed in $root" }
@@ -114,6 +117,7 @@ $recorderSourceAdditions = @(
     'Caibo.sln',
     'Caibo.Recorder/Caibo.Recorder.csproj',
     'Caibo.Recorder/Startup.cs',
+    'Caibo.Recorder/DesktopConfig.cs',
     'BililiveRecorder.Cli/RecorderHost.props',
     'BililiveRecorder.Cli/Program.Standalone.cs',
     'shared/RecyclableMemoryStreamProvider.cs',

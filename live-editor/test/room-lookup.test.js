@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {BilibiliRoomResolver,numericRoomId,discoverRoomNumber} from '../server/room-lookup.js';
+import {BilibiliRoomResolver} from '../server/bilibili-room.js';
+import {numericRoomId,discoverRoomNumber} from '../server/room-lookup.js';
 const notFound=()=>Object.assign(new Error('not found'),{code:'ROOM_NOT_FOUND'});
 
 test('numeric IDs preserve Douyin precision and normalize leading zeros without treating links as numbers',()=>{

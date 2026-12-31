@@ -22,19 +22,13 @@ git clone --recurse-submodules https://github.com/kk12091209/Caibaoliverecorder.
 cd Caibaoliverecorder
 ./live-editor/scripts/prepare-macos.sh
 source ./live-editor/scripts/dev-env.sh
-dotnet publish Caibo.Recorder/Caibo.Recorder.csproj -c Release -r osx-arm64 -p:RuntimeIdentifiers=osx-arm64 --self-contained true -o .tools/desktop-core
-node live-editor/scripts/verify-desktop-core.mjs .tools/desktop-core osx-arm64
-export RECORDER_PATH="$PWD/.tools/desktop-core/BililiveRecorder.Cli"
 cd live-editor
 npm test
 npm run test:dev
 npm run dev
 ```
 
-准备脚本只向仓库 `.tools` 下载工具，不安装全局 Node/.NET/FFmpeg。
-Node 与媒体工具固定版本和 SHA-256；.NET SDK 固定 8.0.425，GitVersion
-通过 `DOTNET_ROLL_FORWARD=Major` 使用已安装 SDK 运行时。不要用不带
-Git 历史的 ZIP 代替构建仓库。
+普通录制与打包只准备 Node、媒体工具和桌面构建工具。版本和摘要见 `scripts/release-runtime.json`。需要运行旧核心的对照和完整发布验收时，用 `CAIBO_COMPAT_TESTS=1 ./live-editor/scripts/prepare-macos.sh` 同时准备 .NET 8.0.425。GitVersion 要求保留 Git 历史。
 
 macOS 的系统临时目录可能经过 `/var` 符号链接。测试前 source 环境脚本，
 使用项目内真实路径作为 TMPDIR。素材防重定向检查保持有效。
@@ -47,9 +41,8 @@ macOS 的系统临时目录可能经过 `/var` 符号链接。测试前 source �
 ./script/build_and_run.sh --verify
 ```
 
-构建输出在 `release/macOS/0.2.6`，目录已存在时拒绝覆盖。可传入一个新的
-绝对输出目录。包内包括原生窗口、前端、服务、Node、FFmpeg/FFprobe、自包含
-录制核心及第三方说明。记录 SHA-256 与逐文件清单，不包含测试视频、数据库、
+构建输出在 `release/macOS/<产品版本>`，目录已存在时拒绝覆盖。可传入一个新的
+绝对输出目录。包内包括原生窗口、前端、服务、Node、FFmpeg/FFprobe、独立录制模块及第三方说明。记录 SHA-256 与逐文件清单，不包含测试视频、数据库、
 Cookie、真实录像、SDK 或 node_modules。默认生成临时签名 ZIP；再运行 `./live-editor/scripts/package-macos-dmg.sh /绝对路径/输出目录` 生成拖放安装 DMG。DMG 打包用的 ds_store / mac_alias 只安装到仓库 `.tools`，不随应用分发。
 
 Mac 默认内部数据：`~/Library/Application Support/Caibo/data`；
@@ -73,10 +66,13 @@ WebKit 通过 MediaSource 加载实时 fragmented MP4，避免原生播放器的
 
 ## 发布前检查
 
+- 在打包目录外运行 `python3 live-editor/scripts/macos_closed_lid_qa.py fixture <测试应用> <新临时目录> --trigger probe`，再用新目录验证 `--trigger push`。两项均只使用回环模拟源，检查单路写入与实际音视频解码。需要验证合盖时另外使用 `--after-lid` 并记录实际电源状态。
+- 核对 `CaiboReleaseChannel`、`CaiboBuildRevision` 与包内版本信息一致。修复程序验证同一渠道、版本和构建的签名清单。测试标签使用 `v版本-beta.构建号`，DMG 文件名只使用产品版本。
+
 - 在 M 系列 Mac 验证 B站/抖音实际直播、中文弹幕、预览、三种导出、退出恢复、升级与长时间录制。
 - Windows 运行共用回归及原生壳/安装器检查；在 Mac 通过 Node 测试不能代替 Windows 桌面验收。
 - Intel 当前仅保留核心编译能力，没有已验证的 Intel 安装包。
-- 正式签名发行可使用 `MACOS_SIGN_IDENTITY='Developer ID Application: ...'` 构建；脚本对嵌套 Mach-O 签名，再签外层应用。Node/.NET 使用 allow-jit entitlement。
+- 正式签名发行可使用 `MACOS_SIGN_IDENTITY='Developer ID Application: ...'` 构建；脚本对嵌套 Mach-O 签名，再签外层应用。Node 使用 allow-jit entitlement。
 - 公证与上传均是独立步骤；本脚本不会连接 Apple 公证服务或创建 GitHub Release。正式公证完成后应 staple 应用，重新封装 ZIP 并更新 SHA-256/manifest 公证状态。
 - 在干净 Mac 上核对 Gatekeeper 与安装体验；核对对应版本源码、FFmpeg 供应商完整依赖源码/许可资料。未公证测试版必须在下载页明确标注签名与验证范围。
 

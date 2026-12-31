@@ -6,7 +6,7 @@ source "$ROOT/live-editor/scripts/dev-env.sh"
 VERSION=$(node -p "JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).version" "$ROOT/live-editor/package.json")
 OUTPUT="${1:-$ROOT/release/macOS/$VERSION}"
 [[ ! -e "$OUTPUT" ]] || { echo "输出目录已存在，请选择新目录：$OUTPUT" >&2; exit 1; }
-for tool in node dotnet swiftc; do command -v "$tool" >/dev/null || { echo '请先运行 prepare-macos.sh'; exit 1; }; done
+for tool in node swiftc; do command -v "$tool" >/dev/null || { echo '请先运行 prepare-macos.sh'; exit 1; }; done
 IDENTITY="${MACOS_SIGN_IDENTITY:--}"
 if [[ "$IDENTITY" != '-' && "$IDENTITY" != 'Developer ID Application:'* ]]; then echo '公开签名请使用 Developer ID Application 证书。' >&2; exit 1; fi
 MAC_POWER_TEST="${CAIBO_MAC_POWER_TEST:-0}"
@@ -22,12 +22,8 @@ fi
 cd "$ROOT/live-editor"
 npm run build
 cd "$ROOT"
-# Publish into a fresh directory so cached development state can never enter
-# the application. Only this build's generated runtime is copied below.
-PUBLISH=$(mktemp -d "$ROOT/.tools/recorder-publish.XXXXXX")
-trap 'rm -rf "$PUBLISH"' EXIT
-dotnet publish Caibo.Recorder/Caibo.Recorder.csproj -c Release -m:2 -r osx-arm64 -p:RuntimeIdentifiers=osx-arm64 --self-contained true -o "$PUBLISH"
-node live-editor/scripts/verify-desktop-core.mjs "$PUBLISH" osx-arm64
+# The desktop recorder runs in its own bundled Node process. Never copy
+# the previous self-contained host from a development or publish directory.
 mkdir -p "$OUTPUT"
 APP="$OUTPUT/菜播·录包机.app"
 CONTENTS="$APP/Contents"
@@ -72,12 +68,6 @@ if [[ "${CAIBO_MAC_ASS_RENDERER:-0}" == 1 ]]; then
   # packaging before the normal nested signing and manifest checks.
   /bin/bash live-editor/scripts/build-ass-renderer-macos.sh "$RESOURCES/runtime/ffmpeg/ass"
 fi
-python3 - "$PUBLISH" "$RESOURCES/runtime/recorder" <<'PY'
-import shutil,sys
-# Local CLI runs can create logs beside cached binaries. Never publish those
-# files or debug symbols; the installed Mac app writes logs under user data.
-shutil.copytree(sys.argv[1],sys.argv[2],ignore=shutil.ignore_patterns('logs','*.pdb','System.Reactive.xml'))
-PY
 cp LICENSE THIRD_PARTY_NOTICES.md "$RESOURCES/licenses/"
 cp "$CAIBO_MAC_NODE_ROOT/LICENSE" "$RESOURCES/licenses/Node-LICENSE.txt"
 cp live-editor/package-lock.json "$RESOURCES/licenses/editor-dependencies.json"
@@ -88,9 +78,7 @@ for package in vue lucide-vue-next; do
   license=$(find "live-editor/node_modules/$package" -maxdepth 1 -iname '*license*' -type f -print -quit)
   [[ -n "$license" ]] && cp "$license" "$RESOURCES/licenses/$package-LICENSE.txt"
 done
-# Publish keeps .NET's runtime notices. Preserve the restore metadata and NuGet
-# license files as well, without bundling the development SDK/cache.
-python3 live-editor/scripts/macos-licenses.py "$RESOURCES/licenses" "$ROOT" "$RESOURCES/runtime/recorder"
+python3 live-editor/scripts/macos-licenses.py "$RESOURCES/licenses" "$ROOT"
 ICONSET="$ROOT/.tools/Caibo.iconset"
 mkdir -p "$ICONSET"
 for size in 16 32 128 256 512; do
@@ -99,13 +87,16 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET" -o "$RESOURCES/AppIcon.icns"
 python3 - "$APP" "$VERSION" <<'PY'
-import sys,plistlib,re
+import sys,plistlib,re,json
 from pathlib import Path
 app=Path(sys.argv[1]);version=sys.argv[2]
 match=re.fullmatch(r'(\d{1,5}\.\d{1,5}\.\d{1,5})(?:-beta\.[1-9]\d{0,4})?',version)
 if not match: raise SystemExit('Invalid application version')
 system_version=match[1]
 p={'CFBundleIdentifier':'io.github.kk12091209.caibo','CFBundleName':'菜播·录包机','CFBundleDisplayName':'菜播·录包机','CFBundleExecutable':'CaiboDesktop','CFBundlePackageType':'APPL','CFBundleShortVersionString':system_version,'CFBundleVersion':system_version,'CaiboReleaseVersion':version,'CFBundleIconFile':'AppIcon','LSMinimumSystemVersion':'14.0','NSPrincipalClass':'NSApplication','NSHighResolutionCapable':True,'NSHumanReadableCopyright':'糊涂小菜包 · GPL-3.0','NSAppTransportSecurity':{'NSAllowsLocalNetworking':True,'NSExceptionDomains':{'127.0.0.1':{'NSExceptionAllowsInsecureHTTPLoads':True}}}}
+info=json.loads((app/'Contents/Resources/live-editor/package.json').read_text())
+if info.get('releaseChannel') not in ('stable','beta'): raise SystemExit('Invalid application channel')
+p.update(CaiboReleaseChannel=info['releaseChannel'],CaiboBuildRevision=info['buildRevision'])
 with (app/'Contents/Info.plist').open('wb') as out:plistlib.dump(p,out)
 PY
 SIGN_ARGS=(--force --sign "$IDENTITY")
@@ -116,7 +107,7 @@ fi
 while IFS= read -r -d '' file; do
   if file -b "$file" | grep -q 'Mach-O'; then
     case "$(basename "$file")" in
-      node|BililiveRecorder.Cli) codesign "${SIGN_ARGS[@]}" --entitlements live-editor/desktop-macos/entitlements.plist "$file" ;;
+      node) codesign "${SIGN_ARGS[@]}" --entitlements live-editor/desktop-macos/entitlements.plist "$file" ;;
       *) codesign "${SIGN_ARGS[@]}" "$file" ;;
     esac
   fi
@@ -135,6 +126,8 @@ path.write_bytes(plistlib.dumps(info))
 PY
 fi
 codesign "${SIGN_ARGS[@]}" "$APP"
+codesign --verify --deep --strict "$APP"
+"$RESOURCES/runtime/node/node" live-editor/scripts/verify-capture-package.mjs "$RESOURCES"
 codesign --verify --deep --strict "$APP"
 python3 - "$APP" "$OUTPUT" "$IDENTITY" <<'PY'
 import sys,hashlib,json

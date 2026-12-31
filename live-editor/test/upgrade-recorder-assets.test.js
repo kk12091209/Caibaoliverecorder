@@ -16,6 +16,7 @@ test('Windows 升级只移除有旧清单凭据的未改动旧核心库', {skip:
   const helper=join(dir,'upgrade.exe');
   execFileSync(join(process.env.WINDIR,'Microsoft.NET','Framework64','v4.0.30319','csc.exe'),[
     '/nologo','/target:exe','/codepage:65001','/reference:System.Runtime.Serialization.dll','/out:'+helper,
+    '/resource:'+join(installer,'retired-recorder-runtime.txt')+',RetiredRecorderRuntime',
     '/resource:'+join(installer,'retired-recorder-dlls.txt')+',RetiredRecorderDlls', join(installer,'UpgradeAssets.cs')
   ]);
   const root=join(dir,'app');
@@ -57,4 +58,28 @@ test('Windows 升级只移除有旧清单凭据的未改动旧核心库', {skip:
   for(const file of [modified,linked,user,retained,unlisted]){
     assert.ok(existsSync(join(root,file.path)),file.path);
   }
+
+  // A real 0.5.1 host can only be retired after the replacement worker
+  // and packaged Node have both been verified. Never delete by extension.
+  const runtime=put(core+'System.Private.CoreLib.dll','previous');
+  const config=put(core+'BililiveRecorder.Cli.runtimeconfig.json','previous');
+  const altered=put(core+'createdump.exe','original-tool');
+  manifest([...next,runtime,config,altered,user,linked]);
+  const second=join(dir,'handover.json');
+  execFileSync(helper,['capture',root,second]);
+  const receipt=digest(readFileSync(second));
+  const server='程序组件/live-editor/server/';
+  const worker=server+'bili-capture-worker.js';
+  const capture=[...next.slice(0,2),put('程序组件/live-editor/package.json','{}'),put('程序组件/runtime/node/node.exe','node'),
+    ...['index','bili-capture-worker','bili-capture-client','bili-capture-host','bili-capture-channel','bilibili-legacy-config'].map(k=>put(server+k+'.js','shipped'))];
+  const independent=manifest(capture);
+  const handover=()=>execFileSync(helper,['apply',root,second,receipt,independent],{stdio:'pipe'});
+  put(worker,'damaged');
+  assert.throws(handover);
+  assert.ok(existsSync(join(root,runtime.path)));
+  put(worker,'shipped');
+  put(altered.path,'modified-tool');
+  handover();
+  for(const file of [runtime,config,...next.slice(2)]) assert.ok(!existsSync(join(root,file.path)),file.path);
+  for(const file of [altered,linked,user,retained,unlisted]) assert.ok(existsSync(join(root,file.path)),file.path);
 });

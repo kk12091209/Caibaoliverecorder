@@ -1,3 +1,4 @@
+import { acquirePreparedVideo } from './render-cache.js';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { renderRendezvous } from './render-sequence.js';
 import { mediaFailure } from './media-retry.js';
@@ -57,7 +58,7 @@ export async function prepareNext(pipeline, id,{signal,onProgress,live,automatic
     const pinReady=async entries=>{
       const unavailable=new Set();
       for(const ready of entries) {
-        assertRenderActive(signal);const lease=await cache.acquire(ready.spec);
+        assertRenderActive(signal);const lease=await acquirePreparedVideo(cache,plan,ready.spec);
         if(lease)leases.push(lease);
         else unavailable.add(ready);
       }
@@ -80,18 +81,19 @@ export async function prepareNext(pipeline, id,{signal,onProgress,live,automatic
       const retained=state&&previous?new Map(previous.ready.map(row=>[row.block.progressStamp,row])):null;
       state={signature,scope,sourceShape,fingerprints,layout:plan.layout,preparedSeconds:0,totalSeconds,bytes:0,missing:[],ready:[],
         ...(live?{live:true,cursor:previous?.cursor??0}:{})};
-      const candidates=live?await cache.candidateBlocks?.(id,plan.profileHash):null;
+      const candidates=live?await cache.candidateBlocks?.(id,plan.profileHash,plan.plainProfileHash):null;
       for(const block of plan.blocks) {
         assertRenderActive(signal);
         const prior=block.progressStamp&&retained?.get(block.progressStamp);
-        if(prior&&prior.spec.profileHash===plan.profileHash){
+        // progressStamp includes the exact block profile and the local overlays.
+        if(prior){
           state.preparedSeconds+=seconds(block);state.bytes+=prior.bytes;state.ready.push({...prior,block});
           continue;
         }
         if(candidates&&!candidates.has(block.source.id+':'+block.startMs+':'+block.endMs)){
           state.missing.push(block);continue;
         }
-        const spec=await pipeline.spec(plan,block,inventory.get(block)),lease=await cache.acquire(spec);
+        const spec=await pipeline.spec(plan,block,inventory.get(block)),lease=await acquirePreparedVideo(cache,plan,spec);
         if(lease){state.preparedSeconds+=seconds(block);state.bytes+=lease.bytes;leases.push(lease);state.ready.push({block,spec,bytes:lease.bytes});}
         else state.missing.push(block);
       }

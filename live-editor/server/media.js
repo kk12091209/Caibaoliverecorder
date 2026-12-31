@@ -14,6 +14,7 @@ import { deferOrphanCleanup, temporaryCleanupOptions } from './storage-cleanup.j
 import { runSpareCopy } from './export-overlap.js';
 import { ExportPublication } from './export-publication.js';
 import { exportMetrics } from './export-metrics.js';
+import { recordingPlatform } from './recording-origins.js';
 import { stopAutoPostExport } from './publication-cleanup.js';
 import { RenderCache } from './render-cache.js';
 import { recoveryReceipts } from './cache-integrity.js';
@@ -143,6 +144,8 @@ export class Media {
         // Timing is diagnostic metadata; it must never mask an export failure
         // (including a call rejected before it has a persisted job id).
         try {
+          operation.platform=recordingPlatform(this.store,this.store.session?.(job.session));
+          operation.emptyLiveReason=this.preparation?.emptyLiveReasons?.get(job.session);
           const {metrics,summary}=exportMetrics(job,operation);
           job.performance=metrics;
           this.store.diagnostics?.record?.('导出性能',summary,{important:true});

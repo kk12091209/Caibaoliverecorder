@@ -1,4 +1,6 @@
 import os from 'node:os';
+import { bilibiliProgress } from '../shared/bilibili-status.js';
+import { matchesRecording } from './recording-sessions.js';
 import { limitedLiveDevice, measuredLoad, minimumLiveMemory, smallLiveDevice, warmHardwareWait, windowsLoadReady } from './live-system-resources.js';
 import {monitorEventLoopDelay} from 'node:perf_hooks';
 
@@ -19,9 +21,7 @@ export class LiveRecordingHealth {
     const delay=Number(this.monitor.max)/1e6;this.monitor.reset();return finite(delay)?delay:undefined;
   }
   recordingProgress(room,sourceId,at) {
-    const telemetry=['douyin','xiaohongshu'].includes(room.platform)?room.recordingProgress:{
-      observedAt:room.recordingObservedAt,bytes:room.recordingStats?.totalOutputBytes,
-      mediaMs:room.recordingStats?.sessionMaxTimestamp};
+    const telemetry=room.recordingProgress ?? (room.platform==='bilibili' ? bilibiliProgress(room) : null);
     if(!telemetry||!finite(telemetry.observedAt)||!finite(telemetry.bytes)||!finite(telemetry.mediaMs))return 'observing';
     const key=room.platform+':'+room.roomId,previous=this.progress.get(key);
     let state=previous;
@@ -37,14 +37,7 @@ export class LiveRecordingHealth {
     return state.advanced===null?'observing':'healthy';
   }
   matches(session, room, addresses) {
-    if(room.platform!=='douyin' && room.platform!=='xiaohongshu')
-      return session.room>0&&(Number(room.roomId)===session.room||Number(room.shortId)===session.room);
-    if(session.room!==0)return false;
-    const key=room.platform+'-session:'+session.id;
-    if(addresses?.has(key))return addresses.get(key)===room.webRid;
-    const id=this.store.setting(key)?.webRid;
-    addresses?.set(key,id);
-    return id===room.webRid;
+    return matchesRecording(this.store,session,room,addresses);
   }
   writer(session, room, at, sources=this.store.sources(session.id)) {
     const open=sources.filter(source=>source.closed===0);
@@ -61,7 +54,7 @@ export class LiveRecordingHealth {
     if(!pending)this.backlog.delete(source.id);
     while(this.backlog.size>64)this.backlog.delete(this.backlog.keys().next().value);
     const ingestLagMs=pending?Math.max(0,at-this.backlog.get(source.id)):0;
-    const writer=['douyin','xiaohongshu'].includes(room.platform)?room.recordingProgress:null;
+    const writer=room.recordingProgress?.outputOnly ? null : room.recordingProgress;
     const recordingWriteHealthy=ingest.writeLatencyMs<=500&&
       (!finite(ingest.inFlightWriteSince)||at-ingest.inFlightWriteSince<=500)&&
       (!writer||(finite(writer.writeLatencyMs)&&writer.writeLatencyMs<=500&&
@@ -76,8 +69,8 @@ export class LiveRecordingHealth {
     const sourceSeconds=(source.start??0)+source.duration;
     // The progress stamp advances only when both media time and byte
     // count advance. Index-only platforms cannot supply this evidence.
-    // The Bilibili core supplies output bytes and media time every two
-    // seconds but no FLV write latency. Keep these two proofs separate.
+    // The legacy Bilibili core supplies output counters every two seconds.
+    // Only an engine with real write samples may claim writer latency.
     const outputAdvancedAt=this.progress.get(room.platform+':'+room.roomId)?.advanced;
     const writerAdvancedAt=writer?outputAdvancedAt:undefined;
     return {writerSource:source.id,writerCheckedAt:at,writerAdvancedAt,outputAdvancedAt,indexPending:pending,recordingState,recordingHealthy:recordingState==='healthy',recordingWriteHealthy,ingestLagMs,writeLatencyMs,indexWriteLatencyMs,

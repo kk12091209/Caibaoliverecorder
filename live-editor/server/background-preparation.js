@@ -1,3 +1,5 @@
+import {recordingPlatform} from './recording-origins.js';
+import {platformLabel} from '../shared/platforms.js';
 import {PreparationReconciliation} from './preparation-reconciliation.js';
 import {LivePreparationPolicy} from './live-preparation-policy.js';
 import {cacheWarningSnapshot} from './preparation-cache-warning.js';
@@ -79,6 +81,7 @@ export class BackgroundPreparation {
     this.liveEnabled = typeof liveSaved === 'boolean' ? liveSaved : liveOptions.enabled === true;
     this.liveFullWhenEmpty = store.setting('liveFullWhenEmpty') === true;
     this.liveReports=new Map();
+    this.emptyLiveReasons=new Map();
     if (typeof liveSaved !== 'boolean') store.setting('livePreparationEnabled', this.liveEnabled);
     this.liveState = {active:false,reason:this.liveEnabled ? 'idle' : 'disabled',sessionId:null};
     store.db.exec(`CREATE TABLE IF NOT EXISTS preparation_seen(
@@ -156,7 +159,10 @@ export class BackgroundPreparation {
   // separately reports how many seconds actually passed its final checks.
   reportLiveTargets(sessions){
     const current=new Set(sessions.map(session=>session.id));
-    for(const id of current)if(!this.liveReports.has(id))this.liveReports.set(id,{});
+    for(const id of current)if(!this.liveReports.has(id)){
+      this.liveReports.set(id,{});
+      this.emptyLiveReasons.delete(id);
+    }
     for(const [id,report] of this.liveReports){
       if(current.has(id))continue;
       this.liveReports.delete(id);
@@ -164,7 +170,16 @@ export class BackgroundPreparation {
       if(!row||!source)continue;
       const mode=report.mode==='software'?'软件限速':report.mode==='hardware'?'硬件限速':report.mode?'硬件':'未启动';
       const reason=row.reason==='selection'?'未选择片段':row.paused?'用户暂停':row.reason||row.status;
+      // Keep a bounded hint for an immediate export with an empty cache.
+      // A later inventory always takes precedence over recording telemetry.
+      if(!row.prepared_seconds && this.enabled && this.liveEnabled){
+        const hint=row.paused?'paused':row.reason==='selection'?'selection':report.disabledBy?'protected':
+          ['space','capacity','disk'].includes(row.reason)?'space':null;
+        if(hint)this.emptyLiveReasons.set(id,hint);
+        while(this.emptyLiveReasons.size>64)this.emptyLiveReasons.delete(this.emptyLiveReasons.keys().next().value);
+      }
       const progress=[
+        '平台 '+platformLabel(recordingPlatform(this.store,source)),
         report.peakPending && `取样时待处理最多 ${Math.round(report.peakPending)} 秒`,
         report.catchUpSeconds && `加速任务累计处理 ${Math.round(report.catchUpSeconds)} 秒`,
         report.shorter && `其中缩短间歇的任务处理 ${Math.round(report.shorter)} 秒`,

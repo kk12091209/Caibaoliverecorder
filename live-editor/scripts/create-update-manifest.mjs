@@ -63,6 +63,12 @@ function requireFullMacAcceptance(mac, sourceRevision) {
 
 function requireFullAcceptance(windows, mac, version, revision) {
   requireFullMacAcceptance(mac,windows.sourceRevision);
+  if (windows.recorderEngine!==undefined || mac.recorderEngine!==undefined) {
+    if (windows.recorderEngine!=='caibo' || mac.recorderEngine!=='caibo')
+      throw new Error('Recording engine mismatch between desktop reports.');
+    requireChecks(windows,['packagedCapture'],'Windows');
+    requireChecks(mac.localChecks,['packagedCapture'],'Mac');
+  }
   const old = windows.previousUpgrade;
   if (!old || !Number.isSafeInteger(old.buildRevision) || old.buildRevision < 1 ||
       !Number.isSafeInteger(old.changedFiles) || old.changedFiles < 1 ||

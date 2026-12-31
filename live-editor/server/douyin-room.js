@@ -1,13 +1,14 @@
+import { DESKTOP_USER_AGENT as DOUYIN_USER_AGENT, parsePlatformJson } from './platform-http.js';
 import { randomBytes } from 'node:crypto';
 import {isPublicMediaIp} from './public-media-ip.js';
 import { signRoomQuery } from './douyin-signing.js';
-import { DOUYIN_NUMBERED_VIDEO_LAYOUT, DOUYIN_NUMBERED_VIDEO_SCENE, DOUYIN_NUMBERED_VIDEO_VERSION, DOUYIN_VIDEO_LINKMIC_SCENE, parsePlatformJson } from './linkmic-sei.js';
+import { DOUYIN_NUMBERED_VIDEO_LAYOUT, DOUYIN_NUMBERED_VIDEO_SCENE, DOUYIN_NUMBERED_VIDEO_VERSION, DOUYIN_VIDEO_LINKMIC_SCENE } from './linkmic-sei.js';
 import { labelText } from '../shared/linkmic-labels.js';
 import { archivedRadioCapacity, RADIO_SCENE, validRadioLayoutId } from '../shared/radio-layout.js';
 import { avatarUrl } from './linkmic-avatars.js';
 import { douyinCameraLayout } from './recording-layout.js';
 
-export const DOUYIN_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
+export { DOUYIN_USER_AGENT };
 const roomHosts = new Set(['live.douyin.com','douyin.com','www.douyin.com','v.douyin.com','m.douyin.com','webcast.amemv.com']);
 const streamHosts = ['.douyincdn.com','.douyinliving.com','.bytecdntp.com','.douyinvod.com','.bytecdn.cn','.snssdk.com','.douyin.com'];
 function safeDouyinLink(url) {

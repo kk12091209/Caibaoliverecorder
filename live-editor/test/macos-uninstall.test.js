@@ -6,6 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {execFile,spawn} from 'node:child_process';
 import {promisify} from 'node:util';
 import {once} from 'node:events';
+import {captureLease} from '../server/bili-capture-channel.js';
 import {ServiceRuntime} from '../server/service-runtime.js';
 const run=promisify(execFile),editor=fileURLToPath(new URL('..',import.meta.url));
 test('Mac 完整卸载与 Node 共用独占数据锁，拒绝活动写入、错误路径并保留损坏锁',{skip:process.platform!=='darwin',timeout:60000},async t=>{
@@ -18,8 +19,16 @@ test('Mac 完整卸载与 Node 共用独占数据锁，拒绝活动写入、错�
   await run('xcrun',['swiftc','-swift-version','5','-module-cache-path',root+'/modules',...files.map(n=>path.join(editor,'desktop-macos',n+'.swift')),root+'/App.swift',path.join(editor,'test/helpers/macos-uninstall.swift'),'-o',executable],{env,timeout:45000});
   assert.match((await run(executable,['validate',root],{env})).stdout,/PASS/);
   runtime=await ServiceRuntime.acquire(data,editor);assert.match((await run(executable,['locked',root],{env})).stdout,/PASS/);await runtime.release();runtime=null;
+  for (const location of [data,path.join(data,'recovery','safe-data')]) {
+    await fs.mkdir(location,{recursive:true});
+    const worker=captureLease(location,true);
+    try { assert.match((await run(executable,['locked',root],{env})).stdout,/PASS/); }
+    finally { worker.close(); }
+  }
   child=spawn(executable,['hold',root],{env,stdio:['ignore','pipe','pipe']});exited=once(child,'exit');let output='';child.stdout.on('data',chunk=>output+=chunk);
   for(let n=0;n<100&&!output.includes('PASS');n++)await new Promise(resolve=>setTimeout(resolve,20));assert.ok(output.includes('PASS'));
+  assert.equal(captureLease(data,false),false);
+  assert.equal(captureLease(path.join(data,'recovery','safe-data'),false),false);
   await assert.rejects(ServiceRuntime.acquire(data,editor),{code:'SERVICE_RUNNING'});await fs.writeFile(root+'/release','1');assert.equal((await exited)[0],0);
   runtime=await ServiceRuntime.acquire(data,editor);await runtime.release();runtime=null;
   await fs.writeFile(data+'/desktop-service.lock.sqlite','retained bad lease');assert.match((await run(executable,['corrupt',root],{env})).stdout,/PASS/);

@@ -62,6 +62,12 @@ test('export history projects the required fields, recovers old rows and tracks 
   store.run("UPDATE jobs SET data=? WHERE id='legacy'",JSON.stringify({scope:'full',cleanStreamCopy:true,
     performance:{elapsedMs:300000,cacheRatio:0,assistedSeconds:960,assistedBlocks:16}}));
   assert.deepEqual(read().jobs[0].timing,{elapsedMs:300000,cleanCopy:true,cacheRatio:0,assistedSeconds:960});
+  for(const [cacheMiss,cacheRatio,expected] of [['layout',0,'layout'],['profile',.75,undefined],
+      ['a private title',0,undefined],['toString',0,undefined]]){
+    store.run("UPDATE jobs SET data=? WHERE id='legacy'",JSON.stringify({scope:'full',
+      performance:{elapsedMs:2500,cacheRatio,cacheMiss}}));
+    assert.equal(read().jobs[0].timing.cacheMiss,expected);
+  }
   store.jobDetails = originalDetails;
   store.run("UPDATE jobs SET data=? WHERE id='legacy'",JSON.stringify({id:'other'}));
   const invalid = read().jobs[0];

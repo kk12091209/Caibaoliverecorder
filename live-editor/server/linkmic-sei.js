@@ -1,3 +1,4 @@
+import { parsePlatformJson } from './platform-http.js';
 import { validRect, labelText } from '../shared/linkmic-labels.js';
 import { archivedRadioCapacity, CHORUS_SCENE, RADIO_SCENE, validRadioLayoutId } from '../shared/radio-layout.js';
 import { BILI_LAYOUTS, BILI_LAYOUT_VERSION } from './bilibili-layouts.js';
@@ -10,10 +11,6 @@ export const DOUYIN_NUMBERED_VIDEO_LAYOUT=43;
 export const DOUYIN_NUMBERED_VIDEO_VERSION=29;
 const identifier=value=>typeof value==='string'&&/^[\w-]{1,100}$/.test(value)?value:
   Number.isSafeInteger(value)&&value>0?String(value):'';
-export function parsePlatformJson(text) {
-  // Platform IDs are often uint64. Never round them into another person's ID.
-  return JSON.parse(text,(_key,value,context)=>typeof value==='number'&&Number.isInteger(value)&&!Number.isSafeInteger(value)?context.source:value);
-}
 function biliFrame(value) {
   const data=value?.LIVE_MULTI_VIDEO_LINK;
   if(!data)return null;

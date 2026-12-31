@@ -61,6 +61,7 @@ import { isDesktop, isMacDesktop, authorPage, openAuthorPage, openStudioPage, wa
 import { api } from './api.js';
 import { publicationRetryLabel, publicationStatus, publicationTransferLabel } from './bilibili-publication.js';
 import { roomAvailable } from './room-status.js';
+import { recorderServiceLabel, recorderWarning } from './recorder-status.js';
 import { stateSync } from './state-sync.js';
 import { createBackdropClickGuard } from './backdrop-click.js';
 import { usePreview } from './use-preview.js';
@@ -85,13 +86,8 @@ const recordingCameraEvents=ref([]);
 const recordingStyleSummary=computed(()=>{const style=normalizedRecordingStyle(state.value.recordingStyle);return CAMERA_POSITIONS.find(p=>p.value===style.cameraPosition).label+(style.cameraPosition==='original'?'':ui.workbench.摄像头尺寸摘要(style.cameraSize));});
 const timestampStyleSummary=computed(()=>TIMESTAMP_STYLES.find(style=>style.value===normalizedTimestampStyle(state.value.previewTimestampStyle)).label);
 const timestampPositionSummary=computed(()=>TIMESTAMP_POSITIONS.find(position=>position.value===normalizedTimestampPosition(state.value.previewTimestampPosition)).label);
-const coreStatus=computed(()=>{
-  const core=state.value.recorder;
-  if(core.biliOnline&&core.douyinOnline&&core.xiaohongshuOnline)return ui.workbench.录制服务就绪;
-  if(core.xiaohongshuOnline)return ui.workbench.录制服务部分就绪;
-  if(core.douyinOnline)return core.error?ui.workbench.B站正在恢复抖音就绪:ui.workbench.B站连接中抖音就绪;
-  return core.biliOnline?ui.workbench.B站服务就绪:ui.workbench.录制服务未连接;
-});
+const coreStatus=computed(()=>recorderServiceLabel(state.value.recorder));
+const coreWarning=computed(()=>recorderWarning(state.value.recorder));
 const selected=ref(null),detail=ref(null),edit=ref({revision:0,ranges:[],excluded:[],undo:[]});
 const detailError=ref('');
 const pages=useMaterialPages({state,api,onError:tell,onReloaded(){
@@ -793,7 +789,7 @@ onBeforeUnmount(() => {
               <span v-else>{{ ui.workbench.添加 }}</span>
             </button>
           </form>
-          <p v-if="!state.recorder.online||!state.recorder.biliOnline&&state.recorder.error" class="room-offline" role="status">{{ state.recorder.error || ui.workbench.正在连接录制服务 }}</p>
+          <p v-if="coreWarning" class="room-offline" role="status">{{ coreWarning }}</p>
           <p v-if="state.recorder.policy?.notice" class="room-offline" role="status">{{ state.recorder.policy.notice }}</p>
           <MonitoredAnchors
             :anchors="state.anchors||[]"

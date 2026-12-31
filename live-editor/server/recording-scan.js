@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
+import { registerSegment, closeSegment } from './recording-sessions.js';
 
 const platformDirectories=new Set(['douyin','xiaohongshu']);
 const batchSize=256;
@@ -113,9 +114,8 @@ export async function scanRecordings(recorder,{full=true,openings=new Map(record
     // FileOpening or deletion may have won the race while reading the XML.
     if(!info||store.wasSourceDeleted(file.path)||store.get('SELECT id FROM sources WHERE path=?',file.path))continue;
     const {room,wall,title}=info;
-    const session=store.get("SELECT * FROM sessions WHERE room=? AND deleted_at='' AND status IN ('recording','waiting') ORDER BY created DESC LIMIT 1",room)
-      ||store.createSession({room,title,created:wall});
-    observe(store.addSource(session.id,file.path,Math.max(0,(Date.parse(wall)-Date.parse(session.created))/1000),wall,false));
+    const current=store.get("SELECT * FROM sessions WHERE room=? AND deleted_at='' AND status IN ('recording','waiting') ORDER BY created DESC LIMIT 1",room);
+    observe(registerSegment(store,{current,room,title,file:file.path,wall,observed:false}).source);
   }
   if(stopped())return;
   for(const source of open){
@@ -123,7 +123,7 @@ export async function scanRecordings(recorder,{full=true,openings=new Map(record
     const sample=rooms.get(source.room),current=recorder.rooms.find(r=>Number(r.roomId)===source.room);
     if(!sample||!current||sample.task!==current.recordingTaskId||sample.recording!==current.recording)continue;
     if(sample.recording===false||newest.get(source.session)>Date.parse(source.wall))
-      store.run('UPDATE sources SET closed=1 WHERE id=? AND closed=0',source.id);
+      closeSegment(store,{source:source.id,session:source.session});
   }
   if(full){
     checkHistoricalIndexes(recorder);

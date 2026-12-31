@@ -1,4 +1,4 @@
-import { DouyinFlv as FlvNormalizer, DouyinStreamChange as StreamChange } from './douyin-flv.js';
+import { FlvNormalizer, StreamChange } from './flv-normalizer.js';
 import { openHlsRecording } from './hls-recording.js';
 import { recordingFfmpegPipe } from './recording-ffmpeg-pipe.js';
 import { radioVideoArguments } from './radio-visualization.js';
@@ -48,7 +48,7 @@ function routesForPass(metadata, pass, deferred) {
     (metadata.radio ? Number(!!a.candidate.audioOnly)-Number(!!b.candidate.audioOnly) : 0));
 }
 
-async function openFlv(url, {request, streamRedirect}, headers, signal) {
+export async function openFlv(url, {request, streamRedirect}, headers, signal) {
   const origin = url;
   for (let i = 0; i <= 5; i++) {
     const response = await request(url, {signal, headers, redirect:'manual'});
@@ -61,7 +61,7 @@ async function openFlv(url, {request, streamRedirect}, headers, signal) {
     }
     if (response.ok && response.body) return response;
     await response.body?.cancel();
-    throw new Error(`直播线路暂时不可用（HTTP ${response.status}）。`);
+    throw Object.assign(new Error(`直播线路暂时不可用（HTTP ${response.status}）。`),{httpStatus:response.status});
   }
   throw new Error('直播服务器跳转次数过多。');
 }
@@ -78,7 +78,7 @@ async function probeFlv(reader,signal,allowAudioOnly=false) {
     let frames;
     try {frames=normalizer.feed(value);}
     catch(error) {
-      if(error.code!=='DOUYIN_STREAM_CHANGE' || normalizer.videoTime===null)throw error;
+      if(!StreamChange.is(error) || normalizer.videoTime===null)throw error;
       frames=error.frames;prefixChange=error;
     }
     for(const frame of frames)prefix.push(frame);
@@ -102,7 +102,7 @@ async function probeFlv(reader,signal,allowAudioOnly=false) {
       let output;
       try {output=normalizer.feed(chunk.value);}
       catch(error) {
-        if(error.code==='DOUYIN_STREAM_CHANGE'){if(error.frames.length)yield error.frames;throw error;}
+        if(StreamChange.is(error)){if(error.frames.length)yield error.frames;throw error;}
         throw new StreamChange('直播数据格式发生变化，重新获取兼容线路。');
       }
       yield output;

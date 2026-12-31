@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Store } from '../server/store.js';
 import { LinkmicIndex, linkmicAss } from '../server/linkmic.js';
-import { parsePlatformJson } from '../server/linkmic-sei.js';
+import { parsePlatformJson } from '../server/platform-http.js';
 import { labelGeometry, participantName } from '../shared/linkmic-labels.js';
 import { FLV_HEADER } from '../server/ingest.js';
 import { DouyinResolver } from '../server/douyin-room.js';

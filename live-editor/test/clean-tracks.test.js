@@ -30,7 +30,7 @@ const frames=file=>run(ffmpeg,'-xerror','-i',file,'-map','0:v:0','-f','framemd5'
 async function fixture(t,{aspect='1',camera=false,other=false,epoch=false,seconds=12,blockSeconds=2}={}){
   const root=await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()),'caibo-track-'));
   const store=new Store(path.join(root,'data'));store.projectRoot=root;
-  const session=store.createSession({status:'finished',room:123});
+  const session=store.createSession({status:'finished',room:5050});
   const ingest=new Ingestor(store),file=path.join(root,'recording.flv');
   const media=new Media(store,{ffmpeg,ffprobe,exportAcceleration:'software',renderBlockSeconds:blockSeconds,
     renderCacheOptions:{minFreeBytes:0,maxBytes:512*1024*1024}});

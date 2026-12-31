@@ -132,11 +132,25 @@ import Darwin
         print("PASS verified non-responsive child is force-stopped")
 
         let tree = try controller(), parent = Process()
-        let component = root.appendingPathComponent("resources/runtime/recorder/BililiveRecorder.Cli")
+        let component = root.appendingPathComponent("resources/runtime/ffmpeg/ffprobe")
         try fm.removeItem(at: component); try fm.copyItem(at: URL(fileURLWithPath: CommandLine.arguments[2]), to: component)
         let childrenFile = root.appendingPathComponent("tree.json"), childReady = root.appendingPathComponent("tree-child-ready")
-        let script = "const fs=require('fs'),{spawn}=require('child_process');const child=spawn(process.argv[1],['-e',\"process.on('SIGINT',()=>{});require('fs').writeFileSync(process.argv[1],String(process.pid));setInterval(()=>{},1000)\",process.argv[3]],{stdio:'ignore'});const foreign=spawn('/bin/sleep',['20'],{stdio:'ignore'});process.on('SIGTERM',()=>{});setInterval(()=>{},1000);fs.writeFileSync(process.argv[2],JSON.stringify({child:child.pid,foreign:foreign.pid}));"
-        parent.executableURL = URL(fileURLWithPath: CommandLine.arguments[2]); parent.arguments = ["-e", script, component.path, childrenFile.path, childReady.path]
+        let node = root.appendingPathComponent("resources/runtime/node/node")
+        try fm.removeItem(at: node)
+        try fm.copyItem(at: URL(fileURLWithPath: CommandLine.arguments[2]), to: node)
+        let worker = root.appendingPathComponent("resources/live-editor/server/bili-capture-worker.js")
+        let ready = root.appendingPathComponent("writer-ready")
+        try Data("require('fs').writeFileSync(process.argv[2],String(process.pid));setTimeout(()=>{},25000)".utf8).write(to: worker)
+        let script = """
+        const fs=require('fs'),{spawn}=require('child_process');
+        const child=spawn(process.argv[1],['-e',"process.on('SIGINT',()=>{});require('fs').writeFileSync(process.argv[1],String(process.pid));setInterval(()=>{},1000)",process.argv[3]],{stdio:'ignore'});
+        const foreign=spawn('/bin/sleep',['20'],{stdio:'ignore'});
+        const capture=spawn(process.argv[4],[process.argv[5],process.argv[6]],{stdio:'ignore',detached:true});
+        process.on('SIGTERM',()=>{});setInterval(()=>{},1000);
+        fs.writeFileSync(process.argv[2],JSON.stringify({child:child.pid,foreign:foreign.pid,capture:capture.pid}));
+        """
+        parent.executableURL = URL(fileURLWithPath: CommandLine.arguments[2])
+        parent.arguments = ["-e", script, component.path, childrenFile.path, childReady.path, node.path, worker.path, ready.path]
         parent.standardOutput = FileHandle.nullDevice; parent.standardError = FileHandle.standardError; try parent.run()
         // A freshly copied executable can take several seconds to launch on macOS.
         // This is fixture readiness only; production recovery deadlines stay unchanged.
@@ -147,10 +161,12 @@ import Darwin
             }
             if parent.isRunning { Darwin.kill(parent.processIdentifier, SIGKILL); parent.waitUntilExit() }
         }
-        do { try await until(timeout: 10) { fm.fileExists(atPath: childrenFile.path) && fm.fileExists(atPath: childReady.path) } } catch { throw problem("Tree did not start; parent running: \(parent.isRunning); pids: \((try? String(contentsOf: childrenFile)) ?? "none")") }
+        do { try await until(timeout: 10) { fm.fileExists(atPath: childrenFile.path) && fm.fileExists(atPath: childReady.path) && fm.fileExists(atPath: ready.path) } } catch { throw problem("Tree did not start; parent running: \(parent.isRunning); pids: \((try? String(contentsOf: childrenFile)) ?? "none")") }
         let pids = try JSONSerialization.jsonObject(with: Data(contentsOf: childrenFile)) as! [String: Int32]
         tree.backend.process = parent
         guard await tree.backend.recoverOwnedProcess(grace: 0.15), !parent.isRunning, OwnedProcess.inspect(pids["child"]!) == nil, OwnedProcess.inspect(pids["foreign"]!) != nil else { throw problem("Owned tree recovery failed or affected an unrelated child") }
+        guard let writer = OwnedProcess.inspect(pids["capture"]!), writer.unchanged else { throw problem("Detached capture was killed during recovery") }
+        try Data("// fixture".utf8).write(to: worker)
         print("PASS owned child tree reclaimed and unrelated child preserved")
 
         try available(false)

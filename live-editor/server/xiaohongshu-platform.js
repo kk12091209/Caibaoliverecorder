@@ -1,4 +1,5 @@
 import {FlvRecorder} from './flv-recorder.js';
+import { controlRoom } from './recorder-platform.js';
 import {XiaohongshuResolver, XHS_USER_AGENT, isXiaohongshuLink, safeXiaohongshuStream, safeXiaohongshuRedirect, safeXiaohongshuResource} from './xiaohongshu-room.js';
 import {XiaohongshuChat} from './xiaohongshu-chat.js';
 import {XiaohongshuWebSession} from './xiaohongshu-web-session.js';
@@ -88,11 +89,14 @@ export class XiaohongshuPlatform {
     };
   }
 
+  observeRecordings(opened) { this.core.onRecordingOpened = opened; }
   recordingForAnchor(key) { return this.core.recordingForAnchor(key); }
   get resolver() { return this.core.resolver; }
   get online() { return this.core.started && !this.core.closed; }
-  get polling() { return this.core.polling || this.checking; }
-  get hasEnabledTargets() { return [...this.targets.values()].some(target => target.enabled); }
+  get shutdownSignal() { return this.core.shutdown.signal; }
+  get pollBusy() { return !!(this.core.polling || this.checking); }
+  get hasTargets() { return this.targets.size > 0; }
+  get hasEnabledFollowTargets() { return [...this.targets.values()].some(target => target.enabled); }
   get roomSnapshots() { return this.core.rooms; }
   get anchors() {
     const rooms = this.core.rooms;
@@ -131,21 +135,23 @@ export class XiaohongshuPlatform {
   async lookupRoom(id, signal) {
     if (!/^[1-9]\d{14,19}$/.test(id)) return null;
     const metadata = await this.resolver.room(id, {signal});
-    return {...metadata, roomNumber: id, url: 'https://www.xiaohongshu.com/livestream/' + id};
+    return metadata && {...metadata, roomNumber: id, url: 'https://www.xiaohongshu.com/livestream/' + id};
   }
 
-  async addAnchor(input) {
+  async addAnchor(input, shutdownSignal = this.shutdownSignal) {
     const version = this.intentVersion;
-    const signal = AbortSignal.any([this.core.shutdown.signal, AbortSignal.timeout(15000)]);
+    const signal = AbortSignal.any([shutdownSignal, AbortSignal.timeout(15000)]);
     const resolved = await this.resolver.resolve(input.url, {signal});
+    signal.throwIfAborted();
     return this.change(resolved.uid, async () => {
+      shutdownSignal.throwIfAborted();
       this.core.policy?.assertAllowed(this.id,resolved.uid);
       if ((this.changedIntent.get(resolved.uid) || 0) > version) throw Error('小红书监控操作已变化，请重新添加。');
       const previous = this.targets.get(resolved.uid);
       if (!previous && this.targets.size >= 64) throw Error('最多同时监控 64 个小红书主播。');
       const target = {...previous, uid: resolved.uid, name: resolved.name, enabled: true,
         roomId: resolved.metadata?.roomId || previous?.roomId || ''};
-      if (resolved.metadata) await this.attach(target, resolved.metadata, previous?.roomId);
+      if (resolved.metadata) await this.attach(target, resolved.metadata, previous?.roomId, shutdownSignal);
       else {
         this.targets.set(target.uid, target);
         this.save();
@@ -158,7 +164,7 @@ export class XiaohongshuPlatform {
     });
   }
 
-  addRoom(input) { return this.addAnchor(input); }
+  addRoom(input, signal) { return this.addAnchor(input, signal); }
 
   async anchorAction(key, action, input = {}) {
     if (key.startsWith(roomPrefix)) return this.action(key, action, input);
@@ -175,13 +181,8 @@ export class XiaohongshuPlatform {
         target.enabled = action === 'start';
         this.save();
       }
-      if (target.roomId) {
-        switch (action) {
-          case 'start': await this.core.startRoom(target.roomId,{manual:false}); break;
-          case 'stop': await this.core.stopRoom(target.roomId); break;
-          case 'remove': if(this.core.entries.has(target.roomId))await this.core.removeRoom(target.roomId, true); break;
-          case 'auto': await this.core.setAuto(target.roomId, input.enabled); break;
-        }
+      if (target.roomId && (action !== 'remove' || this.core.entries.has(target.roomId))) {
+        await controlRoom(this.core, target.roomId, action, input, {manual:false});
       }
       if (action === 'remove') {this.targets.delete(target.uid);this.nextCheck.delete(target.uid);this.profileErrors.delete(target.uid);}
       else target.enabled = target.roomId ? this.core.entries.get(target.roomId).enabled :
@@ -198,7 +199,7 @@ export class XiaohongshuPlatform {
     return this.anchorAction(userPrefix + target.uid, action, input);
   }
 
-  async attach(target, metadata, previousRoom = target.roomId) {
+  async attach(target, metadata, previousRoom = target.roomId, signal = this.shutdownSignal) {
     this.core.assertOpen();
     const id = metadata.roomId;
     if (metadata.ownerId !== target.uid || metadata.webRid !== id || !/^[1-9]\d{0,19}$/.test(id))
@@ -206,7 +207,7 @@ export class XiaohongshuPlatform {
     this.core.policy?.assertAllowed(this.id,target.uid);
     this.core.validateMetadata({webRid:id},metadata);
     if (this.targets.get(target.uid) !== target || previousRoom !== id || !this.core.entries.has(id)) {
-      await this.bindRoom(target,metadata,previousRoom);
+      await this.bindRoom(target,metadata,previousRoom,signal);
     }
     const room = this.core.entries.get(id);
     room.endCandidate = null;
@@ -220,7 +221,7 @@ export class XiaohongshuPlatform {
     else this.core.maybeRecord(room);
   }
 
-  async bindRoom(target,metadata,previousRoom) {
+  async bindRoom(target,metadata,previousRoom,signal) {
     const id = metadata.roomId;
     const previous = previousRoom && previousRoom !== id && this.core.entries.get(previousRoom);
     const enabled = previous?.enabled;
@@ -229,6 +230,7 @@ export class XiaohongshuPlatform {
         previous.enabled = false;
         await this.core.finish(previous);
         this.core.assertOpen();
+        signal.throwIfAborted();
         this.core.policy?.assertAllowed(this.id,target.uid);
         this.core.validateMetadata({webRid:id},metadata);
       }
@@ -343,16 +345,25 @@ export class XiaohongshuPlatform {
   }
 
   start() { this.core.start();this.wake(); }
-  async stopForExit() { this.paused = true;clearTimeout(this.checkTimer);this.checkTimer = null;this.profileShutdown.abort();await this.checking;return this.core.stopForExit(); }
-  pauseIdle() { return this.core.pauseIdle(); }
-  resume() { this.core.resume(); }
-  async close() {
+  async stopProfiles() {
     this.paused = true;
     clearTimeout(this.checkTimer);
     this.profileShutdown.abort();
     await this.checking;
-    await this.core.close();
-    await Promise.allSettled(this.operations.values());
-    await this.session.close();
+  }
+  async stopForExit() {
+    try { await this.stopProfiles(); }
+    finally { await this.core.stopForExit(); }
+  }
+  pauseIdle() { return this.core.pauseIdle(); }
+  resume() { this.core.resume(); }
+  async close() {
+    try {
+      try { await this.stopProfiles(); }
+      finally { await this.core.close(); }
+    } finally {
+      await Promise.allSettled(this.operations.values());
+      await this.session.close();
+    }
   }
 }

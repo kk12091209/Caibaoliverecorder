@@ -77,8 +77,10 @@ export class DouyinUserFollow{
     this.register(identity);
     return this.snapshot.find(target=>target.uid===identity.uid);
   }
-  async addAnchor(input){
-    const identity=await this.discovery.monitorIdentity(input,{signal:AbortSignal.any([this.recorder.shutdown.signal,AbortSignal.timeout(20000)]),radioShareForRoom:id=>this.radioShareForRoom(id)});
+  async addAnchor(input,shutdownSignal=this.recorder.shutdown.signal){
+    const signal=AbortSignal.any([shutdownSignal,AbortSignal.timeout(20000)]);
+    const identity=await this.discovery.monitorIdentity(input,{signal,radioShareForRoom:id=>this.radioShareForRoom(id)});
+    signal.throwIfAborted();
     const target=this.register(identity,{enabled:true});if(target.enabled)void this.poll().catch(()=>{});
     return this.snapshot.find(item=>item.uid===identity.uid);
   }

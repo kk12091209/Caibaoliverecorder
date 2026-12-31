@@ -1,16 +1,14 @@
 """Run an isolated Bilibili candidate or a local opening fixture on a real Mac."""
 import argparse
 import base64
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.server
 import json
 import os
 from pathlib import Path
 import re
-import secrets
+import shutil
 import signal
-import socket
 import struct
 import subprocess
 import threading
@@ -213,7 +211,9 @@ def fixture(app, evidence, after_lid, standby_seconds, trigger):
                     pass
                 return
             code, data = 0, {}
-            if route == "getInfoByRoom":
+            if route == "nav":
+                data = {"wbi_img": {"img_url": "/" + "a" * 32 + ".png", "sub_url": "/" + "b" * 32 + ".png"}}
+            elif route == "getInfoByRoom":
                 data = {"room_info": {"room_id": room, "uid": 123, "live_status": int(opened.is_set()),
                                       "title": "合盖开播验证", "area_id": 1, "parent_area_id": 1},
                         "anchor_info": {"base_info": {"uname": "试验直播间"}}}
@@ -239,28 +239,34 @@ def fixture(app, evidence, after_lid, standby_seconds, trigger):
     origin = f"http://127.0.0.1:{server.server_port}"
     threading.Thread(target=server.serve_forever, daemon=True).start()
     data_dir = evidence / "originals"
-    write_config(data_dir, room, {"LiveApiHost": origin, "TimingCheckInterval": 180, "CuttingMode": 0, "DanmakuTransport": 2})
-    with socket.socket() as available:
-        available.bind(("127.0.0.1", 0))
-        core_origin = f"http://127.0.0.1:{available.getsockname()[1]}"
-    password = secrets.token_hex(20)
-    auth = {"Authorization": "Basic " + base64.b64encode(f"fixture:{password}".encode()).decode()}
-    env = {**os.environ, "BREC_EPHEMERAL_AUTH": "0", "BILILIVERECORDER_DISABLE_FILE_LOG": "1",
-           "CAIBO_MEASURE_BILIBILI_OPENING": "1"}
-    route = f"/api/room/{room}/probe-auto-recording"
-    report = {"trigger": trigger}
-    with (evidence / "core.log").open("w") as log:
-        proc = subprocess.Popen([runtime / "recorder/BililiveRecorder.Cli", "run", "--http-bind", core_origin,
-                                 "--http-basic-user", "fixture", "--http-basic-pass", password,
-                                 "--enable-file-browser", "false", data_dir], env=env, stdout=log, stderr=subprocess.STDOUT)
+    write_config(data_dir, room)
+    # Only the test harness can substitute a loopback transport. It imports
+    # the actual signed server modules and uses the archived Node binary.
+    driver = evidence / "driver"
+    helpers = driver / "test/helpers"
+    helpers.mkdir(parents=True)
+    (driver / "server").symlink_to(runtime.parent / "live-editor/server", target_is_directory=True)
+    for script in ("bili-capture-opening.mjs", "bili-capture-process.mjs"):
+        shutil.copy2(Path(__file__).resolve().parents[1] / "test/helpers" / script, helpers / script)
+    report = {"trigger": trigger, "engine": "caibo"}
+    events = evidence / "core.log"
+    with events.open("w") as log:
+        proc = subprocess.Popen([runtime / "node/node", helpers / "bili-capture-opening.mjs", str(server.server_port),
+                                 str(room), ffmpeg], cwd=evidence, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
         try:
-            def checked():
-                try:
-                    return request(core_origin, route, auth, {}).get("checked") is True
-                except OSError:
-                    return False
+            def command(value, marker, seconds=15):
+                if value:
+                    proc.stdin.write((value + "\n").encode())
+                    proc.stdin.flush()
 
-            wait_for(checked, 40, "Core did not complete an idle room check. See core.log.")
+                def observed():
+                    if proc.poll() is not None:
+                        raise RuntimeError("Opening fixture failed. See core.log.")
+                    return marker in events.read_text(errors="replace").splitlines()
+
+                wait_for(observed, seconds, "Recorder did not report " + marker)
+
+            command("", "standby-ready", 40)
             if trigger == "push" and not connection_ready.wait(14):
                 raise RuntimeError("Core did not authenticate to the fixture WebSocket")
             if transfers:
@@ -276,30 +282,30 @@ def fixture(app, evidence, after_lid, standby_seconds, trigger):
             report["opening"] = snapshot()
             opened.set()
             if trigger == "probe":
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    checks = list(pool.map(lambda _: checked(), range(2)))
-                if not all(checks):
-                    raise RuntimeError("Concurrent automatic recording probes did not complete")
-            recording = wait_for(lambda: next(iter(data_dir.rglob("*.flv")), None), 10, "No recording created")
-            wait_for(lambda: "首次视频写入" in (evidence / "core.log").read_text(errors="replace"), 20,
-                     "Core did not confirm a video write")
-            expected = "来源 LIVE" if trigger == "push" else "来源 查房"
-            if expected not in (evidence / "core.log").read_text(errors="replace"):
-                raise RuntimeError(f"Unexpected opening trigger. Expected {expected}")
+                command("probe", "probe-complete")
+            # A push must open well before the independent 30-second watchdog
+            # poll. Require actual FLV media bytes instead of a filename alone.
+            recording = wait_for(lambda: next((f for f in data_dir.rglob("*.flv")
+                                               if f.stat().st_size > 32768), None), 10,
+                                 "No recording bytes from the expected trigger")
             report["videoWrite"] = snapshot()
             if not sent_media.wait(12):
                 raise RuntimeError("Fixture did not finish sending video")
             opened.clear()
-            status = request(core_origin, f"/api/room/{room}/refresh", auth, {})
-            if status.get("streaming") is not False:
-                raise RuntimeError("Core did not detect the end of the fixture broadcast")
+            command("refresh", "offline-confirmed")
             end_stream.set()
-            stop_child(proc)
+            proc.stdin.write(b"quit\n")
+            proc.stdin.close()
+            if proc.wait(timeout=20) != 0:
+                raise RuntimeError("Independent worker did not exit cleanly")
             probe = subprocess.check_output([ffprobe, "-v", "error", "-show_entries", "format=duration:stream=codec_type",
                                              "-of", "json", recording], text=True)
             report["media"] = json.loads(probe)
             report["streamRequests"] = len(transfers)
             report["mediaPath"] = str(recording)
+            report["firstRequestMs"] = round((transfers[0] - report["opening"]["at"]) * 1000)
+            if len(list(data_dir.rglob("*.flv"))) != 1:
+                raise RuntimeError("Unexpected number of fixture recordings")
             if len(transfers) != 1 or {item["codec_type"] for item in report["media"]["streams"]} != {"audio", "video"}:
                 raise RuntimeError("Expected one recording with audio and video")
             subprocess.run([ffmpeg, "-v", "error", "-xerror", "-i", recording, "-f", "null", "-"], check=True, timeout=12)

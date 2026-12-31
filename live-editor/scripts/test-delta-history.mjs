@@ -1,4 +1,4 @@
-// Native, offline rehearsal for the published 0.5.0 beta 1 -> beta 2 pair.
+// Offline rehearsal. Use the original beta pair, or the verified 0.5.1 to independent desktop transition.
 // Run only against a disposable copy in a new QA directory. No signing
 // credentials or production update endpoints are used.
 import assert from 'node:assert/strict';
@@ -7,27 +7,34 @@ import fs from 'node:fs/promises';
 import {createReadStream} from 'node:fs';
 import {createServer} from 'node:http';
 import {spawnSync,execFileSync} from 'node:child_process';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import {once} from 'node:events';
 import path from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
-import {Updates,packageName,CAIBAO_UPDATE_URL} from '../server/updates.js';
-import {AutoUpdate} from '../server/auto-update.js';
-import {UPDATE_KEY_ID} from '../server/update-trust.js';
 import {hashFile,installedId,WIN,MAC,verifyWindows,checkBase,deltaName} from '../server/update-delta.js';
 
 const [dir,reference,fullFile,phase]=process.argv.slice(2);
 const work=await fs.realpath(dir);
 const mac=process.platform==='darwin';
 const platform=mac?MAC:WIN;
-const current={version:'0.5.0',revision:1,buildId:'0.5.0-r1'};
-const to='0.5.0-r2',name=deltaName(platform,current.buildId,to);
+const migration=process.env.CAIBO_TEST_INDEPENDENT_UPGRADE==='1';
+const current=migration?{version:'0.5.1',revision:1,buildId:'0.5.1-r1'}:{version:'0.5.0',revision:1,buildId:'0.5.0-r1'};
 const target=path.join(work,mac?'Recorder.app':'Recorder');
+const next=migration?{version:'0.5.2',revision:1}:{version:'0.5.0',revision:2};
+const to=next.version+'-r'+next.revision,name=deltaName(platform,current.buildId,to);
+// For migration tests, run the old editor's actual update and apply logic
+// from a verified temporary installation, including its shipped helper.
+const source=migration?pathToFileURL(path.join(target,mac?'Contents/Resources':'程序组件','live-editor/server')+path.sep):
+  new URL('../server/',import.meta.url);
+const {Updates,packageName,CAIBAO_UPDATE_URL}=await import(new URL('updates.js',source));
+const {AutoUpdate}=await import(new URL('auto-update.js',source));
+const {UPDATE_KEY_ID}=await import(new URL('update-trust.js',source));
 const fallback=phase==='fallback';
 const cache=path.join(work,fallback?'fallback-client':'client');
 const patch=JSON.parse(await fs.readFile(path.join(work,name+'.json'),'utf8'));
-const full={name:packageName(current.version,platform),size:(await fs.stat(fullFile)).size,sha256:await hashFile(fullFile)};
-assert.equal(full.sha256,mac?'fad1d928ee50d075db0e7d9c1027792e11bba7ad583c8c936af9f99e2698e243':
+const full={name:packageName(next.version,platform),size:(await fs.stat(fullFile)).size,sha256:await hashFile(fullFile)};
+if(migration)assert.equal(full.sha256,process.env.CAIBO_TEST_FULL_SHA256);
+else assert.equal(full.sha256,mac?'fad1d928ee50d075db0e7d9c1027792e11bba7ad583c8c936af9f99e2698e243':
   '619033550a26f7e1927ed999d992ebbf773fd3d2b0d293f4ffae5af938a1ad62');
 assert.equal(patch.full,full.sha256);
 assert.equal(patch.name,name);
@@ -45,7 +52,7 @@ if(phase==='preflight'){
 async function downloadAndPrepare(){
   const {publicKey,privateKey}=generateKeyPairSync('ed25519');
   function signed(beta){
-    const version=beta?'0.5.0':'0.4.19',revision=beta?2:1;
+    const version=beta?next.version:'0.4.19',revision=beta?next.revision:1;
     const platforms={};
     for(const os of [WIN,MAC]){
       if(beta&&mac&&os===WIN)continue;

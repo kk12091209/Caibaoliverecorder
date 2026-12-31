@@ -22,13 +22,22 @@ const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(check){for(let n=0;n<200;n++){if(check())return;await delay(5);}assert.fail('operation did not settle');}
 const encoded=()=>Buffer.concat([FLV_HEADER,flvTag(9,123000,24,{header:true}),flvTag(8,123000,8,{header:true}),flvTag(9,123000,24,{key:true}),flvTag(8,123020,8),flvTag(9,124000,24,{key:true}),flvTag(9,125000,24,{key:true})]);
 async function fixture(t,options={}){
- const root=await fs.mkdtemp(path.join(os.tmpdir(),'douyin-recorder-test-')),store=new Store(root),writes=[],controls=[];
+ // Windows can advertise a short TEMP alias. Use the same canonical
+ // parent for exclusive creation and the final containment check.
+ const temporary=await fs.realpath(os.tmpdir());
+ const root=await fs.mkdtemp(path.join(temporary,'douyin-recorder-test-')),store=new Store(root),writes=[],controls=[];
  const metadata={webRid:'123',roomId:'7691637058724547364',name:'主播',title:'直播',streaming:true,stream:{url:'https://pull-test.douyincdn.com/stream.flv'},cookie:'ttwid=private',userUniqueId:'123456789'};
  const state={metadata,failure:false,streams:0};
  const chat={start(key,details,callbacks){writes.push({key,details,callbacks});},async stop(key){const item=writes.find(item=>item.key===key);if(item&&!item.stopped){item.stopped=true;await item.callbacks.write({messages:[{id:'chat1',text:'正常&聊天',user:'观众"',color:'16777215',time:0.5}],density:[{second:0,count:1000,kept:1}]});}},async close(){}};
  const recorder=new DouyinRecorder(store,{pollMs:60000,chat,now:Date.now,resolver:{async room(){if(state.failure)throw new Error('API unknown');return {...state.metadata};}},
   request:async(url,{signal})=>{state.streams++;return new Response(new ReadableStream({start(controller){controls.push(controller);controller.enqueue(encoded());signal.addEventListener('abort',()=>{try{controller.close();}catch{}},{once:true});}}));},...options});
- t.after(async()=>{await recorder.close();store.close();assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir())+path.sep));await fs.rm(root,{recursive:true,force:true});});
+ t.after(async()=>{
+  await recorder.close();store.close();
+  assert.equal(path.dirname(root),temporary);
+  assert.equal(await fs.realpath(root),root);
+  assert.match(path.basename(root),/^douyin-recorder-test-/);
+  await fs.rm(root,{recursive:true,force:true});
+ });
  return {root,store,recorder,state,writes,controls};
 }
 test('FLV normalization changes timestamps only, preserving every compressed packet byte',()=>{

@@ -17,10 +17,10 @@ import Darwin
         func fixture(_ name: String, mode: String? = nil) throws -> AppDelegate {
             let base = root.appendingPathComponent(name), resources = base.appendingPathComponent("resources"), editor = resources.appendingPathComponent("live-editor"), data = base.appendingPathComponent("data")
             for name in ["server", "dist/assets"] { try fm.createDirectory(at: editor.appendingPathComponent(name), withIntermediateDirectories: true) }
-            for name in ["node/node", "recorder/BililiveRecorder.Cli", "ffmpeg/ffmpeg", "ffmpeg/ffprobe"] {
+            for name in ["node/node", "ffmpeg/ffmpeg", "ffmpeg/ffprobe"] {
                 let file = resources.appendingPathComponent("runtime/" + name); try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true); try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: file)
             }
-            for name in ["BililiveRecorder.Cli.dll", "BililiveRecorder.Core.dll", "BililiveRecorder.Cli.deps.json", "BililiveRecorder.Cli.runtimeconfig.json", "libhostfxr.dylib", "libcoreclr.dylib"] { try Data("fixture".utf8).write(to: resources.appendingPathComponent("runtime/recorder/" + name)) }
+            for name in RecorderRuntime.required { try Data("fixture".utf8).write(to: resources.appendingPathComponent(name)) }
             try Data("{}".utf8).write(to: editor.appendingPathComponent("package.json")); try Data("// fixture".utf8).write(to: editor.appendingPathComponent("server/index.js"))
             try Data("<div id=\"app\"></div><script src=\"/assets/app.js\"></script>".utf8).write(to: editor.appendingPathComponent("dist/index.html")); try Data("// fixture".utf8).write(to: editor.appendingPathComponent("dist/assets/app.js"))
             let value = AppDelegate(); value.backend = Backend(resources: resources, data: data, exports: base.appendingPathComponent("exports")); try value.backend.prepare()

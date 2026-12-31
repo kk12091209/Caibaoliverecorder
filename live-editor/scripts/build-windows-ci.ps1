@@ -1,12 +1,14 @@
 ﻿[CmdletBinding()]
-param()
+param([switch]$LocalCandidate)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 . (Join-Path $PSScriptRoot 'dev-env.ps1') -ProjectRoot $root
 Set-Location $root
 . (Join-Path $PSScriptRoot 'release-version.ps1')
 $version = Get-CaiboVersion -AppRoot (Join-Path $root 'live-editor')
-$buildRevision = (Get-Content live-editor/package.json -Raw -Encoding UTF8 | ConvertFrom-Json).buildRevision
+$packageInfo = Get-Content live-editor/package.json -Raw -Encoding UTF8 | ConvertFrom-Json
+$buildRevision = $packageInfo.buildRevision
+if ($packageInfo.recorderRuntime.engine -cne 'caibo') { throw 'Incorrect recorder engine.' }
 if ($buildRevision -notmatch '^[1-9][0-9]{0,4}$') { throw 'Expected a positive buildRevision in package.json.' }
 $tag = if ($env:CAIBO_RELEASE_TAG) { $env:CAIBO_RELEASE_TAG } else { "v$version" }
 if ($tag -cnotin @("v$version","v$version-beta.$buildRevision")) { throw 'Release tag does not match the build.' }
@@ -32,7 +34,7 @@ node live-editor/scripts/fetch-tool.mjs $pinned.node.url $nodeExecutable $pinned
 if ($LASTEXITCODE -ne 0) { throw 'Node runtime verification failed.' }
 $env:FFMPEG_PATH = Join-Path $media 'bin/ffmpeg.exe'
 $env:FFPROBE_PATH = Join-Path $media 'bin/ffprobe.exe'
-$env:RECORDER_PATH = Join-Path $runtime 'recorder/BililiveRecorder.Cli.exe'
+Remove-Item Env:RECORDER_PATH -ErrorAction SilentlyContinue
 
 Set-Location (Join-Path $root 'live-editor')
 npm ci
@@ -44,18 +46,15 @@ if ($LASTEXITCODE -ne 0) { throw 'Editor static checks failed.' }
 npm run build
 if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed.' }
 Set-Location $root
-dotnet publish Caibo.Recorder/Caibo.Recorder.csproj -c Release -r win-x64 -p:RuntimeIdentifiers=win-x64 --self-contained true -o (Join-Path $runtime 'recorder')
-if ($LASTEXITCODE -ne 0) { throw 'Recording core publish failed.' }
+# Keep the historical reference regression separate from packaging.
 dotnet test test/BililiveRecorder.Core.UnitTests/BililiveRecorder.Core.UnitTests.csproj -c Release -f net8.0
 if ($LASTEXITCODE -ne 0) { throw 'Recording core tests failed.' }
-$env:CAIBO_CORE_SMOKE = '1'
-node --test live-editor/test/local-endpoint.test.js
-if ($LASTEXITCODE -ne 0) { throw 'Windows core startup/reuse/quit test failed.' }
-Remove-Item Env:CAIBO_CORE_SMOKE
+node --test live-editor/test/local-endpoint.test.js live-editor/test/core-config-upgrade.test.js live-editor/test/bili-capture-process.test.js
+if ($LASTEXITCODE -ne 0) { throw 'Windows capture startup/reuse/quit test failed.' }
 & ./live-editor/desktop/build.ps1
 
-$sourceUrl = "https://github.com/kk12091209/Caibaoliverecorder/releases/download/$tag/Caibo-$version-source.zip"
-& (Join-Path $PSScriptRoot 'build-release.ps1') -ProjectRoot $root -AppRoot (Join-Path $root 'live-editor') -DesktopRoot (Join-Path $root 'live-editor/desktop/package') -RuntimeRoot $runtime -ToolsRoot $tools -FFmpegRoot $media -NuGetRoot $env:NUGET_PACKAGES -OutputRoot $output -Version $version -ForPublic -SourceUrl $sourceUrl -Include7z
+$sourceUrl = if ($LocalCandidate) { '' } else { "https://github.com/kk12091209/Caibaoliverecorder/releases/download/$tag/Caibo-$version-source.zip" }
+& (Join-Path $PSScriptRoot 'build-release.ps1') -ProjectRoot $root -AppRoot (Join-Path $root 'live-editor') -DesktopRoot (Join-Path $root 'live-editor/desktop/package') -RuntimeRoot $runtime -ToolsRoot $tools -FFmpegRoot $media -OutputRoot $output -Version $version -ForPublic:(!$LocalCandidate) -SourceUrl $sourceUrl -Include7z
 $name = "BiliLiveEditor-$version-win-x64"
 foreach ($extension in @('zip','7z')) {
     & (Join-Path $PSScriptRoot 'test-release.ps1') -ProjectRoot $root -Package (Join-Path $output "$name.$extension") -OutputRoot (Join-Path $qa $extension) -RequireBilibiliUpload
@@ -64,7 +63,7 @@ $verifiedZip = Get-Content -LiteralPath (Join-Path $qa 'zip/verification.json') 
 $portable = $verifiedZip.extractedRoot
 foreach ($launch in @('first','reopened')) {
     $probeArgs = @('live-editor/scripts/verify-windows-ui.mjs', $portable, (Join-Path $qa "ui/$launch"))
-    if ($launch -eq 'first') { $probeArgs += @('--auto-post','--scrub') }
+    if ($launch -eq 'first') { $probeArgs += @('--auto-post','--scrub') } else { $probeArgs += '--capture' }
     node @probeArgs
     if ($LASTEXITCODE -ne 0) { throw "Packaged Windows desktop UI failed: $launch" }
 }
@@ -75,7 +74,9 @@ if ($install.result -ne 'passed' -or $null -eq $install.previousUpgrade -or $ins
     throw 'Missing verified upgrade from a previous Windows installation.'
 }
 $packagedRuntime = Join-Path $verifiedZip.componentRoot 'runtime'
-python test/recovery-replay/verify.py --cli (Join-Path $packagedRuntime 'recorder/BililiveRecorder.Cli.exe') --ffmpeg (Join-Path $packagedRuntime 'ffmpeg/ffmpeg.exe') --ffprobe (Join-Path $packagedRuntime 'ffmpeg/ffprobe.exe') --output (Join-Path $qa 'recovery-replay')
+& (Join-Path $packagedRuntime 'node/node.exe') (Join-Path $PSScriptRoot 'verify-capture-package.mjs') $verifiedZip.componentRoot
+if ($LASTEXITCODE -ne 0) { throw 'Extracted Windows independent recorder verification failed.' }
+python test/recovery-replay/verify.py --capture (Join-Path $packagedRuntime 'node/node.exe') --ffmpeg (Join-Path $packagedRuntime 'ffmpeg/ffmpeg.exe') --ffprobe (Join-Path $packagedRuntime 'ffmpeg/ffprobe.exe') --output (Join-Path $qa 'recovery-replay')
 if ($LASTEXITCODE -ne 0) { throw 'Packaged recording recovery replay failed.' }
 & (Join-Path $PSScriptRoot 'package-source.ps1') -ProjectRoot $root -AppRoot (Join-Path $root 'live-editor') -OutputFile (Join-Path $output "Caibo-$version-source.zip") -RepositoryUrl 'https://github.com/kk12091209/Caibaoliverecorder.git'
 # The lifecycle test uses an isolated QA AppId with the same stage. Bind the
@@ -90,6 +91,8 @@ if ($built.version -cne $version -or $built.installer -cne $setupName -or $built
 $metadata = [ordered]@{version=$version;sourceRevision=$revision;sourceUrl=$sourceUrl;runtimeNode=$pinned.node.version;runtimeNodeSha256=$pinned.node.sha256;runtimeFFmpeg=$pinned.ffmpeg.version;runtimeFFmpegManifestSha256=(Get-FileHash -LiteralPath (Join-Path $media 'component.json') -Algorithm SHA256).Hash.ToLowerInvariant();workflowRun=$env:GITHUB_RUN_ID;nodeTests='passed';coreTests='passed';coreLifecycle='passed';portableZip='passed';portable7z='passed';installerUpgradeUninstall='passed';nativeDesktopUI='passed'}
 $metadata.buildRevision=[int]$buildRevision
 $metadata.packagedRecoveryReplay = 'passed'
+$metadata.recorderEngine = 'caibo'
+$metadata.packagedCapture = 'passed'
 $metadata.previousUpgrade = $install.previousUpgrade
 $metadata.assets = @{ $setupName = @{ bytes = $setup.Length; sha256 = $setupSha256 } }
 if ($version -cnotmatch '-beta\.') { $metadata.buildId="$version-r$buildRevision" }

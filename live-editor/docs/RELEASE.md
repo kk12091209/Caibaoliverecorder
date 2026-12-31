@@ -35,14 +35,14 @@
 
 1. 在源码的 `live-editor` 目录先执行 `. ./scripts/dev-env.ps1`，使当前进程的缓存和临时文件留在源码仓库 `.tools` 下；然后恢复依赖、运行 `npm test`、`npm run build`，构建 `desktop/build.ps1`。
 2. 运行 `scripts/prepare-release-tools.ps1 -Destination <工具缓存> -Node <Node24路径>`。下载并校验固定版本的 7-Zip 与 Inno Setup，并用 `build-ffmpeg.ps1` 在源码 `.tools` 下构建 FFmpeg 8.1.2。临时 MSYS2、编译器和依赖也留在 `.tools`，不改变全局环境变量；中文路径编译使用临时盘符别名，构建结束解除映射。FFmpeg 保留所有原生格式处理、x264、ASS 和 AMF/NVENC/QSV，只移除未使用的外部库、文档、调试信息及 FFplay。运行依赖按 PE 导入递归收集，不凭 DLL 文件名猜测。输出的 `ffmpeg-slim` 包含文件哈希、精确配置、包版本和依赖许可；发布时全部核对。
-3. 准备运行时目录中的 `node/node.exe`（Node 24.12.0）及自包含 .NET 8 录制核心 `recorder`。`-RuntimeRoot` 直接指向这个运行时目录；不指定时依次查找 `ProjectRoot/程序组件/runtime`、`ProjectRoot/runtime`、`ProjectRoot` 父目录的 `程序组件/runtime`。保留恢复过的 NuGet 缓存以收集许可。脚本不会运行现有录制服务，也不会打开现有用户数据库。
+3. 在运行时目录准备 `node/node.exe`（Node 24.12.0）。`-RuntimeRoot` 指向这个目录。打包时只复制指定的 Node，独立录制脚本随工作台分发，避免误装旧开发缓存。打包检查使用临时资料目录。
 4. 在 PowerShell 中运行：
 
 ```powershell
 ./scripts/build-release.ps1 -ProjectRoot '<源码仓库根目录>' `
   -AppRoot '<最新 live-editor 源码目录>' `
   -DesktopRoot '<desktop/package 目录>' `
-  -RuntimeRoot '<包含 node 与 recorder 的 runtime 目录>' `
+  -RuntimeRoot '<包含 node 的 runtime 目录>' `
   -ToolsRoot '<工具缓存>' -OutputRoot '<新的输出目录>'
 ```
 
@@ -58,17 +58,19 @@ v0.1.3 起采用完整卸载。安装只接受专用文件夹，拒绝磁盘根�
 
 ## 包含与排除
 
-白名单包含桌面程序、WebView2 互操作 DLL、Node、录制核心的 DLL/EXE/runtimeconfig/deps、精简 FFmpeg 的 ffmpeg/ffprobe 和经过依赖核对的共享 DLL、当前前端入口引用的资源、服务端 JS、许可证与依赖元数据。精简构建保留 libass、libx264 以及 AMF/NVENC/QSV 接口；显卡是否可用仍由程序实际探测，失败时回退软件编码。没有删掉 CPU 回退功能来减少体积。
+白名单包含桌面程序、WebView2 互操作 DLL、Node、独立录制进程与配置转换模块、精简 FFmpeg 的 ffmpeg/ffprobe 和经过依赖核对的共享 DLL、当前前端入口引用的资源、服务端 JS、许可证与依赖元数据。精简构建保留 libass、libx264 以及 AMF/NVENC/QSV 接口；显卡是否可用仍由程序实际探测，失败时回退软件编码。没有删掉 CPU 回退功能来减少体积。
 
 不包含录像、切片、导出文件、弹幕、用户配置、Cookie、数据库、日志、浏览器资料、node_modules、调试符号、旧前端 bundle、开发 SDK、FFplay。不可把运行中的项目根目录直接压缩上传。也不可把用户数据里的内部片段当作无用缓存删除。
 
-两个桌面平台发布 [Caibo.Recorder](../../Caibo.Recorder/README.md)。项目在编译时选择所需接口，保留 .NET 自包含运行时和动态序列化依赖。请在空目录发布，再用 `verify-desktop-core.mjs` 校验。独立 CLI 仍可构建，不能把它的输出覆盖到桌面核心。
+两个桌面平台都用随包 Node 运行 [B 站写入模块](../server/bili-capture-worker.js)。用 `scripts/verify-capture-package.mjs` 验证实际包，两端均保留 FFmpeg。Windows 桌面壳仍需系统 .NET Framework 和 WebView2。独立 CLI 与历史兼容核心只在各自的开发和回归目录构建。
+
+Windows 旧运行库退役名单来自 0.5.1 发布包中的逐文件清单。安装器先核对旧文件摘要和身份，完成替换后复核新写入组件，再逐个复核并移除未修改的旧文件。不要递归删除运行时目录。Mac 在确认原实例退出后整体替换应用。修复工具按签名清单、渠道和构建号选择对应版本。
 
 验证完成后，可运行 `scripts/clean-build-artifacts.ps1` 先查看过期构建清单，确认后传入 `-Apply`。它只覆盖列出的旧发布包、重复运行组件和生成的编译目录；保留当前源码、Git 发布工作区、历史资料、开发 SDK/NuGet 许可缓存和用户数据。媒体编译工作目录和验证解压目录在保存报告后按明确路径清理，不将其复制到用户安装包。
 
 ## 许可与公开发布
 
-包内 `程序组件/LICENSE` 与 `程序组件/licenses` 保留项目 GPL-3.0、Node 及其第三方声明、对应 .NET 运行时声明、WebView2、Vue、Lucide、FFmpeg 和 7-Zip 许可，以及录制核心 NuGet 依赖的版本、作者、版权、许可文件/元数据。仍须在公开发布时提供本项目该版本的完整对应源码（包括录制核心改动与构建脚本）和 GPL 组件的对应源码获取渠道；仅放二进制或指向不对应版本的最新源码不够。本项目的发布仓库为 https://github.com/kk12091209/Caibaoliverecorder；打包脚本只生成本地文件，不会自动上传。
+包内 `程序组件/LICENSE` 与 `程序组件/licenses` 保留项目 GPL-3.0、Node 及其第三方声明、WebView2、Vue、Lucide、FFmpeg 和 7-Zip 许可及对应来源。仍须在公开发布时提供本项目该版本的完整对应源码（包括录制核心改动与构建脚本）和 GPL 组件的对应源码获取渠道；仅放二进制或指向不对应版本的最新源码不够。本项目的发布仓库为 https://github.com/kk12091209/Caibaoliverecorder；打包脚本只生成本地文件，不会自动上传。
 
 脚本默认生成本地候选。公开构建必须额外传入 `-ForPublic -SourceUrl '<本项目该版本的完整源码归档或标签HTTPS地址>'`。脚本会拒绝缺失地址及直接把上游仓库当成修改版源码的做法；发布者仍须核实该地址确实包含完整且对应版本的源码、构建说明与依赖源码取得方式，不能把 URL 参数检查当成完整许可审计。
 
@@ -83,11 +85,11 @@ v0.1.3 起采用完整卸载。安装只接受专用文件夹，拒绝磁盘根�
 
 ## 从 Mac 发起 Windows 云端构建
 
-在 GitHub Actions 手动运行 `Windows release package` 工作流，选择要发布的源码分支。工作流在 Windows runner 上运行 `build-windows-ci.ps1`，重新构建前端、Windows 桌面壳和录制核心，执行共用回归、真实核心生命周期、安装/升级/卸载以及 ZIP/7z 校验，成功后生成 `windows-版本` 附件。默认只生成构建附件；勾选 `publish_draft` 时，校验成功后由云端直接上传到新的草稿 Release。已有同版本 Release 会导致创建失败，不覆盖现有附件；草稿需核对后再公开发布。
+在 GitHub Actions 手动运行 `Windows release package` 工作流，选择要发布的源码分支。工作流在 Windows runner 上运行 `build-windows-ci.ps1`，重新构建前端和 Windows 桌面壳，打包独立录制进程，执行共用回归、真实核心生命周期、安装/升级/卸载以及 ZIP/7z 校验，成功后生成 `windows-版本` 附件。默认只生成构建附件；勾选 `publish_draft` 时，校验成功后由云端直接上传到新的草稿 Release。已有同版本 Release 会导致创建失败，不覆盖现有附件；草稿需核对后再公开发布。
 
 Windows 的 Node、FFmpeg 源码、工具链和 macOS 运行时的下载地址及校验值由 `scripts/release-runtime.json` 管理。Windows 使用官方 Node 二进制，使用现有的 `build-ffmpeg.ps1` 构建同版本及配置的共享 FFmpeg；也可设置 `CAIBO_WINDOWS_FFMPEG_ROOT`，传入包含 `component.json`、`bin/` 和许可的独立组件。运行媒体测试前会核对组件版本、源码、工具链和逐个文件的 SHA-256。发布流程不再从旧应用包提取运行时。安装包的旧版升级测试仍独立使用历史包。
 
-桌面产品版本由 `live-editor/package.json` 提供；显式指定 Windows 打包或安装测试版本时，脚本要求与该值一致。录制核心和网站仍独立维护各自的版本。
+桌面产品版本由 `live-editor/package.json` 提供；显式指定 Windows 打包或安装测试版本时，脚本要求与该值一致。独立写入进程沿用工作台构建号。历史兼容项目与网站各自维护版本。
 
 发布附件含中文安装包、ZIP、7z、安装体积报告、完整对应源码及清单、`windows-build.json` 与 `SHA256SUMS.txt`。`windows-build.json` 记录确切源码提交和检查结果；发布标签必须指向该提交。云端安装与软件编码测试不等同于用户显卡硬件加速、WebView2 窗口和真实直播的完整实机验收。
 
@@ -101,7 +103,7 @@ dotnet restore test/BililiveRecorder.Core.UnitTests/BililiveRecorder.Core.UnitTe
 python3 live-editor/scripts/create-macos-build-report.py "$out" "$qa"
 ```
 
-此入口自行枚举编辑器全部测试文件，运行完整核心单元测试项目并保存原始日志和 TRX。它分别解开 ZIP、只读挂载 DMG，对两份 App 核对逐文件清单、签名与运行时授权，比较包内源码和构建提交，并从已验收的 ZIP 启动窗口，确认页面和服务就绪、隔离路径正确以及退出后服务已关闭。验收完毕后从 `$qa/macos-build.json` 上传报告原件，保留同目录的测试及原生检查记录。
+此入口自行枚举编辑器全部测试文件，运行历史核心兼容测试并保存原始日志和 TRX。发布核验需要 .NET 8 SDK，普通打包不需要此兼容工具。它分别解开 ZIP、只读挂载 DMG，对两份 App 核对逐文件清单、签名与运行时授权，比较包内源码和构建提交，并从已验收的 ZIP 启动窗口，确认页面和服务就绪、隔离路径正确以及退出后服务已关闭。验收完毕后从 `$qa/macos-build.json` 上传报告原件，保留同目录的测试及原生检查记录。
 
 ## 正式版增量更新
 

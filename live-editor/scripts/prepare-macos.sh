@@ -30,7 +30,8 @@ for asset in assets:
    archive.extractall(runtime/'ffmpeg')
 for name in ['ffmpeg','ffprobe']:(runtime/'ffmpeg'/name).chmod(0o755)
 PY
-if [[ ! -x "$ROOT/.tools/dotnet/dotnet" ]]; then
+# Only migration comparisons and the separate historical .NET tests need the SDK.
+if [[ "${CAIBO_COMPAT_TESTS:-0}" == 1 && ! -x "$ROOT/.tools/dotnet/dotnet" ]]; then
   curl -fsSL https://dot.net/v1/dotnet-install.sh -o .tools/downloads/dotnet-install.sh
   bash .tools/downloads/dotnet-install.sh --version 8.0.425 --install-dir "$ROOT/.tools/dotnet" --no-path
 fi

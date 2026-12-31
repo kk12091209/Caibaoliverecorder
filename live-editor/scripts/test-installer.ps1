@@ -105,6 +105,8 @@ db.close();
     $oldOnlyAssets=@()
     $retiredDlls=@(Get-Content -LiteralPath (Join-Path $PSScriptRoot '../installer/retired-recorder-dlls.txt') -Encoding UTF8 |
         ForEach-Object { '程序组件/runtime/recorder/' + $_ })
+    $retiredDlls+=@(Get-Content -LiteralPath (Join-Path $PSScriptRoot '../installer/retired-recorder-runtime.txt') -Encoding UTF8 |
+        ForEach-Object { '程序组件/runtime/recorder/' + $_ })
     $oldOnlyDlls=@()
     $currentFiles=@{}
     foreach ($file in $manifest.files) { $currentFiles[$file.path]=$file.sha256 }
@@ -130,6 +132,7 @@ db.close();
             if ($changed -or $oldAsset -or $oldDll) {
                 $previousFile=Join-Path $previousRoot $file.path
                 Assert-Installer ((Get-FileHash -LiteralPath $previousFile).Hash.ToLowerInvariant() -eq $file.sha256) ('Previous payload differs from its manifest: '+$file.path)
+                if ($oldDll) { New-Item -ItemType Directory -Force -Path (Join-Path $target '程序组件/runtime/recorder') | Out-Null }
                 Copy-Item -LiteralPath $previousFile -Destination (Join-Path $target $file.path) -Force
                 if ($oldDll) { $oldOnlyDlls+=@($file.path) }
                 elseif ($oldAsset) { $oldOnlyAssets+=@($file.path) }
@@ -193,7 +196,9 @@ db.close();
     & $node (Join-Path $PSScriptRoot 'verify-packaged-style-preview.js') (Join-Path $target '程序组件')
     Assert-Installer ($LASTEXITCODE -eq 0) 'Upgraded danmaku preview failed with legacy background assets.'
     foreach ($launch in @('upgraded','reopened')) {
-        node (Join-Path $PSScriptRoot 'verify-windows-ui.mjs') $target (Join-Path $qaRoot "ui/$launch")
+        $captureArgs = @()
+        if ($launch -eq 'reopened') { $captureArgs += '--capture' }
+        node (Join-Path $PSScriptRoot 'verify-windows-ui.mjs') $target (Join-Path $qaRoot "ui/$launch") @captureArgs
         Assert-Installer ($LASTEXITCODE -eq 0) "Installed Windows desktop UI failed: $launch"
     }
     # Exercise the actual automatic-update helper against the isolated Inno

@@ -1,3 +1,4 @@
+import { acquirePreparedVideo } from './render-cache.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { availableSegments, exportSegments, exportPictureSize, sourceExportPlan, copyOriginal, clipPreroll } from './export-plan.js';
@@ -44,6 +45,16 @@ export {
 export const RENDER_VERSION = 11;
 export const DANMAKU_MOTION_VERSION = 2;
 export const CPU_EXPORT_ROUTE = 'cpu-chunks-v1';
+// The checkpoint still identifies the complete export profile. For cached
+// pictures, only ranges actually using a crop depend on camera placement.
+function videoProfiles(profile) {
+  const profileHash=hashRender(profile);
+  if(!profile.recordingStyle)return {profileHash};
+  const plain={...profile};
+  delete plain.recordingStyle;
+  return {profileHash,plainProfileHash:hashRender(plain)};
+}
+
 export class RenderPipeline {
   constructor(media, assText, {blockSeconds=60}={}) {
     this.media=media;this.store=media.store;this.assText=assText;this.blockSeconds=blockSeconds;
@@ -136,7 +147,7 @@ export class RenderPipeline {
     const profile={font:font?.id||null,assFontScale:danmakuAssSize(1,font),danmakuStyle,highlightStyle,danmakuPerSecond,version:RENDER_VERSION,width,height,fps:danmakuStyle.fps,encoder:selected,arguments:options.cpuCheckpoints?checkpointEncoderArguments(selected):preparedEncoderArguments(selected,threads),...(options.cpuCheckpoints?{checkpointSeconds:CPU_CHECKPOINT_SECONDS,cleanClock:'output-v1'}:{})};
     if(snapshot.mode!=='clean')profile.danmakuMotion=DANMAKU_MOTION_VERSION;
     if(cameraEvents.length)profile.recordingStyle=recordingStyle;
-    let profileHash=hashRender(profile),candidates;
+    let profiles=videoProfiles(profile),candidates;
     const software=selected.id==='libx264'&&selected.hardware===false;
     const gopFrames=preparedMacGop(profile);
     if(!options.cpuCheckpoints&&snapshot.mode!=='clean'&&(software||gopFrames)){
@@ -144,24 +155,24 @@ export class RenderPipeline {
       // A candidate only selects the format. Every lease still has to match
       // the source bytes, style and comment layout before any frame is used.
       const recovery=snapshot.processingRecovery?.route==='prepared-v9'?snapshot.processingRecovery:null;
-      if(!recovery)candidates=await this.media.renderCache?.candidateBlocks?.(id,profileHash);
+      if(!recovery)candidates=await this.media.renderCache?.candidateBlocks?.(id,profiles.profileHash,profiles.plainProfileHash);
       const resumeCompact=software?recovery?.reorderFrames===PREPARED_REORDER:recovery?.gopFrames===gopFrames;
       if(recovery?resumeCompact:!candidates?.size){
         profile.arguments=preparedEncoderArguments(selected,threads,{compact:software,gopFrames});
         if(software)profile.reorderFrames=PREPARED_REORDER;
         else profile.gopFrames=gopFrames;
-        profileHash=hashRender(profile);
+        profiles=videoProfiles(profile);
         candidates=undefined;
       }
     }
     if(!live&&!options.cpuCheckpoints&&blockSeconds===60&&snapshot.mode!=='clean'){
-      candidates??=await this.media.renderCache?.candidateBlocks?.(id,profileHash);
+      candidates??=await this.media.renderCache?.candidateBlocks?.(id,profiles.profileHash,profiles.plainProfileHash);
       if(candidates?.size)allBlocks=renderBlocks(sources,blockSeconds,danmakuStyle.fps,options.ranges,candidates);
     }
     const gifts=await renderGifts(this.store,snapshot,session,sources,recordingStyle,width,height,{
       signal:options.signal,previous:this.preparationPlans.get(id)?.giftPlan?.deref()
     });
-    return {id,session,sources,info,font,gifts,profile,profileHash,linkmicEvents,recordingStyle,cameraEvents,automatic:!!snapshot.autoPost,cpuCheckpoints:!!options.cpuCheckpoints,layout:snapshot.mode==='clean'?[]:await this.layout(id,options.signal,danmakuPerSecond,{width,height,style:danmakuStyle,font,highlightStyle,highlighted,messageEdits,customMessages:snapshot.customMessages||[],legacyPlacement:legacyCommentPlacement(snapshot)}),snapshot:{excluded:new Set(snapshot.excluded||[]),filterLottery:snapshot.filterLottery!==false},blocks:live?liveSelection.blocks:allBlocks,...(live?{live,allBlocks,waiting:liveSelection.waiting,nextEligibleAt:liveSelection.nextEligibleAt,retryAfterMs:liveSelection.retryAfterMs}:{})};
+    return {id,session,sources,info,font,gifts,profile,...profiles,linkmicEvents,recordingStyle,cameraEvents,automatic:!!snapshot.autoPost,cpuCheckpoints:!!options.cpuCheckpoints,layout:snapshot.mode==='clean'?[]:await this.layout(id,options.signal,danmakuPerSecond,{width,height,style:danmakuStyle,font,highlightStyle,highlighted,messageEdits,customMessages:snapshot.customMessages||[],legacyPlacement:legacyCommentPlacement(snapshot)}),snapshot:{excluded:new Set(snapshot.excluded||[]),filterLottery:snapshot.filterLottery!==false},blocks:live?liveSelection.blocks:allBlocks,...(live?{live,allBlocks,waiting:liveSelection.waiting,nextEligibleAt:liveSelection.nextEligibleAt,retryAfterMs:liveSelection.retryAfterMs}:{})};
   }
   async sourceFingerprint(source,from,to,subranges) {
     const stable=await stableSourceFingerprint(this.store,source,from,to,subranges);
@@ -190,7 +201,7 @@ export class RenderPipeline {
     const pixels=await this.blockPixels(plan,block,span);
     const sourceFingerprint=verifiedSource??await this.sourceFingerprint(block.source,span.from,span.to);
     return {sessionId:plan.id,sourceId:block.source.id,startMs:block.startMs,endMs:block.endMs,
-      sourceFingerprint,profileHash:plan.profileHash,assHash:pixels.assHash,fixedHash:pixels.fixedHash,version:1,
+      sourceFingerprint,profileHash:pixels.profileHash,assHash:pixels.assHash,fixedHash:pixels.fixedHash,version:1,
       ...(pixels.originalHash?{originalHash:pixels.originalHash}:{})};
   }
   async blockPixels(plan,block,span) {
@@ -212,7 +223,8 @@ export class RenderPipeline {
       if(source.seamToNext && block.endMs>=Math.round(source.seamToNext.videoCut*1000))signatures.push(['seam-end-presentation',source.seamToNext]);
     }
     const cameras=blockCameraEvents(plan.cameraEvents,block.source.id,span.from,span.to);if(cameras.length)signatures.push(cameras);
-    const fixed=signatures.slice(1),spec={assHash:hashRender(signatures),fixedHash:hashRender(fixed)};
+    const profileHash=cameras.length?plan.profileHash:plan.plainProfileHash??plan.profileHash;
+    const fixed=signatures.slice(1),spec={profileHash,assHash:hashRender(signatures),fixedHash:hashRender(fixed)};
     // A pre-upgrade unedited block can be a donor too. Rebuild its *entire*
     // original key first. Never infer old contents from time or file name.
     const original=this.originalLayouts.get(plan.layout);
@@ -298,7 +310,7 @@ export class RenderPipeline {
       signal:options.signal,available:()=>!this.media.isRecording?.()&&!this.media.closed&&!options.signal?.aborted,
       recover:file=>validateLegacyVideo(this,plan,file,span.frames,options.signal,true)
     }:undefined;
-    let lease=await cache.acquire(spec,recovery);if(lease)return {...lease,spec};
+    let lease=await acquirePreparedVideo(cache,plan,spec,recovery);if(lease)return {...lease,spec};
     const windows=commentWindows(plan,spec);
     let patch,verified;
     lease=await cache.build(spec,async(file,{signal}={})=>{

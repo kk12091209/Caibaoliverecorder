@@ -2,6 +2,12 @@ namespace LiveRecorderDesktop;
 
 internal static class RuntimeDependencies
 {
+    // Keep the approved executable compiled into the launcher. The release
+    // checks compare this identity to package.json, including older layouts.
+    internal const string RecorderExecutable = "BililiveRecorder.Cli.exe";
+    internal static string RecorderPath(string root) =>
+        Path.Combine(root, "程序组件", "runtime", "recorder", RecorderExecutable);
+
     internal static string ProjectRoot(string candidate)
     {
         var root = Path.GetFullPath(candidate);

@@ -16,6 +16,7 @@ await fs.mkdir(out,{recursive:true});
 const testScrub=process.argv.includes('--scrub');
 if(testScrub)await seedScrubFixture({app,data,ffmpeg:path.resolve(app,'../runtime/ffmpeg/ffmpeg.exe'),output:out});
 const listener=net.createServer();await new Promise(r=>listener.listen(0,'127.0.0.1',r));const debugPort=listener.address().port;await new Promise(r=>listener.close(r));
+const verifyWriter=process.argv.includes('--capture');
 let browser,child,endpoint;const events=[],failures=[];
 const record=(type,detail={})=>events.push({at:new Date().toISOString(),type,...detail});
 const safeUrl=value=>{try{const u=new URL(value);return u.protocol==='http:'&&u.hostname==='127.0.0.1'?u.origin+u.pathname:u.protocol;}catch{return 'invalid';}};
@@ -24,6 +25,25 @@ const request=async(action)=>{
  endpoint=await readEndpoint();if(!endpoint)return;
  try{return await fetch(endpoint.origin+'/internal/desktop',{method:'POST',headers:{'X-Caibo-Instance':endpoint.token,'Content-Type':'application/json'},body:JSON.stringify(action),signal:AbortSignal.timeout(3000)});}catch{}
 };
+async function checkPackagedWriter(){
+ const receipt=path.join(data,'bili-capture.json');
+ let writer;
+ for(let i=0;i<120;i++){
+  try{writer=JSON.parse(await fs.readFile(receipt,'utf8'));break;}
+  catch(error){if(error.code!=='ENOENT')throw error;await delay(100);}
+ }
+ assert.equal(writer?.engine,'caibo','No independent recording process for this desktop');
+ assert.ok(Number.isInteger(writer.pid)&&writer.pid>0&&writer.pid!==endpoint.pid);
+ for(const [actual,expected] of [[writer.entry,path.join(app,'server/bili-capture-worker.js')],
+   [writer.node,path.join(root,'程序组件/runtime/node/node.exe')],[writer.root,data]]) {
+  assert.equal((await fs.realpath(actual)).toLowerCase(),(await fs.realpath(expected)).toLowerCase());
+ }
+ const {stdout}=await promisify(execFile)('powershell.exe',['-NoProfile','-NonInteractive','-Command',
+  '(Get-CimInstance Win32_Process -Filter "ProcessId='+writer.pid+'").ParentProcessId'],
+  {timeout:15000,windowsHide:true});
+ assert.equal(Number(stdout.trim()),endpoint.pid);
+ record('packaged-capture',{engine:writer.engine,owned:true});
+}
 async function verifyAutoPostMenu(page){
  const base=await page.evaluate(async()=>await (await fetch('/api/state')).json());
  assert.equal(base.autoPost?.simulation,false,'The packaged backend must use real submission');
@@ -102,7 +122,7 @@ async function verifyAutoPostMenu(page){
  await form.getByText('P1 弹幕版 · P2 纯净版',{exact:true}).waitFor({state:'visible',timeout:5000});
 }
 try{
- child=spawn(exe,[],{cwd:root,stdio:'ignore',env:{...process.env,NO_RECORDER:'1',EDITOR_DESKTOP_MANAGED:'1',RECORDER_PROJECT_ROOT:root,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:`--remote-debugging-port=${debugPort}`}});
+ child=spawn(exe,[],{cwd:root,stdio:'ignore',env:{...process.env,NO_RECORDER:verifyWriter?'0':'1',EDITOR_DESKTOP_MANAGED:'1',RECORDER_PROJECT_ROOT:root,WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:`--remote-debugging-port=${debugPort}`}});
  child.on('exit',(code,signal)=>record('desktop-exit',{code,signal}));
  const deadline=Date.now()+45000;
  while(Date.now()<deadline){
@@ -110,6 +130,7 @@ try{
  }
  endpoint=await readEndpoint();record('backend',{available:!!endpoint});
  assert.ok(browser,'Actual desktop WebView2 did not expose a renderer');
+ if(verifyWriter)await checkPackagedWriter();
  const context=browser.contexts()[0];let page=context.pages()[0];
  if(!page)page=await context.waitForEvent('page',{timeout:10000});
  page.on('pageerror',e=>failures.push(e.message));
@@ -155,7 +176,7 @@ try{
   try{await fs.writeFile(path.join(out,'page.txt'),(await page.locator('body').innerText({timeout:3000})).slice(0,16000));}catch{}
  }
  assert.equal((await fetch(endpoint.origin+'/api/state')).status,401,'Private API must still reject unauthenticated access');
- await fs.writeFile(path.join(out,'verification.json'),JSON.stringify({passed:true,actualDesktop:true,webview2:true,meaningfulUI:true,settingsInteraction:true,authenticatedReload:true,anonymousDenied:true,errors:failures},null,2));
+ await fs.writeFile(path.join(out,'verification.json'),JSON.stringify({passed:true,actualDesktop:true,webview2:true,meaningfulUI:true,settingsInteraction:true,authenticatedReload:true,anonymousDenied:true,packagedCapture:verifyWriter,errors:failures},null,2));
  console.log('Actual Windows desktop renders the UI, opens settings and preserves local authentication.');
 }catch(error){
  record('failure',{message:error.message});

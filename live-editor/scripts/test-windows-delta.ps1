@@ -5,6 +5,18 @@ $work = Join-Path $env:RUNNER_TEMP 'caibo-delta'
 $install = Join-Path $work 'Recorder'
 $tools = Join-Path $work 'tools'
 New-Item -Type Directory -Path $work | Out-Null
+if ($env:CAIBO_TEST_INDEPENDENT_UPGRADE -eq '1') {
+    $staging = (Resolve-Path '.tools/windows-release').Path
+    $tools = (Resolve-Path '.tools/release-tools').Path
+    $old = Split-Path $env:CAIBO_PREVIOUS_DESKTOP -Parent
+    $new = Join-Path $staging 'BiliLiveEditor-0.5.2-win-x64'
+    $full = "$new-setup.exe"
+    $expected = (Get-Content "$new-size.json" -Raw -Encoding UTF8 | ConvertFrom-Json).sha256
+    if ((Get-FileHash $full).Hash.ToLowerInvariant() -cne $expected) { throw 'Full setup has changed' }
+    $env:CAIBO_TEST_FULL_SHA256 = $expected
+    node "$PSScriptRoot\fetch-tool.mjs" 'https://github.com/kk12091209/Caibaoliverecorder/releases/download/v0.5.1/BiliLiveEditor-0.5.1-win-x64-setup.exe' "$old-setup.exe" 'f40958d1c36459348c59fb4d613768a69ac38b2ed556b1e45267cf210976fb03'
+    if ($LASTEXITCODE) { throw 'Previous Windows installer verification failed' }
+} else {
 $sha = @(
   @('1f47fa9b5860b2155c7c951429fdc6eaf0d3467acf766eff916a5e68fd9873af','ac87dbb79c21481d9134e11df5007aa4eadd8e96e357894bb34e15e2e316a9ea'),
   @('619033550a26f7e1927ed999d992ebbf773fd3d2b0d293f4ffae5af938a1ad62','77bd0e1fdaac23ee951f85455182aafc5a3dab61580c010d227c61de9c5b46dc')
@@ -25,6 +37,7 @@ $old = Join-Path $work "v1\$base"
 $new = Join-Path $work "v2\$base"
 $full = "$new-setup.exe"
 & "$PSScriptRoot\prepare-release-tools.ps1" -Destination $tools -SkipMediaBuild
+}
 & node "$PSScriptRoot\create-update-delta.mjs" win32-x64 $old $new $full $work $tools
 if ($LASTEXITCODE) { throw 'Delta generation failed' }
 function Invoke-Install([string]$File,[string]$Log) {
@@ -76,3 +89,9 @@ for ($i=0; $i -lt 50; $i++) {
 }
 if (!$started) { throw 'Updated desktop or backend not running' }
 Write-Output 'DESKTOP_BACKEND_RESTARTED_AND_SENTINEL_INTACT'
+
+if ($env:CAIBO_TEST_INDEPENDENT_UPGRADE -eq '1') {
+    $legacy=Join-Path $install '程序组件/runtime/recorder'
+    if ((Test-Path -LiteralPath $legacy) -and @(Get-ChildItem -LiteralPath $legacy -File).Count) { throw 'Old runtime files remain after delta upgrade' }
+    Write-Output 'INDEPENDENT_CLEAN_UPGRADE'
+}

@@ -7,11 +7,18 @@ export async function startDevelopment({env=process.env,ui=true}={}) {
   const context=developmentContext(env);
   const {createApp}=await import('../server/index.js');
   const options={data:context.data,projectRoot:context.projectRoot,port:context.port,recorderPort:context.recorderPort,
-    noRecorder:context.noRecorder,ffmpeg:developmentTool(context,'ffmpeg',env),ffprobe:developmentTool(context,'ffprobe',env)};
-  if(!context.noRecorder)options.recorder=developmentTool(context,'recorder',env);
+    bilibiliEngine:context.bilibiliEngine,noRecorder:context.noRecorder,ffmpeg:developmentTool(context,'ffmpeg',env),ffprobe:developmentTool(context,'ffprobe',env)};
+  if(!context.noRecorder && context.bilibiliEngine==='legacy')options.recorder=developmentTool(context,'recorder',env);
   const app=await createApp(options);
   let vite,closing;
-  const close=()=>closing??=(async()=>{await vite?.close();await app.close();})();
+  const close=()=>closing??=(async()=>{
+    try {
+      await vite?.close();
+      // A deliberate dev shutdown stops an idle independent core. An editor
+      // crash or live reload must still leave an active recording intact.
+      if (app.recorder.bilibili.capture) await app.recorder.stopIdle();
+    } finally { await app.close(); }
+  })();
   try {
     if(ui) {
       const {createServer}=await import('vite');
@@ -32,7 +39,10 @@ export async function startDevelopment({env=process.env,ui=true}={}) {
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
   try {
-    const development=await startDevelopment({ui:!process.argv.includes('--no-ui')});
+    const env=process.argv.includes('--capture') ? {...process.env,CAIBO_BILIBILI_ENGINE:'caibo'} : process.env;
+    const development=await startDevelopment({env,ui:!process.argv.includes('--no-ui')});
+    if(!development.context.noRecorder && development.context.bilibiliEngine==='caibo')
+      console.log('B 站下次冷启动使用独立录制进程。已有录制继续由原进程负责。');
     console.log('独立开发环境：'+(development.vite?'http://127.0.0.1:'+development.context.uiPort:development.context.origin));
     console.log('开发数据与导出根：'+development.context.projectRoot);
     console.log('浏览器登录用户名 caibao；密码为私有文件 '+development.app.runtime.file+' 中的 uiToken。不要分享这个文件。');

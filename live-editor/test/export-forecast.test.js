@@ -36,7 +36,7 @@ test('forecast uses only bounded candidate ranges and compact history, never pro
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-forecast-'));
   const app=await createApp({data:root,port:0,noRecorder:true,ffmpeg:'unused',ffprobe:'unused',preparation:false,compact:false,updatesAutoCheck:false});
   t.after(async()=>{await app.close();await fs.rm(root,{recursive:true,force:true});});
-  const {store,media}=app,session=store.createSession({status:'finished',room:123});
+  const {store,media}=app,session=store.createSession({status:'finished',room:5050});
   const source=store.addSource(session.id,path.join(root,'private.flv'),0,session.created,true);
   store.run('UPDATE sources SET closed=2,duration=3600 WHERE id=?',source.id);
   store.run('UPDATE sessions SET duration=3600 WHERE id=?',session.id);

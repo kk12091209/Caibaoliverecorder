@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {BilibiliRoomResolver} from '../server/room-lookup.js';import {DouyinResolver} from '../server/douyin-room.js';import {Recorder} from '../server/recorder.js';
+import {BilibiliRoomResolver} from '../server/bilibili-room.js';import {DouyinResolver} from '../server/douyin-room.js';import {Recorder} from '../server/recorder.js';
 import {biliFixture,biliReplacement,douyinFixture} from './credential-fixtures.js';
 test('platform account credentials stay isolated and clearing Douyin restores anonymous bootstrap',async()=>{
  let douyinCookie=douyinFixture;

@@ -1,6 +1,8 @@
 // Diagnostics are deliberately aggregate. Never log filenames, chat content,
 // source URLs, custom artwork, account details or unfiltered error strings.
-import {cacheNotes} from './export-cache-audit.js';
+import {cacheMissReason,cacheNotes} from './export-cache-audit.js';
+import {platformLabel} from '../shared/platforms.js';
+import {cacheMissLabel} from '../shared/ui-copy.js';
 const millis=n=>Math.max(0,Math.round(n||0));
 const seconds=n=>Math.round((n||0)*1000)/1000;
 const encoderNames=new Set(['h264_videotoolbox','h264_nvenc','h264_qsv','h264_amf','libx264']);
@@ -11,6 +13,7 @@ export function recordPreparationFallback(operation,error,started) {
     error.code==='EXPORT_OVERLAY_EXPRESSION'?'叠加图层过多':
     error.code==='CAMERA_LAYOUT_COMPLEX'?'摄像头布局过多':
     error.hardwareEncoderFailure?'硬件编码失败':'分块处理失败';
+  operation.incompatibleBlocks=error.code==='PREP_INCOMPATIBLE';
   operation.blockFallback={reason,phase:operation.renderPhase||'准备',elapsedMs:millis(performance.now()-started),
     renders:operation.stages?.render?.count||0};
 }
@@ -90,6 +93,17 @@ export function exportMetrics(job,operation,now=performance.now()) {
   const work=Object.values(stages);
   const waiting=work.reduce((sum,x)=>sum+millis(x.waitMs),0);
   const recovery=recoveryDetails(job,operation,clean);
+  if(['bilibili','douyin','xiaohongshu'].includes(operation.platform)){
+    recovery.data.platform=operation.platform;
+    recovery.notes.unshift('平台 '+platformLabel(operation.platform));
+  }
+  if(!reuse&&total>0&&status==='完成'){
+    const reason=cacheMissReason(job,operation);
+    if(cacheMissLabel(reason)){
+      recovery.data.cacheMiss=reason;
+      recovery.notes.push('未复用原因 '+cacheMissLabel(reason));
+    }
+  }
   const parts=['导出 '+job.id,status,job.autoPost?'自动':'手动',operation.route||'准备中',encoder,
     '时长 '+span+' 秒','用时 '+elapsedMs+' ms',rate?'速度 '+rate+' 倍':'',
     '纯净版 '+clean,'音频 '+audio,'礼物和留言 '+(job.gifts?.length||0)+' 条',

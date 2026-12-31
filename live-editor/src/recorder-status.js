@@ -2,6 +2,22 @@ import { ui } from '../shared/ui-copy.js';
 import {roomAvailable} from './room-status.js';
 import {platformLabel} from '../shared/platforms.js';
 
+export function recorderServiceLabel(recorder) {
+  const services = recorder.platforms ? Object.values(recorder.platforms).map(state => state.online)
+    : [recorder.biliOnline, recorder.douyinOnline, recorder.xiaohongshuOnline];
+  if (!services.some(Boolean)) return ui.workbench.录制服务未连接;
+  return services.every(Boolean) ? ui.workbench.录制服务就绪 : ui.workbench.录制服务部分就绪;
+}
+
+export function recorderWarning(recorder) {
+  const failures = recorder.platforms ? Object.entries(recorder.platforms)
+    .filter(([, state]) => !state.online && state.error)
+    .map(([id, state]) => platformLabel(id) + ' · ' + state.error)
+    : [!recorder.biliOnline && recorder.error];
+  return [recorder.serviceError, ...failures].filter(Boolean).join('  ') ||
+    (recorder.online ? '' : ui.workbench.正在连接录制服务);
+}
+
 // Presentation only: consume the existing snapshots without probing services.
 export function recorderStatusDetails(recorder={},rooms=[],connected=true,anchors=[]){
   const copy=ui.recorderStatus;
@@ -13,15 +29,15 @@ export function recorderStatusDetails(recorder={},rooms=[],connected=true,anchor
     if(displayed.some(room=>(room.platform||'bilibili')===platform&&String(room.roomId)===String(roomId)))continue;
     displayed.push({...anchor,platform,roomId:roomId===platform+':'?anchor.key:roomId,recording:!!anchor.recording});
   }
-  const platforms=['bilibili','douyin'];
-  if('xiaohongshuOnline' in recorder||displayed.some(room=>room.platform==='xiaohongshu'))platforms.push('xiaohongshu');
+  const platforms=recorder.platforms ? Object.keys(recorder.platforms) : ['bilibili','douyin'];
+  if(!recorder.platforms && ('xiaohongshuOnline' in recorder||displayed.some(room=>room.platform==='xiaohongshu')))platforms.push('xiaohongshu');
   return platforms.map(platform=>{
     const available=connected&&roomAvailable({platform},recorder);
     const platformRooms=displayed.filter(room=>(room.platform||'bilibili')===platform);
     return {
       platform,label:platformLabel(platform),
       status:available?copy.就绪:copy.未连接,failed:!available,
-      error:!connected?copy.状态更新中:platform==='bilibili'?recorder.error||'':'',
+      error:!connected ? copy.状态更新中 : recorder.platforms?.[platform]?.error ?? (platform==='bilibili'?recorder.error||'':''),
       idle:platformRooms.length?'':copy.待机未添加直播间,
       // Once a service is unreachable, its old per-room snapshot is not evidence
       // of current recording or socket health. Keep the service failure visible.

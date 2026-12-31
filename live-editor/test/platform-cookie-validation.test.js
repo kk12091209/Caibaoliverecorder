@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {createApp,fetch} from './helpers/authenticated-app.js';
-import {BilibiliRoomResolver} from '../server/room-lookup.js';
+import {BilibiliRoomResolver} from '../server/bilibili-room.js';
 import {DouyinResolver} from '../server/douyin-room.js';
 import {testProtection,biliFixture,biliReplacement,douyinFixture} from './credential-fixtures.js';
 

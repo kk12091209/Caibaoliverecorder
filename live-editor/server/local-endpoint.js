@@ -1,4 +1,5 @@
 import net from 'node:net';
+import { recorderExecutable } from './recorder-runtime.js';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -21,14 +22,19 @@ export function macCorePort(command,{executable,directory}){
   const match=/^ run --http-bind http:\/\/127\.0\.0\.1:(\d+) --http-basic-user editor --http-basic-pass [a-f0-9]{48} --enable-file-browser false $/.exec(middle);
   return match&&browserAccessiblePort(Number(match[1]))?Number(match[1]):null;
 }
-async function macOwnedCore(pid,identity){
+async function macOwnedCore(pid,identity,strict=false){
   try{
     const {stdout:exe}=await macProcessInfo(['-p',String(pid),'-o','comm=']);
     if(exe.trim()!==identity.executable)return null;
     const {stdout:command}=await macProcessInfo(['-p',String(pid),'-o','command=']);
-    const port=macCorePort(command.trimEnd(),identity);
+    const args=command.trimEnd();
+    const port=macCorePort(args,identity);
+    if (strict && !port && args.endsWith(' '+identity.directory)) throw ownershipError();
     return port?{pid,port,...identity}:null;
-  }catch{return null;}
+  }catch(error){
+    if (strict && error.code!==1) throw ownershipError();
+    return null;
+  }
 }
 
 // HTTP Fetch/WebView2 blocks these even on loopback. Keep the OS allocation,
@@ -62,27 +68,92 @@ export async function availableLocalPort(){
   try{return await listenLocal(listener);}
   finally{if(listener.listening)await new Promise(resolve=>listener.close(resolve));}
 }
+// A failed process query or multiple matching writers is not evidence that
+// the directory is free. Only a verified empty result permits a fresh launch.
+function ownershipError() {
+  return Object.assign(Error('暂时无法唯一确认本机录制核心，已暂停启动，稍后重试。'),
+    {code:'RECORDER_OWNERSHIP_UNCERTAIN'});
+}
+
+export function uniqueCore(identity, candidates) {
+  if (!Array.isArray(candidates) || candidates.length > 1) throw ownershipError();
+  if (!candidates.length) return null;
+  const {pid,port}=candidates[0] ?? {};
+  if (!Number.isSafeInteger(pid) || pid<=0 || !Number.isInteger(port) || !browserAccessiblePort(port))
+    throw ownershipError();
+  return {pid,port,executable:identity.executable,directory:identity.directory};
+}
+
+// Keep command lines, potentially containing local credentials, in the OS
+// query. Return only numeric identities to the editor.
+const windowsEndpoint = String.raw`
+$ErrorActionPreference='Stop'
+function Get-RecorderEndpoint($core) {
+  $same = $core.ExecutablePath -eq $env:CAIBO_CORE_EXE
+  if ([string]::IsNullOrWhiteSpace($core.CommandLine)) {
+    if ($same -or !$core.ExecutablePath) { throw 'Recorder ownership unavailable' }
+    return
+  }
+  $line = $core.CommandLine.Trim()
+  $directory = $env:CAIBO_CORE_DIRECTORY
+  $comparison = [StringComparison]::OrdinalIgnoreCase
+  if (!$line.EndsWith(' "'+$directory+'"',$comparison) -and !$line.EndsWith(' '+$directory,$comparison)) { return }
+  if (!$same) { throw 'Recorder directory already in use' }
+  $bind = [regex]::Matches($line,'(?:^|\s)--http-bind\s+"?http://127\.0\.0\.1:(\d+)"?(?=\s|$)')
+  if ($bind.Count -ne 1) { throw 'Recorder endpoint unavailable' }
+  @{pid=[int]$core.ProcessId;port=[int]$bind[0].Groups[1].Value}
+}
+`;
+
+export const windowsCoreQuery = windowsEndpoint + `
+$cores=@(Get-CimInstance Win32_Process -Filter "Name = '${recorderExecutable('win32')}'" |
+  ForEach-Object { Get-RecorderEndpoint $_ })
+ConvertTo-Json -InputObject $cores -Compress`;
+
+export const windowsCoreStop = windowsEndpoint + `
+$core = Get-CimInstance Win32_Process -Filter ('ProcessId = '+$env:CAIBO_STOP_PID)
+if (!$core) { exit 0 }
+$owner = Get-RecorderEndpoint $core
+if (!$owner -or ($env:CAIBO_STOP_PORT -and $owner.port -ne [int]$env:CAIBO_STOP_PORT)) { exit 2 }
+$process = [Diagnostics.Process]::GetProcessById([int]$env:CAIBO_STOP_PID)
+$null = $process.Handle
+# Repeat identity checks while holding the process handle, before stopping.
+$current = Get-CimInstance Win32_Process -Filter ('ProcessId = '+$env:CAIBO_STOP_PID)
+if (!$current) { exit 0 }
+if ($current.CreationDate -ne $core.CreationDate -or $current.CommandLine -cne $core.CommandLine -or
+    $current.ExecutablePath -ne $core.ExecutablePath) { exit 2 }
+$process.Kill()
+if (!$process.WaitForExit(5000)) { exit 3 }
+`;
+
 export async function findOwnedCore({executable,directory}){
-  if(process.platform==='darwin'){
-    try{
+  const identity={executable,directory};
+  try {
+    if(process.platform==='darwin'){
       const {stdout}=await macProcessInfo(['-axo','pid=,comm='],{maxBuffer:4*1024*1024});
       const found=[];
       for(const line of stdout.split('\n')){
         const match=/^\s*(\d+)\s+(.+)$/.exec(line);
-        if(match?.[2]===executable){const core=await macOwnedCore(Number(match[1]),{executable,directory});if(core)found.push(core);}
+        const candidate=match?.[2];
+        if(!candidate || path.basename(candidate)!==path.basename(executable))continue;
+        const core=await macOwnedCore(Number(match[1]),{executable:candidate,directory},true);
+        // Another installation may still be writing to the very same folder.
+        // It is neither ours to control nor safe to start a second writer.
+        if(core && candidate!==executable)throw ownershipError();
+        if(core)found.push(core);
       }
-      return found.length===1?found[0]:null;
-    }catch{return null;}
-  }
-  if(process.platform!=='win32')return null;
-  const script=`$ErrorActionPreference='Stop'; $cores=@(Get-CimInstance Win32_Process -Filter "Name = 'BililiveRecorder.Cli.exe'" | Where-Object {$_.ExecutablePath -eq $env:CAIBO_CORE_EXE -and $_.CommandLine.Trim().TrimEnd([char]34).EndsWith($env:CAIBO_CORE_DIRECTORY,[StringComparison]::OrdinalIgnoreCase)}); if($cores.Count -ne 1){exit 0}; $bind=[regex]::Match($cores[0].CommandLine,'--http-bind\\s+"?http://127\\.0\\.0\\.1:(\\d+)'); if($bind.Success){@{pid=[int]$cores[0].ProcessId;port=[int]$bind.Groups[1].Value}|ConvertTo-Json -Compress}`;
-  return new Promise(resolve=>execFile('powershell.exe',['-NoProfile','-NonInteractive','-Command',script],{windowsHide:true,timeout:10000,env:{...process.env,CAIBO_CORE_EXE:executable,CAIBO_CORE_DIRECTORY:directory}},(error,stdout)=>{
-    if(error)return resolve(null);try{const value=JSON.parse(stdout);resolve(Number.isInteger(value.pid)&&value.pid>0&&value.port>0&&value.port<65536?{...value,executable,directory}:null);}catch{resolve(null);}
-  }));
+      return uniqueCore(identity,found);
+    }
+    if(process.platform!=='win32')return null;
+    const {stdout}=await execFileAsync('powershell.exe',['-NoProfile','-NonInteractive','-Command',windowsCoreQuery],{
+      windowsHide:true,timeout:10000,env:{...process.env,CAIBO_CORE_EXE:executable,CAIBO_CORE_DIRECTORY:directory},
+    });
+    return uniqueCore(identity,JSON.parse(stdout));
+  } catch {throw ownershipError();}
 }
 // Stop only the recorded core executable and originals directory. Never kill
 // an arbitrary owner of a port or a recycled PID belonging to another app.
-export async function stopOwnedCore({pid,executable,directory,report}){
+export async function stopOwnedCore({pid,port,executable,directory,report}){
   if(!Number.isInteger(pid)||pid<=0)return false;
   if(process.platform==='darwin'){
     return stopMacCore(pid,{
@@ -90,7 +161,8 @@ export async function stopOwnedCore({pid,executable,directory,report}){
       isAlive:target=>{try{process.kill(target,0);return true;}catch(error){return error.code!=='ESRCH';}},
       signal:(target,name)=>process.kill(target,name),
       inspect:async target=>{
-        if(!await macOwnedCore(target,{executable,directory}))return null;
+        const core=await macOwnedCore(target,{executable,directory});
+        if(!core || (port!=null && core.port!==port))return null;
         try{
           // Include launch time and the full original command (including the
           // private credential) in the in-memory comparison, never in logs.
@@ -101,8 +173,10 @@ export async function stopOwnedCore({pid,executable,directory,report}){
     });
   }
   if(process.platform==='win32'){
-    const script=`$ErrorActionPreference='Stop'; $core=Get-CimInstance Win32_Process -Filter ('ProcessId = '+$env:CAIBO_STOP_PID); if(!$core){exit 0}; if($core.ExecutablePath -ne $env:CAIBO_STOP_EXE -or !$core.CommandLine.Trim().TrimEnd([char]34).EndsWith($env:CAIBO_STOP_DIRECTORY,[StringComparison]::OrdinalIgnoreCase)){exit 2}; $process=[Diagnostics.Process]::GetProcessById([int]$env:CAIBO_STOP_PID); $process.Kill(); if(!$process.WaitForExit(5000)){exit 3}`;
-    return new Promise(resolve=>execFile('powershell.exe',['-NoProfile','-NonInteractive','-Command',script],{windowsHide:true,timeout:10000,env:{...process.env,CAIBO_STOP_PID:String(pid),CAIBO_STOP_EXE:executable,CAIBO_STOP_DIRECTORY:directory}},error=>resolve(!error)));
+    return new Promise(resolve=>execFile('powershell.exe',['-NoProfile','-NonInteractive','-Command',windowsCoreStop],{
+      windowsHide:true,timeout:15000,env:{...process.env,CAIBO_STOP_PID:String(pid),CAIBO_STOP_PORT:String(port??''),
+        CAIBO_CORE_EXE:executable,CAIBO_CORE_DIRECTORY:directory},
+    },error=>resolve(!error)));
   }
   if(process.platform==='linux'){
     try{

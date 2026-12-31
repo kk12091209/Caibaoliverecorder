@@ -45,6 +45,12 @@ namespace BililiveRecorder.Cli
 
         private static int Main(string[] args)
         {
+#if CAIBO_DESKTOP
+            // Private pipe only. Do not initialize logging, a listener or any
+            // recording services when the desktop is verifying an old config.
+            if (args.Length == 1 && args[0] == "--caibo-convert-config")
+                return DesktopConfig.ConvertStandardInput();
+#endif
             // The desktop reads the pipes as UTF-8. Detached Windows cores
             // have no console, so changing its code page can throw before
             // startup. Encode redirected streams without touching the console.

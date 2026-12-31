@@ -11,6 +11,16 @@ extension ISO8601DateFormatter {
     }
 }
 
+// The former executable is a process identity for upgrades only. Never let
+// settings or an inherited environment expand the ownership allowlist.
+enum RecorderRuntime {
+    static let host = "BililiveRecorder.Cli"
+    static let executable = "recorder/" + host
+    static let bundledPath = "runtime/" + executable
+    static let required = ["bili-capture-worker.js", "bili-capture-client.js", "bilibili-legacy-config.js"]
+        .map { "live-editor/server/" + $0 }
+}
+
 // Capture launch time as well as executable. A recycled PID is never a match.
 struct OwnedProcess: Equatable {
     let pid: Int32
@@ -51,7 +61,7 @@ struct OwnedProcess: Equatable {
     }
     static func descendants(of root: Int32, resources: URL) -> [OwnedProcess] {
         guard let table = try? command("/bin/ps", ["-ww", "-axo", "pid=,ppid=,comm="]) else { return [] }
-        let allowed = Set(["node/node", "recorder/BililiveRecorder.Cli", "ffmpeg/ffmpeg", "ffmpeg/ffprobe"].map { normalPath(resources.appendingPathComponent("runtime/" + $0).path) })
+        let allowed = Set(["node/node", RecorderRuntime.executable, "ffmpeg/ffmpeg", "ffmpeg/ffprobe"].map { normalPath(resources.appendingPathComponent("runtime/" + $0).path) })
         let expression = try! NSRegularExpression(pattern: "^\\s*(\\d+)\\s+(\\d+)\\s+(.+)$")
         var rows: [(Int32, Int32, String)] = []
         for line in table.components(separatedBy: "\n") {
@@ -60,11 +70,21 @@ struct OwnedProcess: Equatable {
                   let pid = Int32(line[a]), let parent = Int32(line[b]) else { continue }
             rows.append((pid, parent, String(line[c])))
         }
+        // The detached recorder holds its own lease across an editor restart.
+        // Leave its entire process group (including its media reader) for the
+        // next editor to authenticate. Never signal an ambiguous Node child.
+        let node = normalPath(resources.appendingPathComponent("runtime/node/node").path)
+        let worker = normalPath(resources.appendingPathComponent("live-editor/server/bili-capture-worker.js").path)
         var family: Set<Int32> = [root], result: [OwnedProcess] = []
         for _ in 0..<32 {
             let next = rows.filter { family.contains($0.1) && !family.contains($0.0) }
             if next.isEmpty { break }
             for row in next {
+                if normalPath(row.2) == node {
+                    guard let raw = try? command("/bin/ps", ["-ww", "-p", String(row.0), "-o", "command="]) else { continue }
+                    let argv = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "/private/tmp/", with: "/tmp/").replacingOccurrences(of: "/private/var/", with: "/var/")
+                    if argv == node + " " + worker || getpgid(row.0) == row.0 { continue }
+                }
                 family.insert(row.0)
                 if allowed.contains(normalPath(row.2)), let value = inspect(row.0) { result.insert(value, at: 0) }
             }
@@ -73,7 +93,7 @@ struct OwnedProcess: Equatable {
     }
     static func orphanedComponents(resources: URL, data: URL) -> [OwnedProcess] {
         guard let table = try? command("/bin/ps", ["-ww", "-axo", "pid=,comm="]) else { return [] }
-        let core = normalPath(resources.appendingPathComponent("runtime/recorder/BililiveRecorder.Cli").path)
+        let core = normalPath(resources.appendingPathComponent(RecorderRuntime.bundledPath).path)
         let media = Set(["ffmpeg", "ffprobe"].map { normalPath(resources.appendingPathComponent("runtime/ffmpeg/" + $0).path) })
         let dataRoots = [data, data.appendingPathComponent("recovery/safe-data")]
         let originalPaths = dataRoots.map { normalPath($0.appendingPathComponent("originals").path) }

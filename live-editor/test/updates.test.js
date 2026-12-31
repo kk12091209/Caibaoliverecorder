@@ -295,6 +295,15 @@ test('发布清单要求两端版本、修订、源码和真实验证结果一�
   const sourceRevision='a'.repeat(40),{windows:w,mac:m,assets}=nativeReleaseEvidence('0.1.6',2,sourceRevision);
   const r={...publication().release,target_commitish:sourceRevision,assets};
   const manifest=createUpdateManifest(r,w,m,['测试修订']);assert.equal(manifest.revision,2);assert.equal(Object.keys(manifest.platforms).length,2);
+  const [windows,mac]=structuredClone([w,m]);
+  windows.recorderEngine='caibo';
+  assert.throws(()=>createUpdateManifest(r,windows,mac,['测试修订']),/engine mismatch/);
+  mac.recorderEngine='caibo';
+  assert.throws(()=>createUpdateManifest(r,windows,mac,['测试修订']),/Windows.*packagedCapture/);
+  windows.packagedCapture='passed';
+  assert.throws(()=>createUpdateManifest(r,windows,mac,['测试修订']),/Mac.*packagedCapture/);
+  mac.localChecks.packagedCapture='passed';
+  assert.equal(createUpdateManifest(r,windows,mac,['测试修订']).revision,2);
   const betaVersion='0.4.2-beta.1';
   const {windows:betaWindows,mac:betaMac,assets:betaAssets}=nativeReleaseEvidence(betaVersion,1,sourceRevision);
   const betaRelease={...r,tag_name:'v'+betaVersion,prerelease:true,assets:betaAssets};

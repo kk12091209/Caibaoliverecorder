@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import {randomUUID} from 'node:crypto';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 
@@ -27,6 +28,40 @@ export function recordingReason(room,{biliOnline=true}={}){
   if(room.streaming!==true)return '当前未检测到开播；保持监控';
   if(room.recordingEnabled!==true&&room.autoRecord!==true&&room.autoRecordForThisSession!==true)return '未开启自动录制，也未启动本场录制';
   return '已开播且录制已启用，但尚未观察到录制；可能正在准备或重试，原因暂未确定';
+}
+
+// Reclaim space in one pass instead of rewriting a nearly full file on every
+// few events. Preserve whole lines, recent preparation/export outcomes and
+// the latest lifecycle tail. Old builds could log one exit decision a second.
+function compactLog(text,line,limit) {
+  const records=text.split('\n');
+  const header=records.splice(0,5).join('\n')+'\n[汇总] 文件达到上限；中间部分记录已省略。\n';
+  let room=Math.floor(limit*.75)-Buffer.byteLength(header+line);
+  if(room<0)return Buffer.byteLength(header+line)<=limit?header+line:line;
+  const selected=new Set();
+  let priority=Math.floor(room/2);
+  for(let i=records.length-1;i>=0&&priority>0;i--){
+    const row=records[i];
+    if(!/\] (?:导出性能：|预处理：录像 .*录制时预处理|后台启动；|应用持续运行，)/.test(row))continue;
+    const size=Buffer.byteLength(row)+1;
+    if(size>priority)break;
+    priority-=size;room-=size;selected.add(i);
+  }
+  let lastExit;
+  for(let i=records.length-1;i>=0&&room>0;i--){
+    const row=records[i];
+    if(!row||selected.has(i)||row.startsWith('[汇总] 文件达到上限'))continue;
+    const exit=row.indexOf('] 后台退出判定：');
+    if(exit!==-1){
+      const state=row.slice(exit);
+      if(state===lastExit)continue;
+      lastExit=state;
+    }
+    const size=Buffer.byteLength(row)+1;
+    if(size>room)break;
+    room-=size;selected.add(i);
+  }
+  return header+records.filter((_,i)=>selected.has(i)).map(row=>row+'\n').join('')+line;
 }
 
 export class DailyDiagnostics{
@@ -70,11 +105,16 @@ export class DailyDiagnostics{
     const bytes=Buffer.byteLength(line),limit=important?this.maxBytes:this.maxBytes-16384;
     if(size+bytes>limit){
       if(!important){this.dropped++;return;}
-      // Keep the beginning and newest lifecycle events even on an unusually busy day.
-      const old=await this.io.readFile(file,'utf8'),headBudget=this.maxBytes-8192;
-      const head=Buffer.from(old).subarray(0,headBudget).toString('utf8').split('\n').slice(0,-1).join('\n');
-      const tail=Buffer.from(old).subarray(-4096).toString('utf8').split('\n').slice(1).join('\n');
-      await this.io.writeFile(file,head+'\n[汇总] 文件达到上限；中间部分记录已省略。\n'+tail+line,{mode:0o600});return;
+      const next=compactLog(await this.io.readFile(file,'utf8'),line,this.maxBytes);
+      const temporary=path.join(this.directory,'.daily-'+randomUUID()+'.tmp');
+      try {
+        await this.io.writeFile(temporary,next,{flag:'wx',mode:0o600});
+        await this.io.rename(temporary,file);
+      }catch(error){
+        if(error.code!=='EEXIST')await this.io.rm(temporary,{force:true}).catch(()=>{});
+        throw error;
+      }
+      return;
     }
     await this.io.appendFile(file,line,{mode:0o600});
   }
@@ -120,11 +160,11 @@ export class DailyDiagnostics{
     if(this.desktops.size>=64)this.desktops.delete(this.desktops.keys().next().value);
     this.desktops.set(client,pid);this.record('桌面','打开应用；PID '+pid,{important:true});
   }
-  observe(key,message,level='信息'){
+  observe(key,message,level='信息',{component='状态变化',important=false}={}){
     const day=logDay(this.now());if(this.observedDay!==day){this.observedDay=day;this.observed.clear();}
     if(this.observed.get(key)===message)return;
     if(this.observed.size>=256&&!this.observed.has(key))this.observed.delete(this.observed.keys().next().value);
-    this.observed.set(key,message);this.record('状态变化',message,{level});
+    this.observed.set(key,message);this.record(component,message,{level,important});
   }
   rooms(rooms,context){
     this.roomStates=new Map(rooms.filter(room=>(!room.platform||room.platform==='bilibili')).map(room=>[String(room.roomId),context?.biliOnline===false?undefined:room.streaming===true||room.recording===true]));

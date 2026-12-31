@@ -1,56 +1,19 @@
+import { xmlText, writeAll, openChatXml, appendChatXml, removeUnregisteredFile } from './recording-write.js';
+export { openChatXml, appendChatXml } from './recording-write.js';
+import { registerSegment, closeSegment, transitionRecording, recoverInterruptedSessions } from './recording-sessions.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {DouyinStreamChange as StreamChange} from './douyin-flv.js';
+import { StreamChange } from './flv-normalizer.js';
 import {deferRecordingRoute, openRecordingInput} from './recording-input.js';
 import {chatRate} from './chat-rules.js';
 import {observeWrittenRecordingFiles,sealWrittenRecordingFiles} from './recording-file-receipts.js';
 import {hasRecordingSpace, isOriginalDiskFull, isRecordingSpaceError, OriginalDiskSpaceGuard} from './recording-disk-space.js';
 import {recordingDiskLatch} from './recording-disk-latch.js';
-import {checkedFile, fingerprint} from './storage-files.js';
 
 const diskStopMessage='原片磁盘空间或写入配额不足，录制已停止。腾出空间后请手动开始录制。';
 const databaseDiskStopMessage='素材数据库空间不足，本次录制未开始。腾出空间后请手动开始录制。';
 
-async function removeUnregisteredFile(root, file, handle, initialBytes) {
-  if (!handle) return;
-  const opened=await handle.stat({bigint:true});
-  if (!opened.isFile() || opened.nlink!==1n) return;
-  if (opened.size!==0n) {
-    if (!initialBytes || opened.size!==BigInt(initialBytes.length)) return;
-    const actual=Buffer.alloc(initialBytes.length);
-    const {bytesRead}=await handle.read(actual,0,actual.length,0);
-    if (bytesRead!==actual.length || !actual.equals(initialBytes)) return;
-  }
-  const atPath=await checkedFile(root,file,{missing:true});
-  if (atPath?.nlink===1n && fingerprint(atPath)===fingerprint(opened)) await fs.unlink(file);
-}
-
-const xmlText=value=>String(value??'').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g,'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&apos;');
-async function writeAll(file, bytes, position = null) {
-  bytes = Buffer.from(bytes);
-  let written = 0;
-  while (written < bytes.length) {
-    let result;
-    try {result=await file.write(bytes, written, bytes.length - written, position === null ? null : position + written);}
-    catch(error){if(isOriginalDiskFull(error))error.partialWriteBytes=written;throw error;}
-    if (!result.bytesWritten) throw new Error('录像写入失败。');
-    written += result.bytesWritten;
-  }
-}
-
-// Windows append-only handles cannot truncate. Create a new file exclusively
-// and append at explicit offsets so retries still work after a rollback.
-export const openChatXml = file => fs.open(file, 'wx+');
-export async function appendChatXml(file,bytes){
-  const offset=(await file.stat()).size;
-  try{await writeAll(file,bytes,offset);}
-  catch(error){
-    try{await file.truncate(offset);}
-    catch{throw Object.assign(new Error('弹幕文件无法恢复写入位置。'),{code:'CHAT_XML_ROLLBACK_FAILED'});}
-    throw error;
-  }
-}
 export function chatXml(batch,platform='douyin'){
   return batch.messages.map(message=>`<d platform="${platform}" p="${message.time.toFixed(3)},1,25,${xmlText(message.color)},0,0,0,0" user="${xmlText(message.user)}" uid="${xmlText(message.id)}"${message.senderId?` sender_id="${xmlText(message.senderId)}"`:''}>${xmlText(message.text)}</d>\n`).join('')+
     batch.density.map(bucket=>`<density ts="${bucket.second}" count="${bucket.count}" kept="${bucket.kept}"/>\n`).join('')+
@@ -153,12 +116,10 @@ export class FlvRecorder {
     if(room.followOnly&&!room.followers.size&&!room.enabled&&this.entries.get(webRid)===room)this.entries.delete(webRid);
   }
   start(){
-    if(this.closed||this.started)return;this.started=true;
+    if(this.closed||this.started)return;
     // Only recover our namespace. Bilibili's independent writer is untouched.
-    for(const session of this.store.all("SELECT id FROM sessions WHERE room=0 AND status IN ('recording','waiting')"))if(this.store.setting(this.platform+'-session:'+session.id)){
-      this.store.run('UPDATE sources SET closed=1 WHERE session=? AND closed=0',session.id);this.store.run("UPDATE sessions SET status='finishing' WHERE id=?",session.id);
-    }
-    this.schedule();void this.poll().catch(error=>this.reportPollError(error));
+    recoverInterruptedSessions(this.store,this.platform);
+    this.started=true;this.schedule();void this.poll().catch(error=>this.reportPollError(error));
   }
   reportPollError(error){if(!this.closed)this.store.diagnostics?.record(this.label+'监控循环',error,{level:'错误'});}
   schedule(){if(this.closed||this.paused||!this.started||this.timer)return;this.timer=setTimeout(async()=>{this.timer=null;try{await this.poll();}catch(error){this.reportPollError(error);}finally{this.schedule();}},this.pollMs);}
@@ -169,10 +130,13 @@ export class FlvRecorder {
     room.metadata=metadata;room.streaming=metadata.streaming;room.nextPoll=this.now()+15000;
     return room;
   }
-  async add(descriptor,autoRecord=true){
+  async add(descriptor,autoRecord=true,shutdownSignal=this.shutdown.signal){
+    shutdownSignal.throwIfAborted();
     this.assertOpen();const existing=this.entries.get(descriptor.webRid);if(existing){this.policy?.assertAllowed(this.platform,descriptor.metadata?.ownerId??existing.metadata?.ownerId);if(existing.followOnly){existing.followOnly=false;existing.autoRecord=autoRecord;existing.enabled=autoRecord;this.save();this.maybeRecord(existing);}return this.rooms.find(room=>room.webRid===descriptor.webRid);}
     if(this.entries.size>=64)throw new Error(this.label+'监控房间已达上限。');
-    const metadata=descriptor.metadata||await this.resolver.room(descriptor.webRid,{signal:AbortSignal.any([this.shutdown.signal,AbortSignal.timeout(15000)])});this.assertOpen();
+    const signal=AbortSignal.any([shutdownSignal,AbortSignal.timeout(15000)]);
+    const metadata=descriptor.metadata||await this.resolver.room(descriptor.webRid,{signal});
+    this.assertOpen();signal.throwIfAborted();
     this.validateMetadata?.({webRid:descriptor.webRid},metadata);
     this.policy?.assertAllowed(this.platform,metadata.ownerId);
     // Another concurrent request may have added this same room.
@@ -325,14 +289,7 @@ export class FlvRecorder {
   finishSource(room) {
     const close=room.pendingSourceClose;
     if (!close) return;
-    this.store.transaction(()=>{
-      if (close.source) {
-        this.store.run('UPDATE sources SET closed=MAX(closed,?),error=? WHERE id=?',close.closed,close.error,close.source);
-        this.store.run("UPDATE sessions SET status=?,error=? WHERE id=? AND deleted_at=''",close.status,close.error,close.session);
-      } else {
-        this.store.run("UPDATE sessions SET status='finishing' WHERE id=? AND deleted_at='' AND status IN ('recording','waiting')",close.session);
-      }
-    });
+    closeSegment(this.store,close);
     room.pendingSourceClose=null;room.closeRetryAt=0;
   }
   async capture(room){
@@ -384,29 +341,22 @@ export class FlvRecorder {
       }
       signal.throwIfAborted();
       registering=true;
-      ({session,source}=this.store.transaction(()=>{
-        let current=room.session&&this.store.session(room.session);
-        if(!current){
-          current=this.store.createSession({room:0,title:metadata.title||metadata.name,created:wall});
-          this.store.setting(this.platform+'-session:'+current.id,{platform:this.platform,webRid:room.webRid,roomId:metadata.roomId,hostName:metadata.name});
-        }
-        const start=Math.max(0,current.duration,(Date.parse(wall)-Date.parse(current.created))/1000);
-        const next=this.store.addSource(current.id,file,start,wall);
-        if (!xml) {
-          // The recorder never owned a file at the derived XML path.
-          next.xml='';
-          this.store.run("UPDATE sources SET xml='' WHERE id=?",next.id);
-        }
-        this.store.run('INSERT INTO source_storage(source,eligible) VALUES(?,1)',next.id);
-        this.store.setting('linkmic-owner:'+next.id,{id:metadata.ownerId||'',name:metadata.name,roomId:metadata.roomId});
-        if(input.candidate.cameraLayout)this.store.setting('recording-camera:'+next.id,input.candidate.cameraLayout);
-        this.store.run("UPDATE sessions SET status='recording',error='' WHERE id=?",current.id);
-        return {session:current,source:next};
-      }));
+      const current=room.session && this.store.session(room.session);
+      const segment=registerSegment(this.store,{
+        current, title:metadata.title||metadata.name, file, wall, hasXml:!!xml, eligible:true,
+        initialize:(session, source)=>{
+          if(!current)this.store.setting(this.platform+'-session:'+session.id,{
+            platform:this.platform, webRid:room.webRid, roomId:metadata.roomId, hostName:metadata.name,
+          });
+          this.store.setting('linkmic-owner:'+source.id,{id:metadata.ownerId||'',name:metadata.name,roomId:metadata.roomId});
+          if(input.candidate.cameraLayout)this.store.setting('recording-camera:'+source.id,input.candidate.cameraLayout);
+        },
+      });
+      ({session,source}=segment);
       registering=false;
       room.session=session.id;
       room.actualRoom=metadata.roomId;
-      if(this.platform==='douyin')radioCapture=this.store.linkmic?.watchRadio?.(source,metadata,{now:this.now,signal,syntheticRadioVideo:input.syntheticRadioVideo===true});
+      radioCapture=this.watchRadio?.(source,metadata,signal,input.syntheticRadioVideo===true);
       room.sourceId=source.id;
       await observeWrittenRecordingFiles(this.store,source,[flv,xml]);
       room.recording=true;this.followCaptured?.(room);this.store.diagnostics?.record(this.label+'录制',`房间 ${room.webRid}：开始写入录像；素材 ${source.id}`);
@@ -420,7 +370,7 @@ export class FlvRecorder {
       const startChat = async () => {
         const chatCredentials=this.resolver.cookie?await this.resolver.cookie(signal):room.metadata||metadata;
         if(signal.aborted||room.sourceId!==source.id)return;
-        this.chat.start(source.id,{roomId:metadata.roomId,userUniqueId:chatCredentials.userUniqueId,cookie:chatCredentials.cookie,sourceStart:Date.parse(wall)},
+        this.chat.start(source.id,{roomId:metadata.roomId,userUniqueId:chatCredentials.userUniqueId,cookie:chatCredentials.cookie,sourceStart:segment.clock.sourceStart},
         {write:async batch=>{
           if(chatWriteBlocked)throw new Error('弹幕文件暂时无法写入。');
           try{await appendChatXml(xml,chatXml(batch,this.platform));}
@@ -459,9 +409,10 @@ export class FlvRecorder {
         }
       }
       endedByInput=!signal.aborted;
-      if(signal.aborted&&signal.reason?.code==='DOUYIN_STREAM_CHANGE')throw signal.reason;
+      if(signal.aborted&&StreamChange.is(signal.reason))throw signal.reason;
     }catch(error){
-      recoverable=signal.aborted?(signal.reason?.code==='DOUYIN_STREAM_CHANGE'?signal.reason:null):error.code==='DOUYIN_STREAM_CHANGE'?error:null;
+      const reason=signal.aborted ? signal.reason : error;
+      recoverable=StreamChange.is(reason) ? reason : null;
       if(!this.closed&&(!room.abort?.signal.aborted||room.abort.signal.reason?.message==='直播连接超时。'))this.store.diagnostics?.record(this.label+'录制连接',error,{level:'警告'});
       if(writingOriginal && (isOriginalDiskFull(error) || error.code==='RECORDING_LOW_SPACE')){
         spaceError=error;this.stopForFullDisk(room);
@@ -589,7 +540,7 @@ export class FlvRecorder {
     room.recoveryReason='';
     room.deferredRoutes?.clear();
     this.finishSource(room);
-    if(room.session){this.store.run("UPDATE sessions SET status='finishing' WHERE id=? AND status IN ('recording','waiting')",room.session);room.session=null;room.actualRoom=null;}
+    if(room.session){transitionRecording(this.store,room.session,'finishing');room.session=null;room.actualRoom=null;}
     room.recordingAnchorKey = null;
     if(!room.autoRecord)room.enabled=false;
   }

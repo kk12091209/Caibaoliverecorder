@@ -73,11 +73,11 @@ struct StartupPaused: LocalizedError {
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
     func validateComponents() async throws {
-        for name in ["node/node", "recorder/BililiveRecorder.Cli", "ffmpeg/ffmpeg", "ffmpeg/ffprobe"] {
+        for name in ["node/node", "ffmpeg/ffmpeg", "ffmpeg/ffprobe"] {
             if !FileManager.default.isExecutableFile(atPath: resources.appendingPathComponent("runtime/" + name).path) { throw MissingComponent(name: URL(fileURLWithPath: name).lastPathComponent) }
         }
-        for name in ["BililiveRecorder.Cli.dll", "BililiveRecorder.Core.dll", "BililiveRecorder.Cli.deps.json", "BililiveRecorder.Cli.runtimeconfig.json", "libhostfxr.dylib", "libcoreclr.dylib"] {
-            if !FileManager.default.isReadableFile(atPath: resources.appendingPathComponent("runtime/recorder/" + name).path) { throw MissingComponent(name: name) }
+        for name in RecorderRuntime.required {
+            if !FileManager.default.isReadableFile(atPath: resources.appendingPathComponent(name).path) { throw MissingComponent(name: name) }
         }
         do { expectedBuild = try computeBuild() } catch { throw MissingComponent(name: "本地服务文件") }
         try validateInterface()
@@ -270,7 +270,7 @@ struct StartupPaused: LocalizedError {
     func start() throws {
         let runtime = resources.appendingPathComponent("runtime")
         let node = runtime.appendingPathComponent("node/node")
-        let tools = ["RECORDER_PATH": "recorder/BililiveRecorder.Cli", "FFMPEG_PATH": "ffmpeg/ffmpeg", "FFPROBE_PATH": "ffmpeg/ffprobe"]
+        let tools = ["FFMPEG_PATH": "ffmpeg/ffmpeg", "FFPROBE_PATH": "ffmpeg/ffprobe"]
         for file in [node] + tools.values.map({ runtime.appendingPathComponent($0) }) {
             guard FileManager.default.isExecutableFile(atPath: file.path) else { throw MissingComponent(name: file.lastPathComponent) }
         }
@@ -280,7 +280,8 @@ struct StartupPaused: LocalizedError {
         env["EDITOR_EXPORT_ROOT"] = exports.path
         let logs = data.appendingPathComponent("logs")
         try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
-        env["BILILIVERECORDER_LOG_FILE_PATH"] = logs.appendingPathComponent("bilirec.txt").path
+        env.removeValue(forKey: "RECORDER_PATH")
+        env.removeValue(forKey: "CAIBO_BILIBILI_ENGINE")
         env["EDITOR_PORT"] = "0"; env["RECORDER_PORT"] = "0"; env["EDITOR_DESKTOP_MANAGED"] = "1"
         for (key, file) in tools { env[key] = runtime.appendingPathComponent(file).path }
         for key in ["TMPDIR", "TMP", "TEMP"] { env[key] = data.appendingPathComponent("temp").path }

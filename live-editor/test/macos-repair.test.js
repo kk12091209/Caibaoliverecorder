@@ -18,8 +18,12 @@ import CryptoKit
 
 enum FixtureSignature {
     static let key = Curve25519.Signing.PrivateKey()
-    static func envelope(_ asset: [String: Any]) throws -> Data {
-        let manifest: [String: Any] = ["schema": 1, "version": "0.2.0", "platforms": ["darwin-arm64": ["name": asset["name"]!, "size": asset["size"]!, "sha256": String((asset["digest"] as? String ?? "").dropFirst(7))]]]
+    static func envelope(_ asset: [String: Any], build: RepairBuild? = nil) throws -> Data {
+        var manifest: [String: Any] = ["schema": 1, "version": "0.2.0", "platforms": ["darwin-arm64": ["name": asset["name"]!, "size": asset["size"]!, "sha256": String((asset["digest"] as? String ?? "").dropFirst(7))]]]
+        if let build {
+            manifest["version"] = build.version; manifest["channel"] = build.channel
+            manifest["buildId"] = build.version + "-r" + String(build.revision); manifest["revision"] = build.revision
+        }
         let bytes = try JSONSerialization.data(withJSONObject: manifest)
         return try JSONSerialization.data(withJSONObject: ["schema": 1, "keyId": "caibao-2026-01", "data": bytes.base64EncodedString(), "signature": key.signature(for: bytes).base64EncodedString()])
     }
@@ -42,6 +46,27 @@ enum FixtureSignature {
         let manifestBytes = try FixtureSignature.envelope(asset)
         let release: [String: Any] = ["tag_name": "v0.2.0", "draft": false, "prerelease": false, "assets": [asset, FixtureSignature.asset(manifestBytes)]]
         _ = try RepairTrust.asset(release, version: "0.2.0"); print("PASS current version is repairable without a version bump")
+        guard let beta = RepairBuild(version: "0.2.0", channel: "beta", revision: 2),
+              let stable = RepairBuild(version: "0.2.0", channel: "stable", revision: 2),
+              let wrongRevision = RepairBuild(version: "0.2.0", channel: "beta", revision: 1),
+              RepairBuild(version: "0.2.0", channel: "beta", revision: true) == nil else { throw problem("Invalid release identity") }
+        var preview = release, packageItem = asset, signedItem = FixtureSignature.asset(manifestBytes)
+        preview["tag_name"] = "v0.2.0-beta.2"; preview["prerelease"] = true
+        packageItem["browser_download_url"] = url.replacingOccurrences(of: "/v0.2.0/", with: "/v0.2.0-beta.2/")
+        signedItem["browser_download_url"] = (signedItem["browser_download_url"] as! String).replacingOccurrences(of: "/v0.2.0/", with: "/v0.2.0-beta.2/")
+        preview["assets"] = [packageItem, signedItem]
+        _ = try RepairTrust.asset(preview, version: beta.version, build: beta)
+        _ = try RepairTrust.manifestAsset(preview, version: beta.version, build: beta)
+        let signed = try FixtureSignature.envelope(asset, build: beta)
+        func verify(_ expected: RepairBuild) throws {
+            try RepairTrust.verifyManifest(signed, version: beta.version, size: Int64(package.count), hash: String(repeating: "0", count: 64), publicKey: FixtureSignature.key.publicKey.rawRepresentation, build: expected)
+        }
+        try verify(beta)
+        for other in [wrongRevision, stable] {
+            guard (try? RepairTrust.asset(preview, version: beta.version, build: other)) == nil,
+                  (try? verify(other)) == nil else { throw problem("Wrong repair channel or revision accepted") }
+        }
+        print("PASS repair matches signed test channel and build")
         for address in ["http://github.com/kk12091209/Caibaoliverecorder/releases/download/v0.2.0/x", "https://github.com/other/project/releases/download/v0.2.0/x", "https://github.com.evil.test/kk12091209/Caibaoliverecorder/releases/download/v0.2.0/x", "https://user:password@github.com/kk12091209/Caibaoliverecorder/releases/download/v0.2.0/x", "https://api.github.com/repos/other/project/releases/tags/v0.2.0", "https://release-assets.githubusercontent.com:8443/x"] {
             guard !RepairTrust.allowed(URL(string: address)!) else { throw problem("Untrusted repair source accepted") }
         }
@@ -97,20 +122,21 @@ enum FixtureSignature {
         try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: bundle.appendingPathComponent("Contents/MacOS/Check"))
         let plist: [String: Any] = ["CFBundleIdentifier": "io.github.kk12091209.caibo", "CFBundleExecutable": "Check", "CFBundlePackageType": "APPL"]
         try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: bundle.appendingPathComponent("Contents/Info.plist"))
-        for name in ["node/node", "recorder/BililiveRecorder.Cli", "ffmpeg/ffmpeg", "ffmpeg/ffprobe"] {
+        for name in ["node/node", "ffmpeg/ffmpeg", "ffmpeg/ffprobe"] {
             let executable = resources.appendingPathComponent("runtime/" + name)
             try fm.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
             try fm.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: executable)
         }
-        for name in ["BililiveRecorder.Cli.dll", "BililiveRecorder.Core.dll", "BililiveRecorder.Cli.deps.json", "BililiveRecorder.Cli.runtimeconfig.json", "libhostfxr.dylib", "libcoreclr.dylib", "OtherDependency.dll"] { try Data("fixture".utf8).write(to: resources.appendingPathComponent("runtime/recorder/" + name)) }
+        for name in RecorderRuntime.required { try Data("fixture".utf8).write(to: resources.appendingPathComponent(name)) }
         try Data("{}".utf8).write(to: editor.appendingPathComponent("package.json"))
         try Data("// fixture".utf8).write(to: editor.appendingPathComponent("server/index.js"))
+        try Data("// fixture".utf8).write(to: editor.appendingPathComponent("server/bili-capture-host.js"))
         try Data("<div id=\"app\"></div><script src=\"/assets/app.js\"></script>".utf8).write(to: editor.appendingPathComponent("dist/index.html"))
         try Data("// fixture".utf8).write(to: editor.appendingPathComponent("dist/assets/app.js"))
         _ = try OwnedProcess.command("/usr/bin/codesign", ["--force", "--sign", "-", bundle.path])
         let complete = Backend(resources: resources, data: data, exports: root)
         try await complete.validateComponents()
-        try fm.removeItem(at: resources.appendingPathComponent("runtime/recorder/OtherDependency.dll"))
+        try fm.removeItem(at: resources.appendingPathComponent("live-editor/server/bili-capture-host.js"))
         let damaged = Backend(resources: resources, data: data, exports: root)
         rejected = false; do { try await damaged.validateComponents() } catch { rejected = error is MissingComponent }
         guard rejected, try Data(contentsOf: original) == Data("preserve user recording".utf8) else { throw problem("Dependency removed from signed bundle was not detected") }
@@ -122,6 +148,6 @@ enum FixtureSignature {
     const files = ['ProcessOwnership.swift', 'Repair.swift', 'Backend.swift'].map(name => fileURLToPath(new URL('../desktop-macos/' + name, import.meta.url)));
     await run('xcrun', ['swiftc', '-swift-version', '5', '-module-cache-path', path.join(root, 'modules'), ...files, source, '-o', executable], { env, timeout: 45000 });
     const { stdout } = await run(executable, [root], { env, timeout: 10000 });
-    assert.equal(stdout.match(/^PASS /gm)?.length, 10, stdout);
+    assert.equal(stdout.match(/^PASS /gm)?.length, 11, stdout);
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });

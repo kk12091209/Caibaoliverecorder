@@ -6,7 +6,6 @@ param(
     [string]$AppRoot = '',
     [string]$DesktopRoot = '',
     [string]$RuntimeRoot = '',
-    [string]$NuGetRoot = '',
     [string]$FFmpegRoot = '',
     [string]$Version = '',
     [switch]$ForPublic,
@@ -24,6 +23,8 @@ if ($ForPublic) {
 if (!$AppRoot) { $AppRoot = Split-Path $PSScriptRoot -Parent }
 $ProjectRoot = (Resolve-Path -LiteralPath $ProjectRoot).Path
 $AppRoot = (Resolve-Path -LiteralPath $AppRoot).Path
+$info = Get-Content -LiteralPath (Join-Path $AppRoot 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($info.recorderRuntime.engine -cne 'caibo') { throw 'Unexpected recording engine.' }
 $Version = Get-CaiboVersion -AppRoot $AppRoot -Expected $Version
 if (!$ToolsRoot) { $ToolsRoot = Join-Path $ProjectRoot '.tools\release-tools' }
 if (!$OutputRoot) { $OutputRoot = Join-Path $ProjectRoot '.tools\release-work' }
@@ -39,30 +40,15 @@ if (!$RuntimeRoot) {
         (Join-Path (Split-Path $ProjectRoot -Parent) '程序组件\runtime')
     )
     foreach ($candidate in $runtimeCandidates) {
-        if ((Test-Path -LiteralPath (Join-Path $candidate 'node\node.exe') -PathType Leaf) -and
-            (Test-Path -LiteralPath (Join-Path $candidate 'recorder\BililiveRecorder.Cli.dll') -PathType Leaf)) {
+        if (Test-Path -LiteralPath (Join-Path $candidate 'node\node.exe') -PathType Leaf) {
             $RuntimeRoot = $candidate
             break
         }
     }
-    if (!$RuntimeRoot) { throw 'Runtime not found. Supply -RuntimeRoot pointing to the directory containing node and recorder.' }
+    if (!$RuntimeRoot) { throw 'Runtime not found. Supply -RuntimeRoot pointing to the directory containing node.' }
 }
 $RuntimeRoot = (Resolve-Path -LiteralPath $RuntimeRoot).Path
 $OutputRoot = [IO.Path]::GetFullPath($OutputRoot)
-# License lookup is read-only. A fresh project cache can fall back to packages
-# already restored elsewhere without copying or changing the shared cache.
-$nuGetCandidates = @($NuGetRoot, $env:NUGET_PACKAGES, (Join-Path $ProjectRoot '.tools\nuget\packages'))
-if ($env:USERPROFILE) { $nuGetCandidates += (Join-Path $env:USERPROFILE '.nuget\packages') }
-$nuGetRoots = @($nuGetCandidates | Where-Object { ![string]::IsNullOrWhiteSpace($_) } | ForEach-Object { [IO.Path]::GetFullPath($_) } | Select-Object -Unique)
-function Find-NuGetPackage([string]$Package, [string]$PackageVersion, [string]$RequiredFile = '') {
-    foreach ($candidateRoot in $nuGetRoots) {
-        $candidate = Join-Path $candidateRoot ($Package + '\' + $PackageVersion)
-        if (!(Test-Path -LiteralPath $candidate -PathType Container)) { continue }
-        if ($RequiredFile -and !(Test-Path -LiteralPath (Join-Path $candidate $RequiredFile) -PathType Leaf)) { continue }
-        return $candidate
-    }
-    throw "Missing dependency metadata: $Package/$PackageVersion. Restore the pinned dependencies or provide -NuGetRoot."
-}
 if ($Version -notmatch '^[0-9A-Za-z][0-9A-Za-z._-]*$') { throw 'Invalid release version.' }
 $name = "BiliLiveEditor-$Version-win-x64"
 $stage = Join-Path $OutputRoot $name
@@ -131,14 +117,8 @@ while ($assets.Count) {
         }
     }
 }
-node (Join-Path $PSScriptRoot 'verify-desktop-core.mjs') (Join-Path $RuntimeRoot 'recorder') win-x64
-if ($LASTEXITCODE -ne 0) { throw 'Unexpected Windows recorder components. Publish into a fresh directory.' }
-foreach ($relative in @('node','recorder')) {
-    # Published recorder output is flat; runtime config/deps JSON are explicitly allowed.
-    foreach ($file in Get-ChildItem -LiteralPath (Join-Path $RuntimeRoot $relative) -File) {
-        if ($file.Name -match '(?i)(\.dll|\.exe|\.deps\.json|\.runtimeconfig\.json|\.dat)$') { Add-ComponentFile $file.FullName ('runtime/' + $relative + '/' + $file.Name) }
-    }
-}
+# Never enumerate the runtime cache. It can contain a previous .NET publish.
+Add-ComponentFile (Join-Path $RuntimeRoot 'node\node.exe') 'runtime/node/node.exe'
 foreach ($file in Get-ChildItem -LiteralPath (Join-Path $DesktopRoot '程序组件\runtime\desktop') -File) {
     if ($file.Name -match '(?i)(\.dll|(?:LICENSE|NOTICE)\.txt)$') { Add-ComponentFile $file.FullName ('runtime/desktop/' + $file.Name) }
 }
@@ -166,33 +146,6 @@ Add-ComponentFile (Join-Path $ToolsRoot '7zip\License.txt') 'licenses/7zip/LICEN
 foreach ($file in Get-ChildItem -LiteralPath (Join-Path $ToolsRoot 'license-texts') -File -Filter '*.txt') { Add-ComponentFile $file.FullName ('licenses/texts/' + $file.Name) }
 Add-ComponentFile (Join-Path $ToolsRoot 'download-manifest.json') 'licenses/download-sources.json'
 foreach ($dependency in @('vue','lucide-vue-next')) { Add-ComponentFile (Join-Path $AppRoot ('node_modules\' + $dependency + '\LICENSE')) ('licenses/frontend/' + $dependency + '.txt') }
-$runtimeConfig = Get-Content -LiteralPath (Join-Path $componentRoot 'runtime\recorder\BililiveRecorder.Cli.runtimeconfig.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-foreach ($framework in $runtimeConfig.runtimeOptions.includedFrameworks) {
-    $package = $framework.name.ToLowerInvariant() + '.runtime.win-x64'
-    $packageRoot = Find-NuGetPackage $package $framework.version ($package + '.nuspec')
-    foreach ($file in Get-ChildItem -LiteralPath $packageRoot -File) {
-        if ($file.Name -match '(?i)^(LICENSE|THIRD-PARTY-NOTICES)\.TXT$') { Add-ComponentFile $file.FullName ('licenses/dotnet/' + $package + '/' + $file.Name) }
-    }
-}
-# Preserve dependency metadata/copyright and any license texts supplied by NuGet.
-$deps = Get-Content -LiteralPath (Join-Path $componentRoot 'runtime\recorder\BililiveRecorder.Cli.deps.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-$notices = @()
-foreach ($entry in $deps.libraries.PSObject.Properties) {
-    if ($entry.Value.type -ne 'package') { continue }
-    $parts = $entry.Name.ToLowerInvariant().Split('/')
-    $packageRoot = Find-NuGetPackage $parts[0] $parts[1] ($parts[0] + '.nuspec')
-    $nuspec = Join-Path $packageRoot ($parts[0] + '.nuspec')
-    if (!(Test-Path -LiteralPath $nuspec)) { throw "Missing dependency metadata: $($entry.Name)" }
-    [xml]$xml = Get-Content -LiteralPath $nuspec -Encoding UTF8
-    $metadata = $xml.package.metadata
-    Add-ComponentFile $nuspec ('licenses/nuget/' + $parts[0] + '/' + $parts[0] + '.nuspec')
-    foreach ($file in Get-ChildItem -LiteralPath $packageRoot -File) {
-        if ($file.Name -match '(?i)^(LICENSE|COPYING|NOTICE|THIRD.PARTY.NOTICES)(\.[A-Za-z]+)?$') { Add-ComponentFile $file.FullName ('licenses/nuget/' + $parts[0] + '/' + $file.Name) }
-    }
-    if ($metadata.license.type -eq 'file') { Add-ComponentFile (Join-Path $packageRoot $metadata.license.'#text') ('licenses/nuget/' + $parts[0] + '/' + [IO.Path]::GetFileName($metadata.license.'#text')) }
-    $notices += [ordered]@{ name=$entry.Name; authors=[string]$metadata.authors; copyright=[string]$metadata.copyright; license=[string]$metadata.license.'#text'; licenseUrl=[string]$metadata.licenseUrl; projectUrl=[string]$metadata.projectUrl; repository=[string]$metadata.repository.url; commit=[string]$metadata.repository.commit }
-}
-Write-Text ($componentDirectory + '/licenses/nuget/dependencies.json') ($notices | ConvertTo-Json -Depth 8)
 Add-File (Join-Path $PSScriptRoot '..\docs\RELEASE-USER.txt') '使用说明.txt'
 if ($ForPublic) {
     $readme = [IO.File]::ReadAllText((Join-Path $stage '使用说明.txt'))
@@ -216,7 +169,9 @@ $encoders = (& $ffmpeg -hide_banner -encoders 2>&1) -join "`n"
 foreach ($encoder in @('libx264','aac','h264_amf','h264_nvenc','h264_qsv')) { if ($encoders -notmatch "\b$encoder\b") { throw "Missing FFmpeg encoder: $encoder" } }
 $filters = (& $ffmpeg -hide_banner -filters 2>&1) -join "`n"
 if ($filters -notmatch '\bass\s') { throw 'Missing libass filter.' }
-$manifest = [ordered]@{ version=$Version; layoutVersion=2; componentDirectory=$componentDirectory; emptyDirectories=$emptyDirectories; architecture='win-x64'; publicRelease=[bool]$ForPublic; sourceUrl=$SourceUrl; node=$nodeVersion; ffmpeg=$ffmpegVersion; ffprobe=$ffprobeVersion; recorder=[Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $componentRoot 'runtime\recorder\BililiveRecorder.Cli.dll')).ProductVersion; frameworks=$runtimeConfig.runtimeOptions.includedFrameworks; prerequisites=@('Windows 10/11 x64','.NET Framework 4.7.2 or newer','Microsoft Edge WebView2 Evergreen Runtime'); files=@() }
+& $node (Join-Path $PSScriptRoot 'verify-capture-package.mjs') $componentRoot
+if ($LASTEXITCODE -ne 0) { throw 'The staged independent recorder did not pass lifecycle verification.' }
+$manifest = [ordered]@{ version=$Version; layoutVersion=2; componentDirectory=$componentDirectory; emptyDirectories=$emptyDirectories; architecture='win-x64'; publicRelease=[bool]$ForPublic; sourceUrl=$SourceUrl; node=$nodeVersion; ffmpeg=$ffmpegVersion; ffprobe=$ffprobeVersion; recorder='caibo'; frameworks=@(); prerequisites=@('Windows 10/11 x64','.NET Framework 4.7.2 or newer','Microsoft Edge WebView2 Evergreen Runtime'); files=@() }
 foreach ($file in Get-ChildItem -LiteralPath $stage -File -Recurse | Sort-Object FullName) {
     $relative = $file.FullName.Substring($stage.Length + 1).Replace('\','/')
     if ($relative -match $forbidden) { throw "Private or development file in release: $relative" }

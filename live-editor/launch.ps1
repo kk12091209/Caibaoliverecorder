@@ -65,7 +65,8 @@ if (-not $ready) {
     $env:FFPROBE_PATH = Resolve-RuntimeTool 'ffmpeg' 'ffprobe.exe' 'FFPROBE_PATH'
     $env:EDITOR_DATA = Join-Path $appRoot 'data'
     $env:EDITOR_PROJECT_ROOT = $projectRoot
-    $env:RECORDER_PATH = Resolve-RuntimeTool 'recorder' 'BililiveRecorder.Cli.exe' 'RECORDER_PATH'
+    if (!(Test-Path -LiteralPath (Join-Path $appRoot 'server\bili-capture-worker.js') -PathType Leaf)) { throw '缺少独立录制组件，请重新安装。' }
+    Remove-Item Env:RECORDER_PATH,Env:CAIBO_BILIBILI_ENGINE -ErrorAction SilentlyContinue
     $env:EDITOR_PORT = '0'
     $env:RECORDER_PORT = '0'
     # Browser-only developer fallback. Portable releases always use the desktop

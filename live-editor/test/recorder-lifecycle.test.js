@@ -219,8 +219,32 @@ test('自动分配核心地址并持久化，编辑服务重新打开时复用�
   Object.assign(recorder.lifecycle,{findOwned:async()=>null,availablePort:async()=>{allocations++;return 41001;},isAlive:()=>true});
   await recorder.start();assert.equal(recorder.port,41001);assert.equal(allocations,1);assert.equal(state.spawnCount,1);
   assert.equal(settings.get('recorder-endpoint').port,41001);recorder.close();
-  const next=new Recorder(store,{executable,port:0,editorPort:41002,lifecycle:recorder.lifecycle});t.after(()=>next.close());
+  const next=new Recorder(store,{executable,port:0,editorPort:41002,lifecycle:{
+    ...recorder.lifecycle,findOwned:async()=>settings.get('recorder-endpoint'),
+  }});t.after(()=>next.close());
   assert.equal(await next.start(),true);assert.equal(next.port,41001);assert.equal(state.spawnCount,1);
+});
+
+test('saved PID is only a hint: ambiguous discovery contacts no ports, then adopts the verified endpoint',async t=>{
+  const {recorder,settings,store,executable,state,calls}=await fixture(t,{port:0,available:true,healthMs:60000});
+  const stale={pid:555,port:44005,directory:recorder.directory,executable};
+  settings.set('recorder-endpoint',stale);
+  let ambiguous=true;
+  const actual={...stale,pid:777,port:44006};
+  const next=new Recorder(store,{executable,port:0,lifecycle:{...recorder.lifecycle,isAlive:()=>true,
+    findOwned:async()=>{if(ambiguous)throw Error('归属待确认');return actual;},
+    availablePort:async()=>assert.fail('must never launch another writer'),
+  }});
+  t.after(()=>next.close());
+  assert.equal(next.port,0);
+  assert.equal(await next.start(),false);
+  assert.equal(calls.length,0);
+  assert.deepEqual(settings.get('recorder-endpoint'),stale);
+  ambiguous=false;next.retryAt=0;
+  assert.equal(await next.start(),true);
+  assert.equal(state.spawnCount,0);
+  assert.ok(calls.length>0&&calls.every(call=>new URL(call.url).port==='44006'));
+  assert.deepEqual(settings.get('recorder-endpoint'),actual);
 });
 
 test('已有本份数据的独立核心自动发现，另一份安装和它的端口不受影响',async t=>{

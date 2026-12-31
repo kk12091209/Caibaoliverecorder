@@ -533,7 +533,7 @@ export class Store {
         this.run('DELETE FROM source_storage WHERE source=?',source.id);
         if(this.get("SELECT name FROM sqlite_master WHERE type='table' AND name='waveform_blocks'"))this.run('DELETE FROM waveform_blocks WHERE source=?',source.id);
         this.run('DELETE FROM settings WHERE key IN (?,?)','metadata:'+source.id,'export-scan:'+source.id);
-        this.run('DELETE FROM settings WHERE key IN (?,?,?,?)','linkmic-index:'+source.id,'linkmic-owner:'+source.id,'recording-camera:'+source.id,'recording-radio:'+source.id);
+        this.run('DELETE FROM settings WHERE key IN (?,?,?,?,?)','linkmic-index:'+source.id,'linkmic-owner:'+source.id,'recording-camera:'+source.id,'recording-radio:'+source.id,'recording-writer:'+source.id);
       }
       this.run('DELETE FROM danmaku_filters WHERE message IN (SELECT id FROM danmaku WHERE session=?)',id);
       this.run('DELETE FROM danmaku WHERE session=?',id);
@@ -704,6 +704,7 @@ export function validateRanges(ranges, duration, allowEmpty = false) {
 
 function validSetting(key,value) {
   if(value===null)return true;
+  if(key==='bili-capture-secret')return typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
   if(['recorder-secret','webhook-secret'].includes(key))return typeof value==='string'&&/^[a-f0-9]{48}$/.test(value);
   if(key==='export-directory')return typeof value==='string'&&path.isAbsolute(value)&&!/[\x00-\x1f]/.test(value);
   if(key==='douyin-rooms'||key==='recorder-resume-rooms')return Array.isArray(value);

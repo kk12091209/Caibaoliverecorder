@@ -1,10 +1,11 @@
 import { statSync } from 'node:fs';
 import path from 'node:path';
+import { recorderHost, recorderExecutable, desktopEngine } from './recorder-runtime.js';
 
 const tools={
   ffmpeg:{component:'ffmpeg',name:'ffmpeg',variable:'FFMPEG_PATH',label:'FFmpeg'},
   ffprobe:{component:'ffmpeg',name:'ffprobe',variable:'FFPROBE_PATH',label:'FFprobe'},
-  recorder:{component:'recorder',name:'BililiveRecorder.Cli',variable:'RECORDER_PATH',label:'录制核心'}
+  recorder:{component:'recorder',name:recorderHost,variable:'RECORDER_PATH',label:'录制核心'}
 };
 const isFile=file=>{try{return statSync(file).isFile();}catch{return false;}};
 const clean=value=>String(value||'').trim().replace(/^"(.*)"$/,'$1');
@@ -17,6 +18,21 @@ export function resolveProjectRoot(appRoot,explicitRoot=process.env.EDITOR_PROJE
   if(path.basename(parent)==='源码'&&isFile(path.join(path.dirname(parent),'程序组件','live-editor','server','index.js')))
     return path.dirname(parent);
   return parent;
+}
+
+// A PATH lookup must never redirect desktop ownership checks. Keep the prior
+// bundle identity even after its executable has been removed from disk.
+export function recordingRuntime(root,options={},platform=process.platform) {
+  if (options.noRecorder) return {bilibiliEngine:'legacy',executable:'',port:0};
+  const bilibiliEngine=options.bilibiliEngine??desktopEngine;
+  if (bilibiliEngine==='caibo') {
+    const components=platform==='darwin'?root:path.join(root,'程序组件');
+    const identity=path.join(components,'runtime','recorder',recorderExecutable(platform));
+    return {bilibiliEngine,executable:options.recorder??identity,port:0};
+  }
+  if (bilibiliEngine!=='legacy') throw Error('未识别的 B 站录制引擎。');
+  return {bilibiliEngine,executable:resolveRuntimeTool(root,'recorder',{override:options.recorder,platform}),
+    port:Number(options.recorderPort??0)};
 }
 
 export function resolveRuntimeTool(projectRoot,kind,{override,env=process.env,platform=process.platform,required=true}={}) {

@@ -152,6 +152,8 @@ export async function performExportJob(media, job) {
   const prepared=!legacyGifts&&!legacyRecovery&&finished&&(separate||job.processingRecovery?.route==='prepared-v9'||
     !cleanOnly&&(prepareSelected||immediateParallel||await media.renderCache.hasReady(job.session)||
       (media.renderCache.emptySession&&!await media.renderCache.emptySession(job.session))));
+  if(operation&&!prepared&&finished&&!legacyGifts&&!legacyRecovery&&!cleanOnly&&media.renderCache.emptySession)
+    operation.emptyInventory=true;
   // Keep existing prepared blocks when available. A cold CPU export gets its
   // regular foreground budget and persists each minute independently instead
   // of silently returning to a whole-source encode after a failed block.

@@ -743,3 +743,24 @@ test('a reduced hardware block updates live progress once and never double count
   assert.match(report,/CPU 忙碌约 1 秒/);
   assert.doesNotMatch(report,/等待降温|加速任务|因压力停止降速/);
 });
+
+test('抖音录制停下时保留空缓存的保护原因和平台，不输出房主资料',async t=>{
+  const {store,scheduler}=await fixture(t,{selected:false});
+  const log=[];
+  store.diagnostics={record:(_component,value)=>log.push(value)};
+  store.setting('douyin-session:live',{platform:'douyin',hostName:'private-owner',roomId:'12345678901234567'});
+  await scheduler.setLiveFullWhenEmpty(true);
+  scheduler.discover();
+  const report=scheduler.liveReports.get('live');
+  assert.ok(report);
+  report.disabledBy='event-loop-pressure';
+  store.run("UPDATE sessions SET status='finishing' WHERE id='live'");
+  scheduler.reportLiveTargets([]);
+  assert.equal(scheduler.emptyLiveReasons.get('live'),'protected');
+  const text=log.join('\n');
+  assert.match(text,/平台 抖音/);
+  assert.match(text,/触发保护 主线程响应延迟/);
+  assert.doesNotMatch(text,/private-owner|12345678901234567/);
+  scheduler.reportLiveTargets([{id:'live'}]);
+  assert.equal(scheduler.emptyLiveReasons.has('live'),false);
+});

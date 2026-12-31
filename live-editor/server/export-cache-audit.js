@@ -1,10 +1,11 @@
+import { acquirePreparedVideo } from './render-cache.js';
 import {VerificationBudget} from './cache-verification.js';
 import {validateLegacyVideo} from './cache-integrity.js';
 import {frameSpan} from './render-timeline.js';
 import {hashRender} from './render-layout.js';
 
 const labels={
-  missing:'无匹配文件',profile:'画面或编码配置变化',source:'素材指纹变化',
+  missing:'无匹配文件',boundary:'分片边界不同',profile:'画面或编码配置变化',source:'素材指纹变化',
   layout:'弹幕或画面变化',invalid:'文件身份或凭据不符',digestMismatch:'内容校验失败',
   unavailable:'录制优先或复核暂不可用',legacyFailed:'旧片段解码或时钟不符',
   legacy:'旧缓存核验恢复',paced:'其中录制中限速核验',digest:'摘要核验恢复',promoted:'导出补存',skipped:'补存让位'
@@ -46,18 +47,44 @@ export function cacheNotes(audit){
   return {stats,notes};
 }
 
-function miss(cache,spec){
-  let reason='missing';
+function miss(cache,plan,spec){
+  let reason='missing',overlap=false,compatible=false;
   for(const e of cache.entries.values()){
     const s=e.spec;
     if(e.deleting||e.removing||s.sessionId!==spec.sessionId||s.sourceId!==spec.sourceId||
-       s.startMs!==spec.startMs||s.endMs!==spec.endMs)continue;
-    if(s.profileHash!==spec.profileHash){if(reason==='missing')reason='profile';continue;}
+       s.endMs<=spec.startMs||s.startMs>=spec.endMs)continue;
+    overlap=true;
+    const sameProfile=s.profileHash===spec.profileHash||
+      (plan.plainProfileHash && spec.profileHash===plan.plainProfileHash && s.profileHash===plan.profileHash);
+    if(!sameProfile)continue;
+    compatible=true;
+    if(s.startMs!==spec.startMs||s.endMs!==spec.endMs)continue;
     if(s.sourceFingerprint!==spec.sourceFingerprint){if(reason!=='layout')reason='source';continue;}
     if(s.assHash!==spec.assHash){reason='layout';continue;}
     return 'invalid';
   }
-  return reason;
+  if(reason!=='missing'||!overlap)return reason;
+  return compatible?'boundary':'profile';
+}
+
+// Only report a cause supported by the export's inventory or by this
+// recording. A zero inventory alone cannot explain why no files remain.
+export function cacheMissReason(job,op){
+  if(op.incompatibleBlocks)return 'incompatible';
+  if(op.blockFallback||job.requireRegularExport||job.preparationFallback)return 'fallback';
+  const audit=op.cacheAudit;
+  if(audit?.inventory===0||(!audit&&op.emptyInventory))return op.emptyLiveReason||'empty';
+  if(!audit)return;
+  const reasons={
+    integrity:(audit.invalid||0)+(audit.digestMismatch||0)+(audit.legacyFailed||0),
+    unavailable:audit.unavailable,source:audit.source,layout:audit.layout,
+    profile:audit.profile,boundary:audit.boundary,range:audit.missing,
+  };
+  let max=0,result;
+  for(const [code,seconds] of Object.entries(reasons)){
+    if(seconds>max){max=seconds;result=code;}
+  }
+  return result;
 }
 
 export async function acquireForExport(pipeline,plan,part,spec,audit){
@@ -71,7 +98,7 @@ export async function acquireForExport(pipeline,plan,part,spec,audit){
       signal,budget,available:()=>budget.check(),
       recover:file=>validateLegacyVideo(pipeline,plan,file,frames,signal,false,budget)
     };
-    try{lease=await cache.acquire(spec,options);break;}
+    try{lease=await acquirePreparedVideo(cache,plan,spec,options);break;}
     catch(error){
       if(error.code!=='CACHE_VERIFY_DEFERRED')throw error;
       await budget.wait();
@@ -83,7 +110,7 @@ export async function acquireForExport(pipeline,plan,part,spec,audit){
     }
   }
   if(audit){
-    recordCacheSeconds(audit,lease?options.recovered:options.reason??miss(cache,spec),span.duration);
+    recordCacheSeconds(audit,lease?options.recovered:options.reason??miss(cache,plan,spec),span.duration);
     if(lease&&options.recovered&&budget.rate?.readRate)recordCacheSeconds(audit,'paced',span.duration);
   }
   if(options.recovered&&op?.duration>0&&op.job?.id&&audit){

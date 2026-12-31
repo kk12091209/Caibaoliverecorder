@@ -48,9 +48,9 @@ test('真正的端口占用错误仍会返回，清理临时事件监听',async(
   assert.equal(server.listenerCount('error'),0);assert.equal(server.listenerCount('listening'),0);
 });
 
-test('真实录制核心自动启动、编辑器重启复用，完整退出清理独立进程',{skip:process.env.CAIBO_CORE_SMOKE!=='1',timeout:60000},async t=>{
+test('旧版录制核心真实 HTTP 鉴权、编辑器重启复用、回调重绑和完整退出',{skip:process.env.CAIBO_CORE_SMOKE!=='1',timeout:60000},async t=>{
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-real-core-'));
-  const options={data:root,port:0,recorderPort:0,preparation:false,compact:false,runtimePollMs:20};
+  const options={data:root,port:0,bilibiliEngine:'legacy',recorderPort:0,preparation:false,compact:false,runtimePollMs:20};
   let app,owned;
   t.after(async()=>{
     await app?.close();if(owned&&alive(owned.pid))await stopOwnedCore(owned);
@@ -92,15 +92,19 @@ test('真实录制核心自动启动、编辑器重启复用，完整退出清�
   assert.equal(alive(owned.pid),false);assert.equal(app.runtime.pending,'quit');
 });
 
-test('global:null 配置恢复后真实核心可连接，再次冷启动不重复恢复或误报退出',{skip:process.env.CAIBO_CORE_SMOKE!=='1',timeout:60000},async t=>{
+for (const bilibiliEngine of ['caibo','legacy']) test(bilibiliEngine+' global:null 配置恢复后真实核心可连接，再次冷启动不重复恢复或误报退出',
+  {skip:bilibiliEngine==='legacy' && process.env.CAIBO_CORE_SMOKE!=='1',timeout:60000},async t=>{
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-real-config-'));
   const original=JSON.stringify({version:3,global:null,rooms:[]}),directory=path.join(root,'originals');
   await fs.mkdir(directory);await fs.writeFile(path.join(directory,'config.json'),original);
-  const options={data:root,port:0,recorderPort:0,preparation:false,compact:false,updatesAutoCheck:false};
+  const options={data:root,port:0,bilibiliEngine,recorderPort:0,preparation:false,compact:false,updatesAutoCheck:false,
+    recordingPolicyOptions:{fetcher:async()=>new Response('',{status:503})}};
   let app,backups;
   t.after(async()=>{
-    const owned=app?.recorder.ownedEndpoint;await app?.close();
-    if(owned&&alive(owned.pid))assert.equal(await stopOwnedCore(owned),true);
+    const writer=app?.recorder.bilibili;
+    if (writer?.online && !writer.closed) await writer.stopForExit([]);
+    await app?.close();
+    if (writer?.ownedEndpoint) assert.equal(alive(writer.ownedEndpoint.pid),false);
     await fs.rm(root,{recursive:true,force:true});
   });
   for(let attempt=0;attempt<2;attempt++){
@@ -125,6 +129,11 @@ test('global:null 配置恢复后真实核心可连接，再次冷启动不重�
     const exits=[...log.matchAll(/B站录制核心退出：(\{[^\n]+\})/g)].map(match=>JSON.parse(match[1]));
     const exit=exits.findLast(event=>event.pid===pid);
     assert.equal(exit?.expected,true);assert.equal(exit.reason,'用户请求退出');
+    if (bilibiliEngine==='caibo') {
+      assert.equal(exit.engine,'caibo');
+      assert.equal(exit.reattached,false);
+      assert.equal(exit.code,0);
+    }
     // Windows taskkill reports unsigned -1 after an intentional process stop;
     // macOS's SIGINT path lets the core return zero. Neither may trigger recovery.
     assert.ok((process.platform==='win32'?[0,4294967295]:[0]).includes(exit.code),JSON.stringify(exit));

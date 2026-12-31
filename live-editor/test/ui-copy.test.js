@@ -108,6 +108,11 @@ test('导出详情区分全部复用、部分复用、重新绘制和直接封�
   assert.equal(summary({elapsedMs:700,cacheRatio:1}),'本次用时不到 1 秒 · 弹幕画面全部复用');
   assert.doesNotMatch(summary({elapsedMs:2000,cacheRatio:null,cleanCopy:true}),/弹幕/);
   assert.match(summary({elapsedMs:2000,cacheRatio:0}),/未复用弹幕缓存/);
+  assert.match(summary({elapsedMs:2000,cacheRatio:0,cacheMiss:'profile'}),/编码配置已变化/);
+  assert.match(summary({elapsedMs:2000,cacheRatio:0,cacheMiss:'protected'}),/触发负载保护/);
+  assert.match(summary({elapsedMs:2000,cacheRatio:0,cacheMiss:'empty'}),/没有可用的预处理片段/);
+  assert.doesNotMatch(summary({elapsedMs:2000,cacheRatio:0,cacheMiss:'secret-user'}),/secret/);
+  assert.doesNotMatch(summary({elapsedMs:2000,cacheRatio:1,cacheMiss:'profile'}),/编码配置/);
   assert.match(summary({elapsedMs:300000,assistedSeconds:960,cacheRatio:0}),/硬件与 CPU 协同编码/);
   assert.doesNotMatch(summary({elapsedMs:300000,assistedSeconds:0,cacheRatio:0}),/协同编码/);
 });

@@ -2,7 +2,8 @@ import { DouyinRecorder } from './douyin-recorder.js';
 import { isDouyinLink, resolveDouyinLink } from './douyin-room.js';
 import { DouyinUserFollow } from './douyin-user-follow.js';
 import { decimal, isDouyinMonitorLink, radioShareDetails } from './douyin-user-discovery.js';
-import { roomAnchor } from './recorder-platform.js';
+import { controlRoom, roomAnchor } from './recorder-platform.js';
+import { body, json } from './http-response.js';
 
 const roomPrefix = 'douyin:';
 const userPrefix = 'douyin-user:';
@@ -30,10 +31,11 @@ export class DouyinPlatform {
   get resolver() { return this.core.resolver; }
   verifyCookie(options) { return this.resolver.verifyCookie(options); }
   get online() { return this.core.started && !this.core.closed; }
-  get polling() { return this.core.polling; }
+  get shutdownSignal() { return this.core.shutdown.signal; }
+  get pollBusy() { return !!(this.core.polling || this.following.polling); }
   get roomSnapshots() { return this.core.rooms; }
   get followingSnapshot() { return this.following.snapshot; }
-  get hasFollowTargets() { return this.following.targets.size > 0; }
+  get hasTargets() { return this.core.entries.size > 0 || this.following.targets.size > 0; }
   get hasEnabledFollowTargets() {
     return [...this.following.targets.values()].some(target => target.enabled);
   }
@@ -49,6 +51,11 @@ export class DouyinPlatform {
       ...rooms.map(room => roomAnchor(room, room.roomId)),
       ...targets.map(target => ({ ...target, key: userPrefix + target.uid, platform: this.id, legacy: false })),
     ];
+  }
+
+  observeRecordings(opened, reidentified) {
+    this.core.onRecordingOpened = opened;
+    this.onAnchorReidentified = reidentified;
   }
 
   recordingForAnchor(key) { return this.core.recordingForAnchor(key); }
@@ -122,23 +129,26 @@ export class DouyinPlatform {
     return task;
   }
 
-  async addAnchor(input, shutdownSignal) {
-    const target = await this.following.addAnchor(input.url);
+  async addAnchor(input, shutdownSignal = this.shutdownSignal) {
+    const target = await this.following.addAnchor(input.url, shutdownSignal);
+    shutdownSignal.throwIfAborted();
     const room = this.core.entries.get(target.ownWebRid);
     const radioShare=this.following.targets.get(target.uid)?.radioShare;
     if (room) Object.assign(room,radioShareDetails(radioShare,room.metadata?.ownerId,room.metadata?.roomId||radioShare?.roomId));
     if (room && !room.followOnly) {
       const signal = AbortSignal.any([shutdownSignal, AbortSignal.timeout(15000)]);
       const metadata = await this.resolver.room(room.webRid, { signal,...radioShareDetails(radioShare) });
+      signal.throwIfAborted();
       await this.adoptMonitoredRoom(room, metadata);
     }
     return this.anchors.find(anchor => anchor.key === userPrefix + target.uid);
   }
 
-  async addRoom(input) {
-    const signal=AbortSignal.any([this.core.shutdown.signal,AbortSignal.timeout(15000)]);
+  async addRoom(input, shutdownSignal = this.shutdownSignal) {
+    const signal=AbortSignal.any([shutdownSignal,AbortSignal.timeout(15000)]);
     const room = await resolveDouyinLink(input.url,{request:this.core.request,signal});
-    return this.core.add(room, input.autoRecord !== false);
+    signal.throwIfAborted();
+    return this.core.add(room, input.autoRecord !== false, shutdownSignal);
   }
 
   async anchorAction(key, action, input) {
@@ -174,23 +184,38 @@ export class DouyinPlatform {
       await this.following.pauseRoom(webRid);
     }
     if (!this.core.entries.has(webRid) && ['stop', 'remove'].includes(action)) return;
-    switch (action) {
-      case 'start': await this.core.startRoom(key); break;
-      case 'stop': await this.core.stopRoom(key); break;
-      case 'auto': await this.core.setAuto(key, input.enabled); break;
-      case 'remove': await this.core.removeRoom(key, input.confirmed); break;
+    await controlRoom(this.core, key, action, input);
+  }
+
+  describeFollowing(history) { return this.following.describeTargets(history); }
+
+  async handleFollowRequest({p,req,res}) {
+    const match = p.match(/^\/api\/follow-users\/(\d{1,20})\/(history|enable|remove)$/);
+    if (match?.[2] === 'history' && req.method === 'GET') {
+      const uid = match[1];
+      if (!this.following.targets.has(uid)) return json(res, {error:'跟随用户不存在。'}, 404);
+      return json(res, {history:this.following.histories([uid]).get(uid) || []});
     }
+    if (req.method !== 'POST') return false;
+    if (p === '/api/follow-users') return json(res, await this.following.add((await body(req)).url));
+    if (!match || match[2] === 'history') return false;
+    const input = await body(req);
+    if (match[2] === 'enable') await this.following.enable(match[1], input.enabled);
+    else await this.following.remove(match[1], input.confirmed);
+    return json(res, {following:this.followingSnapshot});
   }
 
   setChatRateLimit(value) { this.core.chat.setRateLimit(value); }
-  prepareExit() { return this.following.close(); }
-  stopForExit() { return this.core.stopForExit(); }
+  async stopForExit() {
+    try { await this.following.close(); }
+    finally { await this.core.stopForExit(); }
+  }
   pauseIdle() { return this.core.pauseIdle(); }
   resume() { this.core.resume(); }
 
   async close() {
-    await this.following.close();
-    await this.core.close();
+    try { await this.following.close(); }
+    finally { await this.core.close(); }
   }
 
   async applySavedCredentials() {

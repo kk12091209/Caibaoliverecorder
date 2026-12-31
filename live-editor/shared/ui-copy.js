@@ -3,6 +3,24 @@
 // Only display copy belongs here: never use these values as persisted IDs,
 // directory names, API parameters, or error-classification rules.
 // Dynamic service errors and user-authored content remain unchanged.
+const cacheMissText = Object.freeze({
+  empty:'没有可用的预处理片段',
+  selection:'录制时未选择预处理片段',
+  paused:'录制时已暂停预处理',
+  protected:'录制时触发负载保护',
+  space:'预处理空间不足',
+  profile:'画面设置或编码配置已变化',
+  layout:'弹幕、礼物或画面布局已变化',
+  source:'原片或索引已变化',
+  range:'缓存未覆盖本次导出区间',
+  boundary:'分片时间范围不匹配',
+  integrity:'缓存文件未通过校验',
+  unavailable:'录制期间未能完成缓存核验',
+  incompatible:'分片不兼容，已重新编码',
+  fallback:'已切换到常规导出',
+});
+export const cacheMissLabel=code=>typeof code==='string'&&Object.hasOwn(cacheMissText,code)?cacheMissText[code]:'';
+
 export const ui = Object.freeze({
   clipMarkers: Object.freeze({
     标记点: '标记点',
@@ -624,6 +642,10 @@ export const ui = Object.freeze({
   }),
   recorderStatus: Object.freeze({
     平台服务: '平台服务',
+    启动失败: '录制服务启动失败，请稍后重试。',
+    规则同步未启动: '录制规则同步未能启动，请稍后重试。',
+    未识别链接: '未识别到支持的直播或主播链接，请检查分享内容。',
+    未知平台: '直播间所属平台不可用。',
     直播间: '直播间',
     视频录制: '视频',
     弹幕采集: '弹幕',
@@ -737,9 +759,6 @@ export const ui = Object.freeze({
     摄像头尺寸摘要: (size) => " · 大小 " + size + "%",
     录制服务部分就绪: "部分录制服务就绪",
     录制服务就绪: "录制服务就绪",
-    B站正在恢复抖音就绪: "B站正在恢复 · 抖音就绪",
-    B站连接中抖音就绪: "B站连接中 · 抖音就绪",
-    B站服务就绪: "B站服务就绪",
     录制服务未连接: "录制服务未连接",
     打码昵称匹配提示: "按打码昵称首尾近似匹配，结果可能包含其他用户。",
     同名用户提示: "缺少完整 UID，按昵称匹配，结果可能包含同名用户。",
@@ -997,11 +1016,14 @@ export const ui = Object.freeze({
     纯净版纯净版: "纯净版：",
     重试保存: "重试保存",
     更换保存位置更换保存位置: "更换保存位置…",
-    本次导出详情: ({elapsedMs,cacheRatio,cleanCopy,renderedSeconds,assistedSeconds,video,audio,cleanSeconds,cleanCause}) => {
+    本次导出详情: ({elapsedMs,cacheRatio,cacheMiss,cleanCopy,renderedSeconds,assistedSeconds,video,audio,cleanSeconds,cleanCause}) => {
       const seconds=Math.max(1,Math.round(elapsedMs/1000));
       const duration=elapsedMs<1000?'不到 1 秒':seconds>=60?Math.floor(seconds/60)+' 分 '+(seconds%60)+' 秒':seconds+' 秒';
       const text=[(elapsedMs<1000?'本次用时':'本次用时 ')+duration];
-      if(cacheRatio===0)text.push('未复用弹幕缓存');
+      if(cacheRatio===0){
+        const reason=cacheMissLabel(cacheMiss);
+        text.push(reason?'未复用弹幕缓存（'+reason+'）':'未复用弹幕缓存');
+      }
       else if(cacheRatio===1)text.push('弹幕画面全部复用');
       else if(cacheRatio>0&&cacheRatio<1&&renderedSeconds>0){
         const percent=Math.max(.01,Math.min(99.99,Math.round(cacheRatio*10000)/100));

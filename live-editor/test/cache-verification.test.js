@@ -91,3 +91,44 @@ test('bad clocks still miss a single block, while thermal and writer pressure on
   assert.equal(verificationRate({...sample(),cpuUsage:.98}),null);
   assert.equal(verificationRate({...sample(),sampledAt:1}).readRate,6);
 });
+
+test('zero reuse explains verified misses without exposing raw settings, exceptions or cached input as a hit',()=>{
+  const job={id:'sample',mode:'dual',encoder:'h264_amf'};
+  const metrics=(cacheAudit,extra={})=>exportMetrics(job,{controller:new AbortController(),started:10,stages:{},
+    platform:'douyin',duration:60,output:{reused:0,rendered:60},cacheAudit,...extra},200);
+  for(const [audit,code] of [
+    [{inventory:0,missing:60},'empty'],[{inventory:60,profile:60},'profile'],
+    [{inventory:60,layout:30,missing:15},'layout'],[{inventory:60,source:60},'source'],
+    [{inventory:60,digestMismatch:40,legacyFailed:20},'integrity'],
+    [{inventory:60,boundary:60},'boundary'],[{inventory:60,unavailable:60},'unavailable'],
+  ]){
+    const result=metrics({...audit,'private-user':42});
+    assert.equal(result.metrics.cacheMiss,code);
+    assert.equal(result.metrics.cacheRatio,0);
+    assert.equal(result.metrics.platform,'douyin');
+    assert.match(result.summary,/平台 抖音/);
+    assert.match(result.summary,/未复用原因/);
+    assert.doesNotMatch(JSON.stringify(result),/private-user/);
+  }
+  assert.equal(metrics({inventory:0},{emptyLiveReason:'protected'}).metrics.cacheMiss,'protected');
+  assert.equal(metrics({inventory:60,profile:60},{emptyLiveReason:'protected'}).metrics.cacheMiss,'profile');
+  assert.equal(metrics({inventory:60,missing:30},{incompatibleBlocks:true}).metrics.cacheMiss,'incompatible');
+  assert.equal(metrics({inventory:60,profile:30},{output:{reused:30,rendered:30}}).metrics.cacheMiss,undefined);
+  assert.equal(metrics({inventory:0},{failed:true}).metrics.cacheMiss,undefined);
+  assert.doesNotMatch(JSON.stringify(metrics({inventory:0},{emptyLiveReason:'private-user',platform:'private-user'})),/private-user/);
+});
+
+test('short cached intervals with a changed profile are distinguished from absent files',async()=>{
+  const {op,media,plan,pipeline}=fixture();
+  media.renderCache.acquire=async()=>null;
+  const spec={sessionId:'session',sourceId:source.id,startMs:0,endMs:60000,profileHash:'requested'};
+  const audit={};
+  const minute={...part,endMs:60000,to:60};
+  await acquireForExport(pipeline,plan,minute,spec,audit);
+  assert.equal(audit.profile,60);
+  for(const item of media.renderCache.entries.values())item.spec.profileHash='requested';
+  await acquireForExport(pipeline,plan,minute,spec,audit);
+  assert.equal(audit.boundary,60);
+  assert.equal(audit.missing,undefined);
+  assert.equal(op.cacheWaits,undefined);
+});

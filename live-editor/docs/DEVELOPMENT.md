@@ -31,7 +31,8 @@
 | --- | --- | --- |
 | 服务装配与生命周期 | `server/index.js`、`app-lifecycle.js` | 装配依赖与关闭顺序，不继续塞入平台协议、媒体算法或大段路由业务 |
 | HTTP 接口 | `system-routes.js`、`settings-routes.js`、`material-routes.js`、`http-response.js` | 保留认证、状态码、错误结构、取消和请求生命周期；前端不绕过统一 API 层 |
-| 多平台协调 | `multi-platform-recorder.js`、`recorder-platform.js`、`bilibili-platform.js`、`douyin-platform.js`、`xiaohongshu-platform.js` | 共同操作由协调器分发，平台专用协议与状态留在适配器内部 |
+| 多平台协调 | `multi-platform-recorder.js`、`recording-engines.js`、`platform-lifecycle.js`、`recorder-platform.js` | 共同操作由协调器分发，平台专用协议与状态留在各自的 `*-platform.js` 适配器内部 |
+| 录制分段与旧配置 | `recording-sessions.js`、`recording-origins.js`、`bilibili-events.js`、`bilibili-config.js` | 共同时间基准、封口与来源读取保持兼容。外部核心的通知翻译和配置迁移由 B 站模块完成 |
 | 状态事实与展示 | `app-activity.js`、`workbench-snapshot.js`、`src/state-sync.js` | UI 展示事实，不用文案反推业务状态；阻止旧请求覆盖新选择 |
 | 界面编排 | `src/App.vue`、`src/use-*.js`、`src/components/` | 页面负责组合，播放器、打点、设置、导出等状态归各自模块管理 |
 | 可见文案 | `shared/ui-copy.js` | 常规文案整理只改值，键名与函数参数保持稳定；新增文案应集中管理，接口错误码不充当可见文案 |
@@ -109,6 +110,12 @@
 
 新默认值只用于未配置项。已明确保存的用户值应保留；“曾采用默认值”与“用户主动保存了同一个数值”不能混为一谈。不得因为字段为空或新平台上线就覆盖既有录制开关、导出路径、样式或容量提醒。
 
+#### 核心配置与版本往返
+
+- 新旧版本在独立数据目录中按“旧版建立 → 新版打开与导出 → 旧版重开”验证。检查三平台的身份、自动录制和手动停止、已过期凭据、历史弹幕与剪辑、导出设置、原片和已完成输出。只读校验来源代码和程序清单，不复制个人凭据作为测试输入。
+- 旧核心配置先备份并校验。测试中断、磁盘或权限失败、备份损坏、房间或选项遗漏、并发修改、未知版本。不能把旧配置中的明文登录和外部回调带入新运行环境。启动另一个写入者前重新确认进程归属。
+- 验证桌面核心、完整 CLI、安装回退和发布清单的兼容关系。源码包必须包含转换入口。核心文件数量、展开后体积和压缩下载量分别记录。
+
 ## 5. 录制连续性、故障隔离与恢复
 
 - 分别管理视频写入、弹幕采集、索引、预览、手动导出、后台预处理和诊断。一个子任务失败只影响必要的范围。
@@ -142,6 +149,25 @@
 
 对实际 CLI 执行[离线故障回放](../../test/recovery-replay/verify.py)时，传入 `--cli`、`--ffmpeg`、`--ffprobe` 和新的 `--output` 目录。脚本生成有声测试视频，通过本机回环模拟线路，核对输出包、顺序和相对源流的音画时差。macOS 构建检查和 Windows 安装包验证沿用这个入口。
 
+### 5.2 切换 B 站底层引擎的验收
+
+独立进程是 0.5.2 测试版的默认写入者。兼容核心用于迁移和历史行为对照。验证时使用隔离目录，记录 Git 版本、引擎、Node、FFmpeg、系统、输入摘要、帧率、关键帧间隔和故障时间。不同时间的真实直播不能替代同源对照。保留失败记录，分开报告冷启动、录中处理、停止后导出和进程实际退出。
+
+1. 在没有旧运行库的 Windows 和 Mac 环境启动独立进程。验证错误密钥、无效进程信息、热重启接管、子进程退出、用户停止与迟到请求。一个目录只允许一个写入者。原进程未确认停止时，禁止更新器把该目录当成空闲。核对录制规则与磁盘满凭据，文件头写出但首批媒体写入失败时不能触发自动投稿。
+2. 使用 `node --test test/bili-capture-*.test.js` 和原平台契约用例。覆盖音频参数晚于首个 IDR、同一批数据有两套编码参数、音视频时间戳回绕、单轨落后、真实缺口、无进展的备线、HLS 的 TS 和 fMP4、用户中途停录、低磁盘空间、备用线路再次断开。校验每个分段能单独解码。
+3. [回放工具](../../test/recovery-replay/verify.py) 原有 `--cli` 参数继续验证兼容核心。独立进程用 `--capture` 指定 Node 可执行文件，增加 `--all` 执行全部故障场景。两种模式均传入 `--ffmpeg`、`--ffprobe`、全新的 `--output`。做 A/B 对照时用 [run.py](../../test/recovery-replay/run.py) 的 `--source` 指向同一文件，按场景分别审计，记录上游未提供的包和写入器额外丢失的包。
+4. 设置 `CAIBO_VERIFY_NEW_CLOCK=1`，在工作台目录执行 `node scripts/replay-bili-outage.mjs --capture <新目录>`。兼容核心使用该脚本注明的本机模拟版本。确认标记帧、断流弹幕留档、短时突发、心跳失败、重新认证、礼物和留言撤回。日志及报告不得出现登录凭据。
+5. [长录对照](../../test/recovery-replay/soak.mjs) 使用 `node ../test/recovery-replay/soak.mjs <新目录> <秒数> [仅回环测试核心]`。范围 10 至 3600 秒，省略测试核心时只测独立版。记录原片音视频摘要、内存采样、写入字节、预处理与复用秒数、导出时间、双版本解码结果。遇到预处理停止时核对写盘、索引、主线程延迟与发送端调度情况，保留保护门槛。
+6. 正式发布前，在两端实际账号和不同配置设备复测长录、多房间、弱网、登录续期、低磁盘空间、自动导出和投稿去重。投稿使用本地模拟回执。区分托管 Windows、实际消费级设备、模拟源和在播账号。保留兼容源码、开发开关和 0.5.1 正式版回退包。测试通道的结论单独记录，不能代替正式版验收。
+
+#### 独立包迁移与回退
+
+- 从空目录构建，运行目录不得含 `runtime/recorder`、旧核心或自包含 .NET 运行库。让应用包自带 Node 执行 `scripts/verify-capture-package.mjs <组件目录>`，故意传入过期环境变量，验证 V1、V2 原件、V3 结果、三平台启动、同一写入者接管与安全退出。再用实际桌面入口核对进程路径和父进程。
+- 区分旧 HTTP 核心的鉴权和新进程的本机握手。覆盖旧进程在探测与首个请求之间退出、重复或冲突配置、房间号别名、工作台被强制回收、独立写入者阻止卸载。复查正常结束日志和非主动退出重连。
+- Windows 分别测试全量和增量替换。新程序、写入模块和清单核验成功后才能清理明确列出的旧文件。修改、占用、链接、清单缺失或未知文件必须留下。空目录及第二次独立升级不得要求旧目录存在。验证遇锁回滚和旧录像重新打开。
+- Mac 比对 ZIP、DMG 和新旧升级结果，核验应用签名、Node 权限、修复包版本、渠道和构建号。单独验证本地查房及开播消息触发，合盖供电条件另记。修复失败保留旧应用及数据。
+- 两端签名前复核原生报告的 `recorderEngine`、`packagedCapture` 和同一源码提交，检查完整包、补丁、损坏回退、重启及默认关闭测试通道的客户端选择。测试发布前后记录正式清单和下载目录摘要。
+
 ## 6. 平台接入与外部接口变化
 
 ### 6.1 统一能力与平台差异
@@ -149,6 +175,16 @@
 新增平台先在适配器中定义链接识别、身份核验、开播/连线查询、录像来源、弹幕与礼物、凭据应用、停止和关闭能力。明确支持、暂不支持和状态未知的能力，不把未实现接口返回空成功。
 
 B 站、抖音、小红书分别验证。小红书当前本地接入公开 H5 视频、Cookie 后台网页会话、RWP 弹幕及稳定 UID 新场次监控，真实账号弹幕和连续跨场次仍待验收，见 [PLATFORMS.md](PLATFORMS.md)。平台适配器存在不等于全部能力已验收。
+
+#### 三平台运行隔离
+
+Windows 和 macOS 共用监控协调器。原先数字房间查询、添加主播都依赖 B 站的关闭信号，启动异常也可能被记在 B 站名下。调整协调器时按以下场景验收，不迁移旧库或更改录像、弹幕、导出与投稿关联。
+
+- 分别让一个平台启动慢、启动失败、离线重连或登录失效。其余平台仍可按链接添加和录制。状态按平台归属，服务就绪、账号有效、正在采集分别判断。
+- 对同一数字房间号并行查询。查无此房、超时、平台单独关闭、应用退出要分别测试。查询不完整时保留已确认候选，等用户选择，不能自动转到另一个平台。
+- 退出确认前保留监控意图。确认后取消未完成的查询和添加，迟到的结果不能写回。一个平台收尾失败也要等待其余平台收尾并报告失败。空闲退出被拒绝时恢复已暂停的监控。编辑器重启与明确退出分别验证录制核心的归属。
+- 本地受控测试与两端真实直播验收分别记录。检查监控定时器、会话、录制文件及独立核心进程，不能用模拟网络代替真机结论。
+- 替换任一引擎后，用相同事件顺序验证每个平台的重复或缺失通知、迟到和乱序、切段、断流重连、弹幕时间位置、磁盘满与重启。覆盖已知文件的重复通知和此前从未登记的旧文件在重连后首次出现两种情况。新库没有旧跟随表时也能列出其他平台的录像。旧通知不能让手动停录的房间重新激活，或给未确认的文件授予清理和自动投稿资格。
 
 ### 6.2 输入、身份与名单核验
 
@@ -348,12 +384,16 @@ npm run build
 定向排查可先执行相应测试，例如在 `live-editor/` 下：
 
 ```sh
+node --test --test-concurrency=2 test/recording-engine-contract.test.js test/recorder-runtime-layout.test.js test/core-config-upgrade.test.js test/recorder-upgrade-compatibility.test.js
+node --test --test-concurrency=2 test/platform-isolation.test.js test/room-lookup.test.js test/numeric-room-api.test.js test/recorder-status.test.js test/idle-monitor-resume.test.js test/desktop-exit.test.js
 node --test test/source-metadata-compatibility.test.js test/material-preview-compatibility.test.js
 node --test test/douyin-linkmic-roster.test.js test/douyin-user-discovery.test.js test/douyin-user-follow.test.js
 node --test --test-concurrency=2 test/export-compatibility.test.js test/automatic-publication-pipeline.test.js test/auto-post.test.js test/quick-publish.test.js test/bilibili-publisher.test.js
 ```
 
-Windows 使用已准备的 Node、FFmpeg、FFprobe、录制核心和相应环境变量运行共用测试，并执行既有 Windows 构建/安装验证流程。不要在 Windows 直接照抄 macOS 的 shell 环境脚本。
+Windows 使用已准备的 Node、FFmpeg、FFprobe 和相应环境变量运行共用测试，并执行既有 Windows 构建/安装验证流程。不要在 Windows 直接照抄 macOS 的 shell 环境脚本。
+
+设置 `CAIBO_CORE_SMOKE=1` 和 `RECORDER_PATH` 可加入历史核心的真实启动与退出测试。内置配置转换测试总是执行。要复现新旧版往返，另将 `CAIBO_PREVIOUS_EDITOR` 指向已核验的旧版工作台代码副本，保留同级 `shared`，将 `CAIBO_PREVIOUS_RECORDER` 指向对应核心副本。测试使用临时数据库和模拟凭据。三种来源分别在旧版生成原片、弹幕和缓存，由新版导出双版本并解码，再用旧版核对已完成任务和成片摘要。未传旧版路径时只覆盖同版与模拟旧设置。
 
 当前 `npm run lint` 只检查配置中的模块范围，不能称为全仓库静态审计。Node 测试、.NET 核心测试、原生桌面壳测试和浏览器交互测试也分别记录。
 
@@ -439,6 +479,15 @@ node --test --test-concurrency=2 test/live-recording-health.test.js test/live-lo
 | 诊断 | 官网测试版回收日志须能区分缓存清单覆盖、校验后候选、成片最终复用、摘要恢复、历史解码恢复、未命中类别和补存秒数。分别看首次升级和第二次导出。禁止记录用户文本、文件路径和原始摘要。若清单覆盖超过九成但最终复用为零，必须解释并复现后再评估转正 |
 
 日常回归运行 `node --test test/render-cache-recovery.test.js test/render-cache.test.js test/clean-tracks.test.js test/job-deletion.test.js`。发布验收另在两端执行真实安装升级与同目录冷启动，不能用这一组模块测试代替。
+
+#### 抖音布局变化和零复用诊断
+
+1. 用同一份有弹幕、声音和独立摄像头画面的视频，先以旧版准备两段各 30 秒的缓存，关闭工作台。让摄像头布局只在第 61.5 至 63.5 秒生效。新版本重启后按 60 秒规划整场双文件导出。65 秒样本应复用 60 秒、重画 5 秒。再让布局覆盖第 28.5 至 29.5 秒，第一块必须重画，第二块仍能复用。逐帧解码纯净版与弹幕版，核对摄像头出现前、切换中、消失后的画面和音轨。
+2. 另验旧版已保存整场摄像头设置、手动与自动导出、录制中第一条布局迟到及样式修改。仅在实际渲染区间没有摄像头时，才允许从匹配条件中去除摄像头样式，其他配置保持一致。仍要核对来源内容、分段边界、编码配置、弹幕和其他画面、文件身份及完整性。候选清单和历史命中数不能代替最终复用量。
+3. 用相同退出状态每秒轮询十小时，再从已满的历史日志文件重启。重复状态不挤占日志，退出意图或客户端数量变化可见。日志仍受 512 KiB 上限约束，优先保留预处理、导出摘要和近期记录。零复用需区分没有缓存、负载保护、配置或画面变化、来源或文件校验、分片回退。原因未知就保持通用提示。不根据平台名猜测原因，不输出房主资料、弹幕原文、凭据或地址。
+4. Windows 首先在干净检出目录中核验大小写共享、DPAPI、目录权限、源码包、NTFS 锁与旧库升级六项，核对真实执行数和跳过数。临时目录本身可以先规范化，不得改写测试用的来源别名或放宽删除保护。再加载项目开发环境跑集成测试。
+
+相关测试见 [抖音跨版本导出](../test/douyin-cache-reuse.test.js)、[录中缓存](../test/live-render-plan.test.js)、[核验归因](../test/cache-verification.test.js) 和 [诊断日志](../test/diagnostics.test.js)。跨版本测试使用第 12 节所述的 `CAIBO_PREVIOUS_EDITOR`。
 
 #### 导出核验中途开始另一场录制
 

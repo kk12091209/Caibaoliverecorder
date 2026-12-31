@@ -1,3 +1,5 @@
+import {FLV_HEADER,retime,writeTimestamp} from './flv-clock.js';
+export {FLV_HEADER,retime} from './flv-clock.js';
 import { liveRangeReader } from './original-index.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -5,9 +7,6 @@ import { acquireReader, checkedFile, fingerprint, originalTags, isMedia, isCodec
 import { codecHeaderSignature, readSealedChunk, verifyDirectKeyframes, metadataOnlyChange, verifiedDirectChunks } from './source-range-identity.js';
 import { timestamp, RecordingClock } from './flv-clock.js';
 
-export const FLV_HEADER = Buffer.from([70,76,86,1,5,0,0,0,9,0,0,0,0]);
-function writeTimestamp(tag, ms) { const value = Math.max(0, Math.round(ms)) >>> 0; tag.writeUIntBE(value & 0xffffff, 4, 3); tag[7] = value >>> 24; }
-export function retime(tag, ms) { const b = Buffer.from(tag); writeTimestamp(b, ms); return b; }
 const STREAM_BATCH_BYTES = 256 * 1024;
 
 function videoData(b) { return b[0] === 9 && b.length > 16 && b[12] === 1; }

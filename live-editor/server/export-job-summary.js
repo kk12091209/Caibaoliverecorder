@@ -1,3 +1,4 @@
+import {cacheMissLabel} from '../shared/ui-copy.js';
 import {exportedJobFile} from './output-names.js';
 
 export const exportJobListColumns = 'jobs.id,jobs.session,jobs.created,jobs.status,jobs.progress,jobs.file,jobs.error,jobs.mode,jobs.rowid AS seq';
@@ -44,7 +45,8 @@ function detailsFrom(id, data) {
             WHEN json_extract(document,'$.performance.cleanReason') LIKE '%连麦标注%' THEN '需要绘制连麦标注'
             WHEN json_extract(document,'$.performance.cleanReason') LIKE '%摄像头%' THEN '需要调整摄像头布局'
             WHEN json_extract(document,'$.performance.cleanReason') LIKE '%关键帧%' THEN '首帧与关键帧未对齐'
-          END) END,
+          END,
+          substr(json_extract(document,'$.performance.cacheMiss'),1,24)) END,
       'outputRoot', document -> '$.outputRoot'
     ) END FROM (
       WITH parsed AS MATERIALIZED (
@@ -61,7 +63,7 @@ export function installExportJobSummaries(db) {
   // payloads again. Old summaries remain valid and gain timing on their next write.
   const legacy=db.prepare(`SELECT 1 FROM sqlite_master WHERE type='trigger'
     AND name IN ('export_job_summary_insert','export_job_summary_update')
-    AND instr(sql,'$.performance.cleanWindowMiss')=0 LIMIT 1`).get();
+    AND instr(sql,'$.performance.cacheMiss')=0 LIMIT 1`).get();
   if(legacy)db.exec('DROP TRIGGER IF EXISTS export_job_summary_insert; DROP TRIGGER IF EXISTS export_job_summary_update;');
   // A covering index also avoids reading overflow pages of the large data
   // column just to reach small fields near the end of the original row.
@@ -108,6 +110,7 @@ export function jobSummaries(store, rows) {
     const completed=job.status==='done'&&Array.isArray(timing)&&Number.isFinite(timing[0])&&timing[0]>=0;
     return {
       ...job,...(completed?{timing:{elapsedMs:timing[0],cacheRatio:Number.isFinite(timing[1])?timing[1]:null,cleanCopy:timing[2]===1,
+        ...(timing[1]===0&&cacheMissLabel(timing[11])?{cacheMiss:timing[11]}:{}),
         ...(Number.isFinite(timing[3])&&timing[3]>0?{renderedSeconds:timing[3]}:{}),
         ...(['encode','partial','copy','none'].includes(timing[5])?{video:timing[5]}:{}),
         ...(['encode','copy','none'].includes(timing[6])?{audio:timing[6]}:{}),

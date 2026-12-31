@@ -38,11 +38,12 @@ test('Mac startup retry reports progress, recovers late backends, and limits own
     await fs.writeFile(path.join(editor, 'server/index.js'), '// test fixture');
     await fs.writeFile(path.join(editor, 'dist/index.html'), '<div id="app"></div><script src="/assets/app.js"></script>');
     await fs.writeFile(path.join(editor, 'dist/assets/app.js'), '// fixture');
-    for (const name of ['node/node', 'recorder/BililiveRecorder.Cli', 'ffmpeg/ffmpeg', 'ffmpeg/ffprobe']) { const file = path.join(root, 'resources/runtime', name); await fs.mkdir(path.dirname(file), { recursive: true }); await fs.copyFile('/usr/bin/true', file); }
-    for (const name of ['BililiveRecorder.Cli.dll', 'BililiveRecorder.Core.dll', 'BililiveRecorder.Cli.deps.json', 'BililiveRecorder.Cli.runtimeconfig.json', 'libhostfxr.dylib', 'libcoreclr.dylib']) await fs.writeFile(path.join(root, 'resources/runtime/recorder', name), 'fixture');
+    for (const name of ['node/node', 'ffmpeg/ffmpeg', 'ffmpeg/ffprobe']) { const file = path.join(root, 'resources/runtime', name); await fs.mkdir(path.dirname(file), { recursive: true }); await fs.copyFile('/usr/bin/true', file); }
+    const workerFiles=['server/bili-capture-client.js','server/bili-capture-worker.js','server/bilibili-legacy-config.js'];
+    for (const file of workerFiles) await fs.writeFile(path.join(editor,file),'// fixture');
     await fs.writeFile(path.join(data, 'existing-recording.flv'), 'existing recording');
     const hash = createHash('sha256');
-    for (const name of ['package.json', 'server/index.js']) hash.update(name + '\n').update(await fs.readFile(path.join(editor, name))).update('\0');
+    for (const name of ['package.json', ...workerFiles, 'server/index.js']) hash.update(name + '\n').update(await fs.readFile(path.join(editor, name))).update('\0');
     endpoint.build = hash.digest('hex');
     await fs.writeFile(path.join(data, 'desktop-service.json'), JSON.stringify(endpoint));
     const appSource = fileURLToPath(new URL('../desktop-macos/App.swift', import.meta.url));

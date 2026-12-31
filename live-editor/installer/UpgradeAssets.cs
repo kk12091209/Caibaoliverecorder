@@ -20,6 +20,17 @@ internal static class UpgradeAssets
     private static readonly StringComparer Names = StringComparer.OrdinalIgnoreCase;
 
     private const string Engine = "程序组件/runtime/recorder/";
+    // Pinned for old release receipts and verified before retiring any DLL.
+    private const string HostName = "BililiveRecorder.Cli";
+    private const string Server = "程序组件/live-editor/server/";
+    private const string Worker = Server + "bili-capture-worker.js";
+    private static readonly string[] RequiredCapture = {
+        "程序组件/runtime/node/node.exe", "程序组件/live-editor/package.json", Server+"index.js",
+        Worker, Server+"bili-capture-client.js", Server+"bili-capture-host.js",
+        Server+"bili-capture-channel.js", Server+"bilibili-legacy-config.js"
+    };
+    private static readonly string[] LegacyCapture = new[] { HostName + ".exe", HostName + ".deps.json",
+        HostName + ".dll", "BililiveRecorder.Core.dll", "BililiveRecorder.Flv.dll" }.Select(n=>Engine+n).ToArray();
     private static readonly HashSet<string> RetiredDlls = ReadRetiredDlls();
 
     // Only exact paths embedded in this installer are eligible. The previous
@@ -27,12 +38,15 @@ internal static class UpgradeAssets
     private static HashSet<string> ReadRetiredDlls()
     {
         var files = new HashSet<string>(Names);
-        using (var reader = new StreamReader(typeof(UpgradeAssets).Assembly.GetManifestResourceStream("RetiredRecorderDlls")))
+        foreach (var resource in new[] { "RetiredRecorderDlls", "RetiredRecorderRuntime" })
+        using (var reader = new StreamReader(typeof(UpgradeAssets).Assembly.GetManifestResourceStream(resource)))
         {
             string name;
             while ((name = reader.ReadLine()) != null)
             {
-                if (!Regex.IsMatch(name, @"^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.dll\z"))
+                if (!Regex.IsMatch(name, @"^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.dll\z") &&
+                    name != HostName+".exe" && name != HostName+".deps.json" &&
+                    name != HostName+".runtimeconfig.json" && name != "createdump.exe")
                     throw new InvalidDataException("Unexpected recorder file");
                 files.Add(Engine + name);
             }
@@ -181,12 +195,21 @@ internal static class UpgradeAssets
             return current;
         }
     }
-    private static void Capture(string root,string plan)
+    // Capture and apply pin the same directory when present. Its absence
+    // is expected on clean installs and subsequent independent upgrades.
+    private static bool PinLegacy(string root,List<SafeFileHandle> pins)
+    {
+        var directory=Path.GetFullPath(Path.Combine(root,"程序组件","runtime","recorder"));
+        if (!Directory.Exists(directory)) return false;
+        PinParents(directory,pins);
+        return true;
+    }
+    private static void Capture(string root,string plan,bool legacy)
     {
         var old=Entries(ReadJson(Path.Combine(root,ManifestPath)));
         var vite=ReadJson(Path.Combine(root,Prefix+"asset-manifest.json"),old[Prefix+"asset-manifest.json"].sha256);
         var candidates=new List<Captured>();
-        foreach (var entry in KnownAssets(old,vite).Concat(old.Values.Where(e => RetiredDlls.Contains(e.path))))
+        foreach (var entry in KnownAssets(old,vite).Concat(old.Values.Where(e => legacy && RetiredDlls.Contains(e.path))))
         {
             try
             {
@@ -198,7 +221,7 @@ internal static class UpgradeAssets
         using (var stream=new FileStream(plan,FileMode.CreateNew,FileAccess.Write,FileShare.None))
             new DataContractJsonSerializer(typeof(List<Captured>)).WriteObject(stream,candidates);
     }
-    private static void Apply(string root,string plan,string planHash,string releaseHash)
+    private static void Apply(string root,string plan,string planHash,string releaseHash,bool legacy,List<SafeFileHandle> pins)
     {
         // Keep the newly installed UI and its manifest stable during retirement.
         var reads=new List<FileStream>();
@@ -216,12 +239,19 @@ internal static class UpgradeAssets
                 reads.Add(stream);
                 if (stream.Length!=row.bytes || !Names.Equals(Digest(stream),row.sha256)) throw new InvalidDataException("Incomplete installed UI");
             }
-            // Do not retire dependencies until the new executable, its dependency
-            // graph and the managed assemblies match the embedded release manifest.
-            foreach (var name in new[] { "BililiveRecorder.Cli.exe", "BililiveRecorder.Cli.deps.json",
-                "BililiveRecorder.Cli.dll", "BililiveRecorder.Core.dll", "BililiveRecorder.Flv.dll" })
+            // Verify the new writer before retiring any prior asset, and
+            // hold its files open until cleanup finishes. The same helper
+            // also handles an authentic pre-migration upgrade/rollback.
+            var required=next.ContainsKey(Worker) ? RequiredCapture : LegacyCapture;
+            if (required==RequiredCapture)
             {
-                var row=next[Engine+name];
+                PinParents(Path.Combine(root,"程序组件","runtime","node"),pins);
+                PinParents(Path.Combine(root,"程序组件","live-editor","server"),pins);
+            }
+            else if (!legacy) throw new InvalidDataException("Legacy recorder missing");
+            foreach (var name in required)
+            {
+                var row=next[name];
                 var stream=new FileStream(OpenFile(Path.Combine(root,row.path)),FileAccess.Read);
                 reads.Add(stream);
                 if (stream.Length!=row.bytes || !Names.Equals(Digest(stream),row.sha256))
@@ -231,6 +261,7 @@ internal static class UpgradeAssets
             long removedBytes=0;
             foreach (var item in Decode<List<Captured>>(ReadJson(plan,planHash)))
             {
+                if (!legacy && RetiredDlls.Contains(item.entry.path)) continue;
                 if (next.ContainsKey(item.entry.path) || String.IsNullOrEmpty(item.identity)) continue;
                 try
                 {
@@ -247,7 +278,8 @@ internal static class UpgradeAssets
     private static void VerifyRelease(string root, string expected)
     {
         var rows=Entries(ReadJson(Path.Combine(root,ManifestPath),expected));
-        if (!rows.ContainsKey("录播机.exe") || !rows.ContainsKey(Engine+"BililiveRecorder.Cli.dll"))
+        var required=rows.ContainsKey(Worker) ? RequiredCapture : LegacyCapture;
+        if (!rows.ContainsKey("录播机.exe") || !required.All(rows.ContainsKey))
             throw new InvalidDataException("Incomplete recorder manifest");
         var pins=new List<SafeFileHandle>();
         var checkedParents=new HashSet<string>(Names);
@@ -412,7 +444,6 @@ internal static class UpgradeAssets
             if (args.Length<3) return 2;
             string root=Path.GetFullPath(args[1]);
             PinParents(Path.GetFullPath(Path.Combine(root,Prefix,"assets")),pins);
-            PinParents(Path.GetFullPath(Path.Combine(root,"程序组件","runtime","recorder")),pins);
             if (args[0]=="prepare" && args.Length==5)
             {
                 VerifyRelease(root,args[3]);
@@ -426,8 +457,8 @@ internal static class UpgradeAssets
                 Console.WriteLine("DELTA_BASE_RESTORED");
             }
             else if (args[0]=="verify" && args.Length==4) VerifyRelease(root,args[3]);
-            else if (args[0]=="capture" && args.Length==3) Capture(root,args[2]);
-            else if (args[0]=="apply" && args.Length==5) Apply(root,args[2],args[3],args[4]);
+            else if (args[0]=="capture" && args.Length==3) Capture(root,args[2],PinLegacy(root,pins));
+            else if (args[0]=="apply" && args.Length==5) Apply(root,args[2],args[3],args[4],PinLegacy(root,pins),pins);
             else return 2;
             return 0;
         }

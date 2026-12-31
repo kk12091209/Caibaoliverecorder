@@ -88,7 +88,9 @@ def verify_bundle(app, files, entitlements):
         entry = files[name]
         require(path.stat().st_size == entry["bytes"] and sha256(path) == entry["sha256"], name)
     subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], check=True)
-    for binary in ("node/node", "recorder/BililiveRecorder.Cli"):
+    require(not (app / "Contents/Resources/runtime/recorder").exists(), "Unexpected legacy recorder runtime")
+    require("Contents/Resources/live-editor/server/bili-capture-worker.js" in actual, "Capture process missing")
+    for binary in ("node/node",):
         raw = subprocess.check_output(["/usr/bin/codesign", "-d", "--entitlements", ":-",
                                        app / "Contents/Resources/runtime" / binary])
         require(plistlib.loads(raw) == entitlements, f"Runtime entitlements differ: {binary}")
@@ -114,6 +116,7 @@ def verify_beta_power_test(app):
 def release_report(repo, output, qa):
     revision = revision_of(repo)
     info = read_json(repo / "live-editor/package.json")
+    require(info["recorderRuntime"]["engine"] == "caibo", "Unexpected recording engine")
     version, build = info["version"], info["buildRevision"]
     manifest = read_json(output / "manifest.json")
     require((manifest["version"], manifest["buildRevision"], manifest["architecture"]) == (version, build, "arm64"),
@@ -152,22 +155,27 @@ def release_report(repo, output, qa):
                                          "shared/recording-policy.mjs"], cwd=repo).decode().split("\0")
         for name in filter(None, names):
             require((resources / name).read_bytes() == (repo / name).read_bytes(), f"Packaged source differs: {name}")
-        cli = resources / "runtime/recorder/BililiveRecorder.Cli"
-        core_version = subprocess.check_output([cli, "--version"], cwd=stage, text=True,
-                                              env={**os.environ, "BILILIVERECORDER_DISABLE_FILE_LOG": "1"})
-        require(revision in core_version, "Packaged recorder belongs to a different commit")
+        # Verify the signed worker using the archive's own Node, including
+        # migration from both historical formats and editor reattachment.
+        bundled_node = resources / "runtime/node/node"
+        with (qa / "config-upgrade.log").open("x", encoding="utf-8") as log:
+            for args in (["--test", "test/core-config-upgrade.test.js", "test/bili-capture-process.test.js"],
+                         ["scripts/verify-capture-package.mjs", resources]):
+                subprocess.run([bundled_node, *args], cwd=repo / "live-editor", check=True,
+                               stdout=log, stderr=subprocess.STDOUT)
         native = check_window(app, stage, qa)
     require(revision_of(repo) == revision and receipts() == assets, "Candidate changed while being tested")
     checks = dict.fromkeys(("dmgManifest", "zipManifest", "signatureVerification", "runtimeEntitlements",
                             "packagedSourceAudit", "nativeWindowStartupShutdown"), "passed")
+    checks["packagedCapture"] = "passed"
     if beta:
         checks["betaPowerTestBundle"] = "passed"
     write_report(qa / "macos-native-window.json", native)
     write_report(qa / "macos-archives.json", {"bundleFiles": len(files), "assets": assets,
                  **{key: checks[key] for key in ("dmgManifest", "zipManifest", "signatureVerification", "runtimeEntitlements")}})
-    write_report(qa / "macos-source-audit.json", {"gitCommit": revision, "cliVersion": core_version.strip(),
+    write_report(qa / "macos-source-audit.json", {"gitCommit": revision, "recorderEngine": "caibo", "packagedCapture": "passed",
                  "signedManifestFilesVerified": len(files), "sourceFilesVerified": len(names)-1})
-    return {"version": version, "buildRevision": build, "buildId": f"{version}-r{build}",
+    return {"version": version, "recorderEngine": "caibo", "buildRevision": build, "buildId": f"{version}-r{build}",
             "applicationSourceRevision": revision, "releaseRevision": revision, "architecture": "arm64",
             "signing": manifest["signing"], "notarized": manifest["notarized"], **tests, "localChecks": checks, "assets": assets}
 

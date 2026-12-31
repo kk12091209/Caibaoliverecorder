@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
 import {assertChatSlot, closeChatClients} from './xiaohongshu-chat-clients.js';
 import {readBoundedResponse} from './douyin-room.js';
-import {parsePlatformJson} from './linkmic-sei.js';
+import {parsePlatformJson} from './platform-http.js';
 import {XHS_USER_AGENT} from './xiaohongshu-room.js';
 
 // The public mobile viewer polls this bounded interaction feed. It does not

@@ -143,7 +143,7 @@ internal sealed class BackendService : IDisposable
         if (version is not null && new Version(version.FileMajorPart, version.FileMinorPart, version.FileBuildPart, version.FilePrivatePart) >= new Version(0, 1, 1, 0)) return false;
         // Older desktop builds cannot receive the shutdown event. Never launch
         // them with an unknown command-line switch or replace their live files.
-        var paths = new[] { executable, Path.Combine(root, "程序组件", "runtime", "node", "node.exe"), Path.Combine(root, "程序组件", "runtime", "recorder", "BililiveRecorder.Cli.exe") };
+        var paths = new[] { executable, Path.Combine(root, "程序组件", "runtime", "node", "node.exe"), RuntimeDependencies.RecorderPath(root) };
         foreach (var process in Process.GetProcesses())
         {
             using (process)
@@ -161,7 +161,7 @@ internal sealed class BackendService : IDisposable
     {
         var paths = new[] {
             Path.Combine(root, "程序组件", "runtime", "node", "node.exe"),
-            Path.Combine(root, "程序组件", "runtime", "recorder", "BililiveRecorder.Cli.exe"),
+            RuntimeDependencies.RecorderPath(root),
             Path.Combine(root, "程序组件", "runtime", "ffmpeg", "ffmpeg.exe"),
             Path.Combine(root, "程序组件", "runtime", "ffmpeg", "ffprobe.exe")
         };
@@ -262,7 +262,11 @@ internal sealed class BackendService : IDisposable
         start.EnvironmentVariables["EDITOR_PORT"] = "0"; start.EnvironmentVariables["RECORDER_PORT"] = "0";
         start.EnvironmentVariables["EDITOR_DESKTOP_MANAGED"] = "1";
         start.EnvironmentVariables["CAIBO_WIN_POWER_HELPER"] = typeof(BackendService).Assembly.Location;
-        start.EnvironmentVariables["RECORDER_PATH"] = RuntimeDependencies.Resolve(root, "recorder", "BililiveRecorder.Cli.exe", "RECORDER_PATH", "录制核心");
+        foreach (var script in new[] { "bili-capture-worker.js", "bili-capture-client.js", "bilibili-legacy-config.js" })
+            if (!File.Exists(Path.Combine(app, "server", script)))
+                throw new IOException("录制组件缺失，请重新安装或完整解压程序包。" + script);
+        start.EnvironmentVariables.Remove("RECORDER_PATH");
+        start.EnvironmentVariables.Remove("CAIBO_BILIBILI_ENGINE");
         start.EnvironmentVariables["FFMPEG_PATH"] = RuntimeDependencies.Resolve(root, "ffmpeg", "ffmpeg.exe", "FFMPEG_PATH", "FFmpeg");
         start.EnvironmentVariables["FFPROBE_PATH"] = RuntimeDependencies.Resolve(root, "ffmpeg", "ffprobe.exe", "FFPROBE_PATH", "FFprobe");
         start.EnvironmentVariables["TEMP"] = temporary; start.EnvironmentVariables["TMP"] = temporary;

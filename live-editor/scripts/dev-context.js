@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveProjectRoot, resolveRuntimeTool } from '../server/runtime-paths.js';
+import { desktopEngine } from '../server/recorder-runtime.js';
+import { resolveProjectRoot, resolveRuntimeTool, recordingRuntime } from '../server/runtime-paths.js';
 
 export const appRoot=path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const samePath=(a,b)=>path.resolve(a).toLowerCase()===path.resolve(b).toLowerCase();
@@ -17,10 +18,15 @@ export function developmentContext(env=process.env,source=appRoot) {
       throw new Error(name+' 必须使用独立开发端口（1024–65535，不能为 17860/17861）。');
     return value;
   };
-  const editorPort=port('DEV_EDITOR_PORT',17960),recorderPort=port('DEV_RECORDER_PORT',17961),uiPort=port('DEV_UI_PORT',17962);
+  const bilibiliEngine=env.CAIBO_BILIBILI_ENGINE||desktopEngine;
+  if (!['legacy','caibo'].includes(bilibiliEngine)) throw Error('CAIBO_BILIBILI_ENGINE 只能选择 legacy 或 caibo。');
+  const editorPort=port('DEV_EDITOR_PORT',17960),uiPort=port('DEV_UI_PORT',17962);
+  const recorderPort=bilibiliEngine==='caibo'?0:port('DEV_RECORDER_PORT',17961);
   if(new Set([editorPort,recorderPort,uiPort]).size!==3)throw new Error('开发服务、录制核心和界面端口不能重复。');
-  return {appRoot:source,runtimeRoot,projectRoot,data,port:editorPort,recorderPort,uiPort,origin:'http://127.0.0.1:'+editorPort,noRecorder:env.DEV_NO_RECORDER==='1'};
+  return {appRoot:source,runtimeRoot,projectRoot,data,port:editorPort,bilibiliEngine,recorderPort,uiPort,origin:'http://127.0.0.1:'+editorPort,noRecorder:env.DEV_NO_RECORDER==='1'};
 }
 export function developmentTool(context,kind,env=process.env) {
+  if (kind==='recorder' && context.bilibiliEngine==='caibo')
+    return recordingRuntime(context.runtimeRoot,context).executable;
   return resolveRuntimeTool(context.runtimeRoot,kind,{env:{...env,EDITOR_PROJECT_ROOT:''}});
 }

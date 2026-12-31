@@ -7,7 +7,9 @@ import { Store } from '../server/store.js';
 import {writeRecordedChunk,writeRecordedSource} from './helpers/recorded-source.js';
 import {SessionDeletion} from '../server/session-deletion.js';
 
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'bili-delete-test-'));
+// A Windows runner may expose TEMP via its short name. Resolve the test
+// root only, leaving every alias and junction under test untouched.
+const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'bili-delete-test-')));
 const stores = [];
 async function write(file, contents = 'preserved data') { await fs.mkdir(path.dirname(file), { recursive: true }); await fs.writeFile(file, contents); return file; }
 async function missing(file) { await assert.rejects(fs.access(file), error => error.code === 'ENOENT'); }

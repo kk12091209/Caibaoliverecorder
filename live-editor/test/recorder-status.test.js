@@ -1,8 +1,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {recorderStatusDetails} from '../src/recorder-status.js';
+import {recorderStatusDetails, recorderServiceLabel, recorderWarning} from '../src/recorder-status.js';
+import {ui} from '../shared/ui-copy.js';
+import {platformLabel} from '../shared/platforms.js';
 const online={biliOnline:true,douyinOnline:true};
 const details=(rooms,recorder=online,connected=true,anchors=[])=>recorderStatusDetails(recorder,rooms,connected,anchors);
+
+test('三平台在线状态的八种组合都按实际来源显示，局部失联不污染其他平台',()=>{
+  const ids=['bilibili','douyin','xiaohongshu'];
+  for(let bits=0;bits<8;bits++){
+    const platforms=Object.fromEntries(ids.map((id,i)=>{
+      const online=!!(bits & 1<<i);
+      return [id,{online,error:online?'':'启动失败'}];
+    }));
+    const recorder={online:bits!==0,platforms};
+    assert.equal(recorderServiceLabel(recorder),bits===7?ui.workbench.录制服务就绪:
+      bits===0?ui.workbench.录制服务未连接:ui.workbench.录制服务部分就绪);
+    const warning=recorderWarning(recorder);
+    for(const row of details([],recorder)){
+      assert.equal(row.failed,!platforms[row.platform].online);
+      assert.equal(warning.includes(platformLabel(row.platform)),row.failed);
+    }
+  }
+});
 
 test('平台只有服务就绪或未连接，空平台只给一条短提示',()=>{
  const rows=details([]);assert.deepEqual(rows.map(row=>row.status),['服务就绪','服务就绪']);

@@ -272,9 +272,26 @@ test('自有源断网或超时时通过有同等签名校验的 GitHub 检查更
   }
 });
 test('自有源安装包失败、无进展或哈希错误后，备用源仍下载同版本同哈希文件', async t => {
+  // Only the primary is stalled. Advance its actual idle timer explicitly
+  // so a slow fsync on the runner never times out the healthy second source.
+  t.mock.timers.enable({apis:['setTimeout']});
   for (const mode of ['offline', 'timeout', 'corrupt']) {
-    const f = await fixture(t); f.modes.download = mode; await download(f);
-    assert.equal(f.updates.status, 'ready');
+    const f = await fixture(t);
+    f.modes.download = mode;
+    let stalled;
+    const fetcher=f.updates.fetcher;
+    f.updates.fetcher=(url,options)=>{
+      const pending=fetcher(url,options);
+      if (mode==='timeout' && url.startsWith('https://download.caibao.media/')) {
+        stalled=options.signal;
+        assert.equal(stalled.aborted,false);
+        queueMicrotask(()=>t.mock.timers.tick(f.updates.idleMs));
+      }
+      return pending;
+    };
+    await download(f);
+    if (mode==='timeout') assert.equal(stalled?.aborted,true);
+    assert.equal(f.updates.status, 'ready',mode+' '+f.updates.error);
     assert.ok(f.calls.at(-1).endsWith('/v0.2.3/BiliLiveEditor-0.2.3-win-x64-setup.exe'));
     assert.deepEqual(await fs.readFile(await f.updates.installPath()), f.payloads.get(packageName('0.2.3', 'win32-x64')));
     assert.deepEqual(await fs.readdir(f.updates.root), [f.updates.candidate.name]);

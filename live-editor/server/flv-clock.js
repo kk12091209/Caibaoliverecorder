@@ -20,3 +20,6 @@ export class RecordingClock {
   }
 }
 
+export const FLV_HEADER = Buffer.from([70,76,86,1,5,0,0,0,9,0,0,0,0]);
+export function writeTimestamp(tag, ms) { const value = Math.max(0, Math.round(ms)) >>> 0; tag.writeUIntBE(value & 0xffffff, 4, 3); tag[7] = value >>> 24; }
+export function retime(tag, ms) { const b = Buffer.from(tag); writeTimestamp(b, ms); return b; }

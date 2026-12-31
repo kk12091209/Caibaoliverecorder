@@ -22,6 +22,7 @@ import { BackgroundPreparation } from './background-preparation.js';
 import {validCacheWarningGiB,validCacheWarningThreshold,acknowledgeCacheWarning} from './preparation-cache-warning.js';
 import {validCacheWarningGB,cacheWarningInGiB} from '../shared/cache-warning-units.js';
 import {ui} from '../shared/ui-copy.js';
+import {platformLabel} from '../shared/platforms.js';
 import { LiveRecordingHealth } from './live-recording-health.js';
 import { LivePreparationPolicy } from './live-preparation-policy.js';
 import { liveSystemResources } from './live-system-resources.js';
@@ -32,8 +33,7 @@ import { WaveformService } from './waveform.js';
 import { DensityService } from './density.js';
 import { MultiPlatformRecorder } from './multi-platform-recorder.js';
 import { RecordingPolicy } from './recording-policy.js';
-import { serveBilibiliHls } from './bilibili-hls-bridge.js';
-import { resolveRuntimeTool, resolveProjectRoot } from './runtime-paths.js';
+import { resolveRuntimeTool, resolveProjectRoot, recordingRuntime } from './runtime-paths.js';
 import { ServiceRuntime } from './service-runtime.js';
 import { DesktopExit } from './desktop-exit.js';
 import { Updates, buildIdentity } from './updates.js';
@@ -70,7 +70,7 @@ async function createManagedApp(options,runtime) {
   const projectRoot=resolveProjectRoot(appRoot,options.projectRoot??process.env.EDITOR_PROJECT_ROOT);
   const ffmpeg=resolveRuntimeTool(projectRoot,'ffmpeg',{override:options.ffmpeg});
   const ffprobe=resolveRuntimeTool(projectRoot,'ffprobe',{override:options.ffprobe});
-  const executable=options.noRecorder?'':resolveRuntimeTool(projectRoot,'recorder',{override:options.recorder,required:false});
+  const engine=recordingRuntime(projectRoot,options);
   await runtime.startup('打开素材数据库');
   const store=await openRecoveredStore(root,diagnostics);
   if(options.readCleanupVolume)store.readCleanupVolume=options.readCleanupVolume;
@@ -88,7 +88,7 @@ async function createManagedApp(options,runtime) {
     channel:()=>store.setting('update-beta-enabled')===true?'beta':'stable', ...options.recordingPolicyOptions,
   }) : undefined;
   if(policy)await policy.restore();
-  const recorder=new MultiPlatformRecorder(store,{credentials,executable,ffmpeg,port:Number(options.recorderPort??process.env.RECORDER_PORT??0),editorPort:port,douyin:options.douyin,xiaohongshu:options.xiaohongshu,douyinFollow:options.douyinFollow,bilibiliResolver:options.bilibiliResolver,policy});
+  const recorder=new MultiPlatformRecorder(store,{engineFactories:options.engineFactories,...engine,credentials,ffmpeg,editorPort:port,douyin:options.douyin,xiaohongshu:options.xiaohongshu,douyinFollow:options.douyinFollow,bilibiliResolver:options.bilibiliResolver,policy});
   const lotteries=new LotteryRecorder(store,options.lotteryOptions);
   const cookieValidation=new PlatformCookieValidation(credentials,recorder.platforms,{diagnostics});
   const credentialSnapshot=()=>({...credentials.snapshot(),checks:Object.fromEntries(COOKIE_PLATFORMS.map(platform=>[platform,cookieValidation.status(platform)])),bilibiliCore:{...recorder.bilibili.credentialStatus}});
@@ -218,21 +218,19 @@ async function createManagedApp(options,runtime) {
           {level:res.statusCode>=400?'警告':'信息',important:materialAction});
       });
       if(req.headers.origin && req.headers.origin!==`http://${host}`){json(res,{error:'不允许跨站请求。'},403);return;}
-      if(p==='/internal/recorder-hls'){
-        return await serveBilibiliHls(req,res,{
-          token:recorder.bilibili.webhookSecret, ffmpeg, diagnostics,
-          // An authenticated core can still go live during Mac update
-          // verification. DesktopExit performs the final busy check.
-          stopping:closing||runtime.stopping||(autoUpdate.applying&&process.platform!=='darwin'),
-          shutdownSignal:recorder.bilibili.shutdown.signal,
-        });
-      }
-      if(p!=='/internal/desktop'&&p!=='/internal/recorder-event'&&!requireLocalAccess(req,res,runtime))return;
+      if(p.startsWith('/internal/recorder-') && await recorder.handleNativeRequest(request,{
+        ffmpeg, diagnostics,
+        // Mac update verification still allows a core to go live. DesktopExit
+        // checks for new work again before accepting the update.
+        stopping:closing||runtime.stopping||(autoUpdate.applying&&process.platform!=='darwin'),
+      }))return;
+      if(p!=='/internal/desktop'&&!requireLocalAccess(req,res,runtime))return;
       if(p==='/internal/desktop'){
         if(!runtime.authorized(req))return json(res,{error:'无效的桌面连接。'},403);
         const mac=process.platform==='darwin'&&runtime.managed;
         const bilibili=recorder.bilibili;
-        const closedLid=()=>bilibili.standby.snapshot(bilibili.rooms,bilibili.online&&!bilibili.quitting&&!closing&&!runtime.stopping);
+        const closedLid=()=>bilibili.standbyStatus?.(!closing&&!runtime.stopping) ??
+          {online:false, eligible:0, active:0, listening:0, connecting:0, recordings:[], targets:[]};
         if(req.method==='POST'){
           const input=await body(req);
           if(input.action==='cancelUpdate'){await autoUpdate.cancel();return json(res,runtime.status(activity()));}
@@ -244,14 +242,14 @@ async function createManagedApp(options,runtime) {
             if(mac) {
               if(typeof input.closedLidWatching==='boolean') {
                 const room=typeof input.closedLidRoom==='string'&&/^[1-9][0-9]{0,9}$/.test(input.closedLidRoom)?input.closedLidRoom:'';
-                bilibili.standby.heartbeat(input.closedLidWatching&&!runtime.stopping&&!closing,input.bilibiliRescan,room);
+                bilibili.standbyHeartbeat?.(input.closedLidWatching&&!runtime.stopping&&!closing,input.bilibiliRescan,room);
               }
               return json(res,{...runtime.status(activity()),closeAction:closeAction(),closedLid:closedLid()});
             }
           }
           else if(input.action==='closedLidPreflight'&&mac&&!autoUpdate.applying){
             const status=closedLid();
-            const space=status.eligible>0&&await bilibili.lifecycle.hasRecordingSpace(bilibili.directory);
+            const space=status.eligible>0&&await bilibili.standbySpace?.() === true;
             return json(res,{...runtime.status(activity()),closedLid:{...status,space}});
           }
           else if(input.action==='diagnostic'){if(typeof input.message!=='string'||input.message.length>3000)throw new Error('运行记录无效。');diagnostics.record('桌面',input.message,{level:input.warning===true?'警告':'信息'});}
@@ -264,7 +262,7 @@ async function createManagedApp(options,runtime) {
         return json(res,{...runtime.status(activity()),closeAction:closeAction()});
       }
       if(store.recovery.recovering&&req.method==='POST'&&p.startsWith('/api/')&&!['/api/folders/open'].includes(p))return json(res,{error:'正在恢复上次任务，请稍候；原始素材已保留。'},503);
-      if((runtime.stopping||autoUpdate.applying)&&req.method==='POST'&&p!=='/internal/recorder-event')return json(res,{error:'后台正在安全切换，请稍后再试。'},503);
+      if((runtime.stopping||autoUpdate.applying)&&req.method==='POST')return json(res,{error:'后台正在安全切换，请稍后再试。'},503);
       if(await handleSystemRoutes(request,{updates,credentials,recorder,cookieValidation,credentialSnapshot}))return;
       if((match=/^\/api\/danmaku-font\/([a-f0-9]{64})$/.exec(p))&&req.method==='GET')return await sendFile(req,res,await media.fonts.file({id:match[1]}));
       if((p==='/api/danmaku-font'||p==='/api/danmaku-font/draft')&&req.method==='POST'){
@@ -281,17 +279,7 @@ async function createManagedApp(options,runtime) {
       }
       if(p==='/api/state'&&req.method==='GET')return json(res,snapshot(url.searchParams.get('view')==='summary'));
       if(p==='/api/events'&&req.method==='GET')return workbenchEvents.subscribe(res,url.searchParams.get('view')==='summary',url.searchParams.get('sessions')==='rows');
-      const followHistory=p.match(/^\/api\/follow-users\/(\d{1,20})\/history$/);
-      if(followHistory&&req.method==='GET') {
-        const uid=followHistory[1];
-        if(!recorder.douyin.following.targets.has(uid))return json(res,{error:'跟随用户不存在。'},404);
-        return json(res,{history:recorder.douyin.following.histories([uid]).get(uid)||[]});
-      }
-      if(p==='/internal/recorder-event'&&req.method==='POST'){
-        if(url.searchParams.get('token')!==recorder.bilibili.webhookSecret)return json(res,{error:'无效事件来源。'},403);
-        await recorder.bilibili.event(await body(req));return json(res,{ok:true});
-      }
-      if(p==='/api/follow-users'&&req.method==='POST')return json(res,await recorder.douyin.following.add((await body(req)).url));
+      if(p.startsWith('/api/follow-users') && await recorder.douyin.handleFollowRequest?.(request))return;
       if(p==='/api/anchors'&&req.method==='POST')return json(res,await recorder.addAnchor(await body(req)));
       if(p==='/api/bilibili-publication-categories'&&req.method==='GET'){
         return json(res,{categories:await publisher.categories()});
@@ -314,8 +302,6 @@ async function createManagedApp(options,runtime) {
         if(anchorAction[2]==='remove')autoPost.remove(anchorAction[1]);
         return json(res,{anchors:recorder.anchors});
       }
-      const followAction=p.match(/^\/api\/follow-users\/(\d{1,20})\/(enable|remove)$/);
-      if(followAction&&req.method==='POST'){const input=await body(req);if(followAction[2]==='enable')await recorder.douyin.following.enable(followAction[1],input.enabled);else await recorder.douyin.following.remove(followAction[1],input.confirmed);return json(res,{following:recorder.douyin.followingSnapshot});}
       if(p==='/api/rooms'&&req.method==='POST'){
         const input=await body(req),result=await recorder.addRoom(input);diagnostics.record('用户操作',`添加监控；平台 ${result?.platform||'bilibili'}；房间 ${result?.roomId||result?.webRid||'见房间状态'}；自动录制=${input.autoRecord!==false}`);return json(res,result);
       }
@@ -397,7 +383,7 @@ async function createManagedApp(options,runtime) {
   try {
     await runtime.startup('连接本地界面服务');
     port=await listenLocal(server,port);
-    port=server.address().port;recorder.bilibili.editorPort=port;
+    port=server.address().port;recorder.bindService(port);
     await runtime.publish(port);
     await runtime.startup('本地界面服务已就绪',{ready:true});
   } catch(error) {return failStartup(error,server);}
@@ -420,8 +406,10 @@ async function createManagedApp(options,runtime) {
     if(closing)return;
     const current=activity();if(!runtime.shouldStop(current))return;
     runtime.stopping=true;
-    diagnostics.record('后台退出判定',JSON.stringify({reason:runtime.pending?'收到 '+runtime.pending+' 请求':'无后台任务且桌面心跳已失效',
-      busy:current.busy,background:current.background,clients:runtime.liveClients()}),{important:true});
+    // A deferred exit is checked every second while monitoring continues.
+    // Report state changes only, without changing the actual shutdown checks.
+    diagnostics.observe('shutdown',JSON.stringify({reason:runtime.pending?'收到 '+runtime.pending+' 请求':'无后台任务且桌面心跳已失效',
+      busy:current.busy,background:current.background,clients:runtime.liveClients()}),'信息',{component:'后台退出判定',important:true});
     void(async()=>{
       if(runtime.pending!=='restart'&&!options.noRecorder&&!await recorder.stopIdle()){runtime.stopping=false;return;}
       await app.close();
@@ -448,8 +436,13 @@ async function createManagedApp(options,runtime) {
       diagnostics.record('Cookie 校验','暂时未能刷新弹幕登录状态，将在后续检查时重试。',{level:'警告'});
     });
     try{
-      diagnostics.rooms(recorder.rooms,{biliOnline:recorder.bilibili.online});
-      diagnostics.observe('core',`B站核心：${recorder.bilibili.online?'已连接':recorder.bilibili.error||'正在连接'}`,recorder.bilibili.online?'信息':'警告');
+      const platforms=recorder.platformStates();
+      diagnostics.rooms(recorder.rooms,{biliOnline:platforms.bilibili.online});
+      for(const [id,status] of Object.entries(platforms)){
+        const label=id==='bilibili'?'B站核心':platformLabel(id)+'录制服务';
+        const message=status.online?'已连接':status.error||(status.starting?'正在连接':'未连接');
+        diagnostics.observe('core:'+id,label+'：'+message,status.online?'信息':'警告');
+      }
       diagnostics.observe('activity',`后台工作：${activity().reason||'空闲'}`);
       for(const source of store.all('SELECT id,error,closed FROM sources ORDER BY rowid DESC LIMIT 16'))if(source.error)diagnostics.observe('source:'+source.id,`素材 ${source.id} 错误：${source.error}`,'错误');
       for(const job of store.all('SELECT id,status,error FROM jobs ORDER BY rowid DESC LIMIT 32'))diagnostics.observe('job:'+job.id,`导出 ${job.id}：${job.status}${job.error?'；'+job.error:''}`,job.error?'错误':'信息');
@@ -459,7 +452,7 @@ async function createManagedApp(options,runtime) {
     }catch(error){diagnostics.record('运行检查',error,{level:'错误'});}
   };
   const diagnosticTimer=setInterval(diagnosticPoll,30000);diagnosticPoll();
-  if(!options.noRecorder){void recorder.start().catch(e=>{recorder.bilibili.error=e.message;});}
+  if(!options.noRecorder)void recorder.start().catch(error=>diagnostics.record('录制服务启动',error,{level:'错误'}));
   const close=closeAppWith({
     beginClosing:()=>{closing=true;cookieValidation.close();}, autoPost, quickPublish, publisher, timers:[timer,maintenanceTimer,runtimeTimer,diagnosticTimer],
     liveHealth,lotteries,updates,ingestor,media,recorder,linkmic,deletionMaintenance,deletingSessions,

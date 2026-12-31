@@ -6,7 +6,7 @@ Windows 和 Mac 的当前发布版本以 [Releases](https://github.com/kk1209120
 
 0.2.6 新增 B 站 / 抖音连麦名牌及抖音观众语音麦位头像，支持预览与各类导出，说明与支持范围见 [连麦身份显示](docs/LINKMIC.md)。
 
-开发中的 B 站录制恢复保护（尚未发布）：检测文件写入和音视频推进、异常房间重连、空档提示及诊断日志，详见 [录制恢复机制](docs/RECORDING-RECOVERY.md)。这部分需同时更新录制核心与编辑服务，仅更新页面无法启用完整保护。
+0.5.2 测试版开始用随包的 Node 独立录制 B 站，抖音和小红书各自维护录制逻辑。详情见[引擎和迁移说明](docs/ARCHITECTURE.md#b-站独立录制进程)。升级前应正常停录。需要切回旧版时也要先确认写入任务已全部退出。
 
 0.2.9：设置中的“录制设置”改为“录制样式”，位于“弹幕样式”下面，点击“调整录制样式”进入独立窗口。保留预览时间戳，并新增所有直播间共用的独立摄像头位置（四角或保留原画面）及大小（主画面宽度的 10%–40%，过高时按比例缩小），默认左下角、24%。识别到明确的独立主画面与摄像头裁剪数据后，预览和新建导出使用相同布局；普通画面保持原样，已烧进主画面的摄像头不能单独移动。原始录像保留，已入队任务使用创建时的样式。B 站 PK／视频连麦补齐默认麦位尺寸与官方布局编号解析，支持范围和验证限制见 [连麦与独立摄像头](docs/LINKMIC.md)。
 
@@ -16,7 +16,7 @@ Windows 和 Mac 的当前发布版本以 [Releases](https://github.com/kk1209120
 
 Windows v0.1.6 包含逐段独立导出，以及 B 站与抖音录制、双平台房间号选择和完整卸载；实际体积见对应 Release 的大小报告。2026-10-01 精简构建参考体积：安装包约 70 MiB、ZIP 约 97 MiB，安装文件约 252 MiB。首次运行另生成少量界面缓存；录像、导出视频、预处理缓存及系统 WebView2 另计。独立 1080p 测试中，桌面与后台进程合计内存约 496 MiB，单路 60 帧弹幕预处理峰值约 732 MiB；多房间、高分辨率和并行导出会增加占用。这是本机测试结果，不是内存上限。
 
-这是基于官方 BililiveRecorder v2.20.0 的本地剪辑工作台。官方 CLI 独立负责自动录制和弹幕采集；新增服务负责录制中的一秒内部素材、连续预览、非破坏性剪辑和导出；正常录完并校验后改为直接读取原片，自动释放重复分片。Windows EXE 使用 WebView2 显示本地界面，视频仍由录制核心直接下载保存，不是录制浏览器画面，不需要上传视频。
+录包机的三个平台分别管理监控与录制。B 站使用本项目定制的 [Caibo.Recorder](../Caibo.Recorder/README.md) 本机进程，保留 BililiveRecorder.Core 和 Flv。抖音与小红书各自解析直播和弹幕，共用工作台内的 FLV 写入器。工作台统一管理录像分段、时间轴、预览、非破坏性剪辑与导出。录制完成并通过校验后，可直接读取原片并释放重复分片。详细边界见[架构说明](docs/ARCHITECTURE.md)。
 
 macOS Apple Silicon v0.2.6 测试版提供 DMG / ZIP，见 [Mac 下载与构建说明](docs/MACOS.md)。下方启动安装步骤针对 Windows；Mac 与 Windows 均支持逐段独立导出。
 
@@ -160,7 +160,7 @@ Windows 桌面版和 Mac 都会检查本机能否编码。没有硬件编码器�
 
 ## 从 Git 仓库准备开发环境
 
-建议使用 Git 克隆并保留历史；录制核心构建使用 GitVersion。
+建议使用 Git 克隆并保留历史。历史核心的兼容测试需要 GitVersion。
 
 ```powershell
 git clone --recurse-submodules https://github.com/kk12091209/Caibaoliverecorder.git caibo
@@ -169,7 +169,7 @@ cd caibo/live-editor
 npm ci
 ```
 
-开发需要 Node.js 24+ 和带 libass / libx264 的 FFmpeg、FFprobe。可把已下载 Release 的“程序组件/runtime”复制到源码根目录的“程序组件/runtime”，或设置 FFMPEG_PATH、FFPROBE_PATH、RECORDER_PATH 指向对应工具。只复制运行时，不要把正式 data 复制进开发环境。默认开发数据和端口独立，见下文“开发和清理”。
+开发需要 Node.js 24+ 和带 libass / libx264 的 FFmpeg、FFprobe。可把已下载 Release 的“程序组件/runtime”复制到源码根目录的“程序组件/runtime”，或设置 FFMPEG_PATH、FFPROBE_PATH 指向对应工具。只复制运行时，不要把正式 data 复制进开发环境。默认开发数据和端口独立，见下文“开发和清理”。
 
 ```powershell
 $env:FFMPEG_PATH = '<FFmpeg完整路径>'
@@ -180,14 +180,10 @@ npm run build
 npm run dev
 ```
 
-桌面开发请使用 [Caibo.sln 和桌面核心](../Caibo.Recorder/README.md)。录制核心默认只还原 Windows x64、macOS x64 和 macOS arm64 的依赖。当前桌面发布目标为 Windows x64 和 macOS arm64。单平台构建时请让 `-r` 和 `-p:RuntimeIdentifiers` 指向同一平台。其他平台仅在显式指定时还原。
-
-构建 Windows 录制核心需要 .NET 8 SDK；从仓库根目录运行：
+Windows 桌面壳需要 .NET SDK 和 WebView2。正常使用工作台或构建独立录制包无需发布旧 .NET 录制程序。历史对照参见[兼容核心](../Caibo.Recorder/README.md)。
 
 ```powershell
 . ./live-editor/scripts/dev-env.ps1
-dotnet publish ./Caibo.Recorder/Caibo.Recorder.csproj -c Release -r win-x64 -p:RuntimeIdentifiers=win-x64 --self-contained true -o ./.tools/public-runtime/recorder
-node live-editor/scripts/verify-desktop-core.mjs ./.tools/public-runtime/recorder win-x64
 ./live-editor/desktop/build.ps1 -DotNet dotnet -OutputDirectory ./.tools/public-desktop
 ```
 
@@ -210,7 +206,7 @@ node live-editor/scripts/verify-desktop-core.mjs ./.tools/public-runtime/recorde
 ## 已验证的边界与当前限制
 
 - 自动化测试覆盖原始 FLV 不在原路径时仍能从内部素材读取视频信息和导出、三种输出模式、勾选状态保存及仅导出勾选片段；还覆盖：跨关键帧的秒级分段重建、完整解码、文件增长与索引恢复、跨原文件导出、切片跨断流空缺拒绝、整场导出跳过未录到的空缺、原片字节一致、弹幕排除与撤销记录、乱序事件、遗漏事件恢复、本机 HTTP 预览与跨站来源限制。
-- 编辑器支持 H.264/AVC、AAC 的 FLV。B 站录制核心保持现有下载逻辑；抖音由独立接入模块直写 FLV/XML，调整 FLV 时间戳以从零定位，压缩画面与声音数据不重新编码。两平台默认匿名使用，也可在 Cookie 管理中自行配置本机登录态；优先选择当前权限下最高兼容画质，实际档位由平台与账号权限决定。
+- 编辑器支持 H.264/AVC、AAC 的 FLV。B 站独立进程负责拉流与断流恢复；抖音由独立接入模块直写 FLV/XML，调整 FLV 时间戳以从零定位，压缩画面与声音数据不重新编码。两平台默认匿名使用，也可在 Cookie 管理中自行配置本机登录态；优先选择当前权限下最高兼容画质，实际档位由平台与账号权限决定。
 - 原始码流不转码；预览和精确剪辑需要 FFmpeg 转码，使用较低进程优先级；预览使用两个编码线程，导出优先实测可用的硬件编码器，失败后整次重做为 CPU 编码，CPU 编码线程按本机核心数留出余量（总计最多六个）。每次预览最多读取 90 秒，播放到末端会继续读取下一窗口，避免暂停时持续下载整场。预览上限 1280 宽，不代表原片分辨率。不承诺端到端一秒延迟，也尚未完成多小时/多房间负载测试。
 - 分段是时间桶，帧和音频包不会被从中间切断，所以边界有包粒度误差；每个片段可能依赖更早关键帧，不能直接单独交给外部播放器。
 - 断流后文件自动加入同一活动会话。存在真实空缺时，预览跳过空缺，片段跨空缺会提示分别选段，整场导出拼接已有内容而不补造缺失画面。编码参数发生变化时的整场导出仍需要更多实流验证；主动删除素材前，原文件会保留。
@@ -236,13 +232,15 @@ npm run build
 npm test
 ```
 
-开发界面运行 `npm run dev`，默认访问 http://127.0.0.1:17962 ，API 和独立录制核心分别使用 17960 / 17961。数据与默认导出均在源码仓库的 `.tools/development-app` 内，开发界面的代理也只连接该开发服务。仅启动 API 可运行 `npm run dev:server`；已有 `dist` 时可访问 17960。
+开发界面运行 `npm run dev`，默认访问 http://127.0.0.1:17962 ，API 默认使用 17960，录制子进程自动分配端口。数据与默认导出均在源码仓库的 `.tools/development-app` 内，开发界面的代理也只连接该开发服务。仅启动 API 可运行 `npm run dev:server`；已有 `dist` 时可访问 17960。
 
-可使用 `DEV_PROJECT_ROOT`、`DEV_EDITOR_PORT`、`DEV_RECORDER_PORT`、`DEV_UI_PORT` 调整独立环境。`DEV_NO_RECORDER=1` 可用于停用录制核心的独立剪辑测试。开发入口忽略正式 `EDITOR_*` 数据/端口设置，拒绝正式端口 17860/17861。`npm run test:dev` 验证隔离规则。原 `npm start` 保留为底层服务入口，沿用 `EDITOR_DATA` 等设置；开发测试应使用 `npm run dev`，不要将 `npm start` 当作隔离入口。
+开发与测试包默认使用 B 站独立录制进程。历史 V1、V2 配置由工作台备份并转换。用开发数据做旧版对照时，正常停录、退出后再显式设置 `CAIBO_BILIBILI_ENGINE=legacy` 和 `RECORDER_PATH`，旧版可使用 `DEV_RECORDER_PORT` 指定端口。参考[原理与边界](docs/ARCHITECTURE.md#b-站独立录制进程)和[验收要求](docs/DEVELOPMENT.md#52-切换-b-站底层引擎的验收)。
+
+可使用 `DEV_PROJECT_ROOT`、`DEV_EDITOR_PORT`、`DEV_UI_PORT` 调整独立环境。`DEV_NO_RECORDER=1` 可用于停用录制核心的独立剪辑测试。开发入口忽略正式 `EDITOR_*` 数据/端口设置，拒绝正式端口 17860/17861。`npm run test:dev` 验证隔离规则。原 `npm start` 保留为底层服务入口，沿用 `EDITOR_DATA` 等设置；开发测试应使用 `npm run dev`，不要将 `npm start` 当作隔离入口。
 
 脚本只给当前 PowerShell 窗口及其后续子进程设置 TEMP/TMP、npm 缓存、NuGet 包和 .NET CLI 目录，全部放在项目根目录的 `.tools` 下；不修改用户级或系统级环境，不移动共享缓存，也不改变已运行软件的数据位置。关闭窗口后这些环境设置失效。从其他源码副本使用时，可显式传入 `-ProjectRoot`。
 
-发布工具下载默认位于 `.tools/release-tools`，打包工作目录默认 `.tools/release-work`，解压验证默认使用 `.tools/release-qa` 下的独立目录；最终分享目录只需复制完成的发布文件。现有 `-Destination`、`-ToolsRoot`、`-OutputRoot` 参数仍可覆盖默认位置。许可证收集按显式 `-NuGetRoot`、当前 `NUGET_PACKAGES`、项目包缓存、已有用户包缓存的顺序只读查找，不会为打包迁移整个共享 NuGet 缓存。
+发布工具下载默认位于 `.tools/release-tools`，打包工作目录默认 `.tools/release-work`，解压验证默认使用 `.tools/release-qa` 下的独立目录；最终分享目录只需复制完成的发布文件。现有 `-Destination`、`-ToolsRoot`、`-OutputRoot` 参数仍可覆盖默认位置。工作台只打包选定的 Node 和媒体工具，历史运行库不进入桌面包。
 
 ## 来源与许可证
 

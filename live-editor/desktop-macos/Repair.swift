@@ -2,6 +2,25 @@ import Foundation
 import CryptoKit
 import Darwin
 
+// A test build and a stable build can have the same marketing version.
+// The signed app carries the channel and revision even if package.json is lost.
+struct RepairBuild: Equatable {
+    let version, channel: String
+    let revision: Int
+    var tag: String { channel == "beta" ? "\(version)-beta.\(revision)" : version }
+    init?(version: String, channel: Any?, revision: Any?) {
+        guard RepairTrust.version(version), !version.contains("-beta."),
+              let channel = channel as? String, ["beta", "stable"].contains(channel),
+              let value = revision as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+              let revision = revision as? Int, (1...99999).contains(revision) else { return nil }
+        self.version = version; self.revision = revision; self.channel = channel
+    }
+    func matches(_ manifest: [String: Any]) -> Bool {
+        RepairBuild(version: manifest["version"] as? String ?? "", channel: manifest["channel"], revision: manifest["revision"]) == self &&
+            manifest["buildId"] as? String == "\(version)-r\(revision)"
+    }
+}
+
 enum RepairTrust {
     static let repository = "kk12091209/Caibaoliverecorder"
     static func version(_ value: String) -> Bool { value.range(of: "^\\d{1,5}\\.\\d{1,5}\\.\\d{1,5}(?:-beta\\.[1-9]\\d{0,4})?$", options: .regularExpression) != nil }
@@ -11,36 +30,39 @@ enum RepairTrust {
         if parts.host == "github.com" { return parts.path.hasPrefix("/" + repository + "/releases/download/") && parts.query == nil }
         return ["release-assets.githubusercontent.com", "objects.githubusercontent.com"].contains(parts.host ?? "")
     }
-    static func asset(_ release: [String: Any], version: String) throws -> (URL, Int64, String) {
-        guard self.version(version), release["tag_name"] as? String == "v" + version,
-              release["draft"] as? Bool == false, release["prerelease"] as? Bool == version.contains("-beta."),
+    static func asset(_ release: [String: Any], version: String, build: RepairBuild? = nil) throws -> (URL, Int64, String) {
+        let tag = build?.tag ?? version
+        guard self.version(version), (build?.version ?? version) == version, release["tag_name"] as? String == "v" + tag,
+              release["draft"] as? Bool == false, release["prerelease"] as? Bool == tag.contains("-beta."),
               let assets = release["assets"] as? [[String: Any]] else { throw problem("官方修复版本信息无效。") }
         let name = "Caibo-\(version)-macos-arm64.dmg", candidates = assets.filter { $0["name"] as? String == name }
         guard candidates.count == 1, let item = candidates.first,
               item["state"] as? String == "uploaded", let address = item["browser_download_url"] as? String,
-              address == "https://github.com/\(repository)/releases/download/v\(version)/\(name)", let url = URL(string: address),
+              address == "https://github.com/\(repository)/releases/download/v\(tag)/\(name)", let url = URL(string: address),
               let number = item["size"] as? NSNumber, number.doubleValue == Double(number.int64Value), number.int64Value > 0, number.int64Value <= 512 * 1024 * 1024,
               let digest = item["digest"] as? String, digest.range(of: "^sha256:[a-f0-9]{64}$", options: .regularExpression) != nil else { throw problem("官方修复包尚未准备完整或缺少校验信息。") }
         return (url, number.int64Value, String(digest.dropFirst(7)))
     }
     static let signingKey = Data(base64Encoded: "ZJ8PF5OHwO+1SzOBBrpeyfSXwK4J5/3jPj+m4r3BRVU=")!
-    static func manifestAsset(_ release: [String: Any], version: String) throws -> (URL, Int64, String) {
+    static func manifestAsset(_ release: [String: Any], version: String, build: RepairBuild? = nil) throws -> (URL, Int64, String) {
+        let tag = build?.tag ?? version
         let name = "caibao-update.json"
         guard let assets = release["assets"] as? [[String: Any]], assets.filter({ $0["name"] as? String == name }).count == 1,
               let item = assets.first(where: { $0["name"] as? String == name }), item["state"] as? String == "uploaded",
               let size = item["size"] as? NSNumber, size.doubleValue == Double(size.int64Value), size.int64Value > 0, size.int64Value <= 131072,
               let digest = item["digest"] as? String, digest.range(of: "^sha256:[a-f0-9]{64}$", options: .regularExpression) != nil,
-              let address = item["browser_download_url"] as? String, address == "https://github.com/\(repository)/releases/download/v\(version)/\(name)", let url = URL(string: address)
+              let address = item["browser_download_url"] as? String, address == "https://github.com/\(repository)/releases/download/v\(tag)/\(name)", let url = URL(string: address)
         else { throw problem("修复包缺少签名清单，请等待官方补齐后重试。") }
         return (url, size.int64Value, String(digest.dropFirst(7)))
     }
-    static func verifyManifest(_ bytes: Data, version: String, size: Int64, hash: String, publicKey: Data = signingKey) throws {
+    static func verifyManifest(_ bytes: Data, version: String, size: Int64, hash: String, publicKey: Data = signingKey, build: RepairBuild? = nil) throws {
         guard bytes.count <= 131072, let envelope = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
               envelope["schema"] as? Int == 1, envelope["keyId"] as? String == "caibao-2026-01",
               let encoded = envelope["data"] as? String, let content = Data(base64Encoded: encoded), content.count <= 65536, content.base64EncodedString() == encoded,
               let signatureText = envelope["signature"] as? String, let signature = Data(base64Encoded: signatureText), signature.count == 64, signature.base64EncodedString() == signatureText,
               try Curve25519.Signing.PublicKey(rawRepresentation: publicKey).isValidSignature(signature, for: content),
               let manifest = try JSONSerialization.jsonObject(with: content) as? [String: Any], manifest["schema"] as? Int == 1, manifest["version"] as? String == version,
+              build?.matches(manifest) ?? true,
               let platforms = manifest["platforms"] as? [String: Any], let item = platforms["darwin-arm64"] as? [String: Any],
               item["name"] as? String == "Caibo-\(version)-macos-arm64.dmg", let length = item["size"] as? NSNumber, length.doubleValue == Double(size), item["sha256"] as? String == hash
         else { throw problem("修复清单签名或内容校验失败，原应用和数据已保留。") }
@@ -72,14 +94,15 @@ final class RepairTransfer: NSObject, URLSessionTaskDelegate, URLSessionDownload
 
 @MainActor final class ComponentRepair {
     let target: URL, data: URL, version: String
+    let build: RepairBuild?
     let progress: (String) -> Void
     let log: (String) -> Void
     let downloader: ((URL, URL, Int64, Int64?) async throws -> Void)?
     let helperExecutable: URL?
     let trustKey: Data
-    init(target: URL, data: URL, version: String, helperExecutable: URL? = nil, trustKey: Data = RepairTrust.signingKey, downloader: ((URL, URL, Int64, Int64?) async throws -> Void)? = nil, progress: @escaping (String) -> Void, log: @escaping (String) -> Void) {
+    init(target: URL, data: URL, version: String, build: RepairBuild? = nil, helperExecutable: URL? = nil, trustKey: Data = RepairTrust.signingKey, downloader: ((URL, URL, Int64, Int64?) async throws -> Void)? = nil, progress: @escaping (String) -> Void, log: @escaping (String) -> Void) {
         self.target = target; self.data = data; self.version = version; self.progress = progress; self.log = log
-        self.trustKey = trustKey
+        self.trustKey = trustKey; self.build = build
         self.helperExecutable = helperExecutable; self.downloader = downloader
     }
     func transfer(_ url: URL, to destination: URL, limit: Int64, expected: Int64? = nil) async throws {
@@ -106,7 +129,7 @@ final class RepairTransfer: NSObject, URLSessionTaskDelegate, URLSessionDownload
               size > 0, size <= limit, expected == nil || size == expected else { throw problem("修复文件下载不完整或来源无效，请稍后重试。") }
         try FileManager.default.moveItem(at: temporary, to: destination)
     }
-    nonisolated static func validateBundle(_ bundle: URL, version: String) throws {
+    nonisolated static func validateBundle(_ bundle: URL, version: String, build: RepairBuild?) throws {
         let info = NSDictionary(contentsOf: bundle.appendingPathComponent("Contents/Info.plist"))
         let releaseVersion = (info?["CaiboReleaseVersion"] as? String) ?? (info?["CFBundleShortVersionString"] as? String)
         guard info?["CFBundleIdentifier"] as? String == "io.github.kk12091209.caibo", releaseVersion == version,
@@ -116,14 +139,20 @@ final class RepairTransfer: NSObject, URLSessionTaskDelegate, URLSessionDownload
         let executable = bundle.appendingPathComponent("Contents/MacOS/CaiboDesktop")
         guard try OwnedProcess.command("/usr/bin/lipo", ["-archs", executable.path]).trimmingCharacters(in: .whitespacesAndNewlines) == "arm64" else { throw problem("修复包不适用于当前芯片。") }
         let resources = bundle.appendingPathComponent("Contents/Resources")
-        let files = ["runtime/node/node", "runtime/ffmpeg/ffmpeg", "runtime/ffmpeg/ffprobe", "runtime/recorder/BililiveRecorder.Cli", "live-editor/server/index.js", "live-editor/dist/index.html"]
+        let files = ["runtime/node/node", "runtime/ffmpeg/ffmpeg", "runtime/ffmpeg/ffprobe", "live-editor/server/index.js", "live-editor/dist/index.html"] + RecorderRuntime.required
         for name in files {
             let file = resources.appendingPathComponent(name)
             guard FileManager.default.isReadableFile(atPath: file.path), OwnedProcess.normalPath(file.resolvingSymlinksInPath().path).hasPrefix(OwnedProcess.normalPath(bundle.path) + "/") else { throw problem("修复包组件不完整。") }
             if name.hasPrefix("runtime/"), !FileManager.default.isExecutableFile(atPath: file.path) { throw problem("修复包组件不可执行。") }
         }
         let package = try JSONSerialization.jsonObject(with: Data(contentsOf: resources.appendingPathComponent("live-editor/package.json"))) as? [String: Any]
-        guard package?["version"] as? String == version else { throw problem("修复包组件版本不匹配。") }
+        guard package?["version"] as? String == version,
+              (package?["recorderRuntime"] as? [String: Any])?["engine"] as? String == "caibo",
+              !FileManager.default.fileExists(atPath: resources.appendingPathComponent("runtime/recorder").path),
+              let build,
+              RepairBuild(version: version, channel: info?["CaiboReleaseChannel"], revision: info?["CaiboBuildRevision"]) == build,
+              RepairBuild(version: version, channel: package?["releaseChannel"], revision: package?["buildRevision"]) == build
+        else { throw problem("修复包组件版本、渠道或构建不匹配。") }
     }
     func stage() async throws -> URL {
         let fm = FileManager.default
@@ -146,14 +175,14 @@ final class RepairTransfer: NSObject, URLSessionTaskDelegate, URLSessionDownload
         }
         progress("正在检查官方修复包"); log("自动修复开始；版本 \(version)；仅替换应用组件，用户数据保留")
         let metadata = root.appendingPathComponent("release.json")
-        try await transfer(URL(string: "https://api.github.com/repos/\(RepairTrust.repository)/releases/tags/v\(version)")!, to: metadata, limit: 1024 * 1024)
+        try await transfer(URL(string: "https://api.github.com/repos/\(RepairTrust.repository)/releases/tags/v\(build?.tag ?? version)")!, to: metadata, limit: 1024 * 1024)
         let release = try JSONSerialization.jsonObject(with: Data(contentsOf: metadata)) as? [String: Any] ?? [:]
-        let (url, size, hash) = try RepairTrust.asset(release, version: version)
-        let (manifestURL, manifestSize, manifestHash) = try RepairTrust.manifestAsset(release, version: version)
+        let (url, size, hash) = try RepairTrust.asset(release, version: version, build: build)
+        let (manifestURL, manifestSize, manifestHash) = try RepairTrust.manifestAsset(release, version: version, build: build)
         let manifestFile = root.appendingPathComponent("signed-update.json")
         try await transfer(manifestURL, to: manifestFile, limit: 131072, expected: manifestSize)
         guard try RepairTrust.digest(manifestFile) == manifestHash else { throw problem("修复清单校验失败。") }
-        try RepairTrust.verifyManifest(Data(contentsOf: manifestFile), version: version, size: size, hash: hash, publicKey: trustKey)
+        try RepairTrust.verifyManifest(Data(contentsOf: manifestFile), version: version, size: size, hash: hash, publicKey: trustKey, build: build)
         let package = root.appendingPathComponent("repair.dmg")
         try await transfer(url, to: package, limit: size, expected: size)
         try Task.checkCancellation(); progress("正在校验修复包")
@@ -163,13 +192,13 @@ final class RepairTransfer: NSObject, URLSessionTaskDelegate, URLSessionDownload
         try await Task.detached { _ = try OwnedProcess.command("/usr/bin/hdiutil", ["attach", "-readonly", "-nobrowse", "-mountpoint", mount.path, package.path]) }.value
         mounted = true
         let source = mount.appendingPathComponent("菜播·录包机.app")
-        try await Task.detached { try Self.validateBundle(source, version: self.version) }.value
+        try await Task.detached { try Self.validateBundle(source, version: self.version, build: self.build) }.value
         progress("正在准备修复并重新启动")
         guard !fm.fileExists(atPath: stage.path) else { throw problem("修复暂存位置异常。") }
         stageCreated = true
         try await Task.detached {
             _ = try OwnedProcess.command("/usr/bin/ditto", ["--norsrc", "--noextattr", source.path, stage.path])
-            try Self.validateBundle(stage, version: self.version)
+            try Self.validateBundle(stage, version: self.version, build: self.build)
             _ = try OwnedProcess.command("/usr/bin/hdiutil", ["detach", mount.path])
         }.value
         mounted = false
@@ -178,7 +207,8 @@ final class RepairTransfer: NSObject, URLSessionTaskDelegate, URLSessionDownload
         try fm.copyItem(at: executable, to: helper)
         let request = root.appendingPathComponent("request.json")
         guard let gui = OwnedProcess.inspect(getpid()) else { throw problem("无法确认当前应用进程。") }
-        let object: [String: Any] = ["schema": 1, "ticket": ticket, "target": target.path, "data": data.path, "stage": stage.path, "version": version, "guiPid": Int(getpid()), "guiIdentity": gui.identity]
+        guard let build else { throw problem("无法核对当前修复包构建。") }
+        let object: [String: Any] = ["schema": 1, "channel": build.channel, "revision": build.revision, "ticket": ticket, "target": target.path, "data": data.path, "stage": stage.path, "version": version, "guiPid": Int(getpid()), "guiIdentity": gui.identity]
         try JSONSerialization.data(withJSONObject: object).write(to: request, options: .atomic)
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: request.path)
         succeeded = true
@@ -200,13 +230,14 @@ final class RepairTransfer: NSObject, URLSessionTaskDelegate, URLSessionDownload
                   let ticket = item["ticket"] as? String, UUID(uuidString: ticket) != nil, root.lastPathComponent == ticket,
                   let targetPath = item["target"] as? String, let dataPath = item["data"] as? String, let stagePath = item["stage"] as? String,
                   let version = item["version"] as? String, RepairTrust.version(version), let pid = item["guiPid"] as? Int32,
+                  let build = RepairBuild(version: version, channel: item["channel"], revision: item["revision"]),
                   let identity = item["guiIdentity"] as? String else { throw problem("修复请求无效。") }
             let destination = URL(fileURLWithPath: targetPath), data = URL(fileURLWithPath: dataPath), candidate = URL(fileURLWithPath: stagePath)
             guard destination.pathExtension == "app", OwnedProcess.samePath(destination.resolvingSymlinksInPath().path, destination.path),
                   root.path == data.appendingPathComponent("repairs/" + ticket).path, OwnedProcess.samePath(root.resolvingSymlinksInPath().path, root.path),
                   candidate.path == destination.deletingLastPathComponent().appendingPathComponent(".Caibo-repair-\(ticket).app").path,
                   OwnedProcess.samePath(candidate.resolvingSymlinksInPath().path, candidate.path), OwnedProcess.normalPath(data.path) != OwnedProcess.normalPath(destination.path), !OwnedProcess.normalPath(data.path).hasPrefix(OwnedProcess.normalPath(destination.path) + "/") else { throw problem("修复安装位置无效。") }
-            try validateBundle(candidate, version: version)
+            try validateBundle(candidate, version: version, build: build)
             target = destination; stage = candidate; backup = URL(fileURLWithPath: candidate.path + ".backup")
             guard !fm.fileExists(atPath: backup!.path) else { throw problem("修复备份位置已存在。") }
             report("ready")
@@ -220,9 +251,9 @@ final class RepairTransfer: NSObject, URLSessionTaskDelegate, URLSessionDownload
             // Do not replace files while any verified installation runtime remains.
             let running = try OwnedProcess.command("/bin/ps", ["-ww", "-axo", "comm="])
             guard !running.components(separatedBy: "\n").contains(where: { OwnedProcess.normalPath($0.trimmingCharacters(in: .whitespaces)).hasPrefix(OwnedProcess.normalPath(destination.appendingPathComponent("Contents/Resources/runtime").path) + "/") }) else { throw problem("后台组件仍在运行，原应用已保留。") }
-            try validateBundle(candidate, version: version)
+            try validateBundle(candidate, version: version, build: build)
             try fm.moveItem(at: destination, to: backup!)
-            do { try fm.moveItem(at: candidate, to: destination); swapped = true; try validateBundle(destination, version: version) }
+            do { try fm.moveItem(at: candidate, to: destination); swapped = true; try validateBundle(destination, version: version, build: build) }
             catch { try? fm.removeItem(at: destination); try fm.moveItem(at: backup!, to: destination); swapped = false; throw error }
             try relaunch(destination); report("done")
             // Retain the previous bundle until the replacement reports UI ready.

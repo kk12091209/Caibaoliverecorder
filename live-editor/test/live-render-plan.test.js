@@ -464,3 +464,39 @@ test('60 fps Mac preparation keeps the quality target and existing sessions reta
   assert.equal(closed.profileHash,old.profileHash);
   assert.equal(closed.blocks[0].endMs,30000);
 });
+
+const douyinLayout = {main:{x:0,y:0,w:.75,h:1},camera:{x:.75,y:0,w:.25,h:.25}};
+test('抖音中途出现独立摄像头，仅改变实际覆盖的缓存块，录中继续前进',async t=>{
+  const f=await fixture(t),id=f.session.id;
+  f.store.setting('douyin-session:'+id,{platform:'douyin',webRid:'42'});
+  const args={live:{tailSeconds:90,blockSeconds:30}};
+  const events=[];
+  f.store.linkmic.cameraEvents=()=>structuredClone(events);
+  const describe=()=>f.renderer.describe(id,f.store.edit(id),null,args);
+  const original=await describe();
+  const spec=(p,n)=>f.renderer.spec(p,p.blocks[n]);
+  const a=await spec(original,0),b=await spec(original,1),c=await spec(original,2);
+  assert.equal((await f.renderer.prepareNext(id,args)).preparedSeconds,30);
+  events.push({source:f.source.id,time:60,end:90,layout:douyinLayout});
+  const changed=await describe();
+  assert.deepEqual(await spec(changed,0),a);
+  assert.deepEqual(await spec(changed,1),b);
+  assert.notDeepEqual(await spec(changed,2),c);
+  assert.equal((await f.renderer.prepareNext(id,args)).preparedSeconds,60);
+  const withCamera=await spec(changed,2);
+  f.store.setting('recording-style',{cameraPosition:'top-right',cameraSize:30});
+  const moved=await describe();
+  assert.deepEqual(await spec(moved,0),a);
+  assert.notDeepEqual(await spec(moved,2),withCamera);
+  assert.equal(f.renders,2);
+});
+
+test('a first late camera layout outside an in-flight block cannot force it to render twice',async t=>{
+  const f=await fixture(t),id=f.session.id;
+  const events=[];
+  f.store.linkmic.cameraEvents=()=>structuredClone(events);
+  f.onRender=()=>{events.push({source:f.source.id,time:180,end:200,layout:douyinLayout});};
+  const initial=await f.renderer.prepareNext(id,{live:{tailSeconds:90,blockSeconds:30}});
+  assert.equal(initial.preparedSeconds,30);
+  assert.equal(f.renders,1);
+});

@@ -1,5 +1,5 @@
 import {createHash, randomUUID} from 'node:crypto';
-import {parsePlatformJson} from './linkmic-sei.js';
+import {parsePlatformJson} from './platform-http.js';
 
 export const XHS_UID = /^[a-f0-9]{24}$/;
 export const XHS_ROOM = /^[1-9]\d{0,19}$/;

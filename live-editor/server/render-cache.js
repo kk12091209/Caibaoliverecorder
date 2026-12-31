@@ -13,6 +13,15 @@ function ownerRunning(pid) {
   if(!Number.isSafeInteger(pid)||pid<=0)return true;
   try{process.kill(pid,0);return true;}catch(failure){return failure.code!=='ESRCH';}
 }
+// 0.5.1 included camera placement in every key once any part of the session
+// had a camera. Only a block proven to have no camera may try that exact old
+// key. Keep the media, layout, encoder, time range and all file checks intact.
+export async function acquirePreparedVideo(cache,plan,spec,options) {
+  const lease=await cache.acquire(spec,options);
+  if(lease || !plan.plainProfileHash || spec.profileHash!==plan.plainProfileHash)return lease;
+  return cache.acquire({...spec,profileHash:plan.profileHash},options);
+}
+
 function normalized(spec) {
   if (!spec || spec.version !== 1 || !ID.test(spec.sessionId || '') || !ID.test(spec.sourceId || '') || !Number.isFinite(spec.startMs) || !Number.isFinite(spec.endMs) || spec.startMs < 0 || spec.endMs <= spec.startMs || spec.endMs > Number.MAX_SAFE_INTEGER) throw error('PREP_SPEC', '预处理缓存描述无效。');
   for (const name of ['sourceFingerprint', 'profileHash', 'assHash']) if (typeof spec[name] !== 'string' || !spec[name].length || spec[name].length > 65536) throw error('PREP_SPEC', '预处理缓存签名无效。');
@@ -305,14 +314,17 @@ export class RenderCache {
   }
   // Fast negative lookups for a growing recording. A positive lookup still
   // requires a fresh source check and a validated lease via acquire().
-  async candidateBlocks(sessionId,profileHash) {
+  async candidateBlocks(sessionId,profileHash,plainProfileHash) {
     this.assertAllowed(sessionId);
     await this.loadSession(sessionId);
     this.assertAllowed(sessionId);
+    // A 30s camera-free block must still split a 60s export minute after
+    // another part of the recording acquires an independent camera.
+    const matches=s=>s.sessionId===sessionId&&(s.profileHash===profileHash||s.profileHash===plainProfileHash);
     const blocks=new Set();
-    for(const {spec:s,deleting} of this.entries.values())if(!deleting&&s.sessionId===sessionId&&s.profileHash===profileHash)
+    for(const {spec:s,deleting} of this.entries.values())if(!deleting&&matches(s))
       blocks.add(s.sourceId+':'+s.startMs+':'+s.endMs);
-    for(const {spec:s} of this.pending.values())if(s.sessionId===sessionId&&s.profileHash===profileHash)
+    for(const {spec:s} of this.pending.values())if(matches(s))
       blocks.add(s.sourceId+':'+s.startMs+':'+s.endMs);
     return blocks;
   }

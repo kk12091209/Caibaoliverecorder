@@ -3,7 +3,7 @@ import {once} from 'node:events';
 import {body, json} from './http-response.js';
 import {openHlsRecording} from './hls-recording.js';
 
-function biliMediaUrl(raw) {
+export function biliMediaUrl(raw) {
   try {
     const url = new URL(raw);
     if (url.protocol !== 'https:' || url.username || url.password || url.port || url.hash) return '';
@@ -11,7 +11,7 @@ function biliMediaUrl(raw) {
   } catch { return ''; }
 }
 
-function biliPlaylistUrl(raw) {
+export function biliPlaylistUrl(raw) {
   const url = biliMediaUrl(raw);
   return url && /\.m3u8$/i.test(new URL(url).pathname) ? url : '';
 }

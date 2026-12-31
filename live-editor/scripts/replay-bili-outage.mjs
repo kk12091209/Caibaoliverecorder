@@ -1,5 +1,6 @@
 // Offline, real CLI + synthetic FLV and WebSocket replay, not a live platform test.
 // Usage: node scripts/replay-bili-outage.mjs <offline-cli> <empty-results-dir> [matching-live-editor-dir]
+// Use --capture in place of <offline-cli> for the isolated Node writer.
 // In a disposable checkout only, replace the WBI URL declaration in HttpApiClient.cs with:
 // var URL = this.ApiHost.StartsWith("http://127.0.0.1:", StringComparison.Ordinal) ?
 //   this.ApiHost + "/x/web-interface/nav" : throw new InvalidOperationException("offline-fixture-loopback-only");
@@ -9,6 +10,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
+import { frame, upgrade } from '../test/helpers/bili-replay-websocket.mjs';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
@@ -20,10 +22,16 @@ import { stopChild } from '../server/child-stop.js';
 
 const [cli, output, editor = fileURLToPath(new URL('../', import.meta.url))] = process.argv.slice(2);
 assert(cli && output, 'Supply an offline fixture CLI and a fresh output directory');
-const binary = await fs.readFile(path.join(path.dirname(cli), 'BililiveRecorder.Core.dll'));
+const capture = cli==='--capture';
+const binary = capture ? Buffer.concat(await Promise.all(
+  (await fs.readdir(path.join(editor,'server'))).filter(name=>name.startsWith('bili-capture-')).sort()
+    .map(name=>fs.readFile(path.join(editor,'server',name))))) :
+  await fs.readFile(path.join(path.dirname(cli), 'BililiveRecorder.Core.dll'));
+if (!capture) {
 assert(binary.includes(Buffer.from('offline-fixture-loopback-only', 'utf16le')) &&
   !binary.includes(Buffer.from('https://api.bilibili.com/x/web-interface/nav', 'utf16le')),
-  'This experiment requires a loopback-only fixture build, never the installed application');
+    'This experiment requires a loopback-only fixture build, never the installed application');
+}
 const load = file => import(pathToFileURL(path.resolve(editor, 'server', file)).href);
 const room = 25034104;
 const hash = data => createHash('sha256').update(data).digest('hex');
@@ -56,49 +64,6 @@ function synthesize() {
   ], { maxBuffer: 12 * 1024 * 1024 });
 }
 
-function frame(action, content) {
-  const payload = Buffer.isBuffer(content) ? content : Buffer.from(JSON.stringify(content));
-  const packet = Buffer.alloc(16 + payload.length);
-  packet.writeUInt32BE(packet.length);
-  packet.writeUInt16BE(16, 4);
-  packet.writeUInt16BE(1, 6);
-  packet.writeUInt32BE(action, 8);
-  packet.writeUInt32BE(1, 12);
-  payload.copy(packet, 16);
-  const header = Buffer.from(packet.length < 126 ? [130, packet.length] : [130, 126, packet.length >> 8, packet.length & 255]);
-  return Buffer.concat([header, packet]);
-}
-
-// Only the short masked join/heartbeat packets of our own fixture client are accepted.
-function upgrade(req, socket, joined) {
-  const accept = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
-  socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
-  let pending = Buffer.alloc(0);
-  socket.on('error', () => {});
-  socket.on('data', chunk => {
-    pending = Buffer.concat([pending, chunk]);
-    while (pending.length >= 2) {
-      const short = pending[1] & 127;
-      if (short === 127 || !(pending[1] & 128)) return socket.destroy();
-      const offset = short === 126 ? 4 : 2;
-      if (pending.length < offset) return;
-      const length = short === 126 ? pending.readUInt16BE(2) : short;
-      if (pending.length < offset + 4 + length) return;
-      const opcode = pending[0] & 15;
-      if (opcode === 8) return socket.destroy();
-      const payload = pending.subarray(offset + 4, offset + 4 + length);
-      for (let i = 0; i < payload.length; i++) payload[i] ^= pending[offset + i % 4];
-      pending = pending.subarray(offset + 4 + length);
-      if (opcode !== 2 || payload.length < 16) continue;
-      const action = payload.readUInt32BE(8);
-      if (action === 7) {
-        socket.write(frame(8, { code: 0 }));
-        joined(socket);
-      } else if (action === 2) socket.write(frame(3, Buffer.alloc(4)));
-    }
-  });
-}
-
 async function recordings(root) {
   const paths = [];
   for (const entry of await fs.readdir(root, {withFileTypes: true})) {
@@ -122,7 +87,7 @@ async function exercise(root, bytes, tags) {
   const dir = path.join(root, 'core');
   await fs.mkdir(dir);
   const videos = [], sockets = new Set(), sent = [], probes = [];
-  let socket, core, started, lost, rejoined, bootstrap = 0, joins = 0;
+  let socket, core, platform, store, started, lost, rejoined, bootstrap = 0, joins = 0;
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     const send = data => {
@@ -179,18 +144,29 @@ async function exercise(root, bytes, tags) {
       rooms: [{RoomId: override(room), AutoRecord: override(true)}]
     }));
     const secret = randomBytes(24).toString('hex'), local = 'http://127.0.0.1:' + await availableLocalPort();
-    core = spawn(cli, ['run', '--http-bind', local, '--http-basic-user', 'replay', '--http-basic-pass', secret,
-      '--enable-file-browser', 'false', dir], {
-      cwd: dir, windowsHide: true, stdio: ['ignore','pipe','pipe'],
-      env: { HOME: root, TMPDIR: root, TMP: root, TEMP: root, PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
-        DOTNET_ROOT: process.env.DOTNET_ROOT, BREC_SKIP_DISABLE_QUICK_EDIT: '1', BILILIVERECORDER_DISABLE_FILE_LOG: '1', BREC_EPHEMERAL_AUTH: '0' }
-    });
-    const observe = data => {
-      for (const s of String(data).split('\n')) {
-        if (/WRN|ERR|FTL/.test(s) && errors.length < 10) errors.push(s.replaceAll(secret, '***').replace(/https?:\/\/\S+/g, '[mock]').slice(0, 200));
-      }
-    };
-    core.stdout.on('data', observe); core.stderr.on('data', observe);
+    if (capture) {
+      const {loopbackCapture} = await import('../test/helpers/bili-capture-process.mjs');
+      const {Store} = await load('store.js');
+      const {BilibiliPlatform} = await load('bilibili-platform.js');
+      store = new Store(dir);
+      platform = new BilibiliPlatform(store,{bilibiliEngine:'caibo',
+        lifecycle:{spawn:loopbackCapture(livePort,child=>{core=child;})}});
+      assert(await platform.start(),platform.error);
+      await platform.addRoom({url:String(room)});
+    } else {
+      core = spawn(cli, ['run', '--http-bind', local, '--http-basic-user', 'replay', '--http-basic-pass', secret,
+        '--enable-file-browser', 'false', dir], {
+        cwd: dir, windowsHide: true, stdio: ['ignore','pipe','pipe'],
+        env: { HOME: root, TMPDIR: root, TMP: root, TEMP: root, PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
+          DOTNET_ROOT: process.env.DOTNET_ROOT, BREC_SKIP_DISABLE_QUICK_EDIT: '1', BILILIVERECORDER_DISABLE_FILE_LOG: '1', BREC_EPHEMERAL_AUTH: '0' }
+      });
+      const observe = data => {
+        for (const s of String(data).split('\n')) {
+          if (/WRN|ERR|FTL/.test(s) && errors.length < 10) errors.push(s.replaceAll(secret, '***').replace(/https?:\/\/\S+/g, '[mock]').slice(0, 200));
+        }
+      };
+      core.stdout.on('data', observe); core.stderr.on('data', observe);
+    }
     await until(() => {
       if (core.exitCode !== null) throw Error('CLI exited before the test');
       return videos.length && socket;
@@ -237,11 +213,14 @@ async function exercise(root, bytes, tags) {
     }
     assert.equal(videos.length, 2, 'The local stream did not reopen exactly once');
     assert(rejoined && joins === 2, 'Chat did not reconnect exactly once');
-    const response = await fetch(local + '/api/room/' + room + '/stop', {
-      method: 'POST', headers: { Authorization: 'Basic ' + Buffer.from('replay:' + secret).toString('base64'), 'Content-Type':'application/json' },
-      body: '{}', signal: AbortSignal.timeout(5000)
-    });
-    assert(response.ok, 'Fixture stop request failed');
+    if (capture) await platform.stopRoom(room);
+    else {
+      const response = await fetch(local + '/api/room/' + room + '/stop', {
+        method: 'POST', headers: { Authorization: 'Basic ' + Buffer.from('replay:' + secret).toString('base64'), 'Content-Type':'application/json' },
+        body: '{}', signal: AbortSignal.timeout(5000)
+      });
+      assert(response.ok, 'Fixture stop request failed');
+    }
     await until(async () => {
       const files = await recordings(dir);
       return files.length >= 2 && (await Promise.all(files.map(async file =>
@@ -252,6 +231,10 @@ async function exercise(root, bytes, tags) {
     console.error({mockBootstrap:bootstrap, sockets:joins, videoRequests:videos.length, errors});
     throw err;
   } finally {
+    if (platform) {
+      try { if (platform.online) await platform.stopForExit(platform.rooms); }
+      finally { platform.close(); store.close(); }
+    }
     if (core && core.exitCode === null && core.signalCode === null) {
       const stopped = once(core, 'exit');
       stopChild(core);
@@ -313,7 +296,7 @@ async function measure(root, run) {
     }
     const summary = {
       scenario:'synthetic FLV gap [6,10), WS disconnected at 15s, 100 comments at 27.2s, FLV reconnect [30,34)',
-      version:execFileSync(cli, ['--version'], {encoding:'utf8'}).trim(),
+      version:capture ? 'caibo-'+process.version : execFileSync(cli, ['--version'], {encoding:'utf8'}).trim(),
       coreSha256:hash(binary), mockBootstrapCount:run.bootstrap, videoRequests:run.streams, chatJoins:run.joins,
       schedulerMaxLateMs:run.maxSchedulerDelayMs, reconnectMs:run.reconnectMs, groups, markers,
       markersMeasured:marked.length, maxAbsErrorSec:marked.length ? Math.max(...marked.map(m=>Math.abs(m.deltaSec))) : null,
@@ -326,7 +309,7 @@ async function measure(root, run) {
 }
 
 const bytes = synthesize();
-const root = await fs.mkdtemp(path.join(os.tmpdir(), 'caibao-live-fixture-'));
+const root = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'caibao-live-fixture-'));
 try {
   const run = await exercise(root, bytes, parseFlv(bytes));
   // Keep only generated media, XML and the send schedule for reproducible re-indexing.

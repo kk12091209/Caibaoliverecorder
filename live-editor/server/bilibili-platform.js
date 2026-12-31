@@ -1,8 +1,11 @@
-import { Recorder } from './recorder.js';
-import { BilibiliRoomResolver } from './room-lookup.js';
-import { roomAnchor } from './recorder-platform.js';
+import { bilibiliProgress, bilibiliHasOutput } from '../shared/bilibili-status.js';
+import { BilibiliRecorder } from './bilibili-recorder.js';
+import { BilibiliRoomResolver, isBilibiliLink } from './bilibili-room.js';
+import { controlRoom, roomAnchor } from './recorder-platform.js';
+import { serveBilibiliHls } from './bilibili-hls-bridge.js';
+import { body, json } from './http-response.js';
 
-export class BilibiliPlatform extends Recorder {
+export class BilibiliPlatform extends BilibiliRecorder {
   id = 'bilibili';
 
   constructor(store, options = {}) {
@@ -10,8 +13,26 @@ export class BilibiliPlatform extends Recorder {
     this.resolver = options.bilibiliResolver || new BilibiliRoomResolver({ credentials: options.credentials });
   }
 
+  get shutdownSignal() { return this.shutdown.signal; }
+  get hasTargets() { return this.rooms.length > 0; }
+  connectionPending(hasAnyTargets) { return !this.online && (this.hasTargets || !hasAnyTargets); }
+
+  observeRecordings(opened) {
+    this.onRecordingOpened = session => opened(session, this.id + ':' + session.room);
+  }
+
+  get roomNames() { return new Map(this.rooms.map(room => [Number(room.roomId), room.name])); }
+
   get roomSnapshots() {
-    return this.rooms.map(room => ({ ...room, platform: this.id }));
+    return this.rooms.map(room => {
+      const snapshot = { ...room, platform:this.id };
+      if (room.recording) {
+        snapshot.recordingProgress = this.capture && room.recordingProgress
+          ? {...this.capture.progress(room)} : bilibiliProgress(room);
+        snapshot.recordingHasOutput = bilibiliHasOutput(room);
+      }
+      return snapshot;
+    });
   }
 
   get anchors() {
@@ -26,6 +47,8 @@ export class BilibiliPlatform extends Recorder {
       ORDER BY s.created DESC LIMIT 1`, room);
   }
 
+  matchesLink(url) { return isBilibiliLink(url); }
+
   ownsAnchor(key) {
     return key.startsWith('bilibili:');
   }
@@ -37,31 +60,46 @@ export class BilibiliPlatform extends Recorder {
     return { ...room, roomNumber, url: 'https://live.bilibili.com/' + roomNumber };
   }
 
-  addAnchor(input) {
-    return this.addRoom({ ...input, autoRecord: true });
+  addAnchor(input, signal) {
+    return this.addRoom({ ...input, autoRecord: true }, signal);
   }
 
   async anchorAction(key, action, input) {
     const roomId = Number(key.slice('bilibili:'.length));
-    if (action === 'start') {
-      await this.startRoom(roomId, {enableAuto:true});
-      await this.poll();
-      return;
-    }
-    await this.action(roomId, action, input);
+    await controlRoom(this, roomId, action, input, {enableAuto:true});
+    await this.poll();
   }
 
   async action(key, action, input) {
-    const id = Number(key);
-    switch (action) {
-      case 'stop': await this.stopRoom(id); break;
-      case 'remove': await this.removeRoom(id, input.confirmed); break;
-      case 'auto': await this.setAuto(id, input.enabled); break;
-      case 'start': await this.startRoom(id); break;
-      default: throw new Error('直播间操作无效。');
-    }
+    await controlRoom(this, Number(key), action, input);
     await this.poll();
   }
+
+  bindService(port) { this.editorPort = port; }
+
+  async handleNativeRequest({req,res,p,url}, {ffmpeg,diagnostics,stopping}) {
+    if (p === '/internal/recorder-hls') {
+      await serveBilibiliHls(req, res, {
+        token:this.webhookSecret, ffmpeg, diagnostics, stopping, shutdownSignal:this.shutdownSignal,
+      });
+      return true;
+    }
+    if (p !== '/internal/recorder-event' || req.method !== 'POST') return false;
+    if (!this.webhookSecret || url.searchParams.get('token') !== this.webhookSecret)
+      return json(res, {error:'无效事件来源。'}, 403);
+    await this.event(await body(req));
+    return json(res, {ok:true});
+  }
+
+  standbyStatus(available) {
+    return this.standby.snapshot(this.rooms, this.online && !this.quitting && available);
+  }
+
+  standbyHeartbeat(watching, rescan, room) {
+    this.standby.heartbeat(watching, rescan, room);
+  }
+
+  standbySpace() { return this.lifecycle.hasRecordingSpace(this.directory); }
 
   async exitRoomSnapshots() {
     try {

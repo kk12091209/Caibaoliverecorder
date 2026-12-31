@@ -152,3 +152,49 @@ test('未开播房间省略常规弹幕连接日志，故障每五分钟汇总�
  f.advance(300000);stream.write('[WRN] [DanmakuLifecycle] room=42 event=heartbeat-timeout\n[WRN] 录制进度异常：视频时间停止推进\n');stream.end();await new Promise(resolve=>stream.once('end',resolve));await f.log.pending;
  const text=await f.read('2026-10-06');assert.doesNotMatch(text,/正在连接弹幕服务器|弹幕认证通过/);assert.match(text,/过去 5 分钟 31 次/);assert.match(text,/视频时间停止推进/);
 });
+
+test('a pending exit polled every second cannot erase a later live preparation or export result',async t=>{
+  const f=await fixture(t);
+  const exit=(clients,reason='exit')=>f.log.observe('shutdown',JSON.stringify({
+    reason:'收到 '+reason+' 请求',busy:false,background:true,clients,
+  }),'信息',{component:'后台退出判定',important:true});
+  for(let i=0;i<36000;i++){
+    exit(1);f.advance(1000);
+    if(i===30000)await f.log.record('预处理','录像 sample，录制时预处理结束，抖音，已提前处理 60 秒',{important:true});
+    if(i===31000)await f.log.record('导出性能','导出 sample；平台 抖音；弹幕缓存复用 60 秒',{important:true});
+  }
+  exit(0);exit(0,'restart');
+  await f.log.close();
+  const text=await f.read('2026-10-06');
+  assert.equal((text.match(/后台退出判定/g)||[]).length,3);
+  assert.match(text,/clients":0/);
+  assert.match(text,/收到 restart 请求/);
+  assert.match(text,/已提前处理 60 秒/);
+  assert.match(text,/弹幕缓存复用 60 秒/);
+  assert.ok(Buffer.byteLength(text)<8192);
+});
+
+test('a pre-upgrade saturated log retains recent export receipts and compact UTF-8 summaries',async t=>{
+  const f=await fixture(t);
+  const file=path.join(f.log.directory,'2026-10-06.txt');
+  const intro=await f.read('2026-10-06');
+  const old='[2026-10-06 01:00:00.000 +08:00] [信息] 后台退出判定：{"reason":"收到 exit 请求"}\n';
+  const note='[2026-10-06 09:01:00.000 +08:00] [信息] 导出性能：导出 old；弹幕缓存复用 0 秒\n';
+  const left=LOG_MAX_BYTES-Buffer.byteLength(intro+note);
+  const over=old.repeat(Math.floor(left/Buffer.byteLength(old)));
+  await fs.writeFile(file,intro+note+over);
+  await f.log.record('预处理','录像 test，录制时预处理结束，已提前处理 60 秒',{important:true});
+  await f.log.record('导出性能','导出 new；弹幕缓存复用 60 秒',{important:true});
+  for(let i=0;i<320;i++)await f.log.record('后台状态',String(i)+'📷'.repeat(700),{important:true});
+  await f.log.close();
+  const bytes=await fs.readFile(file);
+  assert.ok(bytes.length<=LOG_MAX_BYTES);
+  const text=new TextDecoder('utf-8',{fatal:true}).decode(bytes);
+  assert.match(text,/后台启动/);
+  assert.match(text,/导出 old/);
+  assert.match(text,/已提前处理 60 秒/);
+  assert.match(text,/导出 new；弹幕缓存复用 60 秒/);
+  assert.equal((text.match(/文件达到上限/g)||[]).length,1);
+  assert.doesNotMatch(text,/\uFFFD/);
+  assert.match(text,/本次关闭汇总/);
+});

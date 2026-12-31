@@ -2,12 +2,12 @@
   <img src="../live-editor/src/assets/app-icon.png" width="88" alt="菜播·录包机图标" />
   <h1>菜播·录包机</h1>
   <p>B 站与抖音直播录制、回看与弹幕剪辑，在一个本地工作台完成。</p>
-  <p><a href="https://github.com/kk12091209/Caibaoliverecorder/releases/tag/v0.2.7">下载 Windows 版</a> · <a href="https://github.com/kk12091209/Caibaoliverecorder/releases/tag/v0.2.7">下载 Mac 版</a> · <a href="#快速开始">使用说明</a> · <a href="../live-editor/README.md">开发文档</a> · <a href="https://github.com/kk12091209/Caibaoliverecorder/issues">反馈问题</a> · <a href="https://space.bilibili.com/5162836">联系我们</a></p>
+  <p><a href="https://github.com/kk12091209/Caibaoliverecorder/releases/tag/v0.2.7">下载 Windows 版</a> · <a href="https://github.com/kk12091209/Caibaoliverecorder/releases/tag/v0.2.7">下载 Mac 版</a> · <a href="#快速开始">使用说明</a> · <a href="../live-editor/README.md">开发文档</a> · <a href="https://github.com/kk12091209/Caibaoliverecorder/issues">反馈问题</a> · <a href="https://space.bilibili.com/3546729402076115">联系我们</a></p>
 </div>
 
-菜播·录包机面向希望保留直播、挑选片段并制作弹幕视频的用户。基于 [BililiveRecorder](https://github.com/BililiveRecorder/BililiveRecorder) 的录制核心，增加连续时间轴、边录边剪、音频波形、弹幕密度和导出工作台。视频和编辑数据保存在本机。
+菜播·录包机面向希望保留直播、挑选片段并制作弹幕视频的用户。项目早期基于 [BililiveRecorder](https://github.com/BililiveRecorder/BililiveRecorder)，0.5.2 测试版采用独立的 B 站录制进程。工作台提供连续时间轴、边录边剪、音频波形、弹幕密度和导出工作台。视频和编辑数据保存在本机。
 
-作者：**糊涂小菜包** · 技术支持：**藤椒麦旋风** · [联系我们（B 站）](https://space.bilibili.com/5162836)
+作者：**糊涂小菜包** · 技术支持：**藤椒麦旋风** · [联系我们（B 站）](https://space.bilibili.com/3546729402076115)
 
 ## 下载
 
@@ -16,7 +16,7 @@
 | **Mac（M 系列）** | **[v0.2.7 测试版 DMG](https://github.com/kk12091209/Caibaoliverecorder/releases/download/v0.2.7/Caibo-0.2.7-macos-arm64.dmg)** · [ZIP 备用下载](https://github.com/kk12091209/Caibaoliverecorder/releases/download/v0.2.7/Caibo-0.2.7-macos-arm64.zip) | Apple Silicon，macOS 14 或更新；暂不支持 Intel Mac |
 | **Windows x64** | **[v0.2.7 中文安装包](https://github.com/kk12091209/Caibaoliverecorder/releases/download/v0.2.7/BiliLiveEditor-0.2.7-win-x64-setup.exe)** · [ZIP / 7z 便携版](https://github.com/kk12091209/Caibaoliverecorder/releases/tag/v0.2.7) | Windows 10 / 11，.NET Framework 4.7.2+，[WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) |
 
-运行包包含 Node.js、FFmpeg / FFprobe 和录制核心，普通用户无需安装开发环境。不要下载 `Source code` 作为安装包。文件大小及 SHA-256 见对应 Release。
+运行包包含 Node.js、FFmpeg / FFprobe 和录制模块。自 0.5.2 测试版开始，两端不再附带旧录制运行库。普通用户无需开发环境。正式版本和文件摘要以对应 Release 为准。
 
 **Mac 安装：** 打开 DMG，将“菜播·录包机”拖到旁边的 **Applications（应用程序）**，弹出磁盘映像，再从“应用程序”打开。ZIP 用户完整解压后，将 `.app` 拖入“应用程序”。
 
