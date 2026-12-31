@@ -218,6 +218,22 @@ test('a stale source cannot advance another session’s XML cursor',async t=>{
   assert.deepEqual(f.rows().map(r=>r.session),[f.session.id]);
 });
 
+test('a corroborated late batch survives XML indexing and a restart without hiding the next picture',async t=>{
+  const f=await setup(t);
+  const before = [0,1,2,3,4,5,5.64].map(x=>anchor(x)).join('');
+  await f.add(header+before+anchor(6.74,5.96,5.96)+message(7,'缺口')+message(8,'缺口二'));
+  assert.equal(f.wait(),2);
+  f.close();f.open();
+  f.seal(10);
+  await f.add(message(9,'缺口三')+'<cbclock at="10" input="10" output="6" reliable="1" priorDelay="0.780"/>'+
+    anchor(11,7,11)+message(11.4,'恢复')+anchor(12,8,12)+anchor(13,9,13)+'</i>');
+  const rows=f.rows();
+  assert.equal(f.wait(),0);
+  assert.deepEqual(rows.map(x=>x.type),['cb-gap','cb-gap','cb-gap','d']);
+  assert.deepEqual(layoutComments(rows).map(x=>x.text),['恢复']);
+  assert.ok(Math.abs(rows[3].time-17.4)<.01);
+});
+
 test('partial UTF-8 XML, restart, mid-stream gap, late clock and split XML footer preserve IDs and senders',async t=>{
   const f=await setup(t);
   const first=header+base+message(1.3,'正常');

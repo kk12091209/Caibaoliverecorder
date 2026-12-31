@@ -181,6 +181,11 @@ export function missing(a, b, time) {
   if (!usable(a) || !usable(b)) return false;
   const wall = b.at - a.at, media = b.output - a.output, raw = b.input - a.input;
   const margin = Math.max(0.05, Math.abs(media));
-  return Math.abs(media) <= 0.5 && raw - media > 0.5 && Math.abs(raw - wall) <= JITTER &&
+  // Only the dual-track writer can corroborate a delayed pre-cut batch.
+  // Keep both measured receipt edges: never extend a gap into that batch.
+  const late = b.priorDelay;
+  const agrees = Math.abs(raw-wall)<=JITTER ||
+    late>JITTER && late<=2 && raw>1 && wall>1 && Math.abs(raw-wall-late)<=JITTER;
+  return Math.abs(media) <= 0.5 && raw - media > 0.5 && agrees &&
     time > a.at + margin && time < b.at - margin;
 }

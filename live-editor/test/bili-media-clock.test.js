@@ -132,6 +132,20 @@ test('synthetic tail matching the 152.2s file with 126.5s of media leaves the 14
   aligned(points, 140.9, 125.86, seal(126.5));
 });
 
+test('late batch evidence needs a real output cut and the original edge receipts',()=>{
+  const initial = [0,1,2,3,4,5,5.64].map(t=>sample(t));
+  const a = sample(6.74,5.96);
+  const b = sample(10,6,5010);
+  const project=(first,second,t=8)=>projectBiliTime([...initial,first,second],t).state;
+  const confirmed = {...b,priorDelay:.78};
+  assert.equal(project(a,confirmed),'gap');
+  for (const second of [b,{...b,priorDelay:-1},{...b,priorDelay:2.01},
+    {...b,priorDelay:1.3},{...b,priorDelay:.78,reliable:false},{...confirmed,output:10}])
+    assert.notEqual(project(a,second),'gap');
+  assert.notEqual(project({...a,reliable:false},confirmed),'gap');
+  for (const t of [6.72,6.75,9.98]) assert.notEqual(project(a,confirmed,t),'gap');
+});
+
 test('a second outage preserves the first correction and never stretches one across a reset', () => {
   const points = [sample(0), sample(1), sample(11,1.04,5011), sample(12,2.04,5012),
     sample(22,2.08,5022),sample(23,3.08,5023),sample(24,4.08,5024)];

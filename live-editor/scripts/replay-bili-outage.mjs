@@ -183,11 +183,15 @@ async function exercise(root, bytes, tags) {
       ]}));
       if (target) probes.push({label, frame:target, ms});
     };
+    const lateBatch = process.env.CAIBO_REPLAY_LATE_BATCH === '1';
     const first = tags.find(tag => tag.frame).ms;
     for (const {ms, data, frame: picture} of tags) {
       const relative = ms - first;
       if (relative > 41000 || (relative >= 6000 && relative < 10000) || (relative >= 30000 && relative < 34000)) continue;
-      schedule(ms, () => {
+      // Deliver the final 320 ms before the hole as a single late read.
+      // The sender's packet timestamps and the chat schedule stay unchanged.
+      const arrival = lateBatch && relative>=5680 && relative<6000 ? first+6740 : ms;
+      schedule(arrival, () => {
         const out = relative < 30000 ? videos[0] : videos.at(-1);
         if (!out.destroyed && !out.writableEnded) out.write(data);
         if (picture && [3000, 4000, 12000, 13000, 14000, 26000, 28800, 37000, 39000].includes(relative)) {
@@ -295,6 +299,7 @@ async function measure(root, run) {
       };
     }
     const summary = {
+      lateBatch:process.env.CAIBO_REPLAY_LATE_BATCH==='1',
       scenario:'synthetic FLV gap [6,10), WS disconnected at 15s, 100 comments at 27.2s, FLV reconnect [30,34)',
       version:capture ? 'caibo-'+process.version : execFileSync(cli, ['--version'], {encoding:'utf8'}).trim(),
       coreSha256:hash(binary), mockBootstrapCount:run.bootstrap, videoRequests:run.streams, chatJoins:run.joins,

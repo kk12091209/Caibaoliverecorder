@@ -73,7 +73,8 @@ export class CaptureXml {
     const burst = prev && point.output-prev.output>=750 && point.at-prev.at<250;
     this.#published = point;
     this.#queue('<cbclock'+fields({at:((point.at-this.start)/1000).toFixed(6), input:fixed(point.input),
-      output:fixed(point.output),reliable:burst?0:1})+'/>\n');
+      output:fixed(point.output),reliable:burst?0:1,
+      priorDelay:point.priorDelay && fixed(point.priorDelay)})+'/>\n');
   }
 
   sample(frame,origin) {
@@ -82,7 +83,7 @@ export class CaptureXml {
     const input = frame.time+offset;
     const output = Math.max(0,frame.time-origin)+offset;
     if (output<0) return;
-    const point = {at:frame.at,input,output};
+    const point = {at:frame.at,input,output,priorDelay:frame.priorDelay};
     const previous = this.#last;
     const edge = previous && (point.at-previous.at>1000 || Math.abs(point.output-previous.output)>500 ||
       point.input-point.output!==previous.input-previous.output);

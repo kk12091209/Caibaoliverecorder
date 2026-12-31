@@ -37,7 +37,10 @@ export function clockPoint(attributes) {
   const at = Number(attributes.at), input = Number(attributes.input), output = Number(attributes.output);
   if (![at,input,output].every(Number.isFinite) || at < -120 || at > MAX_ELAPSED ||
       Math.abs(input) > MAX_ELAPSED || output < 0 || output > MAX_ELAPSED) return null;
-  return {at,input,output,reliable:attributes.reliable === '1'};
+  const point = {at,input,output,reliable:attributes.reliable === '1'};
+  const delay = Number(attributes.priorDelay);
+  if (delay>0 && delay<=2) point.priorDelay=delay;
+  return point;
 }
 
 function appendAnchor(window, point) {

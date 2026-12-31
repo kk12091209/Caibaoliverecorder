@@ -145,9 +145,15 @@ export class CaptureTimeline {
   #accept(frame) {
     const track = frame.tag[0], last = this.#latest.get(track);
     const delta = frame.time-last?.time;
-    if (!last || delta>0) this.#latest.set(track,{
-      at:frame.at,time:frame.time,step:delta>0 && delta<500 ? delta : last?.step,
-    });
+    if (!last || delta>0) {
+      const regular = delta>0 && delta<500;
+      // A slow read can group the last packets before an outage. Retain
+      // only one recent pre-stall observation, never the packet buffers.
+      const prior = last?.prior ?? last;
+      const late = regular && last?.step ? frame.at-prior.at-(frame.time-prior.time) : 0;
+      this.#latest.set(track,{at:frame.at,time:frame.time,step:regular ? delta : last?.step,
+        prior:late>350 && late<=2000 && frame.time-prior.time<=2000 ? prior : undefined});
+    }
     frame.trim = this.#trim;
     return frame;
   }
@@ -155,7 +161,15 @@ export class CaptureTimeline {
   #gap(frame, track) {
     if (!track?.step) return 0;
     const input = frame.time-track.time;
-    return input>1000 && Math.abs(frame.at-track.at-input)<=350 ? input-track.step : 0;
+    if (input<=1000) return 0;
+    const wall = frame.at-track.at;
+    if (Math.abs(wall-input)<=350) return input-track.step;
+    // Never widen the jitter threshold. Require actual silence plus the
+    // same source clock on the other side of a bounded, observed delay.
+    const prior = track.prior;
+    if (!prior || wall<=1000 || wall>=input ||
+        Math.abs(frame.at-prior.at-(frame.time-prior.time))>350) return 0;
+    return input-track.step;
   }
 
   feed(frames) {
@@ -166,7 +180,14 @@ export class CaptureTimeline {
         if (first.tag[0]!==frame.tag[0]) {
           const trim = Math.min(this.#gap(first,this.#latest.get(first.tag[0])),
             this.#gap(frame,this.#latest.get(frame.tag[0])));
-          if (trim>0) this.#trim += trim;
+          if (trim>0) {
+            this.#trim += trim;
+            const last = this.#latest.get(9);
+            const video = first.tag[0]===9 ? first : frame;
+            if (last.prior && video.time-last.time-(video.at-last.at)>350) {
+              video.priorDelay = last.at-last.prior.at-(last.time-last.prior.time);
+            }
+          }
           output.push(...this.flush(),this.#accept(frame));
           continue;
         }

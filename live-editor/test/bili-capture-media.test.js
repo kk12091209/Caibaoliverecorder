@@ -73,6 +73,30 @@ test('both track clocks must confirm a gap and an ordinary catch-up is never com
   assert(clock.feed([f(8,60)]).every(frame=>frame.trim===0));
 });
 
+test('a delayed batch before a two-track hole keeps the real receipt time and never trims a backlog',()=>{
+  const pair=(time,at=time)=>[9,8].map(kind=>({tag:[kind],time,at}));
+  for (const order of ['video','audio']) {
+    const timeline = new CaptureTimeline();
+    for (let ms=0;ms<=5960;ms+=40) {
+      const batch=timeline.feed(pair(ms,ms<5680?ms:6740));
+      assert(batch.every(frame=>frame.trim===0));
+    }
+    const after=pair(10000);
+    if (order==='audio') after.reverse();
+    const frames=timeline.feed(after);
+    assert.equal(frames.length,2);
+    assert(frames.every(frame=>frame.trim===4000 && frame.at===10000));
+    assert.equal(frames.find(frame=>frame.tag[0]===9).priorDelay,780);
+  }
+  for (const [time,arrival,trim] of [[6000,10000,0],[10000,9000,0],[10000,10900,4000],[10000,11500,0]]) {
+    const timeline = new CaptureTimeline();
+    timeline.feed([...pair(5880),...pair(5920),...pair(5960,6740)]);
+    const frames=timeline.feed(pair(time,arrival)).concat(timeline.flush());
+    assert.equal(frames.length,2);
+    assert(frames.every(frame=>frame.trim===trim && frame.priorDelay===undefined));
+  }
+});
+
 test('FLV wrapping timestamps stay monotonic, a reset needs a fresh IDR',()=>{
   const parser = new CaptureFlv();
   const frames = parser.feed(Buffer.concat([prefix,retime(first,2**32-28),retime(first,12),retime(first,52)]));
