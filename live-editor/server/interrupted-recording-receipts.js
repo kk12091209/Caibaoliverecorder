@@ -89,6 +89,20 @@ function onlyChatEvents(text) {
   return !text.slice(offset).trim();
 }
 
+// Do not keep a live SQLite statement across an asynchronous file read.
+// Page by the last start key, not the expected byte offset: an overlapping
+// range at the boundary must still be seen and invalidate the receipt.
+function* indexedRanges(store,id) {
+  const page=store.db.prepare('SELECT start,end,sha256 FROM interrupted_xml_ranges WHERE source=? AND start>? ORDER BY start LIMIT 128');
+  let after=-1;
+  for (;;) {
+    const rows=page.all(id,after);
+    if (!rows.length) return;
+    yield* rows;
+    after=rows.at(-1).start;
+  }
+}
+
 export async function matchesIndexedChat(store,source,handle,stat,session,control,{requireClock=false}={}) {
   if (source.xml!==source.path.replace(/\.flv$/i,'.xml') || stat.size<=0n || source.xmlpos>stat.size) return false;
   const head=Buffer.alloc(Number(stat.size<16384n?stat.size:16384n));
@@ -123,7 +137,7 @@ export async function matchesIndexedChat(store,source,handle,stat,session,contro
   }
   if (Number(stat.size)-source.xmlpos>256) return false;
   let offset=0;
-  for (const range of store.db.prepare('SELECT start,end,sha256 FROM interrupted_xml_ranges WHERE source=? AND start>=0 ORDER BY start').iterate(source.id)) {
+  for (const range of indexedRanges(store,source.id)) {
     control?.progress();
     const length=range.end-range.start;
     if (range.start!==offset || length<=0 || length>4*1024*1024 || range.end>source.xmlpos) return false;

@@ -42,6 +42,23 @@ async function fixture(t, { existing = [], schedulerOptions = {} } = {}) {
   return { root, store, state, media, scheduler, add, restart };
 }
 
+test('关闭预处理时仍有同连接读游标，清空临时状态且可安全重启',async t=>{
+  const f=await fixture(t,{existing:[['one','finished'],['two','finished']]});
+  f.scheduler.enqueue('one');
+  f.scheduler.reconciliation.mark('one');
+  const reader=f.store.db.prepare('SELECT id FROM sessions ORDER BY id').iterate();
+  assert.equal(reader.next().value.id,'one');
+  try {
+    await f.scheduler.close();
+    assert.equal(f.store.get("SELECT COUNT(*) AS n FROM sqlite_temp_master WHERE type='trigger' AND name GLOB 'prep_reconcile_*'").n,0);
+    assert.equal(reader.next().value.id,'two');
+  } finally { reader.return(); }
+  assert.equal(f.store.get('SELECT COUNT(*) AS n FROM temp.preparation_export_dirty').n,0);
+  const next=await f.restart();
+  assert.equal(f.store.get('SELECT COUNT(*) AS n FROM temp.preparation_export_dirty WHERE session=?','one').n,1);
+  assert.equal(next.status('one').status,'queued');
+});
+
 test('首次已完成历史不自动压制，已见活跃、新出现会话和显式历史请求可登记', async t => {
   const { scheduler, store, state, add } = await fixture(t, { existing: [['history', 'finished'], ['active', 'recording']] });
   assert.equal(scheduler.status('history'), null); assert.equal(scheduler.status('active').reason, 'selection');

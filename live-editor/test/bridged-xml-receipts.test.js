@@ -6,7 +6,8 @@ import os from 'node:os';
 import {Store} from '../server/store.js';
 import {Ingestor} from '../server/ingest.js';
 import {recordingFileReceipts,observeCoreRecordingFiles,sealDeferredRecordingXml} from '../server/recording-file-receipts.js';
-import {recoverInterruptedFiles} from '../server/interrupted-recording-receipts.js';
+import {matchesIndexedChat,recordIndexedXml,recoverInterruptedFiles} from '../server/interrupted-recording-receipts.js';
+import {BackgroundPreparation} from '../server/background-preparation.js';
 
 async function setup(t,{closedAtOpening=false}={}) {
   const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'caibo-bridged-xml-')));
@@ -33,6 +34,77 @@ async function setup(t,{closedAtOpening=false}={}) {
   state.ingestor=new Ingestor(state.store);
   return Object.assign(state,{root,session,source,header,close,read,receipt,reopen});
 }
+
+test('跨页核验弹幕时释放 SQLite 游标，预处理退出不与尾部文件读取互锁',async t=>{
+  const f=await setup(t);
+  const {source,session,store}=f;
+  const parts=Array.from({length:265},(_,i)=>Buffer.from((i?'':f.header)+'<d p="1">弹幕'+i+'</d>'));
+  await fs.writeFile(source.xml,Buffer.concat([...parts,Buffer.from('</i>')]));
+  const file=await fs.open(source.xml,'r');
+  const prep=new BackgroundPreparation(store,{});
+  try {
+    const stat=await file.stat({bigint:true});
+    let offset=0;
+    const offsets=[];
+    store.transaction(()=>{
+      for (const part of parts) {
+        offsets.push(offset);
+        recordIndexedXml(store,source,stat,offset,part);
+        offset+=part.length;
+      }
+      store.run('UPDATE sources SET xmlpos=? WHERE id=?',offset,source.id);
+    });
+    assert.equal(store.get('SELECT COUNT(*) n FROM interrupted_xml_ranges WHERE source=? AND start>=0',source.id).n,parts.length);
+    await f.close();
+    const row={...source,xmlpos:offset};
+    store.db.exec('CREATE TEMP TABLE receipt_probe(n)');
+    let reads=0;
+    const reader={async read(...args){
+      if (++reads===2) {
+        await prep.close();
+        // A live SQLite statement would still lock even unrelated DDL here.
+        store.db.exec('DROP TABLE temp.receipt_probe');
+      }
+      return file.read(...args);
+    }};
+    assert.equal(await matchesIndexedChat(store,row,reader,stat,session,null,{requireClock:true}),true);
+    assert.equal(reads,parts.length+2);
+    const patch=offsets[127]+1;
+    store.run('INSERT INTO interrupted_xml_ranges VALUES(?,?,?,?)',source.id,patch,patch+1,'unexpected');
+    assert.equal(await matchesIndexedChat(store,row,file,stat,session),false);
+    store.run('DELETE FROM interrupted_xml_ranges WHERE source=? AND start=?',source.id,patch);
+    store.run('UPDATE interrupted_xml_ranges SET sha256=? WHERE source=? AND start=?','changed',source.id,offsets[260]);
+    assert.equal(await matchesIndexedChat(store,row,file,stat,session),false);
+    assert.equal(f.receipt(),undefined);
+  } finally { await file.close();await prep.close(); }
+});
+
+test('同场下播的 XML 最终校验与关闭预处理并发时只封存一次',async t=>{
+  const f=await setup(t);
+  const prep=new BackgroundPreparation(f.store,{});
+  await fs.appendFile(f.source.xml,'<d p="1.4">good</d>');
+  await f.read();
+  await f.close();
+  await fs.appendFile(f.source.xml,'</i>');
+  const handle=await fs.open(f.source.xml,'r');
+  try {
+    const read=handle.read.bind(handle);
+    let calls=0;
+    handle.read=async(...args)=>{
+      if (++calls===2) await prep.close();
+      return read(...args);
+    };
+    const stat=await handle.stat({bigint:true});
+    const seal=()=>sealDeferredRecordingXml(f.store,f.source,stat,handle);
+    assert.equal(await seal(),true);
+    assert.ok(calls>=2 && prep.closed);
+    const proof=f.receipt().fingerprint;
+    assert.ok(JSON.parse(proof).contentProof.sha256);
+    assert.equal(await seal(),false);
+    assert.equal(f.receipt().fingerprint,proof);
+    assert.equal(f.store.get('SELECT COUNT(*) n FROM interrupted_xml_ranges WHERE source=?',f.source.id).n,0);
+  } finally { await handle.close();await prep.close(); }
+});
 
 test('B站换线关片后继续索引同一 XML，重启并收到真正收尾后才封存',async t=>{
   const f=await setup(t),{source,session}=f;

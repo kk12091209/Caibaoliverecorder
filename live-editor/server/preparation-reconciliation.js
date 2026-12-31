@@ -139,6 +139,9 @@ export class PreparationReconciliation {
   async close(){
     await this.running;
     for(const name of this.triggers)this.store.db.exec(`DROP TRIGGER IF EXISTS temp.prep_reconcile_${name}`);
-    this.store.db.exec('DROP TABLE IF EXISTS temp.preparation_export_dirty');
+    // A cursor on any table of this connection can block DROP TABLE during
+    // shutdown. Unhook the triggers first, then discard just our pending rows.
+    // SQLite releases the empty TEMP table and its index with the connection.
+    this.store.db.exec('DELETE FROM temp.preparation_export_dirty');
   }
 }

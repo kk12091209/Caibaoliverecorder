@@ -1,5 +1,5 @@
 // Record identical, paced synthetic media through both desktop transports.
-// Usage: node soak.mjs <fresh-output> <seconds> [loopback-only CLI]
+// Usage: node soak.mjs <fresh-output> <seconds> [--late-tail | loopback-only CLI]
 // Never pass the installed application. See scripts/replay-bili-outage.mjs.
 import assert from 'node:assert/strict';
 import { execFileSync as run, execFile, spawn } from 'node:child_process';
@@ -20,7 +20,9 @@ import { LiveRecordingHealth } from '../../live-editor/server/live-recording-hea
 import { liveSystemResources } from '../../live-editor/server/live-system-resources.js';
 import { listenLocal } from '../../live-editor/server/local-endpoint.js';
 
-const [target,duration,legacy,solo] = process.argv.slice(2);
+const [target,duration,sourceArg,solo] = process.argv.slice(2);
+const lateTail = sourceArg==='--late-tail';
+const legacy = lateTail ? undefined : sourceArg;
 assert(!solo || legacy && solo==='--legacy-only');
 const seconds = Number(duration), id = 25034104;
 assert(target && Number.isInteger(seconds) && seconds>=10 && seconds<=3600);
@@ -77,9 +79,12 @@ function environment(kind) {
     }
     if (url.pathname.endsWith('/nav'))
       return send({wbi_img:{img_url:'/'+ 'a'.repeat(32)+'.png',sub_url:'/'+'b'.repeat(32)+'.png'}});
-    if (url.pathname.endsWith('/getInfoByRoom')) return send({
-      room_info:{room_id:id,uid:123,live_status:1,live_start_time:1700000000,title:'soak',area_id:1,parent_area_id:1},
-      anchor_info:{base_info:{uname:'fixture'}}});
+    if (url.pathname.endsWith('/getInfoByRoom')) {
+      if (state.offline) state.ackOffline=true;
+      return send({
+        room_info:{room_id:id,uid:123,live_status:state.offline?0:1,live_start_time:1700000000,title:'soak',area_id:1,parent_area_id:1},
+        anchor_info:{base_info:{uname:'fixture'}}});
+    }
     if (url.pathname.endsWith('/getDanmuInfo'))
       return send({token:'mock',host_list:[{host:'127.0.0.1',ws_port:state.port,wss_port:0,port:0}]});
     if (url.pathname.endsWith('/getRoomPlayInfo')) return send({
@@ -125,6 +130,10 @@ async function start(state) {
   platform.observeRecordings(session=>{ state.session=session.id; });
   assert(await platform.start(),platform.error);
   const resources = liveSystemResources();
+  const sample = await resources();
+  state.resourceSource = sample.source ?? sample.reason;
+  report({type:'resources',kind,source:state.resourceSource,cores:sample.cores,
+    acPower:sample.acPower,lowPowerMode:sample.lowPowerMode});
   media.livePreparationResources=resources;
   media.isRecording=()=>!state.stopped;
   media.automaticLiveTargets=()=>state.stopped || !state.session ? [] : [state.session];
@@ -170,7 +179,27 @@ async function pump(states,{full,cuts}) {
       at += bytesRead;
       for (const state of states) {
         assert(!state.output.destroyed && !state.socket.destroyed,'unexpected disconnection');
+        let ending;
+        if (lateTail && q===seconds*10) {
+          state.offline=true;
+          ending=state.platform.api('room/'+id+'/probe-auto-recording',{});
+          // Observe a rejection immediately, even while the server waits
+          // for its acknowledgement. Always rethrow it when joined below.
+          ending.catch(()=>{});
+          await wait(()=>state.ackOffline,4000);
+          await delay(95);
+          assert(!state.output.destroyed,'Worker stopped before the tail');
+          state.tailBytes=chunk.length;
+          report({type:'confirmed-offline-before-tail',bytes:chunk.length});
+        }
         if (!state.output.write(chunk)) await once(state.output,'drain',{signal:AbortSignal.timeout(3000)});
+        if (ending) {
+          state.output.end();
+          assert.equal((await ending).checked,true);
+          const room=(await state.platform.api('room'))[0];
+          assert.equal(room.recording,false);
+          assert.equal(room.streaming,false);
+        }
         if (q>=35 && q%5===0 && q<seconds*10-10) {
           state.socket.write(frame(5,{cmd:'DANMU_MSG',info:[[0,1,25,16777215,Date.now(),0,0,'',0,1], 'msg-'+q,[123,'测试',0,0],[],[],[],[],0]}));
           state.sent = (state.sent||0)+1;
@@ -230,6 +259,7 @@ async function check(state,reference,late) {
   const data=JSON.parse(result.data);
   const raw = streams(source.path);
   const summary={kind,seconds,inputs:state.inputs,connections:state.connections,peakKiB:state.peakKiB,lateMs:late,
+    resourceSource:state.resourceSource,lateTail,tailBytes:state.tailBytes,
     sent:state.sent,indexed:store.get('SELECT COUNT(*) AS n FROM danmaku WHERE session=?',session).n,
     rawBytes:(await fs.stat(source.path)).size,xmlBytes:(await fs.stat(source.xml)).size,
     prepared:state.prepared,reused:data.reusedVideoSeconds||0,exportMs:elapsed,encoder:data.encoder,
@@ -245,6 +275,7 @@ async function check(state,reference,late) {
   assert.ok(Math.abs(summary.decoderFrames[1]-seconds*30)<=1);
   assert.ok(Math.abs(summary.decoderFrames[2]-seconds*60)<=1);
   assert.equal(summary.inputs,1);
+  if (lateTail) assert.ok(state.ackOffline && state.tailBytes>0);
   assert.equal(summary.sent,summary.indexed);
   assert(summary.originalHashMatch);
 }
