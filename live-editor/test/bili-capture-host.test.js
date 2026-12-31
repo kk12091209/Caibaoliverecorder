@@ -5,6 +5,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import {tags} from '../server/ingest.js';
 import { CaptureHost } from '../server/bili-capture-host.js';
 import { recordingDiskLatch } from '../server/recording-disk-latch.js';
 import { defaultCoreConfig, captureRooms, changeCaptureRoom } from '../server/bilibili-config.js';
@@ -169,6 +170,81 @@ test('unknown live status leaves the current stream running, an explicit offline
   assert.equal(raw().recording,false);
   assert.equal(events.filter(e=>e.EventType==='StreamEnded').length,1);
   assert.equal(events.filter(e=>e.EventType==='FileClosed').length,1);
+});
+
+test('automatic offline confirmation drains the active input, including the last partial FLV packet, before sealing',async t=>{
+  const {api,call,raw,start,opened,events,root}=await fixture(t);
+  const split=Math.floor(bytes.length*0.58);
+  let stream;
+  api.open=async()=>{
+    api.opens++;
+    return new Response(new ReadableStream({start(controller){
+      stream=controller;controller.enqueue(bytes.subarray(0,split));
+    }}));
+  };
+  await start();await opened();
+  api.info={...meta,streaming:false};
+  const ending=call('/probe-auto-recording');
+  await until(()=>!raw().streaming);
+  // The control connection got the end event before the media socket
+  // delivered its final two reads, including a tag split across the boundary.
+  stream.enqueue(bytes.subarray(split,bytes.length-7));
+  stream.enqueue(bytes.subarray(-7));
+  stream.close();
+  assert.equal((await ending).checked,true);
+  assert.equal(api.opens,1);
+  assert.equal(raw().recording,false);
+  const closed=events.filter(e=>e.EventType==='FileClosed');
+  assert.equal(closed.length,1);
+  const saved=await fs.readFile(path.join(root,'originals',closed[0].EventData.RelativePath));
+  const media=data=>tags(data.subarray(13),Infinity,false).items.filter(p=>[8,9].includes(p[0])&&p[12]===1);
+  assert.deepEqual(media(saved),media(bytes));
+  assert.equal(events.filter(e=>e.EventType==='SessionEnded').length,1);
+  assert.equal(events.at(-1).EventType,'StreamEnded');
+});
+
+test('offline draining is bounded on a stuck route and never opens a backup',async t=>{
+  const {api,call,start,opened,events,pending}=await fixture(t,{timing:{tailIdleMs:350,tailLimitMs:1500,
+    warmMs:200,switchMs:300,tickMs:20}});
+  api.routes=async()=>['A','B'].map(key=>({key,quality:10000}));
+  await start();await opened();
+  api.info={...meta,streaming:false};
+  assert.equal((await call('/probe-auto-recording')).checked,true);
+  assert.equal(pending.size,0);
+  assert.equal(api.opens,1);
+  assert.equal(events.filter(e=>e.EventType==='FileClosed').length,1);
+});
+
+test('the broadcast-end limit closes an uncooperative source without waiting for the idle budget',async t=>{
+  const {api,raw,call,start,opened,events,pending}=await fixture(t,{timing:{tailIdleMs:30000,tailLimitMs:80}});
+  await start();await opened();
+  t.mock.timers.enable({apis:['setTimeout']});
+  try {
+    api.info={...meta,streaming:false};
+    const ending=call('/probe-auto-recording');
+    await until(()=>!raw().streaming);
+    assert.equal(pending.size,1);
+    t.mock.timers.tick(79);
+    assert.equal(pending.size,1);
+    t.mock.timers.tick(1);
+    assert.equal((await ending).checked,true);
+    assert.equal(pending.size,0);
+    assert.equal(events.filter(e=>e.EventType==='SessionEnded').length,1);
+  } finally { t.mock.timers.reset(); }
+});
+
+test('replacement owner never receives a grace period intended for the previous broadcast',async t=>{
+  const {api,call,start,opened,events,pending}=await fixture(t,{timing:{tailIdleMs:30000,tailLimitMs:30000}});
+  await start();await opened();
+  t.mock.timers.enable({apis:['setTimeout']});
+  try {
+    api.info={...meta,uid:'99',streaming:false};
+    const ending=call('/probe-auto-recording');
+    await until(()=>!pending.size);
+    assert.equal((await ending).checked,true);
+    assert.equal(events.filter(e=>e.EventType==='FileClosed').length,1);
+    assert.equal(api.opens,1);
+  } finally { t.mock.timers.reset(); }
 });
 
 test('rollback roster imports V3 intent once, keeps unknown config and removes only explicit IDs', async t=>{

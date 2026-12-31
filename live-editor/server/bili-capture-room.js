@@ -149,6 +149,22 @@ export class CaptureRoom {
     return operation;
   }
 
+  async #endTask(task, sameBroadcast) {
+    task.ended=true;
+    // Status and media are separate connections. An offline notification
+    // may overtake the last media reads. Drain only the already open file.
+    // A different owner/session, a manual stop or a disk latch cancels now.
+    if (!sameBroadcast || !task.files.current?.info) {
+      task.controller.abort();
+      return task.done;
+    }
+    const deadline=setTimeout(()=>task.controller.abort(),this.timing?.tailLimitMs??3000);
+    try {
+      task.ending.abort();
+      await task.done;
+    } finally { clearTimeout(deadline); }
+  }
+
   async #inspect(signal) {
     const next = await this.api.room(this.id,signal);
     signal.throwIfAborted();
@@ -164,7 +180,7 @@ export class CaptureRoom {
     if (changed || !next.streaming) {
       const old = this.task;
       this.continuation = '';
-      if (old) { old.ended=true; old.controller.abort(); await old.done; }
+      if (old) await this.#endTask(old,!changed && !next.streaming && previous.roomId===next.roomId);
       await this.#finishBridge();
       signal.throwIfAborted();
       if (previous.streaming) {
@@ -187,7 +203,7 @@ export class CaptureRoom {
     const id = randomUUID();
     const progress = {bytes:0,mediaMs:0,observedAt:Date.now(),writeLatencyMs:0,inFlightWriteSince:null};
     const report = message=>this.notice(meta.roomId,message);
-    const task = this.task = {id,progress,controller};
+    const task = this.task = {id,progress,controller,ending:new AbortController()};
     const files = task.files = new CaptureFiles({root:this.root,room:meta,sessionId:id,progress,signal,report,
       beforeOpen:()=>this.#finishBridge(),spaceGuard:this.spaceGuard,permit:()=>this.#permit(meta),emit:(type,data)=>{
         if (type==='FileOpening') { this.continuation=identity(meta); this.error=''; }
@@ -198,7 +214,8 @@ export class CaptureRoom {
       const routes = await this.api.routes(meta.roomId,signal);
       signal.throwIfAborted();
       await this.#permit(meta);
-      await captureBroadcast({api:this.api,id:meta.roomId,routes,signal,destination:files,report,timing:this.timing,
+      await captureBroadcast({api:this.api,id:meta.roomId,routes,signal,ending:task.ending.signal,
+        destination:files,report,timing:this.timing,
         confirm:async signal=>{
           const current = await this.api.room(meta.roomId,signal);
           signal.throwIfAborted();
@@ -229,7 +246,7 @@ export class CaptureRoom {
       this.event('SessionEnded',{RoomId:meta.roomId,SessionId:id,Streaming:streaming,
         StopReason:this.stopped?'disk_full':''});
       if (progress.mediaMs>=30000) this.failures=0;
-      if (this.wanted && !signal.aborted) {
+      if (this.wanted && !signal.aborted && !task.ending.signal.aborted) {
         // An exhausted watchdog already waited through the catch-up window.
         // Refresh the route list once now. A failed refresh must still back off.
         if (task.ended || !this.failures && (progress.mediaMs>=5000 ||

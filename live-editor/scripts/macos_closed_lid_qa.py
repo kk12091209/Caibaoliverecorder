@@ -122,7 +122,7 @@ def watch(app, evidence, room, seconds):
             stop_child(proc)
 
 
-def fixture(app, evidence, after_lid, standby_seconds, trigger):
+def fixture(app, evidence, after_lid, standby_seconds, trigger, late_tail=False):
     runtime = app / "Contents/Resources/runtime"
     ffmpeg = runtime / "ffmpeg/ffmpeg"
     ffprobe = runtime / "ffmpeg/ffprobe"
@@ -133,6 +133,8 @@ def fixture(app, evidence, after_lid, standby_seconds, trigger):
                    check=True, timeout=20)
     room = 25034104
     opened = threading.Event()
+    tail_ready = threading.Event()
+    release_tail = threading.Event()
     sent_media = threading.Event()
     end_stream = threading.Event()
     connection_ready = threading.Event()
@@ -200,6 +202,11 @@ def fixture(app, evidence, after_lid, standby_seconds, trigger):
                 self.end_headers()
                 try:
                     for offset in range(0, len(raw), 4096):
+                        if late_tail and offset + 4096 >= len(raw):
+                            tail_ready.set()
+                            if not release_tail.wait(12):
+                                return
+                            time.sleep(.12)
                         block = raw[offset:offset + 4096]
                         self.wfile.write(f"{len(block):x}\r\n".encode() + block + b"\r\n")
                         self.wfile.flush()
@@ -248,7 +255,7 @@ def fixture(app, evidence, after_lid, standby_seconds, trigger):
     (driver / "server").symlink_to(runtime.parent / "live-editor/server", target_is_directory=True)
     for script in ("bili-capture-opening.mjs", "bili-capture-process.mjs"):
         shutil.copy2(Path(__file__).resolve().parents[1] / "test/helpers" / script, helpers / script)
-    report = {"trigger": trigger, "engine": "caibo"}
+    report = {"trigger": trigger, "engine": "caibo", "lateTail": late_tail}
     events = evidence / "core.log"
     with events.open("w") as log:
         proc = subprocess.Popen([runtime / "node/node", helpers / "bili-capture-opening.mjs", str(server.server_port),
@@ -289,10 +296,13 @@ def fixture(app, evidence, after_lid, standby_seconds, trigger):
                                                if f.stat().st_size > 32768), None), 10,
                                  "No recording bytes from the expected trigger")
             report["videoWrite"] = snapshot()
-            if not sent_media.wait(12):
-                raise RuntimeError("Fixture did not finish sending video")
+            if not (tail_ready if late_tail else sent_media).wait(12):
+                raise RuntimeError("Fixture did not reach broadcast end")
             opened.clear()
+            release_tail.set()
             command("refresh", "offline-confirmed")
+            if not sent_media.wait(2):
+                raise RuntimeError("Connection closed before the last video packets")
             end_stream.set()
             proc.stdin.write(b"quit\n")
             proc.stdin.close()
@@ -309,10 +319,25 @@ def fixture(app, evidence, after_lid, standby_seconds, trigger):
             if len(transfers) != 1 or {item["codec_type"] for item in report["media"]["streams"]} != {"audio", "video"}:
                 raise RuntimeError("Expected one recording with audio and video")
             subprocess.run([ffmpeg, "-v", "error", "-xerror", "-i", recording, "-f", "null", "-"], check=True, timeout=12)
+            # A decodable prefix is still a truncated recording. Require all
+            # video and audio payloads in order, including the delayed tail.
+            def packet_hashes(file):
+                output = subprocess.check_output([ffprobe, "-v", "error", "-show_packets",
+                    "-show_data_hash", "sha256", "-show_entries", "packet=codec_type,data_hash",
+                    "-of", "json", file], text=True, timeout=12)
+                packets = json.loads(output)["packets"]
+                return {track: [p["data_hash"] for p in packets if p["codec_type"] == track]
+                        for track in ("video", "audio")}
+
+            original, recorded = packet_hashes(media), packet_hashes(recording)
+            if not all(original.values()) or original != recorded:
+                raise RuntimeError("Fixture lost or changed media packets at broadcast end")
+            report["verifiedPackets"] = {key: len(values) for key, values in recorded.items()}
             (evidence / "fixture-result.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
             print(json.dumps(report, ensure_ascii=False), flush=True)
         finally:
             fixture_done.set()
+            release_tail.set()
             end_stream.set()
             stop_child(proc)
             server.shutdown()
@@ -328,6 +353,7 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=int, default=1200)
     parser.add_argument("--after-lid", action="store_true")
     parser.add_argument("--standby-seconds", type=int, choices=range(20, 601), metavar="20..600", default=90)
+    parser.add_argument("--late-tail", action="store_true", help="Send the final FLV chunk after the offline notification")
     parser.add_argument("--trigger", choices=("probe", "push"), default="probe")
     arguments = parser.parse_args()
     app = arguments.app.resolve(strict=True)
@@ -336,4 +362,4 @@ if __name__ == "__main__":
     if arguments.mode == "watch":
         watch(app, evidence, arguments.room, arguments.seconds)
     else:
-        fixture(app, evidence, arguments.after_lid, arguments.standby_seconds, arguments.trigger)
+        fixture(app, evidence, arguments.after_lid, arguments.standby_seconds, arguments.trigger, arguments.late_tail)

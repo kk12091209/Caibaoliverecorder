@@ -66,7 +66,7 @@ WebKit 通过 MediaSource 加载实时 fragmented MP4，避免原生播放器的
 
 ## 发布前检查
 
-- 在打包目录外运行 `python3 live-editor/scripts/macos_closed_lid_qa.py fixture <测试应用> <新临时目录> --trigger probe`，再用新目录验证 `--trigger push`。两项均只使用回环模拟源，检查单路写入与实际音视频解码。需要验证合盖时另外使用 `--after-lid` 并记录实际电源状态。
+- 在打包目录外运行 `python3 live-editor/scripts/macos_closed_lid_qa.py fixture <测试应用> <新临时目录> --trigger probe`，再用新目录验证 `--trigger push`。分别加上 `--late-tail` 模拟下播通知早于最后的音视频数据。两项均只使用回环模拟源，核对单路写入、音视频逐包摘要与完整解码。需要验证合盖时另外使用 `--after-lid` 并记录实际电源状态。
 - 核对 `CaiboReleaseChannel`、`CaiboBuildRevision` 与包内版本信息一致。修复程序验证同一渠道、版本和构建的签名清单。测试标签使用 `v版本-beta.构建号`，DMG 文件名只使用产品版本。
 
 - 在 M 系列 Mac 验证 B站/抖音实际直播、中文弹幕、预览、三种导出、退出恢复、升级与长时间录制。
