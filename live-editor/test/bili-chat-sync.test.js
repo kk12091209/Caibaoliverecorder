@@ -218,6 +218,20 @@ test('a stale source cannot advance another session’s XML cursor',async t=>{
   assert.deepEqual(f.rows().map(r=>r.session),[f.session.id]);
 });
 
+test('跨批处理一秒采样延迟和补发时，恢复后弹幕不被提前半秒',async t=>{
+  const f=await setup(t);
+  const stamps=[23.238284,24.238502,25.878550,26.241947,27.237216,28.239982];
+  const samples=stamps.map((at,i)=>anchor(at,19.313+i,23.301+i));
+  await f.add(header+samples.slice(0,3).join('')+message(25.958,'追上')+samples[3]);
+  assert.equal(f.wait(),1);
+  f.close();f.open();
+  f.seal(26.006);
+  await f.add(samples.slice(4).join('')+'</i>');
+  assert.equal(f.wait(),0);
+  assert.equal(f.rows().length,1);
+  assert.ok(Math.abs(f.rows()[0].time-32.033)<.01,JSON.stringify(f.rows()[0].time));
+});
+
 test('a corroborated late batch survives XML indexing and a restart without hiding the next picture',async t=>{
   const f=await setup(t);
   const before = [0,1,2,3,4,5,5.64].map(x=>anchor(x)).join('');

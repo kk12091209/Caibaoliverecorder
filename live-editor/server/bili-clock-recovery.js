@@ -290,6 +290,24 @@ function supportedRun(points,low,closed,paired) {
   return false;
 }
 
+// One late 1 Hz read can be followed by a short interval as the writer
+// catches up. Use the surrounding clocks only for an isolated spike. A new
+// buffer offset, an AVC pair, or a PTS cut must keep its own projection.
+function singleLateBeat(points,low,elapsed,closed,duration) {
+  const a=points[low-1],b=points[low];
+  const i=b.at-a.at>b.output-a.output ? low : low-1;
+  const left=points[i-1],beat=points[i],right=points[i+1];
+  if (!continuous(left,beat) || !continuous(beat,right) || !steady(points[i-2],left)) return;
+  const before=beat.output-left.output,after=right.output-beat.output;
+  if (Math.abs(before-1)>.1 || Math.abs(after-1)>.1 ||
+      beat.at-left.at-before<=JITTER || after-(right.at-beat.at)<=JITTER ||
+      Math.abs(right.at-left.at-(right.output-left.output))>.1) return;
+  if (!closed && !points[i+2]) return {state:'pending',time:elapsed};
+  if (!steady(right,points[i+2]) || elapsed<left.at || elapsed>right.at) return;
+  const time=interpolate(left,right,elapsed);
+  if (!closed || time<duration) return {state:'aligned',time};
+}
+
 // A sequence of pairs can be interrupted by single timestamps. End both
 // adjacent intervals at the same center; do not use opposite ends of a
 // rapid pair as individual clock samples. Never infer an absence of video.
@@ -308,6 +326,10 @@ export function localTime(points,low,elapsed,closed,duration,paired) {
   // a burst. Earlier trustworthy samples cannot certify that edge. Let
   // the ordinary before/after check establish whether video caught up.
   if (q && (!usable(q) || !sameStreamClock(b,q))) return;
+  if (!left && !right) {
+    const compensated=singleLateBeat(points,low,elapsed,closed,duration);
+    if (compensated) return compensated;
+  }
   const support=supportedRun(points,low,closed,paired);
   if (support===undefined) return {state:'pending',time:elapsed};
   if (!support) return;

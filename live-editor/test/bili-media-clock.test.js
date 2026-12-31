@@ -390,6 +390,45 @@ test('a final B frame inside the preceding pair preserves its cadence without re
   assert.equal(projectBiliTime([...p,sample(t,out)],4).state,'pending');
 });
 
+test('a single late one-second sample must not move a comment ahead of its picture after catch-up',()=>{
+  // Measured receipts in the 41-second outage replay. The 25.301 sample
+  // arrived 640 ms late, then the source caught up without dropping frames.
+  const points=[23.238284,24.238502,25.878550,26.241947,27.237216,28.239982]
+    .map((at,i)=>sample(at,19.313+i,23.301+i));
+  for (const paired of [false,true]) {
+    for (const closed of [false,true]) {
+      const options={closed,duration:26.006,paired,memo:{}};
+      aligned(points,25.958,22.033,options,.01);
+      aligned(points,25.06,21.134,options,.01);
+      let previous=0;
+      for(let t=24.2;t<=26.3;t+=.01) {
+        const out=projectBiliTime(points,t,options);
+        assert.equal(out.state,'aligned');
+        assert.ok(out.time>=previous && Math.abs(out.time-t+3.926)<.01);
+        previous=out.time;
+      }
+    }
+    assert.equal(projectBiliTime(points.slice(0,4),25.958,{paired}).state,'pending');
+  }
+  // Different buffer depths, media cadences and scopes use the same rule.
+  for (const origin of [0,17,4000]) for (const step of [.96,1,1.04]) for (const lag of [.38,.51,.65]) {
+    const timed=Array.from({length:7},(_,i)=>sample(origin+i*step+(i===3?lag:0),i*step+1));
+    for (const t of [2.04,2.9,3.01,3.75,3.99]) {
+      aligned(timed,origin+t*step,1+t*step,seal(9),.001);
+      aligned(timed,origin+t*step,1+t*step,{paired:false},.001);
+    }
+  }
+  const moved = points.map((p,i)=>i<2?p:{...p,at:p.output+4.566});
+  aligned(moved,25.958,21.392,seal(26.006),.01);
+  const cut = points.map((p,i)=>i<3?p:{...p,input:p.input+4,at:p.at+4});
+  assert.notEqual(projectBiliTime(cut,28,seal(26.006)).state,'aligned');
+  for (const index of [1,3]) {
+    const corrupt=points.with(index,{...points[index],input:3});
+    const out=projectBiliTime(corrupt,25.958,seal(26.006));
+    assert.ok(out.state!=='aligned' || Math.abs(out.time-22.033)>.05);
+  }
+});
+
 test('a jittery beat between matching video clocks keeps the measured backlog, even on a partial read',()=>{
   // Two seconds of normal video, then one second arriving in 300 ms.
   // Neither last packet nor the beat on its own is evidence of a new clock.
