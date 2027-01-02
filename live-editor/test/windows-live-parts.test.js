@@ -96,6 +96,29 @@ test('Windows pressure expires after three fast syncs, never extends a normal tu
   await f.end();
 });
 
+test('Windows consumes the due tick before timing out, with only one poll of grace for advancing packets',async t=>{
+  for(const delta of [0,0.2]){
+    const f=await fixture(t);
+    await f.push(video(0),video(1),video(2));
+    const state=f.ingest.states.get(f.source.id);
+    observePartSync(state,787);
+    await f.push(video(3));
+    f.advance(1000);
+    await f.push(video(3.75),video(4-delta));
+    if(delta){
+      assert.equal(f.parts().length,2);
+      f.advance(250);await f.push(video(3.95));
+      assert.equal(f.parts().at(-1).end,3.95);
+    }else{
+      assert.equal(f.parts().at(-1).end,3.75);
+      assert.equal(state.start,4);
+    }
+    assert.equal(f.parts().length,3);
+    assert.equal(state.pairAt,null);
+    await f.end();
+  }
+});
+
 test('Windows full sync error preserves the exact committed prefix and resumes from the original bytes',async t=>{
   const f=await fixture(t);
   await f.push(video(0),video(1),video(2));

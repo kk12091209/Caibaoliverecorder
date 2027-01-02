@@ -388,8 +388,9 @@ export class Ingestor {
         state.live=liveRangeIndex(this.store,source,stat);
         state.checkedOwner=true;
       }
-      if(state.pairAt!=null&&(source.closed!==0||this.now()-state.pairAt>=1000||this.now()<state.pairAt))
+      if(state.pairAt!=null&&(source.closed!==0||this.now()<state.pairAt))
         await this.flush(source,state,file,stat);
+      const priorMediaTime=state.mediaTime;
       let scanned = 0, incompleteTail = false;
       while (state.pos < fileSize && scanned < 32 * 1024 * 1024) {
         const size = Math.min(20 * 1024 * 1024, fileSize - state.pos);
@@ -465,6 +466,14 @@ export class Ingestor {
           await yieldTurn();
           if (this.store.closed || this.states.get(source.id)!==state) return;
         }
+      }
+      // Consume this tick's packets before expiring a pair. The next grid
+      // boundary can be waiting in the read at exactly the one-second mark.
+      // A progressing stream gets at most one poll of scheduling jitter.
+      if(state.pairAt!=null){
+        const age=this.now()-state.pairAt;
+        if(age<0||age>=1000+INGEST_INTERVAL_MS||(age>=1000&&state.mediaTime===priorMediaTime))
+          await this.flush(source,state,file,stat);
       }
       if (source.closed === 1 && (state.pos >= fileSize || incompleteTail && state.draft)) {
         await this.flush(source,state,file,stat);

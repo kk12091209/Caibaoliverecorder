@@ -114,7 +114,7 @@ test('system resources coalesce, refresh infrequently and never reuse healthy sa
 
 test('malformed native or memory samples and unsupported platforms cannot enable live work',async()=>{
   for(const mode of ['memory-invalid','thermal-unknown','stale']){const f=samplerFixture();f.setMode(mode);assert.equal((await f.sampler()).supported,false);}
-  const unsupported=liveSystemResources({platform:'win32',query:()=>assert.fail('must not launch a Mac helper')});
+  const unsupported=liveSystemResources({platform:'win32',windowsHelper:null,query:()=>assert.fail('must not launch a Mac helper')});
   assert.deepEqual((await unsupported()).reason,'platform-unavailable');
   assert.equal(liveResourceHelperPath({root:'/source/live-editor',env:{}}),path.join('/source','.tools/runtime/resources/live-system-resources'));
   assert.equal(liveResourceHelperPath({root:'/App.app/Contents/Resources/live-editor',env:{}}),path.join('/App.app/Contents/Resources','runtime/resources/live-system-resources'));
