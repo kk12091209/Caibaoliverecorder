@@ -20,4 +20,5 @@ artifacts
 
 # Website builds consume ../fitness/src
 /public/assets/fitness-generated/
+/public/fitness-links/
 /src/features/fitness/fitness.html

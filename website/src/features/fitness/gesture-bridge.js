@@ -4,6 +4,12 @@ const fitnessHost = {
   readHash() {
     return parent.location.hash
   },
+  linkBase() {
+    return parent.location.origin + '/tools/fitness'
+  },
+  closeLink() {
+    window.frameElement?.dispatchEvent(new Event('caibao-close-link'))
+  },
   connect({ back, canSwipe, depth }) {
     window.caibaoBack = back
     window.caibaoCanSwipe = canSwipe

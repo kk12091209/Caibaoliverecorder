@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { ToolHeader } from '../../shared/ui/ToolHeader'
 import { StudioBuddy } from '../../shared/ui/studio/StudioBuddy'
 import { useBackLayer, useSwipeFrame } from '../../shared/mobile/back'
@@ -12,6 +13,7 @@ type Viewer = Window & {
 }
 
 export default function FitnessPage() {
+  const navigate = useNavigate()
   const frame = useRef<HTMLIFrameElement>(null)
   const [depth, setDepth] = useState(0)
   useSwipeFrame(
@@ -24,14 +26,22 @@ export default function FitnessPage() {
     document.title = '菜包健身助手 · 菜包宇宙'
     const node = frame.current!
     const sync = () => setDepth((node.contentWindow as Viewer | null)?.caibaoDepth?.() ?? 0)
+    const closeLink = () => {
+      void navigate(
+        { search: window.location.search, hash: '' },
+        { replace: true, preventScrollReset: true },
+      )
+    }
+    node.addEventListener('caibao-close-link', closeLink)
     node.addEventListener('load', sync)
     node.addEventListener('caibao-stack', sync)
     sync()
     return () => {
+      node.removeEventListener('caibao-close-link', closeLink)
       node.removeEventListener('load', sync)
       node.removeEventListener('caibao-stack', sync)
     }
-  }, [])
+  }, [navigate])
 
   return (
     <main id="content" className="fitness-app">

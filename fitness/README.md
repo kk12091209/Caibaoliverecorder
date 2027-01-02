@@ -4,6 +4,18 @@
 
 离线演示和菜包宇宙共用这里的源码与素材。首次使用时先按下方说明生成离线文件，再打开 `index.html`。人体、器材图、说明与动作演示可离线使用。将 `器材总览.html` 与 `index.html` 放在同一目录即可从总览跳转。外部资料和 B 站视频需要联网。
 
+## 动作与器械直达
+
+分享地址固定使用动作和器械的英文 ID。更新中文名称时保留已有 ID，避免已保存的训练计划失效。
+
+- [高位绳索下压](https://caibao.media/tools/fitness#action=pressdown) 直接进入动作详情。[宽距俯卧撑](https://caibao.media/tools/fitness#action=wide) 不需要器械。
+- [龙门架](https://caibao.media/tools/fitness#gear=cable) 打开可训练部位或动作列表。只有一个动作的器械会直接显示教学。
+- [在单滑轮拉力器上练下压](https://caibao.media/tools/fitness#action=pressdown&gear=cablecolumn) 保留指定器械的示意图和调节提示。无效链接会提示重新选择。
+
+在动作详情点「复制动作链接」。在器械页面或放大的器械图下方点「复制器械链接」。离线页面复制的也是正式站链接。
+
+网站构建时会在 `/fitness-links/` 生成三份 UTF-8 CSV。选用 [动作库](https://caibao.media/fitness-links/actions.csv)、[器械库](https://caibao.media/fitness-links/equipment.csv) 或 [动作与器械对照](https://caibao.media/fitness-links/pairs.csv) 导入 Notion，把「查看动作」或「查看器械」列设为 URL。训练量、完成状态和个人记录留在自己的 Notion 工作区。
+
 ## 两种构建目标
 
 以下命令均在仓库根目录运行。日常使用已处理的 `figure.bin`、`relief.bin`，不需要重新生成模型。

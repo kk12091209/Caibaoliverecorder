@@ -4,16 +4,17 @@ import base64
 import json
 import sys
 
+from export_links import link_tables
 from library_build import SETS, SRC, load_library, read
 from offline_overview import build_overview
 
 SCRIPTS = (
     'atlas', 'figure', 'render', 'interaction', 'labels', 'motion', 'closeups',
-    'catalog', 'connections', 'search', 'families', 'sheet', 'training',
+    'catalog', 'connections', 'search', 'families', 'sheet', 'links', 'training',
 )
 STYLES = (
     'frame', 'stage', 'training', 'labels', 'guide', 'expanded', 'connections',
-    'families', 'sheet',
+    'families', 'sheet', 'links',
 )
 
 
@@ -83,6 +84,7 @@ def main():
             'program': script,
             'styles': styles,
             'pictures': pictures,
+            'linkTables': link_tables(guide, entries),
             'stats': {
                 'muscles': len(set(guide['primary'].values()) - {0}),
                 'machines': len(pictures),

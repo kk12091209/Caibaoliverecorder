@@ -57,3 +57,34 @@ test('reject missing and duplicate template slots', async () => {
     /slot SCRIPT/,
   )
 })
+
+test('Notion tables cover each action, machine and valid pair exactly once', async () => {
+  const catalog = JSON.parse(
+    await readFile(new URL('../../../fitness/src/catalog.json', import.meta.url), 'utf8'),
+  )
+  const links = (name) => {
+    const csv = source.linkTables[name + '.csv']
+    assert.ok(csv.startsWith('\ufeff'))
+    const urls = csv.match(/https:\/\/caibao\.media\/tools\/fitness#[a-zA-Z0-9_=&-]+/g)
+    assert.equal(urls.length, csv.trimEnd().split('\r\n').length - 1)
+    return urls.map((url) => new URL(url).hash).sort()
+  }
+  assert.deepEqual(
+    links('actions'),
+    Object.keys(catalog.primary)
+      .map((key) => '#action=' + key)
+      .sort(),
+  )
+  assert.deepEqual(
+    links('equipment'),
+    Object.keys(catalog.machines)
+      .map((id) => '#gear=' + id)
+      .sort(),
+  )
+  assert.deepEqual(
+    links('pairs'),
+    Object.entries(catalog.machines)
+      .flatMap(([id, m]) => m.keys.map((key) => '#action=' + key + '&gear=' + id))
+      .sort(),
+  )
+})

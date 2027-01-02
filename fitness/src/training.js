@@ -29,6 +29,7 @@ let sheetExpanded = false,
   startGrip = null,
   restoreTo = null
 let route = null
+let linkedEntry = false
 const trail = []
 const guide = $('openGuide'),
   tabs = $('trainingTabs'),
@@ -159,7 +160,8 @@ function goBack() {
   if (trail.length) display(trail.pop())
   else choose(0)
 }
-function openRoot(next, source) {
+function openRoot(next, source, linked = false) {
+  linkedEntry = linked
   restoreTo = source
   trail.length = 0
   sheetExpanded = next.kind === 'guide'
@@ -193,6 +195,9 @@ function syncTraining(id) {
   $('headerCrop').replaceChildren()
   document.body.classList.remove('training-open')
   guide.setAttribute('aria-expanded', 'false')
+  const linked = linkedEntry
+  linkedEntry = false
+  setTrainingLink(null, null)
   route = null
   trail.length = 0
   activeKey = ''
@@ -202,6 +207,7 @@ function syncTraining(id) {
   if (restore && restoreTo) restoreTo.focus({ preventScroll: true })
   resize()
   publishNavigation()
+  if (linked) viewerHost?.closeLink()
 }
 function showTarget(r) {
   const id = r.id || 0
@@ -291,11 +297,14 @@ function display(next, keepFocus = false) {
   guide.setAttribute('aria-expanded', String(fromGuide))
   const isRoot = !trail.length
   activeKey = route.key || ''
+  setTrainingLink(activeKey, ['lesson', 'actions', 'parts'].includes(route.kind) ? route.m : null)
   sheetExpanded = route.expanded ?? sheetExpanded
   training.dataset.page = route.kind
   training.dataset.group = route.kind === 'muscle' ? String(route.id) : ''
   heading.hidden = !isRoot
   updateSheetTitle()
+  if (isRoot && linkedEntry && route.kind !== 'guide')
+    heading.textContent = activeKey ? '动作详情' : '器械详情'
   back.hidden = isRoot
   back.querySelector('span').textContent = isRoot ? '返回' : '返回' + routeTitle(trail[trail.length - 1])
   configureChooser(route)
@@ -319,6 +328,13 @@ function display(next, keepFocus = false) {
   if (route.kind === 'muscle' && route.insets)
     for (const inset of catalog.querySelectorAll('[data-inset]'))
       inset.open = route.insets.includes(inset.dataset.inset)
+  if (route.invalidLink) {
+    const message = document.createElement('p')
+    message.setAttribute('role', 'status')
+    message.className = 'unavailable-link'
+    message.textContent = '链接中的动作或器械不可用，请重新搜索。'
+    catalog.prepend(message)
+  }
   observeSamples()
   refreshCrops()
   const content = $('lessonContent') || catalog
@@ -362,15 +378,10 @@ tabs.onkeydown = (e) => {
   changeCategory(e.key === 'End' || (e.key !== 'Home' && !route.body))
 }
 function openAction(key, trigger, from = route?.m) {
-  jump({ kind: 'lesson', id: primary[key], key, m: machineOf(key, from) }, trigger)
+  jump(lessonRoute(key, from), trigger)
 }
 function openMachine(m, id, trigger) {
-  const keys = id ? actionsFor(m, id) : machines[m].keys
-  if (keys.length === 1) openAction(keys[0], trigger, m)
-  else if (!id && regionsOf(m).length === 1)
-    jump({ kind: 'actions', m, id: primary[keys[0]], expanded: true }, trigger)
-  else if (id) jump({ kind: 'actions', m, id, expanded: true }, trigger)
-  else jump({ kind: 'parts', m, expanded: true }, trigger)
+  jump(machineRoute(m, id), trigger)
 }
 function refreshFigures() {
   if (!route) return
@@ -631,7 +642,7 @@ training.addEventListener('click', (e) => {
   else if (d.machine) openMachine(d.machine, route.id, btn)
   else if (d.target) openMachine(route.m, +d.target, btn)
   else if (d.mode && machines[route.m]?.keys.includes(d.mode) && activeKey !== d.mode) {
-    display({ kind: 'lesson', key: d.mode, id: primary[d.mode], m: route.m }, true)
+    display(lessonRoute(d.mode, route.m), true)
     lesson.querySelector('[data-mode="' + d.mode + '"]')?.focus({ preventScroll: true })
   } else if (btn.id === 'clearGuide') {
     updateQuery('')
@@ -654,6 +665,7 @@ training.addEventListener('click', (e) => {
     stopMotion()
     if (activeKey) showStep(currentStep)
     const m = d.photo
+    setPhotoLink(null, m)
     $('photoCaption').textContent = machines[m].name
     $('bigImage').innerHTML =
       machinePicture(m, true) + '<p>AI 器械示意图 · 实际结构和调节方式以现场铭牌为准</p>'
@@ -672,7 +684,10 @@ document.addEventListener('keydown', (e) => {
 })
 $('closePhoto').onclick = () => zoom.close()
 zoom.addEventListener('close', () => {
-  if (!zoom.open) $('bigImage').replaceChildren()
+  if (!zoom.open) {
+    setPhotoLink(null, null)
+    $('bigImage').replaceChildren()
+  }
   publishNavigation()
 })
 zoom.addEventListener('click', (e) => {
@@ -707,19 +722,15 @@ function openGearLink() {
     enterFloor(catalog.querySelector('[data-free-list]'))
     return
   }
-  const id = new URLSearchParams(hash.slice(1)).get('gear')
-  if (!id || !Object.prototype.hasOwnProperty.call(machines, id)) return
-  const gearType = Object.keys(library.types).find((type) => library.types[type].includes(id))
-  openRoot({ kind: 'guide', filter: '全部', gearType }, guide)
-  const trigger = catalog.querySelector('[data-machine="' + id + '"]')
-  if (!trigger) return
-  trigger.scrollIntoView({ block: 'center', behavior: 'instant' })
-  openMachine(id, undefined, trigger)
+  const initial = resolveTrainingLink(hash)
+  if (initial) openRoot(initial, guide, true)
 }
 // The viewer owns the stack and announces changes explicitly. The adapter
 // can read its depth without inspecting the rendered page or observing mutations.
 function navigationDepth() {
-  return (training.hidden ? 0 : 1 + trail.length) + Number(zoom.open)
+  // A shared URL is already a browser entry. Only subsequent selections
+  // should add steps before the visitor can return to the referring app.
+  return (training.hidden ? 0 : trail.length + Number(!linkedEntry)) + Number(zoom.open)
 }
 function publishNavigation() {
   if (!viewerHost) return

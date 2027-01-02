@@ -1,27 +1,7 @@
 // Coordinates on the symmetric front and back projections of the standing mesh.
 // Paint once in rest coordinates. Red = identifier, green = illustration details,
 // blue = light strands on selection, alpha = definition of the trained pose.
-const names = [
-  '',
-  '胸大肌',
-  '腹直肌',
-  '腹外斜肌',
-  '三角肌',
-  '肱二头肌',
-  '肱三头肌',
-  '前臂肌群',
-  '股四头肌',
-  '大腿内收肌群',
-  '胫骨前肌',
-  '斜方肌',
-  '背阔肌',
-  '竖脊肌',
-  '臀大肌',
-  '腘绳肌',
-  '小腿肌群',
-  '肩袖肌群',
-  '臀中肌',
-]
+const names = library.muscleNames
 const unit = 112,
   stride = 448,
   topY = 7.25,

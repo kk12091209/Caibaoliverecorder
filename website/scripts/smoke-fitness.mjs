@@ -98,6 +98,42 @@ async function checkFigure(p, f, touch, snap) {
   await f.locator('#male').click()
 }
 
+async function checkSharedLinks(p, f, press) {
+  const base = origin + '/tools/fitness'
+  await p.goto(base + '#action=pressdown&gear=cablecolumn')
+  await f.locator('#lesson [data-photo="cablecolumn"]').waitFor()
+  assert.equal(await f.locator('#lesson h2').innerText(), '高位绳索下压')
+  assert.equal(await f.locator('.phases button').count(), 3)
+  // Test the website's copy path without changing the user's clipboard.
+  await f.locator('#training').evaluate((panel) => {
+    const win = panel.ownerDocument.defaultView
+    Object.defineProperty(win.navigator, 'clipboard', {
+      value: {
+        writeText: async (url) => {
+          win.copied = url
+        },
+      },
+    })
+  })
+  const copied = () => f.locator('#training').evaluate((el) => el.ownerDocument.defaultView.copied)
+  await press(f.locator('#copyTrainingLink'))
+  assert.equal(await copied(), base + '#action=pressdown&gear=cablecolumn')
+  await press(f.locator('#inspectPhoto'))
+  await press(f.locator('#copyPhotoLink'))
+  assert.equal(await copied(), base + '#gear=cablecolumn')
+  await press(f.locator('#closePhoto'))
+  await f.locator('#photoZoom').waitFor({ state: 'hidden' })
+  await press(f.locator('#closeTraining'))
+  await p.waitForURL(base)
+  await p.goto(base + '#action=wide')
+  await f.locator('#lesson h2').filter({ hasText: '宽距俯卧撑' }).waitFor()
+  assert.equal(await f.locator('#lesson [data-photo]').count(), 0)
+  await p.goto(base + '#action=pressdown&gear=stack')
+  await f.locator('.unavailable-link').waitFor()
+  assert.ok(await f.locator('#lesson').isHidden())
+  console.log('PASS shared action, equipment, clipboard, close, bodyweight and invalid pair')
+}
+
 async function check(width, height) {
   const touch = width < 1000
   const p = await browser.newPage({
@@ -206,10 +242,11 @@ async function check(width, height) {
     await snap('about')
     await press(p.locator('a[href="/tools/fitness"]:visible').first())
     await f.locator('#openGuide').waitFor()
+    if (width === 390) await checkSharedLinks(p, f, press)
     await p.goto(origin + '/tools/fitness#gear=dumbbell')
     await p.reload()
     await f.locator('#catalog img').first().waitFor()
-    assert.match(await f.locator('#trainingTitle').innerText(), /哑铃/)
+    assert.match(await f.locator('#catalog .machine-heading h2').innerText(), /哑铃/)
     await press(p.locator('.tool-return'))
     await p.locator('.studio .home-tool').first().waitFor()
     console.log(

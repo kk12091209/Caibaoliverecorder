@@ -9,7 +9,8 @@ if (args.length > 1 || args.some((a) => a !== '--check')) {
 }
 const check = args.includes('--check')
 const output = join(website, 'public', publicBase)
-const { files, html, stats } = await buildSite(sourceForSite())
+const source = sourceForSite()
+const { files, html, stats } = await buildSite(source)
 
 async function sync(file, content) {
   const bytes = Buffer.from(content)
@@ -22,6 +23,11 @@ async function sync(file, content) {
   await writeFile(file, bytes)
 }
 
+// Standalone tables for Notion. They are not imported by the browser bundle.
+for (const [name, csv] of Object.entries(source.linkTables)) {
+  if (!/^[a-z]+\.csv$/.test(name)) throw new Error('Unexpected fitness table filename')
+  await sync(join(website, 'public', 'fitness-links', name), csv)
+}
 for (const [name, data] of files) await sync(join(output, name), data)
 await sync(join(website, 'src/features/fitness/fitness.html'), html)
 await sync(join(website, 'src/shared/data/fitness-stats.generated.ts'), stats)

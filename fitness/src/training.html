@@ -10,10 +10,15 @@
       <button type="button" id="toList" hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 5 7.5 12l7 7" /></svg><span>返回</span>
       </button>
+      <button type="button" id="copyTrainingLink" class="copy-training" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 15l6-6M8 10l-2 2a4.24 4.24 0 0 0 6 6l2-2m2-2 2-2a4.24 4.24 0 0 0-6-6l-2 2"/></svg>
+        <span aria-live="polite"></span>
+      </button>
       <button type="button" id="closeTraining" aria-label="关闭训练面板">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M19 5 5 19" /></svg>
       </button>
     </div>
+    <label class="copy-manual" id="trainingLinkText" hidden>长按或选中复制<input type="text" readonly aria-label="手动复制链接"></label>
     <div id="equipmentFilter" hidden role="group" aria-label="按训练部位筛选器械"></div>
     <div id="trainingTabs" role="tablist" aria-label="训练方式">
       <button type="button" id="gymTab" role="tab" aria-selected="true" aria-controls="catalog">
@@ -36,4 +41,9 @@
     </button>
   </div>
   <div id="bigImage"></div>
+  <button type="button" id="copyPhotoLink" class="copy-training" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 15l6-6M8 10l-2 2a4.24 4.24 0 0 0 6 6l2-2m2-2 2-2a4.24 4.24 0 0 0-6-6l-2 2"/></svg>
+        <span aria-live="polite"></span>
+      </button>
+  <label class="copy-manual" id="photoLinkText" hidden>长按或选中复制<input type="text" readonly aria-label="手动复制链接"></label>
 </dialog>
