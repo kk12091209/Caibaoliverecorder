@@ -43,6 +43,34 @@ test('AVC scrubbing returns only the bounded video GOP, not audio or metadata, a
   assert.equal(chunkReaderCount(app.store,source.id),0);
   assert.equal((await frame(4)).headers.get('content-type'),'image/jpeg','long GOP uses the precise fallback');
   assert.equal((await frame(12)).status,204);
+  // The strip uses the indexed keyframe, without running the more expensive
+  // precise scrub fallback, creating a foreground hold or saving a sidecar.
+  const endpoint=app.runtime.origin+'/api/sessions/'+session.id+'/filmstrip?at=';
+  assert.notEqual((await globalThis.fetch(endpoint+1)).status,200);
+  for(const invalid of ['','-1','NaN','Infinity'])assert.equal((await fetch(endpoint+invalid)).status,400);
+  const before=await fs.readFile(file);
+  const thumb=await fetch(endpoint+4);
+  assert.equal(thumb.status,200);assert.equal(thumb.headers.get('cache-control'),'no-store');
+  assert.equal(Number(thumb.headers.get('X-Caibo-AVC-Base')),base);
+  const data=new Uint8Array(await thumb.arrayBuffer());
+  assert.ok(data.length<=640*1024);assert.deepEqual([...avcPackets(data)],[config,pictures[0]]);
+  assert.deepEqual(await fs.readFile(file),before);
+  assert.equal(chunkReaderCount(app.store,source.id),0);
+  assert.equal(app.media.probes.size,0);
+  const {isRecording,preparation,hasForegroundWork}=app.media;
+  try{
+    app.media.stripAfter=0;
+    assert.equal((await fetch(endpoint+12)).status,204);
+    app.media.stripAfter=0;
+    app.media.isRecording=()=>true;app.media.preparation={canReadFrame:()=>false};
+    assert.equal((await fetch(endpoint+1)).status,204);
+    app.media.isRecording=()=>false;app.media.hasForegroundWork=()=>true;
+    assert.equal((await fetch(endpoint+1)).status,204);
+    assert.equal(app.media.stripAfter,0);
+  }finally{
+    Object.assign(app.media,{isRecording,preparation,hasForegroundWork});
+  }
+  assert.equal(chunkReaderCount(app.store,source.id),0);
   assert.equal(await scrubAvcSample(app.media,{...source,seamToNext:{}},1,new AbortController().signal,'normal'),null);
   assert.equal(chunkReaderCount(app.store,source.id),0);
 });

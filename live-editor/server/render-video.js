@@ -1,3 +1,4 @@
+import { cachedVideoIndex } from './cached-video-slice.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { clipDecodeInput } from './export-plan.js';
@@ -25,16 +26,33 @@ export async function renderVideo(pipeline, plan,source,from,to,file,options={})
       // Optional FFmpeg filters may be absent in a custom build.
       return pipeline.renderVideo(plan,source,from,to,file,{...options,disableGiftStrip:true});
     }
+    // A short hardware output can occur after a host suspend. Reopen
+    // only this interval from its sealed source. Never accept the damaged
+    // video, pad missing pictures or mix encoder profiles. The ordinary
+    // batch and software fallbacks remain available if the repair fails.
+    if(error.shortHardwareFrames){
+      const m=pipeline.media,op=m.exportContext?.getStore();
+      if(op?.route==='prepared-v9'&&!op.frameRepairAttempt&&!m.closed&&!m.isRecording?.()&&
+         source.closed===2&&plan.fullExport&&!plan.live&&!plan.preparing&&!options.background&&
+         !options.assisted&&!plan.cleanVideo&&!plan.cpuCheckpoints&&!options.cleanRepair&&
+         to-from>=2&&to-from<=60.001&&(options.readTo==null||options.readTo>=to)){
+        m.assertExportActive?.();assertRenderActive(options.signal);
+        op.frameRepairAttempt=true;
+        const info=await renderSlices(pipeline,plan,source,from,to,file,options,error);
+        op.frameRepairSeconds=info.duration;op.shortFrames=error.shortHardwareFrames;
+        return info;
+      }
+    }
     // An oversized artwork graph is local to this interval, never evidence
     // that the encoder failed. Keep the parent cache key and both neighbors.
     if(!plan.gifts||plan.cleanVideo||error.code!=='EXPORT_OVERLAY_EXPRESSION'||to-from<=2)throw error;
     pipeline.media.assertExportActive?.();assertRenderActive(options.signal);
     if(pipeline.media.closed)throw error;
-    return renderGiftSlices(pipeline, plan,source,from,to,file,options);
+    return renderSlices(pipeline,plan,source,from,to,file,options);
   }
 }
 
-async function renderGiftSlices(pipeline, plan,source,from,to,file,options) {
+async function renderSlices(pipeline,plan,source,from,to,file,options,shortOutput) {
   const m=pipeline.media,fps=plan.profile.fps,span=frameSpan(from,to,fps);
   const cut=span.from+Math.floor(span.frames/2)/fps;
   const operation=m.exportContext?.getStore();
@@ -43,19 +61,29 @@ async function renderGiftSlices(pipeline, plan,source,from,to,file,options) {
   const files=[path.join(work,'a.mp4'),path.join(work,'b.mp4')];
   try{
     const first=await pipeline.renderVideo(plan,source,from,cut,files[0],options);
+    m.assertExportActive?.();assertRenderActive(options.signal);
+    if(shortOutput&&m.isRecording?.())throw shortOutput;
     const second=await pipeline.renderVideo(plan,source,cut,to,files[1],options);
-    if(!first.encodingSignature||first.encodingSignature!==second.encodingSignature)
-      throw Object.assign(new Error('礼物分段的编码信息不同。'),{code:'PREP_INCOMPATIBLE'});
+    if(!first.encodingSignature||first.encodingSignature!==second.encodingSignature||
+       shortOutput&&first.encodingSignature!==shortOutput.shortFrameSignature)
+      throw shortOutput??Object.assign(new Error('礼物分段的编码信息不同。'),{code:'PREP_INCOMPATIBLE'});
     const list="ffconcat version 1.0\nfile a.mp4\nduration "+frameSpan(from,cut,fps).duration+"\nfile b.mp4\n";
     await fs.writeFile(path.join(work,'slices.txt'),list);
     await m.process(['-copyts','-f','concat','-safe','1','-auto_convert','0','-i','slices.txt','-map','0:v:0','-an',
-      '-c:v','copy','-video_track_timescale','60000','-movie_timescale','60000','-y',file],
+      '-c:v','copy','-video_track_timescale','60000','-movie_timescale','60000',
+      ...(shortOutput&&options.streamable?['-movflags','+faststart']:[]),'-y',file],
     {cwd:work,signal:options.signal,background:options.background,stage:'mux'});
     const info=await m.probe(file,options);
     if(info.frames!==span.frames||info.audioStreams!==0||info.encodingSignature!==first.encodingSignature||
        !Number.isFinite(info.startTime)||Math.abs(info.startTime)>.00001||
        !Number.isFinite(info.duration)||Math.abs(info.duration-span.duration)>.00002)
-      throw Object.assign(new Error('礼物分段合并后帧数、时长或编码不一致。'),{code:'PREP_INCOMPATIBLE'});
+      throw shortOutput??Object.assign(new Error('礼物分段合并后帧数、时长或编码不一致。'),{code:'PREP_INCOMPATIBLE'});
+    if(shortOutput){
+      const packets=await m.probePackets(file,{signal:options.signal});
+      const index=cachedVideoIndex(info,packets,fps);
+      if(!index?.keys.includes(Math.floor(span.frames/2)))throw shortOutput;
+      m.assertExportActive?.();assertRenderActive(options.signal);
+    }
     pipeline.encodedInfo.set(file,info);return info;
   }finally{
     for(const piece of files)pipeline.encodedInfo.delete(piece);
@@ -169,7 +197,20 @@ export async function renderSequence(pipeline, plan,source,parts,options={}) {
       const invalidClock=reorder?!preparedVideoClock(info,spans[i].frames,fps,reorder):
         (parts.length>1||plan.cpuCheckpoints||plan.live?.pace)&&(!Number.isFinite(info.startTime)||Math.abs(info.startTime)>.00001||!Number.isFinite(info.duration)||Math.abs(info.duration-spans[i].duration)>.00002);
       if(info.codec!=='h264'||info.audioStreams!==0||info.frames!==spans[i].frames||!info.encodingSignature||signature&&signature!==info.encodingSignature||invalidClock||
-        (parts.length>1||plan.live?.pace)&&info.bFrames!==reorder)throw new Error('连续分块视频的帧数、时间或编码信息不完整。'+JSON.stringify({block:i,expected:spans[i],actual:info}));
+        (parts.length>1||plan.live?.pace)&&info.bFrames!==reorder){
+        const failure=new Error('连续分块视频的帧数、时间或编码信息不完整。'+JSON.stringify({block:i,expected:spans[i],actual:info}));
+        const missing=spans[i].frames-info.frames;
+        if(parts.length===1&&plan.profile.encoder?.id==='h264_videotoolbox'&&plan.profile.encoder.hardware&&
+           !reorder&&info.bFrames===0&&info.codec==='h264'&&info.videoStreams===1&&info.audioStreams===0&&
+           info.width===width&&info.height===height&&info.fps===fps&&info.encodingSignature&&
+           Number.isSafeInteger(info.frames)&&missing>0&&missing<=Math.ceil(fps/4)&&
+           Number.isFinite(info.startTime)&&Math.abs(info.startTime)<=.00001&&
+           Number.isFinite(info.duration)&&Math.abs(info.duration-spans[i].duration)<=.00002){
+          failure.shortHardwareFrames=missing;
+          failure.shortFrameSignature=info.encodingSignature;
+        }
+        throw failure;
+      }
       signature=info.encodingSignature;infos.push(info);
     }
     for(let i=0;i<parts.length;i++){

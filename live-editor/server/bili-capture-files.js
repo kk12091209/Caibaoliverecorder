@@ -102,6 +102,12 @@ export class CaptureFiles {
       this.progress.inFlightWriteSince = null;
       this.progress.observedAt = Date.now();
       this.progress.writeLatencyMs = performance.now()-start;
+      if(this.progress.writeLatencyMs>500){
+        this.progress.longestWriteMs=Math.max(this.progress.longestWriteMs||0,this.progress.writeLatencyMs);
+        this.progress.slowWriteAt=this.progress.observedAt;
+        this.progress.slowWriteMs=this.progress.writeLatencyMs;
+        if(this.progress.writeLatencyMs>1500)this.progress.longWriteAt=this.progress.observedAt;
+      }
       this.progress.peakWriteMs = Math.max(this.progress.peakWriteMs||0,this.progress.writeLatencyMs);
     }
   }

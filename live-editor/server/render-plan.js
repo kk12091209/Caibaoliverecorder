@@ -324,7 +324,8 @@ export class RenderPipeline {
         verified=this.encodedInfo.get(file);
       }finally{this.encodedInfo.delete(file);}
     },
-      {signal:options.signal,commentWindows:windows,estimatedBytes:Math.ceil((block.endMs-block.startMs)/1000*2*1024*1024),verifySource:async()=>{
+      {liveStaging:!!(plan.live&&plan.preparing&&options.background&&block.source.closed===0),
+        signal:options.signal,commentWindows:windows,estimatedBytes:Math.ceil((block.endMs-block.startMs)/1000*2*1024*1024),verifySource:async()=>{
         if(await this.sourceFingerprint(block.source,span.from,span.to)!==spec.sourceFingerprint)return false;
         if(options.canPublish && !options.canPublish())return false;
         if(!plan.preparing)return true;

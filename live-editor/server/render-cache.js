@@ -1,3 +1,4 @@
+import {syncLiveStaging} from './live-index-sync.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {cacheBytes, legacyAclWave, validDigest} from './cache-integrity.js';
@@ -114,9 +115,13 @@ async function clearCacheFolders(directory, levels, control, readOnly = false) {
   if (!readOnly && clear && levels.length) await removeEmptyDirectory(directory, control);
   return clear;
 }
-async function durableJson(file, value) {
+async function durableJson(file,value,liveStaging=false) {
   const handle = await fs.open(file, 'wx');
-  try { await handle.writeFile(JSON.stringify(value)); await handle.sync(); } finally { await handle.close(); }
+  try {
+    await handle.writeFile(JSON.stringify(value));
+    if(liveStaging)await syncLiveStaging(handle);
+    else await handle.sync();
+  } finally { await handle.close(); }
 }
 async function completeMp4(file, bytes) {
   if (!Number.isSafeInteger(bytes) || bytes <= 0) throw error('PREP_INVALID', '预处理没有生成完整视频。');
@@ -263,7 +268,7 @@ export class RenderCache {
       options.reason='legacyFailed';
       if(!await options.recover(entry.file))return false;
     }
-    const digest=await cacheBytes(this.root,entry.file,stat,check,undefined,undefined,options.budget);
+    const digest=await cacheBytes(this.root,entry.file,stat,check,{budget:options.budget});
     if(expected&&digest!==expected){options.reason='digestMismatch';return false;}
     if(!await records())return false;
     const after=await checkedFile(this.root,entry.file);
@@ -406,14 +411,14 @@ export class RenderCache {
     },Math.max(1,entry.expires-this.now()));entry.timer.unref?.();
     this.pending.set(entry.key,entry);return true;
   }
-  async build(spec, render, { signal, rendered, estimatedBytes = 0, verifySource, commentWindows } = {}) {
+  async build(spec, render, { signal, rendered, estimatedBytes = 0, verifySource, commentWindows, liveStaging } = {}) {
     spec = normalized(spec); this.assertAllowed(spec.sessionId);
     if (signal?.aborted) throw cancelled();
     if ((!rendered&&typeof render !== 'function') || !Number.isFinite(estimatedBytes) || estimatedBytes < 0) throw error('PREP_SPEC', '缓存生成参数无效。');
     const hit = await this.acquire(spec); if (hit) { if (signal?.aborted) { hit.release(); throw cancelled(); } return hit; }
     const key = renderCacheKey(spec); let work = this.building.get(key);
     if (!work) {
-      work = { key, spec, controller: new AbortController(), users: new Set(), settled: false, estimate: Math.ceil(estimatedBytes), render, rendered, verifySource, commentIndex:sealCommentIndex(commentWindows,key) };
+      work = { key, spec, controller: new AbortController(), users: new Set(), settled: false, estimate: Math.ceil(estimatedBytes), render, rendered, verifySource, liveStaging:liveStaging===true&&!rendered, commentIndex:sealCommentIndex(commentWindows,key) };
       this.building.set(key, work);
       // Start after registering this caller, so cancellation has a consumer.
       work.promise = Promise.resolve().then(() => this.produce(work)).finally(() => { work.settled = true; this.notify(); });
@@ -447,7 +452,7 @@ export class RenderCache {
       const parent = path.join(this.root, work.spec.sessionId, work.key); await plainDirectory(parent, true);
       const token = randomUUID(); directory = path.join(parent, token); await fs.mkdir(directory);
       const owner = { format: OWNER_FORMAT, contentHash:'sha256', token, key: work.key, sessionId: work.spec.sessionId, ownerPid: process.pid };
-      await durableJson(path.join(directory, 'owner.json'), owner); ownerIdentity = fileIdentity(await checkedFile(this.root, path.join(directory, 'owner.json')));
+      await durableJson(path.join(directory,'owner.json'),owner,work.liveStaging); ownerIdentity = fileIdentity(await checkedFile(this.root, path.join(directory, 'owner.json')));
       const partial = source?.file??path.join(directory, 'partial.mp4');
       if(!source)await work.render(partial, { signal: work.controller.signal });
       check();
@@ -473,7 +478,9 @@ export class RenderCache {
       if(pendingIdentity){if(!matchIdentity(await checkedFile(this.root,path.join(directory,'pending.json')),pendingIdentity))throw error('PREP_STALE','等待验证记录已变化。');await fs.unlink(path.join(directory,'pending.json'));pendingIdentity=undefined;}
       await this.freeSpace(Number(stat.size)+(source?.reserve??0)); check();
       const final = path.join(directory, 'video.mp4');
-      const contentSha256=await cacheBytes(inputRoot,partial,stat,check,final,initial=>{ finalIdentity=fileIdentity(initial); });
+      const contentSha256=await cacheBytes(inputRoot,partial,stat,check,{
+        destination:final,liveStaging:work.liveStaging,created:initial=>{finalIdentity=fileIdentity(initial);}
+      });
       const finalStat = await checkedFile(this.root, final); if (finalStat.nlink !== 1n || finalStat.size !== stat.size ||
         finalIdentity.dev!==String(finalStat.dev)||finalIdentity.ino!==String(finalStat.ino)) throw error('PREP_INVALID', '预处理结果保存不完整。');
       finalIdentity = fileIdentity(finalStat);

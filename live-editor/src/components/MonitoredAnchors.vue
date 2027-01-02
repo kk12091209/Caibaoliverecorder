@@ -27,6 +27,7 @@ const cards = computed(() => props.anchors.map(anchor => ({
   <article
     v-for="{ anchor, number, recording, label, detail, warning, control } in cards"
     :key="anchor.key"
+    :data-anchor-key="anchor.key"
     class="monitored-anchor"
     :data-recording="recording"
     :aria-label="ui.anchors.监控主播 + anchor.name"

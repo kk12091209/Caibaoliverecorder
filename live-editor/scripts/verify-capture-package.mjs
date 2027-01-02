@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import {mkdtemp,readFile,readdir,realpath,rm,writeFile,mkdir,lstat} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
+import {createRequire} from 'node:module';
 import {pathToFileURL} from 'node:url';
 import {tmpdir} from 'node:os';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -17,6 +18,15 @@ const metadata=JSON.parse(await readFile(join(components,'live-editor/package.js
 assert.equal(metadata.recorderRuntime.engine,'caibo');
 for(const entry of await readdir(runtime,{recursive:true})) {
   assert.doesNotMatch(entry,/(^|[\\/])(?:recorder(?:[\\/]|$)|BililiveRecorder\.|(?:lib)?(?:coreclr|hostfxr|hostpolicy)\.|System\.Private\.CoreLib\.dll$)/i);
+}
+if(process.platform==='darwin'){
+  const {liveIndexSyncPath}=await import(packaged('live-index-sync'));
+  const native=liveIndexSyncPath();
+  assert.equal(native,join(runtime,'resources','live-index-sync.node'));
+  assert.ok((await lstat(native)).isFile());
+  const sync=createRequire(import.meta.url)(native);
+  assert.equal(typeof sync.fence,'function');
+  assert.equal(typeof sync.stage,'function');
 }
 const {createApp}=await import(packaged('index'));
 const {activeCapture,entry}=await import(packaged('bili-capture-channel'));

@@ -73,11 +73,9 @@ export function useTimeline({
     timelineWindow.value = window;
   }
   function focusTimeline() {
-    if (canPreview.value) {
+    if (canPreview.value && duration.value > 120) {
       timelineAutoFollow.value = true;
-      setTimelineWindow(
-        followWindow(duration.value, signalWindow(duration.value, position.value), position.value, true)
-      );
+      setTimelineWindow(signalWindow(duration.value, position.value));
     }
   }
   function zoomTimeline(factor) {
@@ -85,7 +83,7 @@ export function useTimeline({
       setTimelineWindow(zoomWindow(duration.value, timelineWindow.value, position.value, factor));
   }
   function panTimeline(from) {
-    if (canPreview.value) {
+    if (canPreview.value && timelineWindow.value) {
       timelineAutoFollow.value = false;
       setTimelineWindow(panWindow(duration.value, timelineWindow.value, from));
     }

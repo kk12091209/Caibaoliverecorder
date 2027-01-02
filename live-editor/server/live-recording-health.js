@@ -43,7 +43,7 @@ export class LiveRecordingHealth {
     const open=sources.filter(source=>source.closed===0);
     if(session.status!=='recording'||session.error||room.error||room.recordingHealth||sources.some(source=>source.error))return {recordingState:'unhealthy'};
     if(open.length!==1)return {recordingState:'observing'};
-    const source=open[0],recordingState=this.recordingProgress(room,source.id,at);
+    const source=open[0],progressState=this.recordingProgress(room,source.id,at);
     const ingest=this.ingestor.healthSnapshot?.(source.id);
     if(!ingest||!finite(ingest.observedAt)||ingest.observedAt>at+1000||at-ingest.observedAt>8000){
       return {recordingState:ingest?'unhealthy':'observing'};
@@ -59,6 +59,10 @@ export class LiveRecordingHealth {
       (!finite(ingest.inFlightWriteSince)||at-ingest.inFlightWriteSince<=500)&&
       (!writer||(finite(writer.writeLatencyMs)&&writer.writeLatencyMs<=500&&
         (!finite(writer.inFlightWriteSince)||at-writer.inFlightWriteSince<=500)));
+    // Socket read-ahead is volatile. A draining file must not grant
+    // background work, acknowledge a slow append or hide a hard stop.
+    const queued=writer?.queuedInputBytes>0;
+    const recordingState=queued&&recordingWriteHealthy&&progressState==='healthy'?'observing':progressState;
     let header;try{header=JSON.parse(source.header);}catch{}
     const latency=sample=>Math.max(sample.writeLatencyMs,finite(sample.inFlightWriteSince)?at-sample.inFlightWriteSince:0);
     // Original media is the priority. Some recorder integrations only expose
@@ -73,7 +77,30 @@ export class LiveRecordingHealth {
     // Only an engine with real write samples may claim writer latency.
     const outputAdvancedAt=this.progress.get(room.platform+':'+room.roomId)?.advanced;
     const writerAdvancedAt=writer?outputAdvancedAt:undefined;
-    return {writerSource:source.id,writerCheckedAt:at,writerAdvancedAt,outputAdvancedAt,indexPending:pending,recordingState,recordingHealthy:recordingState==='healthy',recordingWriteHealthy,ingestLagMs,writeLatencyMs,indexWriteLatencyMs,
+    // A completed sample is stronger than a short in-flight write. Older
+    // transports cannot provide it. Never infer an acknowledgement from size.
+    const ioSettledAt=!queued&&writer?.inFlightWriteSince===null&&ingest.inFlightWriteSince===null&&
+      finite(ingest.lastProgressAt)&&finite(writerAdvancedAt)&&ingest.unreadBytes<=256*1024
+      ? Math.min(writerAdvancedAt,ingest.lastProgressAt) : undefined;
+    // A parser read isn't a committed chunk. Keep a separate, comparable
+    // receipt for confirming an in-flight write after the pressure poll.
+    const ioProgress=writer&&Number.isSafeInteger(writer.bytes)&&finite(writer.mediaMs)&&
+      finite(ingest.committedAt)&&source.pos===ingest.committedPos&&Number.isSafeInteger(source.pos)&&
+      (writer.inFlightWriteSince===null||finite(writer.inFlightWriteSince))&&
+      (ingest.inFlightWriteSince===null||finite(ingest.inFlightWriteSince))
+      ? {bytes:writer.bytes,media:writer.mediaMs,pos:source.pos,at:ingest.committedAt,
+        commitConfirmed:ingest.commitConfirmed,long:ingest.longWriteAt,writing:writer.inFlightWriteSince,indexing:ingest.inFlightWriteSince,
+        pairedParts:ingest.pairedParts,maxPartSyncMs:ingest.maxPartSyncMs,
+        queued:writer.queuedInputBytes,peakQueued:writer.peakQueuedInputBytes,longestWrite:writer.longestWriteMs,
+        stamp:writer.writerSampledAt,measured:writer.writeLatencyMs,slowAt:writer.slowWriteAt,slowMs:writer.slowWriteMs,rawLong:writer.longWriteAt}
+      : undefined;
+    const current=ingest.writeStage&&finite(ingest.writeStageAt)?performance.now()-ingest.writeStageAt:0;
+    const inFlight=current>(ingest.slowestStageMs||0);
+    const indexWriteStage=inFlight?ingest.writeStage:ingest.slowestStage;
+    const indexStageMs=inFlight?current:ingest.slowestStageMs;
+    const db=this.store?.lastTransactionWait;
+    const databaseWait=db&&finite(at-db.at)&&at-db.at<=1000?db:undefined;
+    return {ioProgress,indexWriteStage,indexStageMs,databaseWait,writerSource:source.id,writerCheckedAt:at,writerAdvancedAt,outputAdvancedAt,ioSettledAt,indexPending:pending,recordingState,recordingHealthy:recordingState==='healthy',recordingWriteHealthy,ingestLagMs,writeLatencyMs,indexWriteLatencyMs,
       sourceSeconds,sourceReady:finite(sourceSeconds)&&sourceSeconds>=102&&!!header?.video&&!!header?.audio};
   }
   automaticWorkHealthy(evidence=this.publicationState()) {

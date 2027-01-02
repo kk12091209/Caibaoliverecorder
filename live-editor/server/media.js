@@ -532,6 +532,6 @@ export class Media {
   encodeJob(job,encoder,prepared) {
     return encodeJob(this,job,encoder,prepared);
   }
-  close(){this.closed=true;this.preparationShutdown?.abort();this.scheduler?.close();this.previewRequests?.close();for(const active of this.previews.values())active.controller.abort();for(const child of this.children)stopChild(child);
+  close(){this.closed=true;this.stripReading?.controller.abort();this.preparationShutdown?.abort();this.scheduler?.close();this.previewRequests?.close();for(const active of this.previews.values())active.controller.abort();for(const child of this.children)stopChild(child);
     for(const [id,handoff] of this.preparationHandoffs||[]){void handoff.release(id).catch(()=>{});}this.preparationHandoffs?.clear();}
 }

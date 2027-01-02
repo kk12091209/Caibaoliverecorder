@@ -15,7 +15,9 @@ export function claimNewYearGreeting(store, now = Date.now()) {
     if (store.setting(seenKey) === true) return { play: false, theme: savedWorkbenchTheme(store) };
     // A repeat greeting must not undo a later palette selection.
     if (store.setting(previousWelcome) !== true) {
-      store.setting(WORKBENCH_THEME_SETTING, 'newYear2027');
+      // Fresh workbenches keep the studio palette under the seasonal greeting.
+      // Existing installations retain the original one-off holiday migration.
+      if(store.setting(WORKBENCH_THEME_SETTING)!=null)store.setting(WORKBENCH_THEME_SETTING, 'newYear2027');
       store.setting(previousWelcome, true);
     }
     store.setting(seenKey, true);

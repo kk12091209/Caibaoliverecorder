@@ -1,5 +1,7 @@
 import { isUtf8 } from 'node:buffer';
 import { startTrackScan, observeHeader, observePacket, finishTrackScan } from './recording-track-scan.js';
+import { observePartSync, pairFull, pairWindowsPart } from './windows-live-parts.js';
+import { indexWriteStages, syncLiveIndex } from './live-index-sync.js';
 import { audioGrid } from './bili-clock-continuity.js';
 import { insertChunkIndex, liveRangeIndex, rememberRange, sealedDraft, commitSealedDraft } from './original-index.js';
 import { cleanFinishedBiliChat } from './bili-chat-cleanup.js';
@@ -121,8 +123,9 @@ function livePage(state,size) {
 }
 
 export class Ingestor {
-  constructor(store, { now = Date.now, xmlRetryMs = 30000, maxBufferedBytes = 64 * 1024 * 1024, maxTotalBufferedBytes = 256 * 1024 * 1024, maxBufferedTags = 100000, stalledMediaMs = 30000 } = {}) {
+  constructor(store, { now = Date.now, platform = process.platform, xmlRetryMs = 30000, maxBufferedBytes = 64 * 1024 * 1024, maxTotalBufferedBytes = 256 * 1024 * 1024, maxBufferedTags = 100000, stalledMediaMs = 30000 } = {}) {
     for(const value of [maxBufferedBytes,maxTotalBufferedBytes,maxBufferedTags,stalledMediaMs])if(!Number.isSafeInteger(value)||value<=0)throw new Error('索引缓存预算必须是正整数。');
+    this.windowsParts = platform==='win32';
     this.store = store; store.ingestor=this; this.states = new Map(); this.xmlStates = new Map(); this.health = new Map(); this.now = now; this.xmlRetryMs = xmlRetryMs; this.busy = false; this.timer = null; this.generation=0;
     this.pendingBiliCleanup = new Map();
     this.pendingXml = new Set(); this.historyXml = new Set(); this.sleepingXml = new Map(); this.nextHistoryCheck = 0;
@@ -385,6 +388,8 @@ export class Ingestor {
         state.live=liveRangeIndex(this.store,source,stat);
         state.checkedOwner=true;
       }
+      if(state.pairAt!=null&&(source.closed!==0||this.now()-state.pairAt>=1000||this.now()<state.pairAt))
+        await this.flush(source,state,file,stat);
       let scanned = 0, incompleteTail = false;
       while (state.pos < fileSize && scanned < 32 * 1024 * 1024) {
         const size = Math.min(20 * 1024 * 1024, fileSize - state.pos);
@@ -414,7 +419,7 @@ export class Ingestor {
               if(state.scan)observeHeader(state.scan,tag,changed,state.end);
               if (changed) {
                 if (state.draft) state.draft.unsupported=true;
-                await this.flush(source,state);
+                await this.flush(source,state,file,stat);
               }
               state.header=next;
             }
@@ -425,7 +430,12 @@ export class Ingestor {
               if(state.mediaTime===null||state.clock.latest>state.mediaTime){state.mediaTime=state.clock.latest;state.mediaProgressAt=this.now();}
               else if(this.now()-state.mediaProgressAt>=this.stalledMediaMs)throw new Error('素材持续收到数据但时间戳长时间未推进，已暂停索引并保留原始录制。');
               if(milliseconds===null&&state.clock.negativePackets===1)this.store.diagnostics?.record('录制时间戳',`素材 ${source.id} 出现负时间戳，已保留原始数据并阻止异常时长`,{level:'警告'});
-              if (milliseconds !== null && state.bytes && time >= state.boundary) await this.flush(source, state);
+              if(state.bytes&&state.pairAt!=null&&pairFull(state,tag)){
+                await this.flush(source,state,file,stat);
+              }else if(milliseconds!==null&&state.bytes&&time>=state.boundary){
+                if(!this.windowsParts||!pairWindowsPart(this,source,state,stat,time,tag,items.at(-1)))
+                  await this.flush(source,state,file,stat);
+              }
               if (state.start === null) {
                 state.start=time; state.boundary=Math.floor(time)+1; state.rawStart=state.pos;
               }
@@ -457,7 +467,7 @@ export class Ingestor {
         }
       }
       if (source.closed === 1 && (state.pos >= fileSize || incompleteTail && state.draft)) {
-        await this.flush(source, state);
+        await this.flush(source,state,file,stat);
         if (state.draft) {
           if (!await commitSealedDraft(this.store,source,state,file)) {
             if (this.store.closed || this.states.get(source.id)!==state) return;
@@ -475,7 +485,7 @@ export class Ingestor {
         await this.store.indexRecordingSeams?.(source.session,source.id);
       } else if (source.closed === 1 && incompleteTail) {
         // A crashed writer may leave a partial final tag; preserve original bytes and report the truncated tail.
-        await this.flush(source, state);
+        await this.flush(source,state,file,stat);
         this.store.run('UPDATE sources SET closed=2,pos=?,error=? WHERE id=?', state.pos, truncatedRecordingTail, source.id);
         this.states.delete(source.id);
       }
@@ -485,9 +495,12 @@ export class Ingestor {
       throw error;
     } finally { await file.close(); }
   }
-  async flush(source, state) {
+  async flush(source,state,original,stat) {
     if (!state.bytes) return;
     const health=this.healthState(source.id),started=this.now();health.inFlightWriteSince=started;
+    health.commitConfirmed=false;
+    const stage=indexWriteStages(health);
+    stage(state.draft?'scan':'open');
     try {
     const folder = path.join(this.store.root, 'chunks', source.id);
     const target = path.join(folder, `${String(state.seq).padStart(8, '0')}.flvpart`);
@@ -516,6 +529,7 @@ export class Ingestor {
         out=await fs.open(target+'.tmp','w');
       }
       try {
+        stage('write');
         if (Array.isArray(data)) {
           const {bytesWritten}=await out.writev(data);
           // A short vector write already advanced the file position.
@@ -523,19 +537,29 @@ export class Ingestor {
         } else await out.writeFile(data);
         // Hash immutable bytes while the filesystem confirms durability.
         // Always drain the sync before closing the handle or publishing.
-        const synced=out.sync();
+        const measure=this.windowsParts&&source.closed===0;
+        const startSync=measure?performance.now():0;
+        const synced=syncLiveIndex({store:this.store,source,state,original,stat,out,stage},this.windowsParts?null:undefined);
         try {sha=mediaDigest(data);}
         finally {await synced;}
+        if(measure){
+          const elapsed=performance.now()-startSync;
+          observePartSync(state,elapsed);
+          health.maxPartSyncMs=Math.max(health.maxPartSyncMs||0,elapsed);
+        }
       }
       catch (error) {
         // Release a short write's bytes through its own handle. A later pass
         // rebuilds this sequence from the unchanged, committed FLV offset.
         if (isRecordingSpaceError(error)) await out.truncate(0).catch(()=>{});
         throw error;
-      } finally { await out.close(); }
+      } finally { stage('close');await out.close(); }
+      stage('rename');
       await fs.rename(target + '.tmp', target);
       const header=JSON.stringify(state.header);
+      stage('stat');
       const sealed=fingerprint(await fs.stat(target,{bigint:true}));
+      stage('index');
       this.store.transaction(() => {
         if (!this.store.get(`SELECT 1 FROM sources s WHERE s.id=? AND s.closed<2 AND ${VISIBLE_SOURCE}`,source.id)) {
           throw Object.assign(new Error('素材已不再接收过渡片段。'),{code:'ENOENT'});
@@ -545,10 +569,24 @@ export class Ingestor {
         this.store.run('UPDATE sources SET pos=?,header=?,duration=MAX(duration,?) WHERE id=?', state.pos, header, state.end, source.id);
         this.store.run('UPDATE sessions SET duration=MAX(duration,?) WHERE id=?', end, source.session);
       });
+      // The parser may consume tags between commits. Only a successfully
+      // committed cursor proves a new recoverable chunk to the live policy.
+      if(state.pairAt!=null){
+        health.pairedParts=(health.pairedParts||0)+1;
+        state.pairAt=null;
+      }
+      health.committedAt=this.now();
+      health.committedPos=state.pos;
+      health.commitConfirmed=true;
       rememberRange(state);
     }
     state.seq++; state.parts = []; state.keys = []; state.bytes = 0; state.start = null;
-    } finally {health.writeLatencyMs=Math.max(0,this.now()-started);health.inFlightWriteSince=null;}
+    } finally {
+      stage(null);
+      health.writeLatencyMs=Math.max(0,this.now()-started);
+      if(health.writeLatencyMs>1500)health.longWriteAt=this.now();
+      health.inFlightWriteSince=null;
+    }
   }
   async readDanmaku(source,backlog,hasPeers=false,grouped=false) {
     if (!source.xml) {

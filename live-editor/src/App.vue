@@ -72,7 +72,12 @@ import { useMessageBrowser } from './use-message-browser.js';
 import ExportPlan from './components/ExportPlan.vue';
 import { useExportDialog } from './use-export-dialog.js';
 import { useSettingsNavigation } from './use-settings-navigation.js';
-import { MessageSquareText, Gift, MessagesSquare, CalendarDays, Link2, AudioLines, CircleCheck, Video, Radio, Film, Play, Pause, StepBack, StepForward, RotateCcw, Undo2, Settings, Plus, Minus, MoreHorizontal, Search, Trash2, Download, X, ChevronUp, ChevronDown, Check, AlertCircle, LoaderCircle, Target, Scissors, Pencil, Trophy, FolderOpen, Volume2, Volume1, VolumeX, Flag, Send, Expand, Shrink, Maximize, Minimize } from 'lucide-vue-next';
+import StudioRail from './components/StudioRail.vue';
+import StudioTaskBar from './components/StudioTaskBar.vue';
+import PreviewCover from './components/PreviewCover.vue';
+import {useStudioDock} from './use-studio-dock.js';
+import {shortClock} from './studio-state.js';
+import { Pin, PanelLeftClose, Circle, SlidersHorizontal, SkipBack, SkipForward, PanelRightOpen, PanelRightClose, MessageSquareText, Gift, CalendarDays, Link2, AudioLines, CircleCheck, Video, Radio, Film, Play, Pause, StepBack, StepForward, RotateCcw, Undo2, Settings, Plus, Minus, MoreHorizontal, Search, Trash2, Download, X, ChevronUp, ChevronDown, Check, AlertCircle, LoaderCircle, Target, Scissors, Pencil, Trophy, FolderOpen, Volume2, Volume1, VolumeX, Flag, Send, Expand, Shrink, Maximize, Minimize } from 'lucide-vue-next';
 import { useMonitoredRooms } from './use-monitored-rooms.js';
 import { useExportJobs } from './use-export-jobs.js';
 import { usePreparationControls } from './use-preparation-controls.js';
@@ -129,12 +134,11 @@ const messageEditTarget=ref(null);
 const lotteryTarget=ref(null),lotteryEditing=ref(false);
 const senderWarning=computed(()=>senderFilter.value?.mode==='approx'?ui.workbench.打码昵称匹配提示:senderFilter.value?.mode==='name'?ui.workbench.同名用户提示:'');
 const closeActionBusy=ref(false),closeActionError=ref(''),closeActionDraft=ref(null);
-const danmakuPreference=ref(true),bottomTab=ref('clips');
+const showMessages=ref(window.innerWidth>860&&window.innerHeight>570),enlargedMessages=ref(true),bottomTab=ref('clips');
 const {enlarged,fullscreen,fullPanel,idle,mode:previewMode,stage,stageSize,resizing,wake,toggleFull,exitView,
   editorScroll,clipPanels,viewingClips,updateClipView,jumpToClips,scrollFromPlayer,
   startResize,moveResize,endResize,resizeBy,resetSize}=usePreviewLayout({state,selected,api,tell,bottomTab});
-const danmakuVisible=computed(()=>!!selected.value&&(fullscreen.value?fullPanel.value:danmakuPreference.value));
-watch(selected,()=>{danmakuPreference.value=true;},{flush:'sync'});
+const danmakuVisible=computed(()=>!!selected.value&&(fullscreen.value?fullPanel.value:enlarged.value?enlargedMessages.value:showMessages.value));
 const selectionReady=computed(()=>!!selected.value&&detail.value?.id===selected.value);
 const editor=useSessionEdits({selected,selectionReady,edit,api,tell:message=>tell(message,'edit-error'),selectionVersion:()=>selectionGeneration});
 const {unsavedEdit,editConflict,saving,save,excluded,lastExcludedId}=editor;
@@ -181,7 +185,7 @@ const {
   selected, detail, duration, canPreview, fps, tell, loadOverlay: () => loadOverlay()
 });
 const {
-  positionMode, startText, endText, startDateText, endDateText, startMarked, endMarked, marksComplete,
+  positionMode, startText, endText, startDateText, endDateText, startMarked, endMarked, marksComplete, markerLabel,
   draftStart, draftEnd, draftDuration, clockBounds, canUseRecordingTime, markerError,
   readMark, inputMark, setPositionMode, commitMark, setMark, placeMarker, clearMark, recordingMarkTime, recordingInitial, dragMark, previewMark, clearDraftMarks
 }=useClipMarkers({
@@ -266,6 +270,21 @@ const {
 } = usePreparationControls({
   state, canPrompt, selected, activeSession, sessionMenu, materialSessions, isDisposing, refresh,
   openSettingsSection, openSettings, modal, tell, closeContext
+});
+
+const {
+  pane,pinned,previewLibrary,leaveLibrary,cancelHover,dismissPeek,pinLibrary,tasksOpen,writer,liveSummary,posters,rememberPoster,toggleLibrary,closeLibrary,openRoom,addMonitor,toggleTasks
+}=useStudioDock({state,connected,selected,activeSession,detail,mode:previewMode,
+  roomExpanded,choose,selectedPreparation,selectedLivePreparation,bottomTab,editorScroll,clipPanels,myJobs,closeContext});
+const previewOptions=ref(null);
+function dismissOptions(event){
+  if(previewOptions.value?.open&&!previewOptions.value.contains(event.target))previewOptions.value.open=false;
+}
+onMounted(()=>window.addEventListener('pointerdown',dismissOptions,true));
+onBeforeUnmount(()=>window.removeEventListener('pointerdown',dismissOptions,true));
+watch(()=>myJobs.value[0]?.id,(id,old)=>{
+  if(id&&id!==old&&selected.value&&['running','queued'].includes(myJobs.value[0]?.status)&&
+     previewMode.value==='normal')void toggleTasks('jobs');
 });
 
 const {
@@ -671,6 +690,11 @@ function onViewKey(e){
 function onKey(e){
   const menuOpen=sessionMenu.value||jobMenu.value||messageMenu.value||anchorMenu.value;
   if(e.key==='Escape'){
+      if(previewOptions.value?.open){previewOptions.value.open=false;return;}
+      if(pane.value&&!modal.value&&!menuOpen&&!showingExcluded.value){
+        closeLibrary();return;
+      }
+      if(tasksOpen.value&&!modal.value&&!menuOpen&&previewMode.value==='normal'&&!showingExcluded.value){void toggleTasks();return;}
     if(showingExcluded.value&&!modal.value&&!menuOpen){closeExcluded();return;}
     if(!menuOpen&&!modal.value&&previewMode.value!=='normal'){exitView();return;}
     if(anchorMenu.value){closeAnchorContextWithFocus();return;}
@@ -686,8 +710,9 @@ function onKey(e){
   if(e.code==='Space'){e.preventDefault();void togglePlay();}
   else if(e.code==='ArrowLeft'){e.preventDefault();step(-1);}
   else if(e.code==='ArrowRight'){e.preventDefault();step(1);}
-  else if(e.key.toLowerCase()==='i')setMark('start');
-  else if(e.key.toLowerCase()==='o')setMark('end');
+  else if(!e.repeat&&!saving.value&&!e.isComposing&&['i','o'].includes(e.key.toLowerCase())){
+    setMark(e.key.toLowerCase()==='i'?'start':'end');
+  }
 }
 watch(()=>[selected.value,previewUrl.value],()=>{recordingCameraEvents.value=[];});
 onMounted(() => {
@@ -703,6 +728,7 @@ onMounted(() => {
   window.addEventListener('pointerup', previewVolumeUp);
   window.addEventListener('pointercancel', previewVolumeUp);
   window.addEventListener('blur', closeContext);
+  window.addEventListener('blur', dismissPeek);
   window.addEventListener('blur', modalBackdropClick.reset);
 });
 onMounted(()=>window.addEventListener('keydown',onViewKey,true));
@@ -725,6 +751,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointerup', previewVolumeUp);
   window.removeEventListener('pointercancel', previewVolumeUp);
   window.removeEventListener('blur', closeContext);
+  window.removeEventListener('blur', dismissPeek);
   window.removeEventListener('blur', modalBackdropClick.reset);
   modalBackdropClick.reset();
 });
@@ -752,8 +779,26 @@ onBeforeUnmount(() => {
           {{ powerStrategy.enabled ? ui.power.防休眠电源策略开启 : ui.power.防休眠电源策略关闭 }}
         </button>
       </div>
+      <div v-if="activeSession" class="studio-title" :title="activeSession.title||activeSession.hostName">
+        <h1>{{ activeSession.title||activeSession.hostName }}</h1>
+        <span v-if="activeSession.hostName&&activeSession.title&&activeSession.title!==activeSession.hostName">{{ activeSession.hostName }}</span>
+      </div>
       <div v-if="workbenchTheme==='newYear2027'" class="ny-banner" aria-hidden="true"><span>2027</span></div>
-      <div class="top-actions"><button v-if="selected" class="button subtle panel-toggle" :aria-label="ui.workbench.切换弹幕栏" @keydown.stop :aria-expanded="danmakuVisible" aria-controls="danmaku-panel" :title="ui.workbench.展开或收起弹幕列表" @click="danmakuPreference=!danmakuVisible"><MessageSquareText :size="16"/><span>{{ ui.workbench.弹幕 }}</span></button><WorkbenchThemePicker :theme="workbenchTheme" :saving="!!choosingTheme" @select="setWorkbenchTheme"/><RecorderStatus :recorder="state.recorder" :rooms="state.rooms" :anchors="state.anchors" :connected="connected" :label="coreStatus"/><button class="button subtle workbench-settings-trigger" :aria-label="ui.workbench.设置" @click="openSettings()"><Settings :size="16"/><span>{{ ui.workbench.设置 }}</span></button></div>
+      <div class="top-actions">
+        <time v-if="writer" class="studio-record-time" :title="statusText(activeSession.status)">
+          <Circle :size="12" fill="currentColor" aria-hidden="true"/>{{ format(duration) }}
+        </time>
+        <RecorderStatus :recorder="state.recorder" :rooms="state.rooms" :anchors="state.anchors"
+          :connected="connected" :label="writer?.label||coreStatus" :data-writer="writer?.tone||(coreStatus===ui.workbench.录制服务就绪?'ok':'warning')"/>
+        <WorkbenchThemePicker :theme="workbenchTheme" :saving="!!choosingTheme" @select="setWorkbenchTheme"/>
+        <button v-if="selected" type="button" class="button subtle message-toggle"
+          :aria-expanded="showMessages" aria-controls="danmaku-panel"
+          :title="showMessages?ui.studio.收起消息:ui.studio.展开消息"
+          @click="showMessages=!showMessages" @keydown.space.stop>
+          <component :is="showMessages?PanelRightClose:PanelRightOpen" :size="18" aria-hidden="true"/>
+          {{ ui.studio.弹幕与礼物 }}
+        </button>
+      </div>
     </header>
     <div class="notification-stack">
     <DismissibleNotice
@@ -770,13 +815,26 @@ onBeforeUnmount(() => {
     <DismissibleNotice v-if="state.updates?.candidate&&(state.updates.status==='downloading'||state.updates.autoInstall)" v-show="!modal" class="update-reminder" :aria-label="ui.workbench.更新进度" :close-label="ui.workbench.关闭更新进度" :key="state.updates.candidate.key"><div><strong>{{ state.updates.status==='downloading'?ui.workbench.正在下载更新:ui.workbench.更新已准备好 }}</strong><p>{{ state.updates.candidate.version }} · {{ state.updates.status==='downloading'?ui.workbench.下载完成并校验后再安装:state.updates.installBlocked||ui.workbench.将在空闲时更新并重新打开 }}</p></div><button class="button small" @click="openUpdateSettings">{{ ui.workbench.查看进度 }}</button></DismissibleNotice>
     <DismissibleNotice v-if="state.recovery?.safeMode||state.recovery?.recovering||state.recovery?.isolatedRecords||state.recovery?.coreConfigRecovered||state.recovery?.error" class="update-reminder" :aria-label="ui.workbench.数据恢复" :close-label="ui.workbench.关闭数据恢复提示" :key="recoveryNoticeKey" role="status"><div><strong>{{ state.recovery.safeMode?ui.workbench.已启用安全数据区:state.recovery.recovering?ui.workbench.正在恢复上次任务:ui.workbench.旧数据异常已隔离 }}</strong><p>{{ state.recovery.safeMode?ui.workbench.安全数据区说明:state.recovery.error|| (state.recovery.recovering?ui.workbench.界面已打开任务恢复完成后可继续操作:state.recovery.coreConfigRecovered?ui.workbench.配置恢复说明:ui.workbench.异常数据恢复说明) }}</p></div><button v-if="state.recovery.safeMode" class="button small" @click="openFolder({kind:'retained'})"><FolderOpen :size="16"/>{{ ui.workbench.查看旧录像 }}</button></DismissibleNotice>
     </div>
-    <div class="workspace" :class="{'danmaku-collapsed':!danmakuVisible}">
-      <div class="library-column">
-      <aside id="library-panel" class="library">
-        <button v-if="pendingCleanup.length" class="button subtle" @click="openCleanup">{{ ui.workbench.素材清理进度查看 }}</button>
-        <section class="room-section" :aria-label="ui.workbench.监控主播"><h2><Radio :size="17"/>{{ ui.workbench.监控主播 }}<span v-if="state.anchors?.length" class="library-count">{{ state.anchors.length }}</span></h2>
+    <div class="workspace" :class="{'danmaku-collapsed':!danmakuVisible,'library-open':!!pane,'no-selection':!selected}" :style="stageSize">
+      <StudioRail v-if="previewMode==='normal'" :anchors="state.anchors||[]" :sessions="materialSessions" :selected="selected"
+        :posters="posters" :pane="pane" :pinned="pinned" @preview="previewLibrary" @leave="leaveLibrary"
+        @toggle="toggleLibrary" @monitor="openRoom" @show-menu="showAnchorContext"
+        @settings="openSettings()" @about="openAbout"/>
+      <div v-show="pane" class="library-column" @pointerenter="cancelHover" @pointerleave="leaveLibrary"
+        @contextmenu.capture="pinLibrary(pane)" @focusin="cancelHover">
+      <aside id="library-panel" class="library" @keydown.space.stop :aria-label="pane==='rooms'?ui.workbench.监控主播:ui.workbench.录像素材">
+        <div class="library-heading">
+          <h2 v-if="pane==='rooms'">{{ ui.workbench.监控主播 }}<span v-if="state.anchors?.length" class="library-count">{{ state.anchors.length }}</span></h2>
+          <h2 v-else>{{ ui.workbench.录像素材 }}<span v-if="materialSessions.length" class="library-count">{{ materialSessions.length }}{{ state.sessions.length===200&&!noMoreSessions?'+':'' }}</span></h2>
+          <button v-if="!pinned" type="button" class="text-button library-pin" @click="pinLibrary(pane)">
+            <Pin :size="14" aria-hidden="true"/>{{ ui.studio.固定 }}
+          </button>
+          <button type="button" class="icon-button" :aria-label="ui.studio.收起左栏" :title="ui.studio.收起左栏"
+            @click="closeLibrary" @keydown.space.stop><PanelLeftClose :size="18"/></button>
+        </div>
+        <section v-show="pane==='rooms'" @pointerdown.capture="pinLibrary('rooms')" id="room-panel" class="room-section" :aria-label="ui.workbench.监控主播">
           <form class="room-form" :class="{'is-open':roomExpanded}" :aria-busy="addingRoom"
-            @focusin="roomExpanded=true" @focusout="leaveRoomForm" @keydown.esc.stop="collapseRoomForm" @submit.prevent="addRoom">
+            @focusin="pinLibrary('rooms');roomExpanded=true" @focusout="leaveRoomForm" @keydown.esc.stop="collapseRoomForm" @submit.prevent="addRoom">
             <div class="room-link">
               <component :is="roomExpanded||roomUrl.trim()?Link2:Plus" :size="15" aria-hidden="true"/>
               <input v-model="roomUrl" :aria-label="ui.workbench.主播直播间或抖音名片分享内容"
@@ -800,7 +858,8 @@ onBeforeUnmount(() => {
             @menu="showAnchorContext"
           />
         </section>
-        <section class="recording-section"><div class="section-heading"><h2><Film :size="17"/>{{ ui.workbench.录像素材 }}<span v-if="materialSessions.length" class="library-count">{{ materialSessions.length }}{{ state.sessions.length===200&&!noMoreSessions?'+':'' }}</span></h2></div>
+        <section v-show="pane==='materials'" @pointerdown.capture="pinLibrary('materials')" id="material-panel" class="recording-section" :aria-label="ui.workbench.录像素材">
+          <button v-if="pendingCleanup.length" class="button subtle" @click="openCleanup">{{ ui.workbench.素材清理进度查看 }}</button>
           <div v-if="!state.sessions.length" class="rail-empty">{{ ui.workbench.暂无录像素材 }}</div>
           <div v-for="session in materialSessions" :key="session.id" class="session-item" :class="{selected:selected===session.id}" @contextmenu.prevent="showContext($event,session)" @keydown.shift.f10.prevent="showContext($event,session)" @keydown.context-menu.prevent="showContext($event,session)" ><button type="button" class="session-select" :aria-pressed="selected===session.id" @click="choose(session.id)" :title="selected===session.id?ui.workbench.再次点击取消选中右键管理素材:ui.workbench.点击选择素材右键管理素材"><PlatformBadge v-if="session.platform&&session.platform!=='unknown'" :platform="session.platform" compact/><Film v-else :size="20"/><span><strong :title="session.title||session.hostName">{{ session.title||session.hostName }}</strong><small v-if="session.captureKinds?.length||session.hostName" class="session-origin"><span v-for="kind in session.captureKinds?.length?session.captureKinds:['self']" :key="kind" class="session-origin-group" :title="materialPeople(session,kind)"><span class="session-origin-kind">{{ kind==='guest'?ui.workbench.连麦:ui.workbench.直播 }}</span><span v-if="materialPeople(session,kind)" class="session-origin-name">{{ materialPeople(session,kind) }}</span></span></small><small class="session-date">{{ date(session.created) }}</small>
               <span class="session-meta" :class="{'is-live':session.status==='recording'}">
@@ -814,192 +873,36 @@ onBeforeUnmount(() => {
       <!-- REMOVE_AFTER_2027_01_10: remove v-on only. Keep this illustration as a static part of the theme. -->
       <img v-if="workbenchTheme==='newYear2027'" class="ny-mascot" :src="newYearBao" alt="" draggable="false" v-on="replayEvents"/>
       </div>
-      <main class="editor" :class="{'editor-empty':!selected}">
-        <div v-if="detailError" role="status" class="editor-heading"><span>{{ detailError }}</span><button type="button" class="button small" @click="refreshDetail(true)">{{ ui.workbench.重新加载素材 }}</button></div>
-        <div class="editor-preview" @wheel.passive="scrollFromPlayer">
-        <div v-if="selected" class="editor-heading">
-          <div>
-            <h1>{{ activeSession?.hostName||activeSession?.title }}</h1>
-            <span v-if="activeSession?.status==='recording'" class="recording-label"><i class="live-dot online"/>{{ ui.common.录制中 }}</span>
-            <span v-if="activeSession?.hostName && activeSession.title && activeSession.title!==activeSession.hostName" class="editor-title" :title="activeSession.title">{{ activeSession.title }}</span>
-          </div>
-          <div class="view-actions">
-            <time v-if="activeSession?.created"><CalendarDays :size="14" aria-hidden="true"/>{{ date(activeSession.created) }}</time>
-            <button v-if="enlarged&&edit.ranges.length" type="button" class="view-action jump-clips" aria-controls="editor-scroll" @click="jumpToClips">
-              <template v-if="viewingClips&&bottomTab==='clips'"><ChevronUp :size="15"/>回到时间轴</template>
-              <template v-else><ChevronDown :size="15"/>选段 {{ selectedRanges.length }}/{{ edit.ranges.length }}</template>
-            </button>
-            <button v-if="enlarged" class="view-action" type="button" :aria-expanded="danmakuVisible" aria-controls="danmaku-panel" aria-label="切换弹幕栏" title="切换弹幕栏" @click="danmakuPreference=!danmakuPreference"><MessageSquareText :size="16"/></button>
-            <button class="view-action" type="button" :aria-pressed="enlarged" @click="enlarged=!enlarged"><Shrink v-if="enlarged" :size="15"/><Expand v-else :size="15"/>{{ enlarged?'还原预览':'放大预览' }}</button>
-            <button class="view-action" type="button" aria-label="全屏剪辑" title="全屏剪辑 (F)" @click="toggleFull"><Maximize :size="16"/></button>
-          </div>
-        </div>
-        <div v-if="activeSession?.error" class="inline-warning"><AlertCircle :size="16"/><span>{{ activeSession.error }}</span></div>
-        <div v-if="selected" ref="stage" :style="stageSize" class="video-stage" :class="{'preview-selected':!!selected}">
-          <video v-if="previewUrl" :key="previewUrl" ref="video" :src="previewUrl" playsinline preload="auto" @loadeddata="loaded" @canplay="loaded" @seeked="loaded" @timeupdate="updateTime" @play="played" @pause="paused" @waiting="waiting" @playing="loaded" @ended="ended" @error="failed" @click="togglePlay"/>
-          <div v-if="!previewUrl&&!scrubFrame&&!scrubGap" class="preview-empty"><button v-if="selected" class="preview-start" :disabled="!canPreview" :aria-label="canPreview?ui.workbench.播放预览:ui.workbench.等待录制画面" @click="togglePlay"><Play v-if="canPreview" :size="42" aria-hidden="true"/><Video v-else :size="42" aria-hidden="true"/></button><strong v-if="!canPreview">{{ selected?ui.workbench.等待录制画面:ui.workbench.选择一段录像 }}</strong></div>
-          <div v-if="loading" class="video-loading"><LoaderCircle :size="30" class="spin"/><span>{{ ui.workbench.正在读取画面 }}</span></div>
-          <RecordingLayout v-if="previewUrl" :video="video" :events="recordingCameraEvents" :style="state.recordingStyle" :base="previewBase" :loading="loading"/>
-          <DanmakuOverlay v-if="previewUrl" @font-error="tell(ui.workbench.字体未能加载请在设置中重新导入)" @visible-danmaku="visibleDanmaku=$event" :font="state.danmakuFont" :style="state.danmakuStyle" :video="video" :base="previewBase" :messages="overlayFeed" :highlighted="highlighted" :highlight-style="state.highlightStyle" :message-edits="edit.messageEdits" :excluded="excluded" :enabled="showOverlay" :loading="loading"/>
-          <LinkmicOverlay v-if="previewUrl" @cameras="recordingCameraEvents=$event" :session="selected" :video="video" :base="previewBase" :loading="loading"/>
-          <GiftOverlay v-if="giftPreviewEnabled&&previewUrl" :events="previewGiftEvents" :video="video" :base="previewBase"
-            :style="state.giftStyle" :loading="loading" :camera-events="recordingCameraEvents" :recording-style="state.recordingStyle"
-            :sources="detail?.sources" @visible="visibleGiftIds=$event"/>
-          <RecordingTimestamp v-if="(previewUrl||scrubFrame)&&!scrubGap&&state.previewTimestamp===true&&selectionReady" :video="video" :picture="scrubFrame" :base="previewBase" :session="activeSession" :sources="detail?.sources" :loading="loading" :timestamp-style="state.previewTimestampStyle" :timestamp-position="state.previewTimestampPosition"/>
-          <canvas ref="scrubCanvas" v-show="scrubFrame" class="preview-scrub-frame" aria-hidden="true"/>
-          <div v-if="scrubGap" class="preview-scrub-gap" role="status">{{ ui.workbench.该位置暂时没有录制画面 }}</div>
-        </div>
-        <div v-if="selected" class="playback-toolbar">
-          <div v-if="fullscreen" class="full-track">
-            <div class="full-progress" :style="{width:position/Math.max(duration,.001)*100+'%'}"/>
-            <i v-for="(point,index) in [draftStart,draftEnd]" :key="index" v-show="point!==null" :style="{left:point/Math.max(duration,.001)*100+'%'}"/>
-            <TimelineScrubber :from="0" :to="duration" :duration="duration" :time="position" :disabled="!canPreview" @start="startPlaybackScrub" @change="movePlaybackScrub" @commit="commitScrub" @end="finishPlaybackScrub"/>
-          </div>
-          <div class="playback-left"><button class="icon-button" :aria-label="ui.workbench.上一帧" :title="ui.workbench.上一帧左方向键" :disabled="!canPreview" @click="step(-1)"><StepBack :size="21"/></button><button class="icon-button play" :disabled="!canPreview" :aria-label="isPlaying?ui.workbench.暂停:ui.workbench.播放" @click="togglePlay"><Pause v-if="isPlaying" :size="25"/><Play v-else :size="25"/></button><button class="icon-button" :aria-label="ui.workbench.下一帧" :title="ui.workbench.下一帧右方向键" :disabled="!canPreview" @click="step(1)"><StepForward :size="21"/></button><div class="preview-volume" :class="{open:previewVolumeOpen}" @pointerenter="openPreviewVolume" @pointerleave="leavePreviewVolume" @pointerdown="previewVolumeDown"><button type="button" class="icon-button" :disabled="!canPreview" :aria-pressed="previewMuted||previewVolume===0" :aria-label="previewMuted||previewVolume===0?ui.workbench.恢复预览声音:ui.workbench.静音预览" :title="(previewMuted||previewVolume===0?ui.workbench.预览已静音点击恢复声音:ui.workbench.点击静音预览)+ui.workbench.只改变这里的播放导出视频的声音不变" @click="togglePreviewMute"><VolumeX v-if="previewMuted||previewVolume===0" :size="18"/><Volume1 v-else-if="previewVolume<0.5" :size="18"/><Volume2 v-else :size="18"/></button><div class="preview-volume-pop"><div class="preview-volume-rotator"><input type="range" min="0" max="100" step="1" :value="Math.round(previewSlider*100)" :disabled="!canPreview" :aria-label="ui.workbench.预览音量" :title="ui.workbench.预览音量预览音量+Math.round(previewSlider*100)+'%'" @input="setPreviewVolume"/></div></div></div><span class="playback-time">{{ format(position) }} <span>/ {{ format(duration) }}</span></span></div><div v-if="fullscreen" class="full-tools">
-            <button class="view-action" :disabled="!canPreview||saving||(marksComplete&&draftDuration===null)" @click="marksComplete?addRange():placeMarker()">
-              <Scissors v-if="marksComplete" :size="16"/><Flag v-else :size="16"/>{{ marksComplete?'添加选段':startMarked||endMarked?'标记另一点':'标记点' }}
-            </button>
-            <button v-if="startMarked||endMarked" class="view-action" title="清除标记" aria-label="清除标记" @click="clearDraftMarks"><RotateCcw :size="16"/></button>
-            <button class="view-action" :disabled="!canPreview||saving" aria-label="添加弹幕" title="添加弹幕" @click="openCustom()"><Send :size="16"/><span>添加弹幕</span></button>
-            <button class="view-action" :aria-expanded="fullPanel" aria-controls="danmaku-panel" title="切换弹幕栏" aria-label="切换弹幕栏" @click="fullPanel=!fullPanel"><MessageSquareText :size="17"/></button>
-            <button class="view-action" aria-label="退出全屏剪辑" title="退出全屏剪辑 (Esc)" @click="toggleFull"><Minimize :size="17"/></button>
-          </div><div v-else class="playback-right"><button v-if="activeSession?.status==='recording'" class="button subtle" :disabled="!canPreview" @click="returnToLatest"><RotateCcw :size="16"/>{{ ui.workbench.回到最新 }}</button>
-          <div class="preview-display-options" role="group" :aria-label="ui.workbench.画面显示">
-            <label class="checkbox"><input v-model="showOverlay" type="checkbox"/>{{ ui.workbench.弹幕 }}</label>
-            <label class="checkbox"><input type="checkbox" :checked="previewGifts" :disabled="savingPreviewGifts" @change="setPreviewGifts"/>{{ ui.gifts.礼物 }}</label>
-            <label class="checkbox"><input type="checkbox" :checked="previewSC" :disabled="savingPreviewGifts" @change="setPreviewGifts($event,'scPreview')"/>醒目留言</label>
-          </div>
-        </div></div>
-        </div>
-        <div v-if="selected&&previewMode==='normal'" class="preview-divider" role="separator" aria-orientation="horizontal" tabindex="0"
-          aria-label="调整预览高度" title="上下拖动调整预览高度，双击恢复默认" @dblclick="resetSize"
-          @pointerdown.prevent="startResize" @pointermove="moveResize" @pointerup="endResize" @pointercancel="endResize($event,true)" @lostpointercapture="endResize"
-          @keydown.up.prevent.stop="resizeBy(-20)" @keydown.down.prevent.stop="resizeBy(20)" @keydown.home.prevent.stop="resetSize"><i/></div>
-        <section v-if="!selected && materialSessions.length" class="editor-empty-hint">
-          <h1>{{ ui.workbench.选择一段录像 }}</h1>
-          <button type="button" class="button" @click="choose(materialSessions[0].id)">
-            <Play :size="15" aria-hidden="true"/>{{ ui.workbench.打开最近录像 }}
-          </button>
-        </section>
-        <div v-if="selected" ref="editorScroll" id="editor-scroll" class="editor-scroll" @scroll.passive="updateClipView">
-        <section class="timeline-section" :aria-label="ui.workbench.连续录像时间轴" :data-view-from="viewport.from" :data-view-to="viewport.to">
-          <div v-if="coverage.gaps.length" class="recording-gap-notice" role="status" :title="ui.workbench.时间跨度+' '+format(duration)+' '+ui.workbench.可用片段+' '+format(coverage.available)+ui.workbench.空档定位说明"><AlertCircle :size="15"/><div><strong>{{ ui.workbench.有 }} {{ coverage.gaps.length }} {{ ui.workbench.处录制空档共 }} {{ format(coverage.missing) }}</strong></div></div>
-          <div class="timeline-view-controls"><span class="timeline-window-label"><AudioLines :size="15" aria-hidden="true"/>{{ timelineWindow?(timelineAutoFollow?ui.workbench.跟随播放:ui.workbench.手动查看):ui.workbench.全场 }} · {{ format(viewSpan) }}</span><div class="timeline-zoom" role="group" :aria-label="ui.workbench.时间轴查看范围" @keydown.stop>
-            <button class="timeline-zoom-icon" type="button" :aria-label="ui.workbench.缩小时间轴" :title="ui.workbench.缩小时间轴显示更长范围" :disabled="!canPreview||viewSpan>=duration-.001" @click="zoomTimeline(2)"><Minus :size="14"/></button>
-            <button class="timeline-zoom-icon" type="button" :aria-label="ui.workbench.放大时间轴" :title="ui.workbench.放大时间轴最小查看10秒" :disabled="!canPreview||viewSpan<=Math.min(10,duration)+.001" @click="zoomTimeline(.5)"><Plus :size="14"/></button>
-            <button type="button" :disabled="!canPreview" :aria-pressed="!!timelineWindow&&Math.abs(viewSpan-Math.min(120,duration))<.001" :title="ui.workbench.以当前播放位置为中心查看两分钟" @click="focusTimeline">{{ ui.workbench.选项2分钟 }}</button>
-            <button type="button" :disabled="!canPreview" :aria-pressed="!timelineWindow" @click="setTimelineWindow(null)">{{ ui.workbench.全场 }}</button>
-            <button type="button" :disabled="!canPreview||!timelineWindow" :title="ui.workbench.回到播放位置并恢复时间轴自动跟随" :aria-pressed="timelineAutoFollow" @click="returnToPosition"><Target :size="12"/>{{ ui.workbench.回到播放位置 }}</button>
-          </div></div>
-          <div class="ruler"><span v-for="n in 5" :key="n" :class="{'ruler-quarter':n===2||n===4}">{{ format(viewport.from+(viewport.to-viewport.from)*(n-1)/4) }}</span></div>
-          <div id="timeline-tracks" class="timeline-tracks"><div class="timeline"><div class="timeline-track"/>
-            <TimelineSignals kind="audio" :theme="workbenchTheme" :audio="signals?.audio" :from="viewport.from" :to="viewport.to" :data-from="signals?.from??viewport.from" :data-to="signals?.to??viewport.to" :selected="selectionReady" :loading="signalsLoading" :error="signalsError"/>
-            <div v-for="{gap,view} in visibleGaps" :key="gap.start" class="recording-gap" :style="rangeStyle(view)" :aria-label="ui.workbench.录制空档+format(gap.start)+ui.workbench.至+format(gap.end)"/>
-            <div v-if="draftView" class="draft-range" :style="rangeStyle(draftView)"/>
-            <TimelineMarker v-if="inViewport(draftStart)||activeMarker==='start'" kind="start" :pending="!marksComplete" :duration="duration" @pan="panTimeline" :time="draftStart" :from="viewport.from" :to="viewport.to" :min="0" :max="draftEnd!==null&&draftEnd>0?draftEnd-.001:duration" :fps="frameRateAt(draftStart)" :disabled="!canPreview||saving" @change="moveMarkerScrub('start',$event)" @commit="commitMarkerScrub" @start="startMarkerScrub('start')" @end="finishPlaybackScrub"/>
-            <TimelineMarker v-if="inViewport(draftEnd)||activeMarker==='end'" kind="end" :pending="!marksComplete" :duration="duration" @pan="panTimeline" :time="draftEnd" :from="viewport.from" :to="viewport.to" :min="draftStart!==null&&draftStart<duration?draftStart+.001:0" :max="duration" :fps="frameRateAt(draftEnd)" :disabled="!canPreview||saving" @change="moveMarkerScrub('end',$event)" @commit="commitMarkerScrub" @start="startMarkerScrub('end')" @end="finishPlaybackScrub"/>
-            <div v-for="{range,index,view} in visibleRanges" :key="index" class="range-highlight" :class="{unselected:range.selected===false}" :title="ui.workbench.选段选段+(index+1)+'：'+format(range.start)+' → '+format(range.end)" :style="rangeStyle(view)"/>
-            <div v-if="inViewport(position)" class="playhead" :style="{left:timelinePercent(position)+'%'}"/>
-            <TimelineScrubber :key="selected" :from="viewport.from" :to="viewport.to" :duration="duration" :time="position" :disabled="!canPreview" @start="startPlaybackScrub" @change="movePlaybackScrub" @commit="commitScrub" @pan="panTimeline" @end="finishPlaybackScrub"/>
-          </div>
-          <TimelineSignals kind="density" :theme="workbenchTheme" :density="signals?.density" :from="viewport.from" :to="viewport.to" :data-from="signals?.from??viewport.from" :data-to="signals?.to??viewport.to" :position="position" :selected="selectionReady" :loading="signalsLoading" :error="signalsError" :disabled="!canPreview" @seek="playFrom($event,isPlaying)"/>
-          </div>
-          <TimelineNavigator :key="selected||'empty'" :duration="duration" :from="viewport.from" :to="viewport.to" :disabled="!canPreview" @pan="panTimeline" @start="timelineDragging=true" @end="endTimelineDrag"/>
-          <div v-if="startMarked||endMarked" class="marker-summary" aria-live="polite">
-            <template v-if="!marksComplete"><span>{{ ui.clipMarkers.已标记 }} {{ draftStart!==null||draftEnd!==null?format(draftStart??draftEnd):'—' }}</span><span>{{ ui.clipMarkers.再标记一个位置 }}</span></template>
-            <template v-else><span class="start-color">{{ draftStart===null?ui.workbench.起点未标记或超出范围:ui.workbench.I起点+format(draftStart) }}</span><span class="end-color">{{ draftEnd===null?ui.workbench.终点未标记或超出范围:ui.workbench.O终点+format(draftEnd) }}</span><span v-if="draftDuration!==null" class="selection-duration">{{ ui.workbench.片段时长 }} {{ formatClipDuration(draftDuration) }}</span><span v-if="draftStart!==null&&draftEnd!==null&&draftEnd<=draftStart" class="invalid-range">{{ ui.workbench.终点需要晚于起点 }}</span></template>
-            <button type="button" class="text-button clear-draft-marks" :disabled="saving" @click="clearDraftMarks" @keydown.stop>{{ ui.clipMarkers.清除标记 }}</button>
-          </div>
-          <div class="selection-controls" :class="{'recording-time-controls':positionMode==='recording'}">
-            <div class="position-mode" role="group" :aria-label="ui.workbench.定位方式" @keydown.stop><button type="button" :aria-pressed="positionMode==='video'" :disabled="!selected" @click="setPositionMode('video')">{{ ui.workbench.视频时间 }}</button><button type="button" :aria-pressed="positionMode==='recording'" :disabled="!canUseRecordingTime" :title="canUseRecordingTime?ui.workbench.按录制日期和时刻定位:ui.workbench.这份素材没有可靠的开录时间" @click="setPositionMode('recording')">{{ ui.workbench.录制时间 }}</button></div>
-            <button v-if="positionMode==='video'" type="button" class="button accent place-marker" :disabled="!canPreview||saving" @click="placeMarker" @keydown.stop><Flag :size="14"/>{{ marksComplete?ui.clipMarkers.重新标记:ui.clipMarkers.标记点 }}</button>
-            <div v-for="which in ['start','end']" :key="which" class="marker-field">
-              <label :for="'mark-'+which">{{ positionMode==='video'&&!marksComplete&&(startMarked||endMarked)?((which==='start'?startMarked:endMarked)?ui.clipMarkers.标记点:ui.clipMarkers.另一点):(which==='start'?ui.common.起点:ui.common.终点) }}</label>
-              <div class="marker-input-wrap">
-                <input v-if="positionMode==='video'" :id="'mark-'+which" :value="which==='start'?(startMarked?startText:''):(endMarked?endText:'')" :placeholder="which==='start'?ui.common.起点:ui.common.终点" @input="inputMark(which,$event.target.value)" @change="commitMark(which)" @keydown.enter.prevent="$event.target.blur()" :aria-label="which==='start'?ui.workbench.选段起点:ui.workbench.选段终点" :disabled="!selectionReady||saving"/>
-                <RecordingTimePicker v-else :input-id="'mark-'+which" :key="selected+'-'+which" :value="which==='start'?(startMarked?startDateText:''):(endMarked?endDateText:'')" :initial="recordingInitial(which)" :min="clockBounds?toRecordingInput(clockBounds.min,false):''" :max="clockBounds?toRecordingInput(clockBounds.max,false):''" :label="which==='start'?ui.workbench.起点录制时间:ui.workbench.终点录制时间" :disabled="!canUseRecordingTime||saving" :resolve="value=>recordingMarkTime(which,value)" @apply="dragMark(which,$event);previewMark($event)" @clear="clearMark(which)"/>
-                <button v-if="which==='start'?startMarked:endMarked" type="button" class="icon-button clear-marker" :aria-label="which==='start'?ui.clipMarkers.清除起点:ui.clipMarkers.清除终点" :title="which==='start'?ui.clipMarkers.清除起点:ui.clipMarkers.清除终点" :disabled="saving" @click="clearMark(which)" @keydown.stop><X :size="12"/></button>
-              </div>
-            </div>
-            <div class="selection-actions"><button class="button" :class="selectedRanges.length?'accent':'primary'" :disabled="!canPreview||saving||draftDuration===null" @click="addRange"><Plus :size="16"/>{{ ui.workbench.添加选段 }}</button><button class="button export-selected" :class="selectedRanges.length?'primary':'accent'" :disabled="!selectedRanges.length||saving||!selected" @click="openExport"><Download :size="17"/>{{ ui.workbench.导出选段 }}<span v-if="selectedRanges.length">（{{ selectedRanges.length }}）</span></button></div>
-          </div>
-          <p v-if="markerError" class="position-error" role="status">{{ markerError }}</p>
-        </section>
-        <div ref="clipPanels" class="bottom-panels" :class="{'has-jobs':myJobs.length}" :data-tab="bottomTab"><div v-if="myJobs.length" class="bottom-switch" role="tablist" :aria-label="ui.workbench.选段与导出"><button type="button" role="tab" :aria-selected="bottomTab==='clips'" @click="bottomTab='clips'">{{ ui.workbench.选段 }} <span>({{ edit.ranges.length }})</span></button><button type="button" role="tab" :aria-selected="bottomTab==='jobs'" @click="bottomTab='jobs'">{{ ui.workbench.导出 }} <span>({{ myJobs.length }})</span></button></div><section class="clips-panel"><h2><Scissors :size="16"/>{{ ui.workbench.待导出选段 }} <span class="panel-count">({{ edit.ranges.length }})</span><small v-if="edit.ranges.length">{{ ui.workbench.已选 }} {{ selectedRanges.length }}/{{ edit.ranges.length }} · {{ formatClipDuration(rangeDuration) }}</small></h2><div v-if="edit.ranges.length" class="clip-selection-toolbar"><label><input type="checkbox" :aria-label="ui.workbench.全选选段" :checked="allRangesSelected" :indeterminate="selectedRanges.length>0&&!allRangesSelected" :disabled="saving" @change="selectAllRanges($event.target.checked)"/>{{ ui.workbench.全选 }}</label></div><div v-if="!edit.ranges.length" class="panel-empty">{{ ui.workbench.暂无选段 }}</div><div class="clip-list"><div v-for="(range,index) in edit.ranges" :key="index" class="clip-row" :class="{unselected:range.selected===false}"><input class="clip-checkbox" type="checkbox" :aria-label="ui.workbench.选择第+(index+1)+ui.workbench.个选段" :checked="range.selected!==false" :disabled="saving" @change="selectRange(index,$event.target.checked)"/><button class="clip-time" @click="playFrom(range.start,true)">{{ format(range.start) }} <span>→</span> {{ format(range.end) }}</button><div><button class="icon-button" :aria-label="ui.workbench.上移选段" :disabled="index===0||saving" @click="moveRange(index,-1)"><ChevronUp :size="15"/></button><button class="icon-button" :aria-label="ui.workbench.下移选段" :disabled="index===edit.ranges.length-1||saving" @click="moveRange(index,1)"><ChevronDown :size="15"/></button><button class="icon-button" :aria-label="ui.workbench.移除选段" :disabled="saving" @click="removeRange(index)"><X :size="16"/></button></div></div></div></section>
-          <section v-if="myJobs.length" class="jobs-panel" tabindex="-1"><h2><Download :size="16"/>{{ ui.workbench.导出任务 }} <span class="panel-count">({{ myJobs.length }})</span></h2><div v-if="!myJobs.length" class="panel-empty">{{ ui.workbench.暂无导出任务 }}</div>
-            <div v-for="job in myJobs" :key="job.id" class="job-row" tabindex="0" role="group" aria-haspopup="menu" :aria-label="ui.workbench.导出任务导出任务+jobDescription(job)" :data-job-id="job.id" :title="ui.workbench.右键管理导出任务" @contextmenu.prevent.stop="showJobContext($event,job)" @keydown.shift.f10.prevent.stop="showJobContext($event,job)" @keydown.context-menu.prevent.stop="showJobContext($event,job)">
-              <div><LoaderCircle v-if="['running','queued','finalizing','saving','cancelling'].includes(job.status)" class="spin job-ok" :size="15"/><Check v-else-if="job.status==='done'" class="job-ok" :size="15"/><AlertCircle v-else class="job-bad" :size="15"/><span><template v-if="job.clipCount>1">{{ ui.workbench.选段 }} {{ job.clipIndex }}/{{ job.clipCount }} · </template>{{ jobStatusText(job) }}</span><small>{{ date(job.created) }}</small></div>
-              <progress v-if="job.status==='running'" :value="job.cleanPercent!=null?job.cleanPercent/100:job.progress" max="1"/><p v-if="job.status==='running'" class="job-progress-text">{{ job.phase ? job.phase+' · '+(job.cleanPercent!=null?'本阶段':'总进度') : ui.workbench.处理进度 }} {{ job.cleanPercent!=null?job.cleanPercent:Math.round(job.progress*100) }}%</p>
-              <p v-if="job.status==='saving'" class="job-save-hint">{{ ui.workbench.成片已编码正在写入目标文件夹 }}</p><p v-else-if="job.status==='save_failed'&&job.canRetrySave" class="job-save-hint">{{ ui.workbench.成片已暂存重试保存无需重新编码 }}</p>
-              <p v-if="job.error" class="job-error">{{ job.error }}</p><p v-if="jobRetryErrors[job.id]&&jobRetryErrors[job.id]!==job.error&&job.status==='save_failed'" class="job-error" role="alert">{{ jobRetryErrors[job.id] }}</p>
-              <p v-if="job.status==='done'&&job.timing" class="job-save-hint">{{ ui.workbench.本次导出详情(job.timing) }}</p>
-              <p v-if="job.file" class="output-path" :title="job.file">{{ job.mode==='danmaku'?ui.workbench.弹幕版弹幕版:ui.workbench.纯净版纯净版 }}{{ job.file }}</p><p v-if="job.mode==='dual'" class="output-path" :title="job.danmaku_file">{{ ui.workbench.弹幕版弹幕版 }}{{ job.danmaku_file }}</p>
-              <div v-if="job.status==='save_failed'" class="job-save-actions" @keydown.stop><button class="text-button" :disabled="!!retrySaveReason(job)" @click="retryJobSave(job)"><LoaderCircle v-if="retrySavingIds.includes(job.id)" class="spin" :size="14"/><RotateCcw v-else :size="14"/>{{ ui.workbench.重试保存 }}</button><button class="text-button" :disabled="!!retrySaveReason(job)" @click="openRetrySave(job)"><FolderOpen :size="14"/>{{ ui.workbench.更换保存位置更换保存位置 }}</button></div>
-              <button v-if="job.status==='save_failed'" type="button" class="text-button" :disabled="retryExportIds.includes(job.id)||retrySavingIds.includes(job.id)" @click="abandonExport(job)">{{ ui.workbench.放弃这次导出 }}</button>
-              <p v-if="job.status==='save_failed'&&job.canRetrySave!==true" class="job-save-hint">{{ retrySaveReason(job) }}</p>
-              <p v-if="job.hasProcessingRecovery&&['failed','interrupted'].includes(job.status)" class="job-save-hint">{{ job.savedExportSteps>0?ui.workbench.导出步骤可复用(job.savedExportSteps):ui.workbench.导出恢复说明 }}</p>
-              <div v-if="job.canRetryExport" class="job-save-actions" @keydown.stop><button class="text-button" :disabled="retryExportIds.includes(job.id)" @click="retryExportJob(job)"><RotateCcw :size="14"/>{{ job.status==='save_failed'?ui.workbench.从原素材重新导出:job.hasProcessingRecovery?ui.workbench.继续导出:ui.workbench.重试导出 }}</button></div>
-              <p v-if="job.automaticRetries>0&&job.status==='running'" class="job-save-hint">{{ ui.workbench.已尝试自动恢复 }} {{ job.automaticRetries }} {{ ui.workbench.次 }}</p>
-              <div v-if="job.hasRetainedFiles&&['failed','interrupted','save_failed'].includes(job.status)" class="job-save-actions" @keydown.stop><button class="text-button" @click="openFolder({recoveryJobId:job.id})"><FolderOpen :size="14"/>{{ ui.workbench.查看暂存文件 }}</button></div>
-              <div v-if="job.status==='done'" class="download-links" @keydown.stop><button class="text-button" @click="openFolder({jobId:job.id})"><FolderOpen :size="14"/>{{ ui.workbench.打开文件夹 }}</button></div>
-              <p v-if="quickPublications.has(job.id)" class="job-save-hint" :data-quick-publish-status="quickPublications.get(job.id).status" role="status">
-                {{ ui.autoPost.快速投稿 }} · {{ quickPublications.get(job.id).transfer ? publicationTransferLabel(quickPublications.get(job.id).transfer) : publicationStatus(quickPublications.get(job.id).status) }}
-              </p>
-            </div>
-          <button v-if="jobHistoryCursor" type="button" class="button subtle small" :disabled="loadingJobHistory" @click="loadJobHistory">{{ ui.workbench.加载更早导出记录 }}</button></section></div>
-        <section v-if="autoPostJobs.length" class="auto-post-jobs" :aria-label="ui.autoPost.自动投稿">
-          <h2><Download :size="16" aria-hidden="true"/>{{ ui.autoPost.自动投稿 }}</h2>
-          <div v-for="posting in autoPostJobs" :key="posting.id" class="job-row" :data-auto-post-status="posting.status">
-            <div>
-              <strong>{{ posting.title }}</strong>
-              <small v-if="posting.retry">{{ publicationRetryLabel(posting.retry, retryClock, posting.transfer) }}</small>
-              <small v-else role="status">{{ posting.transfer ? publicationTransferLabel(posting.transfer) : publicationStatus(posting.stage || posting.status) }}</small>
-            </div>
-            <p v-if="posting.mode==='dual'" class="job-save-hint">
-              {{ posting.parts?.length ? posting.parts.map((part,index)=>ui.autoPost.分P标题(index+1,part.title)).join(' · ') : ui.autoPost.分P预览 }}
-            </p>
-            <progress v-if="posting.status==='uploading'&&!posting.retry&&Number.isFinite(posting.progress)" :value="posting.progress" max="1" :aria-label="ui.autoPost.上传中"/>
-            <p v-if="posting.error" class="job-error">{{ posting.error }}</p>
-            <p v-if="posting.bvid || posting.aid" class="job-save-hint">{{ ui.autoPost.稿件编号(posting.bvid || posting.aid) }}</p>
-            <p v-if="posting.status==='uncertain'" class="job-save-hint">{{ ui.autoPost.请到创作中心确认 }}</p>
-            <button v-if="posting.error || posting.bvid || posting.aid" type="button" class="text-button" @click="copyPublicationDiagnostic(posting)">复制投稿诊断</button>
-            <button v-if="posting.canRetry" type="button" class="text-button" :disabled="retryAutoPostIds.includes(posting.session)" @click="retryAutoPost(posting)">
-              <LoaderCircle v-if="retryAutoPostIds.includes(posting.session)" :size="14" class="spin" aria-hidden="true"/>
-              <RotateCcw v-else :size="14" aria-hidden="true"/>{{ ui.autoPost.重试 }}
-            </button>
-          </div>
-        </section>
-        <div v-if="activeSession" class="archive-line"><button class="text-button" :title="ui.workbench.打开完整素材导出目录" @click="openFolder({kind:'full'})"><FolderOpen :size="16"/>{{ ui.workbench.完整素材 }}</button></div>
-        <section v-if="activeSession&&(hasPreparationWork(selectedPreparation)||preparationErrors[activeSession.id])" class="preparation-panel" :class="{'is-expanded':preparationExpanded}" :aria-label="ui.workbench.后台预处理" :data-preparation-status="selectedPreparation?.status||'none'">
-          <div class="preparation-summary"><span class="preparation-state" role="status" :title="selectedLivePreparation?.note"><LoaderCircle v-if="selectedLivePreparation?.active||activeSession.status==='finished'&&selectedPreparation?.status==='preparing'" class="spin" :size="14"/><Check v-else-if="selectedPreparation?.status==='ready'" :size="14"/><span>{{ selectedLivePreparation?.label||(activeSession.status==='finished'?preparationStatus(selectedPreparation):ui.workbench.录制完成后可预处理) }}</span></span><span v-if="preparationExpanded&&selectedPreparation?.totalSeconds>0&&selectedPreparation?.status!=='exported'" class="preparation-duration">{{ format(Math.min(selectedPreparation.preparedSeconds||0,selectedPreparation.totalSeconds)) }} / {{ format(selectedPreparation.totalSeconds) }}</span><span v-if="preparationExpanded&&selectedPreparation?.bytes>0" class="preparation-space">{{ ui.workbench.缓存 }} {{ formatBytes(selectedPreparation.bytes) }}</span><div v-if="preparationExpanded&&selectedPreparationAction&&activeSession.status==='finished'" class="preparation-actions" @keydown.stop><button class="text-button" :disabled="!!selectedPreparationBlock" :title="selectedPreparationBlock" @click="actPreparation(activeSession)"><LoaderCircle v-if="preparationBusyIds.includes(activeSession.id)" class="spin" :size="14"/><Pause v-else-if="selectedPreparationAction==='pause'" :size="14"/><RotateCcw v-else-if="selectedPreparation?.status==='error'" :size="14"/><Play v-else :size="14"/>{{ preparationActionLabel(selectedPreparation) }}</button></div></div>
-          <progress v-if="preparationExpanded&&selectedPreparation&&selectedPreparation.totalSeconds>0&&!['ready','exported'].includes(selectedPreparation.status)" :aria-label="ui.workbench.后台预处理进度" :value="preparationProgress(selectedPreparation)" max="1"/>
-          <p v-if="preparationErrors[activeSession.id]||selectedPreparation?.error" class="preparation-note preparation-error" role="alert">{{ preparationErrors[activeSession.id]||selectedPreparation.error }}</p>
-          <p v-else-if="selectedLivePreparation?.waitingNotice" class="preparation-note">{{ selectedLivePreparation.note }}</p>
-          <p v-else-if="preparationExpanded&&activeSession.status==='finished'&&preparationReason(selectedPreparation)" class="preparation-note" :class="{'preparation-error':selectedPreparation?.status==='error'}">{{ preparationReason(selectedPreparation) }}</p>
-        </section>
-        </div>
-      </main>
-      <aside id="danmaku-panel" v-show="danmakuVisible" class="danmaku-panel">
+      <section v-show="danmakuVisible" class="studio-dock" :aria-label="ui.studio.弹幕与礼物">
+        <nav v-if="previewMode==='normal'" class="dock-switch" :aria-label="ui.workbench.记录类型" @keydown.space.stop>
+          <strong v-if="searching">{{ ui.workbench.全场搜索结果 }}</strong>
+          <template v-else>
+            <button type="button" :aria-pressed="!showGiftList" aria-controls="danmaku-panel" @click="changeGiftList(false)">{{ ui.workbench.弹幕 }}</button>
+            <button type="button" :aria-pressed="showGiftList" aria-controls="danmaku-panel" @click="changeGiftList(true)">{{ ui.gifts.礼物 }}</button>
+          </template>
+        </nav>
+      <aside id="danmaku-panel" class="danmaku-panel">
         <div class="message-stream" :inert="showingExcluded">
           <div class="message-controls">
-            <div class="message-tools">
+            <div v-if="previewMode!=='normal'" class="message-tools">
               <button ref="searchButton" type="button" class="button message-find" :aria-expanded="!!(searchOpen||query)" aria-controls="message-search" @pointerdown.prevent @click="toggleSearch"><Search :size="15"/>搜索</button>
               <button type="button" class="button message-add" :disabled="!canPreview||saving" @click="openCustom()"><Send :size="15"/>添加弹幕</button>
             </div>
-            <div v-if="searchOpen||query" class="search-input">
+            <div v-if="previewMode==='normal'||searchOpen||query" class="search-input">
               <Search :size="17" aria-hidden="true"/>
               <input id="message-search" v-model="query" :aria-label="ui.workbench.搜索弹幕" :placeholder="ui.workbench.搜索弹幕或发送者" @input="searchChanged" @keydown.esc.stop.prevent="collapseSearch" @blur="!query&&(searchOpen=false)"/>
               <button v-if="query" type="button" class="icon-button" :aria-label="ui.workbench.清除搜索" @pointerdown.prevent @click="collapseSearch"><X :size="15"/></button>
             </div>
+            <button v-if="previewMode==='normal'" type="button" class="icon-button dock-add" :title="ui.workbench.添加弹幕" :aria-label="ui.workbench.添加弹幕" :disabled="!canPreview||saving" @click="openCustom()"><Send :size="16"/></button>
             <div v-if="searching" class="message-search-scope">
-              <h2>{{ ui.workbench.全场搜索结果 }}</h2>
+              <h2 v-if="previewMode!=='normal'">{{ ui.workbench.全场搜索结果 }}</h2>
               <div class="message-search-filters" role="group" :aria-label="ui.workbench.记录类型" @keydown.stop>
                 <label class="checkbox"><input v-model="searchChat" type="checkbox" @change="searchChanged"/>{{ ui.workbench.弹幕 }}</label>
                 <label class="checkbox"><input v-model="searchGifts" type="checkbox" @change="searchChanged"/>{{ ui.gifts.礼物 }}</label>
               </div>
             </div>
             <template v-else>
-              <div class="message-modes" role="group" :aria-label="ui.workbench.记录类型" @keydown.stop>
+              <div v-if="previewMode!=='normal'" class="message-modes" role="group" :aria-label="ui.workbench.记录类型" @keydown.stop>
                 <button type="button" :aria-pressed="!showGiftList" @click="changeGiftList(false)"><MessageSquareText :size="15" aria-hidden="true"/>{{ ui.workbench.弹幕 }}</button>
                 <button type="button" :aria-pressed="showGiftList" @click="changeGiftList(true)"><Gift :size="15" aria-hidden="true"/>{{ ui.gifts.礼物 }}</button>
               </div>
@@ -1061,10 +964,227 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </aside>
+      </section>
+      <main class="editor" :class="{'editor-empty':!selected}">
+        <div v-if="detailError" role="status" class="editor-heading"><span>{{ detailError }}</span><button type="button" class="button small" @click="refreshDetail(true)">{{ ui.workbench.重新加载素材 }}</button></div>
+        <div class="editor-preview" @wheel.passive="scrollFromPlayer">
+        <div v-if="selected&&previewMode!=='normal'" class="editor-heading">
+          <div>
+            <h1>{{ activeSession?.hostName||activeSession?.title }}</h1>
+            <span v-if="activeSession?.status==='recording'" class="recording-label"><i class="live-dot online"/>{{ ui.common.录制中 }}</span>
+            <span v-if="activeSession?.hostName && activeSession.title && activeSession.title!==activeSession.hostName" class="editor-title" :title="activeSession.title">{{ activeSession.title }}</span>
+          </div>
+          <div class="view-actions">
+            <time v-if="activeSession?.created"><CalendarDays :size="14" aria-hidden="true"/>{{ date(activeSession.created) }}</time>
+            <button v-if="enlarged&&edit.ranges.length" type="button" class="view-action jump-clips" aria-controls="editor-scroll" @click="jumpToClips">
+              <template v-if="viewingClips&&bottomTab==='clips'"><ChevronUp :size="15"/>回到时间轴</template>
+              <template v-else><ChevronDown :size="15"/>选段 {{ selectedRanges.length }}/{{ edit.ranges.length }}</template>
+            </button>
+            <button v-if="enlarged" class="view-action" type="button" :aria-expanded="danmakuVisible" aria-controls="danmaku-panel" :aria-label="ui.workbench.切换弹幕栏" :title="ui.workbench.展开或收起弹幕列表" @click="enlargedMessages=!enlargedMessages"><MessageSquareText :size="16"/></button>
+            <button class="view-action" type="button" :aria-pressed="enlarged" @click="enlarged=!enlarged"><Shrink v-if="enlarged" :size="15"/><Expand v-else :size="15"/>{{ enlarged?'还原预览':'放大预览' }}</button>
+            <button class="view-action" type="button" aria-label="全屏剪辑" title="全屏剪辑 (F)" @click="toggleFull"><Maximize :size="16"/></button>
+          </div>
+        </div>
+        <div v-if="activeSession?.error" class="inline-warning"><AlertCircle :size="16"/><span>{{ activeSession.error }}</span></div>
+        <div v-if="selected" ref="stage" :style="stageSize" class="video-stage" :class="{'preview-selected':!!selected}">
+          <video v-if="previewUrl" :key="previewUrl" ref="video" :src="previewUrl" playsinline preload="auto" @loadeddata="loaded" @canplay="loaded" @seeked="loaded" @timeupdate="updateTime" @play="played" @pause="paused" @waiting="waiting" @playing="loaded" @ended="ended" @error="failed" @click="togglePlay"/>
+          <PreviewCover v-if="selectionReady&&!previewUrl&&!scrubFrame&&!scrubGap&&position===0" :key="selected" :session="selected"
+            :enabled="!modal&&!scrubbing&&!resizing&&!loading&&(activeSession?.status!=='recording'||duration>=3&&state.preparation?.live?.frameReady!==false)"
+            @poster="rememberPoster"/>
+          <div v-if="!previewUrl&&!scrubFrame&&!scrubGap" class="preview-empty"><button v-if="selected" class="preview-start" :disabled="!canPreview" :aria-label="canPreview?ui.workbench.播放预览:ui.workbench.等待录制画面" @click="togglePlay"><Play v-if="canPreview" :size="42" aria-hidden="true"/><Video v-else :size="42" aria-hidden="true"/></button><strong v-if="!canPreview">{{ selected?ui.workbench.等待录制画面:ui.workbench.选择一段录像 }}</strong></div>
+          <div v-if="loading" class="video-loading"><LoaderCircle :size="30" class="spin"/><span>{{ ui.workbench.正在读取画面 }}</span></div>
+          <RecordingLayout v-if="previewUrl" :video="video" :events="recordingCameraEvents" :style="state.recordingStyle" :base="previewBase" :loading="loading"/>
+          <DanmakuOverlay v-if="previewUrl" @font-error="tell(ui.workbench.字体未能加载请在设置中重新导入)" @visible-danmaku="visibleDanmaku=$event" :font="state.danmakuFont" :style="state.danmakuStyle" :video="video" :base="previewBase" :messages="overlayFeed" :highlighted="highlighted" :highlight-style="state.highlightStyle" :message-edits="edit.messageEdits" :excluded="excluded" :enabled="showOverlay" :loading="loading"/>
+          <LinkmicOverlay v-if="previewUrl" @cameras="recordingCameraEvents=$event" :session="selected" :video="video" :base="previewBase" :loading="loading"/>
+          <GiftOverlay v-if="giftPreviewEnabled&&previewUrl" :events="previewGiftEvents" :video="video" :base="previewBase"
+            :style="state.giftStyle" :loading="loading" :camera-events="recordingCameraEvents" :recording-style="state.recordingStyle"
+            :sources="detail?.sources" @visible="visibleGiftIds=$event"/>
+          <RecordingTimestamp v-if="(previewUrl||scrubFrame)&&!scrubGap&&state.previewTimestamp===true&&selectionReady" :video="video" :picture="scrubFrame" :base="previewBase" :session="activeSession" :sources="detail?.sources" :loading="loading" :timestamp-style="state.previewTimestampStyle" :timestamp-position="state.previewTimestampPosition"/>
+          <canvas ref="scrubCanvas" v-show="scrubFrame" class="preview-scrub-frame" aria-hidden="true"/>
+          <div v-if="scrubGap" class="preview-scrub-gap" role="status">{{ ui.workbench.该位置暂时没有录制画面 }}</div>
+        </div>
+        <div v-if="selected" class="playback-toolbar">
+          <div v-if="fullscreen" class="full-track">
+            <div class="full-progress" :style="{width:position/Math.max(duration,.001)*100+'%'}"/>
+            <i v-for="(point,index) in [draftStart,draftEnd]" :key="index" v-show="point!==null" :style="{left:point/Math.max(duration,.001)*100+'%'}"/>
+            <TimelineScrubber :from="0" :to="duration" :duration="duration" :time="position" :disabled="!canPreview" @start="startPlaybackScrub" @change="movePlaybackScrub" @commit="commitScrub" @end="finishPlaybackScrub"/>
+          </div>
+          <div class="playback-left" @keydown.space.stop>
+          <button class="icon-button playback-limit" type="button" :disabled="!canPreview" :aria-label="ui.studio.上一段"
+            :title="ui.studio.上一段" @click="playFrom(draftStart??viewport.from,false)"><SkipBack :size="18"/></button><button class="icon-button" :aria-label="ui.workbench.上一帧" :title="ui.workbench.上一帧左方向键" :disabled="!canPreview" @click="step(-1)"><StepBack :size="21"/></button><button class="icon-button play" :disabled="!canPreview" :aria-label="isPlaying?ui.workbench.暂停:ui.workbench.播放" @click="togglePlay"><Pause v-if="isPlaying" :size="25"/><Play v-else :size="25"/></button><button class="icon-button" :aria-label="ui.workbench.下一帧" :title="ui.workbench.下一帧右方向键" :disabled="!canPreview" @click="step(1)"><StepForward :size="21"/></button><button class="icon-button playback-limit" type="button" :disabled="!canPreview" :aria-label="ui.studio.下一段"
+            :title="ui.studio.下一段" @click="playFrom(draftEnd??viewport.to,false)"><SkipForward :size="18"/></button>
+          <div class="preview-volume" :class="{open:previewVolumeOpen}" @pointerenter="openPreviewVolume" @pointerleave="leavePreviewVolume" @pointerdown="previewVolumeDown"><button type="button" class="icon-button" :disabled="!canPreview" :aria-pressed="previewMuted||previewVolume===0" :aria-label="previewMuted||previewVolume===0?ui.workbench.恢复预览声音:ui.workbench.静音预览" :title="(previewMuted||previewVolume===0?ui.workbench.预览已静音点击恢复声音:ui.workbench.点击静音预览)+ui.workbench.只改变这里的播放导出视频的声音不变" @click="togglePreviewMute"><VolumeX v-if="previewMuted||previewVolume===0" :size="18"/><Volume1 v-else-if="previewVolume<0.5" :size="18"/><Volume2 v-else :size="18"/></button><div class="preview-volume-pop"><div class="preview-volume-rotator"><input type="range" min="0" max="100" step="1" :value="Math.round(previewSlider*100)" :disabled="!canPreview" :aria-label="ui.workbench.预览音量" :title="ui.workbench.预览音量预览音量+Math.round(previewSlider*100)+'%'" @input="setPreviewVolume"/></div></div></div><span class="playback-time">{{ format(position) }} <span>/ {{ format(duration) }}</span></span></div><div v-if="fullscreen" class="full-tools">
+            <button class="view-action" :disabled="!canPreview||saving||(marksComplete&&draftDuration===null)" @click="marksComplete?addRange():placeMarker()">
+              <Scissors v-if="marksComplete" :size="16"/><Flag v-else :size="16"/>{{ marksComplete?ui.workbench.添加选段:markerLabel }}
+            </button>
+            <button v-if="startMarked||endMarked" class="view-action" title="清除标记" aria-label="清除标记" @click="clearDraftMarks"><RotateCcw :size="16"/></button>
+            <button class="view-action" :disabled="!canPreview||saving" aria-label="添加弹幕" title="添加弹幕" @click="openCustom()"><Send :size="16"/><span>添加弹幕</span></button>
+            <button class="view-action" :aria-expanded="fullPanel" aria-controls="danmaku-panel" title="切换弹幕栏" aria-label="切换弹幕栏" @click="fullPanel=!fullPanel"><MessageSquareText :size="17"/></button>
+            <button class="view-action" aria-label="退出全屏剪辑" title="退出全屏剪辑 (Esc)" @click="toggleFull"><Minimize :size="17"/></button>
+          </div>
+          <div v-else class="playback-right">
+            <button type="button" v-if="activeSession?.status==='recording'" class="icon-button studio-latest" :disabled="!canPreview" :title="ui.workbench.回到最新" :aria-label="ui.workbench.回到最新" @click="returnToLatest"><RotateCcw :size="18"/></button>
+            <details class="preview-options" ref="previewOptions" @keydown.esc.stop.prevent="previewOptions.open=false">
+              <summary :title="ui.studio.显示选项" :aria-label="ui.studio.显示选项"><SlidersHorizontal :size="18"/></summary>
+              <div class="preview-display-options" role="group" :aria-label="ui.workbench.画面显示">
+                <label class="checkbox"><input v-model="showOverlay" type="checkbox"/>{{ ui.workbench.弹幕 }}</label>
+                <label class="checkbox"><input type="checkbox" :checked="previewGifts" :disabled="savingPreviewGifts" @change="setPreviewGifts"/>{{ ui.gifts.礼物 }}</label>
+                <label class="checkbox"><input type="checkbox" :checked="previewSC" :disabled="savingPreviewGifts" @change="setPreviewGifts($event,'scPreview')"/>醒目留言</label>
+              </div>
+            </details>
+            <button type="button" class="icon-button preview-enlarge" :aria-pressed="enlarged" :title="enlarged?'还原预览':'放大预览'" :aria-label="enlarged?'还原预览':'放大预览'" @click="enlarged=!enlarged">
+              <Shrink v-if="enlarged" :size="18"/><Expand v-else :size="18"/>
+            </button>
+            <button type="button" class="icon-button" aria-label="全屏剪辑" title="全屏剪辑 (F)" @click="toggleFull"><Maximize :size="19"/></button>
+          </div>
+        </div>
+        </div>
+        <div v-if="selected&&previewMode==='normal'" class="preview-divider" role="separator" aria-orientation="horizontal" tabindex="0"
+          aria-label="调整预览高度" title="上下拖动调整预览高度，双击恢复默认" @dblclick="resetSize"
+          @pointerdown.prevent="startResize" @pointermove="moveResize" @pointerup="endResize" @pointercancel="endResize($event,true)" @lostpointercapture="endResize"
+          @keydown.up.prevent.stop="resizeBy(-20)" @keydown.down.prevent.stop="resizeBy(20)" @keydown.home.prevent.stop="resetSize"><i/></div>
+        <section v-if="!selected" class="editor-empty-hint">
+          <img :src="appIcon" alt="" width="75" height="75"/>
+          <h1>{{ materialSessions.length?ui.workbench.选择一段录像:ui.studio.空白提示 }}</h1>
+          <button v-if="materialSessions.length" type="button" class="button primary" @click="choose(materialSessions[0].id)">
+            <Play :size="16" aria-hidden="true"/>{{ ui.workbench.打开最近录像 }}
+          </button>
+          <template v-else>
+            <p>{{ ui.studio.等待提示 }}</p>
+            <button type="button" class="button primary" @click="addMonitor"><Plus :size="17"/>{{ ui.workbench.添加主播 }}</button>
+          </template>
+        </section>
+        <div v-if="selected" ref="editorScroll" id="editor-scroll" class="editor-scroll" @scroll.passive="updateClipView">
+        <section class="timeline-section" :aria-label="ui.workbench.连续录像时间轴" :data-view-from="viewport.from" :data-view-to="viewport.to">
+          <div v-if="coverage.gaps.length" class="recording-gap-notice" role="status" :title="ui.workbench.时间跨度+' '+format(duration)+' '+ui.workbench.可用片段+' '+format(coverage.available)+ui.workbench.空档定位说明"><AlertCircle :size="15"/><div><strong>{{ ui.workbench.有 }} {{ coverage.gaps.length }} {{ ui.workbench.处录制空档共 }} {{ format(coverage.missing) }}</strong></div></div>
+          <div class="timeline-view-controls"><span class="timeline-window-label"><AudioLines :size="15" aria-hidden="true"/>{{ timelineWindow?(timelineAutoFollow?ui.workbench.跟随播放:ui.workbench.手动查看):ui.workbench.全场 }} · {{ timelineWindow?format(viewport.from)+' – '+format(viewport.to):format(viewSpan) }}</span><div class="timeline-zoom" role="group" :aria-label="ui.workbench.时间轴查看范围" @keydown.stop>
+            <button class="timeline-zoom-icon" type="button" :aria-label="ui.workbench.缩小时间轴" :title="ui.workbench.缩小时间轴显示更长范围" :disabled="!canPreview||viewSpan>=duration-.001" @click="zoomTimeline(2)"><Minus :size="14"/></button>
+            <button class="timeline-zoom-icon" type="button" :aria-label="ui.workbench.放大时间轴" :title="ui.workbench.放大时间轴最小查看10秒" :disabled="!canPreview||viewSpan<=Math.min(10,duration)+.001" @click="zoomTimeline(.5)"><Plus :size="14"/></button>
+            <button type="button" :disabled="!canPreview||duration<=120" :aria-pressed="!!timelineWindow&&Math.abs(viewSpan-120)<.001" :title="duration<=120?ui.timeline.不足两分钟:ui.workbench.以当前播放位置为中心查看两分钟" @click="focusTimeline">{{ ui.workbench.选项2分钟 }}</button>
+            <button type="button" :disabled="!canPreview" :aria-pressed="!timelineWindow" @click="setTimelineWindow(null)">{{ ui.workbench.全场 }}</button>
+            <button type="button" :disabled="!canPreview||!timelineWindow" :title="ui.workbench.回到播放位置并恢复时间轴自动跟随" :aria-pressed="timelineAutoFollow" @click="returnToPosition"><Target :size="12"/>{{ ui.workbench.回到播放位置 }}</button>
+          </div></div>
+          <div class="ruler" aria-hidden="true">
+            <span v-for="n in 9" :key="n" :class="{'ruler-quarter':n%2===0}">{{ format(viewport.from+viewSpan*(n-1)/8) }}</span>
+            <div class="ruler-ticks"><i v-for="n in 81" :key="n"/></div>
+          </div>
+          <div id="timeline-tracks" class="timeline-tracks">
+            <div class="track-labels" aria-hidden="true">
+              <span><AudioLines :size="17"/>{{ ui.studio.进度条 }}</span>
+              <span><MessageSquareText :size="16"/>{{ ui.timeline.弹幕密度 }}</span>
+            </div>
+            <div class="timeline">
+            <TimelineSignals kind="audio" :theme="workbenchTheme" :audio="signals?.audio" :from="viewport.from" :to="viewport.to" :data-from="signals?.from??viewport.from" :data-to="signals?.to??viewport.to" :selected="selectionReady" :loading="signalsLoading" :error="signalsError"/>
+            <div v-for="{gap,view} in visibleGaps" :key="gap.start" class="recording-gap" :style="rangeStyle(view)" :aria-label="ui.workbench.录制空档+format(gap.start)+ui.workbench.至+format(gap.end)"/>
+            <div v-if="draftView" class="draft-range" :style="rangeStyle(draftView)"/>
+            <TimelineMarker v-if="inViewport(draftStart)||activeMarker==='start'" kind="start" :pending="!marksComplete" :duration="duration" @pan="panTimeline" :time="draftStart" :from="viewport.from" :to="viewport.to" :min="0" :max="draftEnd!==null&&draftEnd>0?draftEnd-.001:duration" :fps="frameRateAt(draftStart)" :disabled="!canPreview||saving" @change="moveMarkerScrub('start',$event)" @commit="commitMarkerScrub" @start="startMarkerScrub('start')" @end="finishPlaybackScrub"/>
+            <TimelineMarker v-if="inViewport(draftEnd)||activeMarker==='end'" kind="end" :pending="!marksComplete" :duration="duration" @pan="panTimeline" :time="draftEnd" :from="viewport.from" :to="viewport.to" :min="draftStart!==null&&draftStart<duration?draftStart+.001:0" :max="duration" :fps="frameRateAt(draftEnd)" :disabled="!canPreview||saving" @change="moveMarkerScrub('end',$event)" @commit="commitMarkerScrub" @start="startMarkerScrub('end')" @end="finishPlaybackScrub"/>
+            <div v-for="{range,index,view} in visibleRanges" :key="index" class="range-highlight" :class="{unselected:range.selected===false}" :title="ui.workbench.选段选段+(index+1)+'：'+format(range.start)+' → '+format(range.end)" :style="rangeStyle(view)"/>
+            <div v-if="inViewport(position)" class="playhead" :style="{left:timelinePercent(position)+'%'}"/>
+            <TimelineScrubber :key="selected" :from="viewport.from" :to="viewport.to" :duration="duration" :time="position" :disabled="!canPreview" @start="startPlaybackScrub" @change="movePlaybackScrub" @commit="commitScrub" @pan="panTimeline" @end="finishPlaybackScrub"/>
+          </div>
+          <TimelineSignals kind="density" :theme="workbenchTheme" :density="signals?.density" :from="viewport.from" :to="viewport.to" :data-from="signals?.from??viewport.from" :data-to="signals?.to??viewport.to" :position="position" :selected="selectionReady" :loading="signalsLoading" :error="signalsError" :disabled="!canPreview" @seek="playFrom($event,isPlaying)"/>
+          </div>
+          <TimelineNavigator v-if="timelineWindow&&duration-viewSpan>.001" :key="selected" :duration="duration" :from="viewport.from" :to="viewport.to" :disabled="!canPreview" @pan="panTimeline" @start="timelineDragging=true" @end="endTimelineDrag"/>
+          <div v-if="draftStart!==null||draftEnd!==null" class="marker-summary" aria-live="polite">
+            <template v-if="!marksComplete">{{ ui.clipMarkers.已标记 }} {{ format(draftStart??draftEnd) }} · {{ ui.clipMarkers.再标记一个位置 }}</template>
+            <span v-else-if="draftStart!==null&&draftEnd!==null&&draftEnd<=draftStart" class="invalid-range">{{ ui.workbench.终点需要晚于起点 }}</span>
+            <template v-else-if="draftDuration!==null">{{ ui.workbench.片段时长 }} {{ formatClipDuration(draftDuration) }}</template>
+          </div>
+          <div class="selection-controls" :class="{'recording-time-controls':positionMode==='recording'}">
+            <div class="position-mode" role="group" :aria-label="ui.workbench.定位方式" @keydown.stop><button type="button" :aria-pressed="positionMode==='video'" :disabled="!selected" @click="setPositionMode('video')">{{ ui.workbench.视频时间 }}</button><button type="button" :aria-pressed="positionMode==='recording'" :disabled="!canUseRecordingTime" :title="canUseRecordingTime?ui.workbench.按录制日期和时刻定位:ui.workbench.这份素材没有可靠的开录时间" @click="setPositionMode('recording')">{{ ui.workbench.录制时间 }}</button></div>
+            <div v-for="which in ['start','end']" :key="which" class="marker-field">
+              <label :for="'mark-'+which">{{ !marksComplete&&(startMarked||endMarked)?((which==='start'?startMarked:endMarked)?ui.clipMarkers.标记点:ui.clipMarkers.另一点):(which==='start'?ui.common.起点:ui.common.终点) }}</label>
+              <div class="marker-input-wrap">
+                <input v-if="positionMode==='video'" :id="'mark-'+which" :value="which==='start'?(startMarked?startText:''):(endMarked?endText:'')" :placeholder="!marksComplete&&(startMarked||endMarked)?ui.clipMarkers.前后均可:which==='start'?ui.common.起点:ui.common.终点" @input="inputMark(which,$event.target.value)" @change="commitMark(which)" @keydown.enter.prevent="$event.target.blur()" :aria-label="which==='start'?ui.workbench.选段起点:ui.workbench.选段终点" :disabled="!selectionReady||saving"/>
+                <RecordingTimePicker v-else :input-id="'mark-'+which" :key="selected+'-'+which" :value="which==='start'?(startMarked?startDateText:''):(endMarked?endDateText:'')" :initial="recordingInitial(which)" :min="clockBounds?toRecordingInput(clockBounds.min,false):''" :max="clockBounds?toRecordingInput(clockBounds.max,false):''" :label="which==='start'?ui.workbench.起点录制时间:ui.workbench.终点录制时间" :disabled="!canUseRecordingTime||saving" :resolve="value=>recordingMarkTime(which,value)" @apply="commitMark(which,$event)" @clear="clearMark(which)"/>
+                <button v-if="which==='start'?startMarked:endMarked" type="button" class="icon-button clear-marker" :aria-label="which==='start'?ui.clipMarkers.清除起点:ui.clipMarkers.清除终点" :title="which==='start'?ui.clipMarkers.清除起点:ui.clipMarkers.清除终点" :disabled="saving" @click="clearMark(which)" @keydown.stop><X :size="12"/></button>
+              </div>
+            </div>
+            <span class="studio-length">{{ ui.studio.时长 }} <b>{{ draftDuration==null?'—':formatClipDuration(draftDuration) }}</b></span>
+            <div class="selection-actions" @keydown.space.stop>
+              <button type="button" class="button place-marker" :disabled="!canPreview||saving"
+                :title="marksComplete?ui.clipMarkers.重新标记:ui.clipMarkers.任意顺序" @click="placeMarker">
+                <Flag :size="15"/>{{ markerLabel }}
+              </button>
+              <button type="button" class="button" :disabled="!startMarked&&!endMarked||saving" @click="clearDraftMarks">
+                <RotateCcw :size="15"/>{{ ui.clipMarkers.清除标记 }}
+              </button>
+              <button type="button" class="button accent add-selection" :disabled="!canPreview||saving||draftDuration===null" @click="addRange"><Plus :size="16"/>{{ ui.workbench.添加选段 }}</button>
+              <button type="button" class="button primary export-selected"
+                :disabled="!selectedRanges.length||saving||!selectionReady"
+                :title="selectedRanges.length?ui.workbench.导出选段:ui.studio.先添加选段" @click="openExport">
+                <Download :size="16"/>{{ ui.workbench.导出选段 }}<span v-if="selectedRanges.length>1"> ({{ selectedRanges.length }})</span>
+              </button>
+            </div>
+          </div>
+          <p v-if="markerError" class="position-error" role="status">{{ markerError }}</p>
+        </section>
+        <div id="recording-tasks" v-show="tasksOpen||enlarged" class="studio-task-details">
+          <div class="task-head"><strong>{{ ui.studio.任务详情 }}</strong><button type="button" class="icon-button" :aria-label="ui.studio.回到预览" @click="enlarged?jumpToClips():toggleTasks()"><X :size="17"/></button></div>
+        <div ref="clipPanels" class="bottom-panels" :class="{'has-jobs':myJobs.length}" :data-tab="bottomTab"><div v-if="myJobs.length" class="bottom-switch" role="tablist" :aria-label="ui.workbench.选段与导出"><button type="button" role="tab" :aria-selected="bottomTab==='clips'" @click="bottomTab='clips'">{{ ui.workbench.选段 }} <span>({{ edit.ranges.length }})</span></button><button type="button" role="tab" :aria-selected="bottomTab==='jobs'" @click="bottomTab='jobs'">{{ ui.workbench.导出 }} <span>({{ myJobs.length }})</span></button></div><section class="clips-panel"><h2><Scissors :size="16"/>{{ ui.workbench.待导出选段 }} <span class="panel-count">({{ edit.ranges.length }})</span><small v-if="edit.ranges.length">{{ ui.workbench.已选 }} {{ selectedRanges.length }}/{{ edit.ranges.length }} · {{ formatClipDuration(rangeDuration) }}</small></h2><div v-if="edit.ranges.length" class="clip-selection-toolbar"><label><input type="checkbox" :aria-label="ui.workbench.全选选段" :checked="allRangesSelected" :indeterminate="selectedRanges.length>0&&!allRangesSelected" :disabled="saving" @change="selectAllRanges($event.target.checked)"/>{{ ui.workbench.全选 }}</label></div><div v-if="!edit.ranges.length" class="panel-empty">{{ ui.workbench.暂无选段 }}</div><div class="clip-list"><div v-for="(range,index) in edit.ranges" :key="index" class="clip-row" :class="{unselected:range.selected===false}"><input class="clip-checkbox" type="checkbox" :aria-label="ui.workbench.选择第+(index+1)+ui.workbench.个选段" :checked="range.selected!==false" :disabled="saving" @change="selectRange(index,$event.target.checked)"/><button class="clip-time" @click="playFrom(range.start,true)">{{ format(range.start) }} <span>→</span> {{ format(range.end) }}</button><div><button class="icon-button" :aria-label="ui.workbench.上移选段" :disabled="index===0||saving" @click="moveRange(index,-1)"><ChevronUp :size="15"/></button><button class="icon-button" :aria-label="ui.workbench.下移选段" :disabled="index===edit.ranges.length-1||saving" @click="moveRange(index,1)"><ChevronDown :size="15"/></button><button class="icon-button" :aria-label="ui.workbench.移除选段" :disabled="saving" @click="removeRange(index)"><X :size="16"/></button></div></div></div></section>
+          <section v-if="myJobs.length" class="jobs-panel" tabindex="-1"><h2><Download :size="16"/>{{ ui.workbench.导出任务 }} <span class="panel-count">({{ myJobs.length }})</span></h2><div v-if="!myJobs.length" class="panel-empty">{{ ui.workbench.暂无导出任务 }}</div>
+            <div v-for="job in myJobs" :key="job.id" class="job-row" tabindex="0" role="group" aria-haspopup="menu" :aria-label="ui.workbench.导出任务导出任务+jobDescription(job)" :data-job-id="job.id" :title="ui.workbench.右键管理导出任务" @contextmenu.prevent.stop="showJobContext($event,job)" @keydown.shift.f10.prevent.stop="showJobContext($event,job)" @keydown.context-menu.prevent.stop="showJobContext($event,job)">
+              <div><LoaderCircle v-if="['running','queued','finalizing','saving','cancelling'].includes(job.status)" class="spin job-ok" :size="15"/><Check v-else-if="job.status==='done'" class="job-ok" :size="15"/><AlertCircle v-else class="job-bad" :size="15"/><span><template v-if="job.clipCount>1">{{ ui.workbench.选段 }} {{ job.clipIndex }}/{{ job.clipCount }} · </template>{{ jobStatusText(job) }}</span><small>{{ date(job.created) }}</small></div>
+              <progress v-if="job.status==='running'" :value="job.cleanPercent!=null?job.cleanPercent/100:job.progress" max="1"/><p v-if="job.status==='running'" class="job-progress-text">{{ job.phase ? job.phase+' · '+(job.cleanPercent!=null?'本阶段':'总进度') : ui.workbench.处理进度 }} {{ job.cleanPercent!=null?job.cleanPercent:Math.round(job.progress*100) }}%</p>
+              <p v-if="job.status==='saving'" class="job-save-hint">{{ ui.workbench.成片已编码正在写入目标文件夹 }}</p><p v-else-if="job.status==='save_failed'&&job.canRetrySave" class="job-save-hint">{{ ui.workbench.成片已暂存重试保存无需重新编码 }}</p>
+              <p v-if="job.error" class="job-error">{{ job.error }}</p><p v-if="jobRetryErrors[job.id]&&jobRetryErrors[job.id]!==job.error&&job.status==='save_failed'" class="job-error" role="alert">{{ jobRetryErrors[job.id] }}</p>
+              <p v-if="job.status==='done'&&job.timing" class="job-save-hint">{{ ui.workbench.本次导出详情(job.timing) }}</p>
+              <p v-if="job.file" class="output-path" :title="job.file">{{ job.mode==='danmaku'?ui.workbench.弹幕版弹幕版:ui.workbench.纯净版纯净版 }}{{ job.file }}</p><p v-if="job.mode==='dual'" class="output-path" :title="job.danmaku_file">{{ ui.workbench.弹幕版弹幕版 }}{{ job.danmaku_file }}</p>
+              <div v-if="job.status==='save_failed'" class="job-save-actions" @keydown.stop><button class="text-button" :disabled="!!retrySaveReason(job)" @click="retryJobSave(job)"><LoaderCircle v-if="retrySavingIds.includes(job.id)" class="spin" :size="14"/><RotateCcw v-else :size="14"/>{{ ui.workbench.重试保存 }}</button><button class="text-button" :disabled="!!retrySaveReason(job)" @click="openRetrySave(job)"><FolderOpen :size="14"/>{{ ui.workbench.更换保存位置更换保存位置 }}</button></div>
+              <button v-if="job.status==='save_failed'" type="button" class="text-button" :disabled="retryExportIds.includes(job.id)||retrySavingIds.includes(job.id)" @click="abandonExport(job)">{{ ui.workbench.放弃这次导出 }}</button>
+              <p v-if="job.status==='save_failed'&&job.canRetrySave!==true" class="job-save-hint">{{ retrySaveReason(job) }}</p>
+              <p v-if="job.hasProcessingRecovery&&['failed','interrupted'].includes(job.status)" class="job-save-hint">{{ job.savedExportSteps>0?ui.workbench.导出步骤可复用(job.savedExportSteps):ui.workbench.导出恢复说明 }}</p>
+              <div v-if="job.canRetryExport" class="job-save-actions" @keydown.stop><button class="text-button" :disabled="retryExportIds.includes(job.id)" @click="retryExportJob(job)"><RotateCcw :size="14"/>{{ job.status==='save_failed'?ui.workbench.从原素材重新导出:job.hasProcessingRecovery?ui.workbench.继续导出:ui.workbench.重试导出 }}</button></div>
+              <p v-if="job.automaticRetries>0&&job.status==='running'" class="job-save-hint">{{ ui.workbench.已尝试自动恢复 }} {{ job.automaticRetries }} {{ ui.workbench.次 }}</p>
+              <div v-if="job.hasRetainedFiles&&['failed','interrupted','save_failed'].includes(job.status)" class="job-save-actions" @keydown.stop><button class="text-button" @click="openFolder({recoveryJobId:job.id})"><FolderOpen :size="14"/>{{ ui.workbench.查看暂存文件 }}</button></div>
+              <div v-if="job.status==='done'" class="download-links" @keydown.stop><button class="text-button" @click="openFolder({jobId:job.id})"><FolderOpen :size="14"/>{{ ui.workbench.打开文件夹 }}</button></div>
+              <p v-if="quickPublications.has(job.id)" class="job-save-hint" :data-quick-publish-status="quickPublications.get(job.id).status" role="status">
+                {{ ui.autoPost.快速投稿 }} · {{ quickPublications.get(job.id).transfer ? publicationTransferLabel(quickPublications.get(job.id).transfer) : publicationStatus(quickPublications.get(job.id).status) }}
+              </p>
+            </div>
+          <button v-if="jobHistoryCursor" type="button" class="button subtle small" :disabled="loadingJobHistory" @click="loadJobHistory">{{ ui.workbench.加载更早导出记录 }}</button></section></div>
+        <section v-if="autoPostJobs.length" class="auto-post-jobs" :aria-label="ui.autoPost.自动投稿">
+          <h2><Download :size="16" aria-hidden="true"/>{{ ui.autoPost.自动投稿 }}</h2>
+          <div v-for="posting in autoPostJobs" :key="posting.id" class="job-row" :data-auto-post-status="posting.status">
+            <div>
+              <strong>{{ posting.title }}</strong>
+              <small v-if="posting.retry">{{ publicationRetryLabel(posting.retry, retryClock, posting.transfer) }}</small>
+              <small v-else role="status">{{ posting.transfer ? publicationTransferLabel(posting.transfer) : publicationStatus(posting.stage || posting.status) }}</small>
+            </div>
+            <p v-if="posting.mode==='dual'" class="job-save-hint">
+              {{ posting.parts?.length ? posting.parts.map((part,index)=>ui.autoPost.分P标题(index+1,part.title)).join(' · ') : ui.autoPost.分P预览 }}
+            </p>
+            <progress v-if="posting.status==='uploading'&&!posting.retry&&Number.isFinite(posting.progress)" :value="posting.progress" max="1" :aria-label="ui.autoPost.上传中"/>
+            <p v-if="posting.error" class="job-error">{{ posting.error }}</p>
+            <p v-if="posting.bvid || posting.aid" class="job-save-hint">{{ ui.autoPost.稿件编号(posting.bvid || posting.aid) }}</p>
+            <p v-if="posting.status==='uncertain'" class="job-save-hint">{{ ui.autoPost.请到创作中心确认 }}</p>
+            <button v-if="posting.error || posting.bvid || posting.aid" type="button" class="text-button" @click="copyPublicationDiagnostic(posting)">复制投稿诊断</button>
+            <button v-if="posting.canRetry" type="button" class="text-button" :disabled="retryAutoPostIds.includes(posting.session)" @click="retryAutoPost(posting)">
+              <LoaderCircle v-if="retryAutoPostIds.includes(posting.session)" :size="14" class="spin" aria-hidden="true"/>
+              <RotateCcw v-else :size="14" aria-hidden="true"/>{{ ui.autoPost.重试 }}
+            </button>
+          </div>
+        </section>
+        <div v-if="activeSession" class="archive-line"><button class="text-button" :title="ui.workbench.打开完整素材导出目录" @click="openFolder({kind:'full'})"><FolderOpen :size="16"/>{{ ui.workbench.完整素材 }}</button></div>
+        <section v-if="activeSession&&(hasPreparationWork(selectedPreparation)||preparationErrors[activeSession.id])" class="preparation-panel" :class="{'is-expanded':preparationExpanded}" :aria-label="ui.workbench.后台预处理" :data-preparation-status="selectedPreparation?.status||'none'">
+          <div class="preparation-summary"><span class="preparation-state" role="status" :title="liveSummary?.note||selectedLivePreparation?.note"><LoaderCircle v-if="selectedLivePreparation?.active||activeSession.status==='finished'&&selectedPreparation?.status==='preparing'" class="spin" :size="14"/><Check v-else-if="selectedPreparation?.status==='ready'" :size="14"/><span>{{ selectedLivePreparation?.label||(activeSession.status==='finished'?preparationStatus(selectedPreparation):ui.workbench.录制完成后可预处理) }}</span></span><span v-if="!selectedLivePreparation&&preparationExpanded&&selectedPreparation?.totalSeconds>0&&selectedPreparation?.status!=='exported'" class="preparation-duration">{{ format(Math.min(selectedPreparation.preparedSeconds||0,selectedPreparation.totalSeconds)) }} / {{ format(selectedPreparation.totalSeconds) }}</span><span v-if="preparationExpanded&&selectedPreparation?.bytes>0" class="preparation-space">{{ ui.workbench.缓存 }} {{ formatBytes(selectedPreparation.bytes) }}</span><div v-if="preparationExpanded&&selectedPreparationAction&&activeSession.status==='finished'" class="preparation-actions" @keydown.stop><button class="text-button" :disabled="!!selectedPreparationBlock" :title="selectedPreparationBlock" @click="actPreparation(activeSession)"><LoaderCircle v-if="preparationBusyIds.includes(activeSession.id)" class="spin" :size="14"/><Pause v-else-if="selectedPreparationAction==='pause'" :size="14"/><RotateCcw v-else-if="selectedPreparation?.status==='error'" :size="14"/><Play v-else :size="14"/>{{ preparationActionLabel(selectedPreparation) }}</button></div></div>
+          <progress v-if="preparationExpanded&&selectedPreparation&&selectedPreparation.totalSeconds>0&&!['ready','exported'].includes(selectedPreparation.status)" :aria-label="ui.workbench.后台预处理进度" :value="preparationProgress(selectedPreparation)" max="1"/>
+          <p v-if="preparationErrors[activeSession.id]||selectedPreparation?.error" class="preparation-note preparation-error" role="alert">{{ preparationErrors[activeSession.id]||selectedPreparation.error }}</p>
+          <p v-else-if="selectedLivePreparation" class="preparation-note">{{ liveSummary?.note||selectedLivePreparation.note }}</p>
+          <p v-if="liveSummary?.separate&&liveSummary.tail" class="preparation-note">{{ ui.studio.待处理 }} {{ shortClock(liveSummary.pending) }} · {{ ui.studio.等待写稳 }} {{ shortClock(liveSummary.tail) }}</p>
+          <p v-if="!selectedPreparation?.error&&preparationExpanded&&activeSession.status==='finished'&&preparationReason(selectedPreparation)" class="preparation-note" :class="{'preparation-error':selectedPreparation?.status==='error'}">{{ preparationReason(selectedPreparation) }}</p>
+        </section>
+        </div>
+        </div>
+      </main>
     </div>
     <footer class="statusbar" :class="{'edit-recovery':unsavedEdit&&!saving}">
-      <button type="button" class="statusbar-contact" aria-haspopup="dialog" @click="openAbout"><MessagesSquare :size="14" aria-hidden="true"/>{{ ui.workbench.联系我们 }}</button>
-      <div v-if="saving||selected" class="edit-save-status" @keydown.space.stop>
+      <StudioTaskBar v-if="selected" :expanded="tasksOpen" :summary="liveSummary" :clips="edit.ranges.length"
+        :jobs="myJobs" :postings="autoPostJobs" :job-status="jobStatusText" :posting-status="publicationStatus"
+        @toggle="toggleTasks()" @clips="toggleTasks('clips')"/>
+      <span v-else class="studio-quiet">{{ ui.studio.任务提示 }}</span>
+      <div v-if="saving||unsavedEdit||editConflict" class="edit-save-status" @keydown.space.stop>
         <template v-if="editConflict&&!saving">
           <span role="status">{{ editConflict==='overlap'?ui.workbench.剪辑同项冲突:ui.workbench.其他窗口已修改剪辑 }}</span>
           <button type="button" class="text-button" @click="resolveConflict(false)">{{ ui.workbench.采用最新剪辑 }}</button>

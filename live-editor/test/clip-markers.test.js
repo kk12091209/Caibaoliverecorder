@@ -114,3 +114,45 @@ test('marking adjacent frames in a different-rate source uses its local frames',
   assert.equal(m.readMark('start'),10+2/60);
   assert.equal(m.readMark('end'),10+3/60);
 });
+
+test('a precise five minute mark survives a later mark at three minutes in either clock',()=>{
+  for(const mode of ['video','recording']){
+    const {markers:m,place}=fixture(7200);
+    m.setPositionMode(mode);
+    assert.equal(m.markerLabel.value,'标记点');
+    place(300.08);
+    assert.equal(m.markerLabel.value,'标记另一点');
+    place(300.080001);
+    assert.equal(m.draftStart.value,300.08);
+    assert.equal(m.draftEnd.value,null);
+    place(180.04);
+    assert.equal(m.draftStart.value,180.04);
+    assert.equal(m.draftEnd.value,300.08);
+    assert.equal(m.markerLabel.value,'重新标记');
+    m.setPositionMode(mode==='video'?'recording':'video');
+    assert.equal(m.draftEnd.value,300.08);
+  }
+});
+
+test('I/O can pair a lone marker in either direction without overwriting it',()=>{
+  for(const key of ['start','end'])for(const second of ['start','end']){
+    const {markers:m,position}=fixture();
+    position.value=300.04;m.setMark(key);
+    position.value=180.08;m.setMark(second);
+    assert.equal(m.draftStart.value,180.08);
+    assert.equal(m.draftEnd.value,300.04);
+    position.value=190.04;m.setMark('start');
+    assert.equal(m.draftStart.value,190.04);
+    assert.equal(m.draftEnd.value,300.04);
+  }
+});
+
+test('an earlier typed or picked second point is sorted with the exact first point',()=>{
+  const {markers:m,place}=fixture();
+  place(300.08);
+  m.inputMark('end','03:00');m.commitMark('end');
+  assert.equal(m.draftStart.value,180);assert.equal(m.draftEnd.value,300.08);
+  m.clearMark('start');m.setPositionMode('recording');
+  m.commitMark('start',320.04);
+  assert.equal(m.draftStart.value,300.08);assert.equal(m.draftEnd.value,320.04);
+});

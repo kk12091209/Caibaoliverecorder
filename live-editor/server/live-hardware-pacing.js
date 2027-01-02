@@ -56,7 +56,7 @@ export class LiveHardwarePacing {
     if(!w||this.stopped||feedback.baseStrikes||feedback.fastStrikes||!feedback.units||
        feedback.lastCompleted===null||!within(at-feedback.lastCompleted,90000)||
        feedback.writerSource!==c.writerSource||feedback.generation!==c.generation||
-       feedback.observedMs<60000||r.sampledAt<=feedback.lastCompleted||
+       !feedback.readyToAccelerate(at)||r.sampledAt<=feedback.lastCompleted||
        at-w.start<12000||w.last-w.seconds<10||w.output-w.firstOutput<9000||
        !within(c.loopDelayMs,75)||!within(c.writeLatencyMs,80)||!within(c.indexWriteLatencyMs,100))return null;
     // A previously empty queue must be allowed to check the next block

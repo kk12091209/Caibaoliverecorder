@@ -8,6 +8,7 @@ import path from 'node:path';
 import { tags } from '../server/storage-files.js';
 import { FLV_HEADER, retime } from '../server/flv-clock.js';
 import { CaptureFlv, CaptureTimeline } from '../server/bili-capture-flv.js';
+import { CaptureRoom } from '../server/bili-capture-room.js';
 import { CaptureFiles, overlapFrames } from '../server/bili-capture-files.js';
 import { initialInput, probeBackup } from '../server/bili-capture-input.js';
 import { captureBroadcast } from '../server/bili-capture-switch.js';
@@ -118,6 +119,31 @@ test('handoff compares exact video and audio bytes before suppressing a duplicat
     assert.equal(overlapFrames(tail,candidate),0);
   }
   assert.equal(overlapFrames(tail,tail),0);
+});
+
+test('a measured slow append survives intervening fast writes and multiple worker reports',async t=>{
+  const root=await rootFolder(t),progress={bytes:0,mediaMs:0,slowWriteAt:0,slowWriteMs:0};
+  let delta=0;
+  const clock=performance.now.bind(performance),open=fs.open.bind(fs);
+  t.mock.method(performance,'now',()=>clock()+delta);
+  t.mock.method(fs,'open',async(file,...args)=>{
+    const handle=await open(file,...args);
+    if(String(file).endsWith('.flv')){
+      const write=handle.write.bind(handle);
+      handle.write=async(...params)=>{delta=850;return write(...params);};
+    }
+    return handle;
+  });
+  const writer=new CaptureFiles({root,room:{roomId:42},sessionId:'clock',signal,
+    permit:async()=>{},progress,emit:()=>{},report:()=>{}});
+  try{
+    await writer.write(new CaptureFlv().feed(demo));
+    const poll=()=>CaptureRoom.prototype.writerSample.call({id:42,task:{id:'clock',progress}}).sample;
+    const first=poll(),second=poll();
+    assert.ok(first.writeLatencyMs>=850);
+    assert.ok(second.slowWriteMs>=850&&second.slowWriteAt>0);
+    assert.ok(second.writerSampledAt>=second.slowWriteAt);
+  }finally{await writer.close();}
 });
 
 test('writer splits a resolution change, closes XML, preserves bytes and yields two independently decodable originals',async t=>{
@@ -240,4 +266,36 @@ test('an unwritable first group never announces a header-only source and never a
   await writer.close();
   assert.deepEqual(events,[]);
   assert.deepEqual(await fs.readdir(path.join(root,'originals','42')),[]);
+});
+
+test('a blocked original append keeps reading only the chosen direct input, preserving tags and their receipt time',async()=>{
+  const expected=new CaptureFlv().feed(demo).map(f=>f.tag);
+  const split=Math.floor(demo.length/2);
+  for(const hls of [false,true]){
+    let at=0,pulls=0,first=true,releaseAt;
+    const end=Promise.withResolvers();
+    const body=new ReadableStream({pull(c){
+      pulls++;
+      if(at===demo.length){c.close();end.resolve();return;}
+      const next=at===0?split:Math.min(demo.length,at+2048);
+      c.enqueue(demo.subarray(at,next));at=next;
+    }},{highWaterMark:0});
+    const progress={bytes:0,mediaMs:0},output=[];
+    const destination={progress,write:async frames=>{
+      if(first){
+        first=false;
+        progress.inFlightWriteSince=Date.now()-300;
+        if(!hls)await end.promise;
+        else {await delay(40);assert.equal(pulls,1);}
+        assert.equal(progress.bytes,0);assert.equal(progress.mediaMs,0);
+        releaseAt=performance.now();progress.inFlightWriteSince=null;
+      }else if(!hls)assert.ok(frames.every(f=>f.at<=releaseAt));
+      output.push(...frames.map(f=>f.tag));
+    }};
+    await captureBroadcast({api:{open:async()=>({body})},id:1,routes:[{key:'main',quality:80,hls}],
+      signal:AbortSignal.timeout(5000),destination,confirm:async()=>false,timing:{tickMs:5,warmMs:100}});
+    assert.deepEqual(output,expected);assert.equal(body.locked,false);
+    if(hls)assert.equal(progress.peakQueuedInputBytes,undefined);
+    else {assert.equal(progress.peakQueuedInputBytes,demo.length-split);assert.equal(progress.queuedInputBytes,0);}
+  }
 });

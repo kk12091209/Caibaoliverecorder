@@ -1,3 +1,4 @@
+import {syncLiveStaging} from './live-index-sync.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
@@ -11,7 +12,7 @@ const same = (stat, expected) => stat.isFile() && stat.nlink===1n &&
 
 // One bounded pass. New blocks are hashed as they are copied, without a second
 // disk read or a shared inode with a checkpoint or an encoder's output.
-export async function cacheBytes(root, file, expected, check, destination, created, budget) {
+export async function cacheBytes(root,file,expected,check,{destination,created,budget,liveStaging}={}) {
   check();
   const input=await fs.open(file,'r');
   let output;
@@ -35,7 +36,7 @@ export async function cacheBytes(root, file, expected, check, destination, creat
       if(output)await output.writeFile(chunk);
       pos+=bytesRead;
     }
-    if(output)await output.sync();
+    if(output)await (liveStaging?syncLiveStaging(output):output.sync());
     check();
     if(!same(await input.stat({bigint:true}),expected)||!same(await checkedFile(root,file),expected))throw changed();
     return hash.digest('hex');

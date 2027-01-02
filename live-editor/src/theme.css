@@ -150,6 +150,30 @@
   --playhead: #0a2b53;
 }
 
+[data-workbench-theme="studio"] {
+  --panel: #202023;
+  --frame: #19191c;
+  --waveform-peak: #e4798f;
+  --waveform-rms: #ffa1b1;
+  --density-bar: #8ed9ad;
+  --stage: #19191c;
+  --card: #252529;
+  --text: #f4f4f5;
+  --muted: #b6b5be;
+  --line-rgb: 211, 209, 223;
+  --accent: #ff8ea1;
+  --accent-rgb: 255, 142, 161;
+  --accent-dark: #ffa4b4;
+  --accent-hover: #ffacba;
+  --selected: #432e37;
+  --primary-ink: #27151d;
+  --material-start: #512d3a;
+  --material-end: #462936;
+  --material-edge: #ff8ea1;
+  --material-muted: #ffdae1;
+  --playhead: #fffaff;
+}
+
 [data-workbench-theme="obsidian"] {
   --panel: #302a21;
   --frame: #473821;
@@ -198,7 +222,7 @@
   --playhead: #e5fbff;
 }
 
-:is([data-workbench-theme="obsidian"], [data-workbench-theme="midnight"]) {
+:is([data-workbench-theme="obsidian"], [data-workbench-theme="midnight"], [data-workbench-theme="studio"]) {
   --workbench-color-scheme: dark;
   --preview-loading-surface: rgba(4, 6, 9, .78);
   --danger: #fc8278;
@@ -345,7 +369,7 @@
   --status-surface: linear-gradient(110deg, #eeecfb, var(--stage) 48%, #fafaff);
   --control-tint: linear-gradient(#f6f3ff, var(--selected));
 }
-:root:is([data-workbench-theme="obsidian"], [data-workbench-theme="midnight"]) {
+:root:is([data-workbench-theme="obsidian"], [data-workbench-theme="midnight"], [data-workbench-theme="studio"]) {
   --frame-base: color-mix(in srgb, var(--stage) 80%, black);
   --timeline-selection-edge: var(--stage);
   --service-ready-dot: #54c99a;
@@ -390,4 +414,38 @@
   --status-surface: linear-gradient(100deg, #ffe7d8, #fff8f1);
   --feed-surface: linear-gradient(#ffe2d0, #fff5ee 35%, #fff7f0);
   --feed-controls-surface: #ffefe5;
+}
+
+:root[data-workbench-theme="studio"] {
+  --chrome: var(--frame);
+  --status-surface: var(--panel);
+  --feed-surface: var(--panel);
+  --feed-controls-surface: var(--panel);
+  --input: #303034;
+  --frame-base: var(--frame);
+  --monitor-surface: var(--card);
+  --stage-glow: transparent;
+  --preview-surface: #101012;
+  --frame-hover: #ffffff14;
+  --control-face: #2c2c30;
+  --control-tint: #422f39;
+  --control-edge: #ffffff28;
+  --primary-fill: var(--accent);
+  --control-shadow: none;
+  --control-raised: none;
+  --control-glint: none;
+  --primary-shadow: none;
+  --input-shadow: none;
+  --service-ready-dot: #60d790;
+  --audio-track: #28282c;
+  --density-track: #222226;
+  --preparation-track: #49494f;
+  --line: #ffffff1a;
+  --line-strong: #ffffff32;
+  --frame-ink: #f7f7f7;
+  --frame-muted: #c0bfc5;
+  --empty-panel-glass: #ffffff08;
+  --feed-glass: transparent;
+  --material-live-dot: #ff777b;
+  --status-warning: #ff777c;
 }

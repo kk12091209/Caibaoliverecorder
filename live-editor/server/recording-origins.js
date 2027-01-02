@@ -43,6 +43,8 @@ export function recordingOrigins(store) {
         : session.room > 0 || origin ? ['self'] : [];
       return {
         ...session, monitoring, captureKinds,
+        // Project only the stable public room number, never the source URL.
+        ...(origin?.webRid&&/^\d{1,20}$/.test(origin.webRid)?{originRoom:String(origin.webRid)}:{}),
         platform:origin?.platform || (session.room > 0 ? 'bilibili' : 'unknown'),
         hostName:origin?.hostName || monitoring[0]?.host || names.get(session.room) || '',
       };

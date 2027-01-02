@@ -33,6 +33,16 @@ npm run dev
 macOS 的系统临时目录可能经过 `/var` 符号链接。测试前 source 环境脚本，
 使用项目内真实路径作为 TMPDIR。素材防重定向检查保持有效。
 
+### 检查录制分片同步
+
+已安装开发依赖的工作区可在加载 `dev-env.sh` 后进入 `live-editor`，运行 `node scripts/build-live-index-sync.mjs` 和 `node --test test/live-index-sync.test.js test/live-pending-write.test.js`。使用随项目准备的 Node 头文件。构建脚本生成独立的 Node-API 组件，打包后由包内 Node 验证。运行时不会编译，也不从素材或外部配置读取组件位置。
+
+只对系统数据卷上的本地 APFS、同卷且有当前文件凭据的自有在录素材启用。每个索引分片先对已读的原片执行 Darwin `fsync`，再对分片执行 `F_BARRIERFSYNC`，成功后才可改名和提交索引。首片、媒体或墙钟约 10 秒、原片前进 8 MiB 到达的分片边界，以及封口分片保留完整同步。原片、弹幕文件的收尾和成片、任务检查点沿用各自的完整同步。缺少组件、条件不符或卷不支持时，分片继续完整同步。遇真实 I/O 错误禁止推进游标。
+
+录制中为弹幕缓存新建的归属记录与视频副本也先执行顺序同步。最终清单或待验证凭据仍执行完整同步。在正式清单通过核验之前，视频不能复用。在录编码与探测专用的临时进程标记仍按预留、登记 PID、退出的次序写入，走相同的顺序同步。只有同步及所有权复核完成后才能替换标记。保留的导出目录和共享工作区继续使用完整同步。已导出文件、任务检查点、外来视频和非录制期缓存没有改动。
+
+[Apple 的同步语义](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/man/man2/fcntl.2#L206-L240)保证写入顺序。屏障返回时，设备易失缓存中的当前组仍可能尚未持久化。突然断电和普通进程中断需要分开评估。[libuv 1.51 的 Darwin 路径](https://raw.githubusercontent.com/libuv/libuv/v1.51.0/src/unix/fs.c#L158-L188)对普通同步和数据同步都优先请求完整刷新。
+
 ## 构建和运行
 
 ```bash

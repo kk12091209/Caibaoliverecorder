@@ -1,3 +1,4 @@
+import {filmstripFrame} from './timeline-filmstrip.js';
 import {readSeamOverlay} from './overlay-seams.js';
 import {cleanPendingMaterials} from './material-cleanup-batch.js';
 import {cancelDeferredCleanup} from './deferred-cleanup.js';
@@ -189,6 +190,19 @@ export async function handleMaterialRoutes({req,res,url,p},{store,media,preparat
     if(!Number.isFinite(from)||!Number.isFinite(to)||from<0||to<=from||to>session.duration+.05||!Number.isInteger(bins)||bins<1||bins>1000)throw new Error('波形时间范围无效。');
     const window={from,to:Math.min(to,session.duration),bins};
     return json(res,{from:window.from,to:window.to,audio:waveform.request(id,window),density:density.request(id,window)});
+  }
+  if((match=/^\/api\/sessions\/([\w-]+)\/filmstrip$/.exec(p))&&req.method==='GET'){
+    const value=url.searchParams.get('at'),at=Number(value);
+    if(!value?.trim()||!Number.isFinite(at)||at<0)return json(res,{error:'画面位置无效。'},400);
+    const abort=new AbortController();res.once('close',()=>abort.abort());
+    // A missing, busy or unsupported sample leaves its lane empty. Scrubbing
+    // and the normal preview still use their own checked fallback paths.
+    const frame=await filmstripFrame(media,match[1],at,abort.signal).catch(()=>null);
+    if(abort.signal.aborted)return true;
+    if(!frame){res.writeHead(204,{'Cache-Control':'no-store'});res.end();return true;}
+    res.writeHead(200,{'Cache-Control':'no-store','Content-Type':'application/octet-stream',
+      'X-Content-Type-Options':'nosniff','Content-Length':frame.bytes.length,'X-Caibo-AVC-Base':String(frame.base)});
+    res.end(frame.bytes);return true;
   }
   if((match=/^\/api\/sessions\/([\w-]+)\/preview$/.exec(p))&&req.method==='GET'){
     const start=Number(url.searchParams.get('start')||0);if(!Number.isFinite(start)||start<0)throw new Error('播放位置无效。');

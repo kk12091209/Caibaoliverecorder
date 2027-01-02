@@ -1,3 +1,4 @@
+import { syncLiveStaging } from './live-index-sync.js';
 import { fingerprint, isDesktopMetadata, isDesktopMetadataName, pathKey as key } from './storage-files.js';
 import fs from 'node:fs/promises';
 import sync from 'node:fs';
@@ -218,6 +219,11 @@ export class TemporaryWorkspaces {
       if(state.completed)await this.finish(directory);
     }
   }
+  // Only an exclusive, non-retained scratch process comes through here.
+  // The pending marker must precede spawn and the PID must precede release.
+  // A powered-off machine cannot have a surviving child. Retained jobs
+  // and shared exports always use the original full-sync write() path.
+  syncLiveMarker(file){ return syncLiveStaging(file); }
   async writeLiveMarker(state,data){
     const {existing,text,temporary}=this.stageMarker(state,data);
     const owner=JSON.stringify(existing),directory=state.directory,identity=directoryIdentity(directory);
@@ -229,7 +235,7 @@ export class TemporaryWorkspaces {
     let copy;
     try{
       await file.writeFile(text);
-      await file.sync();
+      await this.syncLiveMarker(file);
       copy=await file.stat({bigint:true});
     }finally{await file.close();}
     const current=readMarker(this.root,directory),stat=sync.lstatSync(temporary,{bigint:true});

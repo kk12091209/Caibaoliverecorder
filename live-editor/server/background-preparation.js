@@ -2,6 +2,9 @@ import {recordingPlatform} from './recording-origins.js';
 import {platformLabel} from '../shared/platforms.js';
 import {PreparationReconciliation} from './preparation-reconciliation.js';
 import {LivePreparationPolicy} from './live-preparation-policy.js';
+import {LiveIdleCompletion} from './live-idle-completion.js';
+import {within} from './live-system-resources.js';
+import {liveWaitLabels, recoveryLabel, reportTrial, sampleLiveWait} from './live-preparation-report.js';
 import {cacheWarningSnapshot} from './preparation-cache-warning.js';
 
 const ACTIVE = new Set(['recording', 'waiting', 'finishing', 'importing']);
@@ -41,28 +44,6 @@ function liveFrameProgress(active,now){
     }
     if(frames>=total*.8&&cost*(total-frames)<=1800)active.nearEnd=at;
   };
-}
-
-// Approximate wall-clock time spent behind the main gates without
-// logging every poll. Never charge a sleep or a missing run of samples.
-const liveWaitLabels=new Map([
-  ['work-budget','编码间歇'],['foreground','前台占用'],['recovery-cooldown','异常冷却'],
-  ['disabled-for-recording','保护停用'],['already-processing','后台处理'],['health-observation','健康观察'],
-  ['recording-observation','等待录制进度'],['source-not-ready','等待素材写稳'],
-  ['cpu-observation','等待负载采样'],['cpu-busy','CPU 忙碌'],['thermal-warm','等待降温'],['power-saving','电源限制'],
-  ['recording-write-pressure','录制写入延迟'],['index-pressure','索引写入延迟'],['event-loop-pressure','主线程响应延迟'],
-  ['slow-encoder','编码过慢'],['ingest-behind','索引积压'],['recording-unhealthy','录制异常'],['memory-pressure','内存不足'],
-  ['cpu-pressure','CPU 压力过大'],['thermal-pressure','设备过热'],['processing-failed','处理失败']
-]);
-function sampleLiveWait(report,decision,at){
-  if(!report)return;
-  const gap=at-report.at;
-  if(report.wait&&gap>0&&gap<=5000)report[report.wait]=(report[report.wait]||0)+gap;
-  if(report.overlap&&gap>0&&gap<=5000)report.sharedRest=(report.sharedRest||0)+gap;
-  report.overlap=decision.overlap===true;
-  report.at=at;
-  report.wait=liveWaitLabels.has(decision.reason)?decision.reason:null;
-  if(decision.disabledBy)report.disabledBy=decision.disabledBy;
 }
 
 // Scheduling only: render plans, fingerprints, immutable files and disk limits
@@ -129,19 +110,29 @@ export class BackgroundPreparation {
       if (first) store.setting('backgroundPreparationBaselineEstablished', true);
     });
     this.reconciliation=new PreparationReconciliation(this,reconciliationOptions);
+    this.idleCompletion=new LiveIdleCompletion(this);
   }
   stamp() { return new Date(this.now()).toISOString(); }
   ensureOpen() { if (this.closed) throw new Error('后台预处理服务已关闭。'); }
   session(id) { const session = this.store.session(id); if (!session) throw new Error('素材不存在或已经删除。'); return session; }
   snapshot() { return this.status(); }
+  // Reuse the scheduler's last writer reading. An optional timeline request
+  // must not reset event-loop sampling or independently wake the encoder.
+  canReadFrame(id){
+    const sample=this.lastFrameWindow,now=this.now();
+    return !!sample&&this.liveState.sessionId===id&&sample.id===id&&!this.closed&&this.enabled&&
+      this.liveEnabled&&!this.active&&within(now-sample.at,1500);
+  }
   status(id) {
     const columns = 'p.session,p.scope,p.status,p.prepared_seconds AS preparedSeconds,p.total_seconds AS totalSeconds,p.bytes,p.reason,p.error';
     if (id !== undefined) return this.store.get(`SELECT ${columns} FROM preparation_jobs p JOIN sessions s ON s.id=p.session WHERE p.session=? AND s.deleted_at=''`, id) || null;
     const items = this.store.all(`SELECT ${columns} FROM preparation_jobs p JOIN sessions s ON s.id=p.session WHERE s.deleted_at='' ORDER BY s.created DESC,p.session`);
     const item = items.find(row => row.session === this.continuing?.id && row.status === 'queued');
     if (item && this.now() < this.continuing.until) item.status = 'preparing';
+    const writer=within(this.now()-this.writerAt,3500)?this.liveState.writer:undefined;
+    const strip=this.liveState.sessionId?{frameReady:this.canReadFrame(this.liveState.sessionId)}:{};
     return {cache:cacheWarningSnapshot(this.store,this.media.renderCache?.snapshot()), enabled:this.enabled,
-      liveEnabled:this.liveEnabled, liveFullWhenEmpty:this.liveFullWhenEmpty, live:{...this.liveState,active:!!this.active?.live,...(this.active?.live?.catchUp?{catchUp:true}:{}),...(this.active?.live?.pace?{mode:this.active.live.pace.mode,readRate:this.active.live.pace.readRate}:{}),
+      liveEnabled:this.liveEnabled, liveFullWhenEmpty:this.liveFullWhenEmpty, live:{...this.liveState,...strip,...(this.liveState.writer?{writer}:{}),active:!!this.active?.live,...(this.active?.live?.catchUp?{catchUp:true}:{}),...(this.active?.live?.pace?{mode:this.active.live.pace.mode,readRate:this.active.live.pace.readRate}:{}),
         ...(this.active?.live&&this.active.token?.tempered?{tempered:true}:{})}, items};
   }
   discover(first = false) {
@@ -187,10 +178,23 @@ export class BackgroundPreparation {
         report.temperStopped && '本场已因压力停止降速续做',
         report.pressureStops && `因压力让路 ${report.pressureStops} 次`,
         report.shorterPaused && '本场已因压力停止缩短间歇',
+        report.pairedParts && '单段最多合并索引 '+report.pairedParts+' 次',
+        report.maxPartSyncMs && '索引完整同步最长 '+Math.ceil(report.maxPartSyncMs)+'ms',
+        report.longestWrite && '原片批次最长等待 '+Math.round(report.longestWrite)+'ms',
+        report.peakQueued && '接收暂存峰值 '+Math.ceil(report.peakQueued/1024)+' KiB',
         ...Array.from(liveWaitLabels,([key,label])=>report[key]>=500&&`${label}约 ${Math.round(report[key]/1000)} 秒`),
         report.sharedRest>=500 && `编码间歇中约 ${Math.round(report.sharedRest/1000)} 秒与前次编码负载采样重叠`,
         report.disabledBy && `触发保护 ${liveWaitLabels.get(report.disabledBy)??report.disabledBy}`,
-        report.startupTrial,report.loopTrial
+        report.incidents?.join('，'),report.startupTrial,report.loopTrial,report.writeTrial,
+        report.haltedBy&&report.haltedBy!==report.disabledBy&&'后续停止原因 '+recoveryLabel(report.haltedBy),
+        report.observing&&'恢复观察等待 '+recoveryLabel(report.observing),
+        report.verifiedLoop&&`已复核空闲主线程延迟 ${report.verifiedLoop} 次`,
+        report.loopSeconds&&`主线程恢复后新增处理 ${Math.round(report.loopSeconds)} 秒`,
+        report.verifiedIdle&&`已复核空闲写入延迟 ${report.verifiedIdle} 次`,
+        report.verifiedPending&&('其中等待后续写入和索引提交确认 '+report.verifiedPending+' 次'),
+        report.writerConfirmed&&('已核实录制进程回报延迟 '+report.writerConfirmed+' 次'),
+        report.verifiedRecovery&&('持续正常写入和编码后消退 '+report.verifiedRecovery+' 次'),
+        report.resumedSeconds && `写入恢复后新增处理 ${Math.round(report.resumedSeconds)} 秒`
       ].filter(Boolean);
       this.store.diagnostics?.record('预处理',
         `录像 ${id}，录制时预处理${this.enabled&&this.liveEnabled?'结束':'关闭'}，${row.scope==='full'?'整场':'选段'}，${mode}，已提前处理 ${Math.round(row.prepared_seconds)} 秒，录像时长 ${Math.round(source.duration)} 秒，${[...progress,`末次状态 ${reason}`].join('，')}`,
@@ -198,8 +202,8 @@ export class BackgroundPreparation {
     }
   }
   // A temporary full recording needs an explicit opt-in, either here or in
-  // automatic publication. A saved range, pause or manual scope wins. After
-  // stop the original scope returns and verified video remains reusable.
+  // automatic publication. Only a user opt-in can outlive the final flush.
+  // A range, pause or manual scope still wins. Published blocks are immutable.
   syncLiveTargets(){
     const allow=this.enabled&&this.liveEnabled;
     const live=new Set(allow?this.media.automaticLiveTargets?.()??[]:[]);
@@ -209,16 +213,20 @@ export class BackgroundPreparation {
     if(allow&&this.liveFullWhenEmpty){
       for(const {id,status} of sessions)if(status==='recording'||this.row(id)?.live_auto===1)live.add(id);
     }
-    const previous=this.store.all('SELECT session FROM preparation_jobs WHERE live_auto=1');
-    for(const {session:id} of previous){
-      if(live.has(id))continue;
-      if(this.active?.id===id&&this.active.live){this.active.reason='source';this.active.controller.abort();}
+    const previous=this.store.all(`SELECT * FROM preparation_jobs WHERE live_auto=1
+      UNION ALL SELECT * FROM preparation_jobs WHERE live_auto=2`);
+    for(const row of previous){
+      const id=row.session;
+      if(live.has(id)&&row.live_auto===1)continue;
       if(!this.available(id))continue;
+      if(this.idleCompletion.retain(row))continue;
+      if(this.active?.id===id){this.active.reason='source';this.active.controller.abort();}
       this.store.transaction(()=>{
         this.writeTarget(id,'selection',{reset:true});
         this.store.run('UPDATE preparation_jobs SET live_auto=0 WHERE session=?',id);
       });
     }
+    this.idleCompletion.remember(sessions,allow&&this.liveFullWhenEmpty);
     for(const id of live){
       const row=this.row(id);
       if(!row||row.scope!=='selection'||row.reason!=='selection'||row.paused||row.live_auto===-1||!this.available(id))continue;
@@ -335,7 +343,13 @@ export class BackgroundPreparation {
     if (automatic && this.active && (this.active.id !== automatic || this.active.parallelWhileIdle)) {
       return this.interrupt('recording');
     }
-    if (reason === 'compaction' && this.active && !this.active.live) {
+    if(!reason&&this.active?.completion&&!this.active.exportConsumers?.size){
+      const active=this.active;
+      reason=await this.idleCompletion.hold(active.id,true);
+      if(this.closed||active!==this.active)return;
+      reason=this.gate()||reason;
+    }
+    if (reason === 'compaction' && this.active && !this.active.live && !this.active.completion) {
       // Storage work already holding its source can settle while this batch finishes.
       this.waitRows(reason, true);
       return this.active.done;
@@ -369,6 +383,16 @@ export class BackgroundPreparation {
     now, this.automaticExportPriority ?? '');
     for (const row of candidates) {
       if ((automatic && row.session !== automatic) || !this.available(row.session)) continue;
+      const completion=row.live_auto===2;
+      if(completion){
+        const hold=await this.idleCompletion.hold(row.session);
+        if(this.closed||this.active||this.gate())return this.active?.done;
+        if(!this.available(row.session))continue;
+        if(hold){
+          this.store.run("UPDATE preparation_jobs SET status='waiting',reason=? WHERE session=? AND generation=? AND live_auto=2 AND paused=0 AND status IN ('queued','waiting') AND reason!=?",hold,row.session,row.generation,hold);
+          continue;
+        }
+      }
       const session = this.store.session(row.session), sources = this.store.sources(row.session);
       if (session.status !== 'finished' || !sources.length || sources.some(source => source.closed !== 2 || source.error)) {
         this.store.run("UPDATE preparation_jobs SET status='waiting',reason='source' WHERE session=?", row.session); continue;
@@ -380,8 +404,10 @@ export class BackgroundPreparation {
         ['recording','indexing'].includes(currentGate)&&this.media.canStartAutomaticMedia?.()))return this.active?.done;
       const current = this.row(row.session);
       if (!this.available(row.session) || current?.generation !== row.generation || current.reason === 'selection' ||
-          !['queued','waiting'].includes(current.status)) continue;
-      const active = { id: row.session, automatic: row.session===this.automaticExportPriority, generation: row.generation, controller: new AbortController(), reason: '', done: null };
+          current.paused||current.live_auto!==row.live_auto||!['queued','waiting'].includes(current.status)) continue;
+      if(completion&&(this.idleCompletion.busy(row.session)||this.now()<this.notBefore||this.idleSince===null||
+          !this.idleCompletion.retain(current)))continue;
+      const active = { id: row.session, completion, automatic: row.session===this.automaticExportPriority, generation: row.generation, controller: new AbortController(), reason: '', done: null };
       if (this.interruption?.id === active.id) {
         const {reason,at} = this.interruption;
         this.store.diagnostics?.record('预处理', `录像 ${active.id}；从 ${reason} 恢复；等待 ${Math.max(0,this.now()-at)} ms`, {important:true});
@@ -424,9 +450,24 @@ export class BackgroundPreparation {
     const id=context?.sessionId, session=id && this.store.session(id);
     const valid=!!id && session?.status==='recording' && context.recordingCount===1 && this.available(id);
     if(!valid)decision={allowed:false,urgent:true,reason:'recording'};
-    if(valid)sampleLiveWait(this.liveReports.get(id),decision,this.now());
+    if(valid)sampleLiveWait(this.liveReports.get(id),decision,this.now(),context.ioProgress);
     const reason=decision.reason || (decision.allowed ? '' : 'recording');
-    this.liveState={active:!!this.active?.live,sessionId:id || null,reason,budgetMs:decision.budgetMs,usedMs:decision.usedMs,retryAfterMs:decision.retryAfterMs};
+    const recovery=this.active?.token?.writeTrial?'trial':decision.writeRecovery;
+    const writer=valid&&context.recordingHealthy===true&&context.recordingState==='healthy'&&
+      typeof context.recordingWriteHealthy==='boolean'
+      ? context.recordingWriteHealthy===true?'healthy':context.writeLatencyMs<=500&&context.indexWriteLatencyMs>500?'index':'slow'
+      : 'observing';
+    this.writerAt=valid?context.writerCheckedAt:undefined;
+    if(this.liveState.sessionId!==id)this.liveBlock=null;
+    if(decision.blockSeconds)this.liveBlock=decision.blockSeconds;
+    this.lastFrameWindow=writer==='healthy'&&context.sourceReady===true&&context.writerAdvancedAt!=null&&
+      within(context.writerCheckedAt-context.writerAdvancedAt,1000)&&within(context.writeLatencyMs,80)&&
+      within(context.indexWriteLatencyMs,100)&&within(context.loopDelayMs,75)&&context.indexPending===false&&
+      !decision.disabledBy&&!recovery&&['ready','work-budget','tail','source-not-ready'].includes(reason)
+      ? {id,at:context.writerCheckedAt} : null;
+    this.liveState={active:!!this.active?.live,sessionId:id || null,reason,budgetMs:decision.budgetMs,usedMs:decision.usedMs,
+      retryAfterMs:decision.retryAfterMs,writer,blockSeconds:this.liveBlock,tailSeconds:decision.tailSeconds,
+      ...(recovery?{writeRecovery:recovery}:{})};
     this.idleSince=null;
     // Admission belongs to this exact live session. It never opens an idle
     // material, or an ordinary background process, while recording is active.
@@ -472,6 +513,7 @@ export class BackgroundPreparation {
       live:{tailSeconds:finite(decision.tailSeconds,90),...(decision.pace?{pace:decision.pace}:{}),
         ...(decision.catchUp?{catchUp:true}:{}),...(decision.blockSeconds===30?{blockSeconds:30}:{})},token,startedAt:this.now()};
     this.active=active;
+    if(token.writeTrial)this.liveState.writeRecovery='trial';
     this.store.run("UPDATE preparation_jobs SET status='preparing',reason='',error='',live_next_source_seconds=NULL,updated=? WHERE session=?",this.stamp(),id);
     active.done=Promise.resolve().then(()=>this.perform(active)).finally(()=>{
       clearTimeout(active.finishTimer);
@@ -525,12 +567,17 @@ export class BackgroundPreparation {
           if(active.live.catchUp)report.catchUpSeconds=(report.catchUpSeconds||0)+result.completedSeconds;
           if(active.token.shortened)report.shorter=(report.shorter||0)+result.completedSeconds;
           if(active.token.tempered)report.tempered=(report.tempered||0)+result.completedSeconds;
+          if(report.resumedSeconds!=null)report.resumedSeconds+=result.completedSeconds;
+          if(report.loopSeconds!=null)report.loopSeconds+=result.completedSeconds;
         }
       }
+      if(active.live&&!feedback&&(active.token.loopTrial||active.token.writeTrial||active.token.startupTrial))
+        active.token.noBlock=result.stale?'source':result.waiting||'cache-hit';
       outcome='success';
       if (!active.live) {
         if (result.done) {
-          this.store.diagnostics?.record('预处理', `录像 ${active.id}；已完成；缓存 ${Math.round(result.preparedSeconds || 0)} 秒`, {important:true});
+          const phase=active.completion?'停录后空闲补处理完成':'已完成';
+          this.store.diagnostics?.record('预处理', `录像 ${active.id}；${phase}；缓存 ${Math.round(result.preparedSeconds || 0)} 秒`, {important:true});
         } else this.continuing = {id:active.id, until:this.now()+Math.max(1000,this.pollMs)};
       }
       // Live completion is only a stable-prefix checkpoint, never a finished
@@ -572,11 +619,12 @@ export class BackgroundPreparation {
           if(active.token.shortened)report.shorterPaused=true;
           if(active.token.tempered)report.temperStopped=true;
         }
-        this.livePolicy.finish(active.token,{outcome,...feedback,elapsedMs:Math.max(0,this.now()-active.startedAt)});
-        if(report&&active.token.loopTrial)
-          report.loopTrial=active.token.recovered?'主线程恢复后低速试跑通过，逐步恢复处理':'主线程恢复后试跑未通过，本场保持暂停';
-        if(report&&active.token.startupTrial)
-          report.startupTrial=active.token.recovered?'写入恢复后低速试跑通过，本场不再缩短间歇':'低速试跑未通过，本场保持暂停';
+        const elapsedMs=Math.max(0,this.now()-active.startedAt);
+        this.livePolicy.finish(active.token,{outcome,...feedback,elapsedMs,...(active.reason?{reason:active.reason}:{})});
+        if(report&&active.token.verifiedRecovery)report.verifiedRecovery=(report.verifiedRecovery||0)+1;
+        if(active.token.writeTrial&&this.liveState.sessionId===active.id)delete this.liveState.writeRecovery;
+        if(active.token.startupTrial||active.token.loopTrial||active.token.writeTrial)
+          reportTrial(this.store.diagnostics,report,active,elapsedMs);
       }
     }
   }
@@ -648,7 +696,7 @@ export class BackgroundPreparation {
     this.ensureOpen();if(typeof value!=='boolean')throw new Error('录制时提前处理开关必须为布尔值。');
     this.liveEnabled=value;this.store.setting('livePreparationEnabled',value);
     this.liveState={active:!!this.active?.live,sessionId:this.active?.live ? this.active.id : null,reason:value ? 'idle' : 'disabled'};
-    if(!value && this.active?.live)await this.interrupt('disabled');
+    if(!value && (this.active?.live||this.active?.completion))await this.interrupt('disabled');
     if(!value)await this.media.discardPendingPreparation?.();
     if(value)this.wake();
     return this.snapshot();
@@ -660,7 +708,7 @@ export class BackgroundPreparation {
     this.store.setting('liveFullWhenEmpty',value);
     const active=this.active;
     this.syncLiveTargets();
-    if(active?.live&&active.controller.signal.aborted)await active.done;
+    if(active?.controller.signal.aborted)await active.done;
     this.wake();
     return this.snapshot();
   }

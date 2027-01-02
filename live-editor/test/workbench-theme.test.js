@@ -7,7 +7,7 @@ import { createApp, fetch } from './helpers/authenticated-app.js';
 import { ui } from '../shared/ui-copy.js';
 import { WORKBENCH_THEMES, WORKBENCH_THEME_SETTING } from '../shared/workbench-theme.js';
 
-test('workbench themes preserve the classic default and survive a backend restart', async () => {
+test('new workbenches use graphite, saved themes and the classic fallback survive restarts', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'caibo-workbench-theme-'));
   let app;
   const start = () => createApp({data: root, port: 0, noRecorder: true, preparation: false, compact: false, ffmpeg: "not-launched", ffprobe: "not-launched"});
@@ -18,7 +18,7 @@ test('workbench themes preserve the classic default and survive a backend restar
     app = await start();
     const recordingStyle = app.snapshot().recordingStyle;
     const danmakuStyle = app.snapshot().danmakuStyle;
-    assert.equal(app.snapshot().workbenchTheme, 'classic');
+    assert.equal(app.snapshot().workbenchTheme, 'studio');
     for (const theme of WORKBENCH_THEMES) {
       const response = await change(theme);
       assert.equal(response.status, 200, theme);

@@ -26,23 +26,20 @@ async function fixture(t){
   });
   return {dir,manager,media,live,encode};
 }
-function holdFlush(t,which){
-  const opened=Promise.withResolvers(),resume=Promise.withResolvers(),open=fs.open.bind(fs);
+function holdFlush(t,manager,which){
+  const opened=Promise.withResolvers(),resume=Promise.withResolvers();
+  const flush=manager.syncLiveMarker.bind(manager);
   let calls=0;
-  t.mock.method(fs,'open',async(file,...args)=>{
-    const handle=await open(file,...args);
-    if(typeof file==='string'&&file.includes('.bili-temp-owner-')&&++calls===which){
-      const flush=handle.sync.bind(handle);
-      handle.sync=async()=>{opened.resolve();await resume.promise;return flush();};
-    }
-    return handle;
+  t.mock.method(manager,'syncLiveMarker',async file=>{
+    if(++calls===which){opened.resolve();await resume.promise;}
+    return flush(file);
   });
   t.after(()=>resume.resolve());
   return {opened:opened.promise,resume:resume.resolve};
 }
 
 test('a live workspace keeps durable pending and PID ownership through close, including fast child exit',async t=>{
-  const {dir,manager}=await fixture(t),gate=holdFlush(t,2);
+  const {dir,manager}=await fixture(t),gate=holdFlush(t,manager,2);
   const other=new TemporaryWorkspaces(manager.root,{processAlive:()=>false});
   const child=new EventEmitter();child.pid=process.pid;
   const running=manager.withLiveSpawn(dir,async register=>{
@@ -67,7 +64,7 @@ test('a live workspace keeps durable pending and PID ownership through close, in
 });
 
 test('a delayed initial flush yields the event loop and a cancelled grant cannot start FFmpeg',async t=>{
-  const {dir,manager,media,encode}=await fixture(t),gate=holdFlush(t,1);
+  const {dir,manager,media,encode}=await fixture(t),gate=holdFlush(t,manager,1);
   const controller=new AbortController(),spawn=t.mock.method(media,'spawnTracked');
   const result=assert.rejects(encode(controller.signal,['-frames:v','2']),{name:'AbortError'});
   await gate.opened;await wait(10);controller.abort();
@@ -78,7 +75,7 @@ test('a delayed initial flush yields the event loop and a cancelled grant cannot
 });
 
 test('cleanup requested during reservation cannot remove a workspace or start a child behind it',async t=>{
-  const {dir,manager}=await fixture(t),gate=holdFlush(t,1);
+  const {dir,manager}=await fixture(t),gate=holdFlush(t,manager,1);
   const task=assert.rejects(manager.withLiveSpawn(dir,()=>assert.fail('late spawn')),/已结束/);
   await gate.opened;assert.equal(await manager.finish(dir),false);
   assert.equal((await marker(dir)).pendingSpawns,0);
@@ -87,7 +84,7 @@ test('cleanup requested during reservation cannot remove a workspace or start a 
 });
 
 test('a replaced owner is never overwritten or removed while the asynchronous flush is in flight',async t=>{
-  const {dir,manager}=await fixture(t),gate=holdFlush(t,1);
+  const {dir,manager}=await fixture(t),gate=holdFlush(t,manager,1);
   const task=assert.rejects(manager.withLiveSpawn(dir,()=>assert.fail('unowned spawn')),/变化/);
   await gate.opened;
   const outsider=JSON.stringify({...await marker(dir),token:'00000000-0000-4000-8000-000000000001'});
@@ -114,13 +111,14 @@ test('a failed live PID flush stops the real child, releases its reservation and
 
 test('live FFmpeg and FFprobe use asynchronous marker flushes and retained exports keep ordinary tracking',async t=>{
   const {dir,manager,media,encode,live}=await fixture(t);
+  const stage=t.mock.method(manager,'syncLiveMarker');
   const write=t.mock.method(manager,'writeLiveMarker'),flush=t.mock.method(sync,'fsyncSync');
   await encode(undefined,['-frames:v','3']);
   const info=await live(()=>media.probe(path.join(dir,'final.mp4'),{background:true}));
   assert.equal(info.frames,3);assert.equal(write.mock.callCount(),6);assert.equal(flush.mock.callCount(),0);
-  assert.deepEqual((await marker(dir)).childPids,[]);
+  assert.deepEqual((await marker(dir)).childPids,[]);assert.equal(stage.mock.callCount(),6);
   await manager.retain(dir,'job');
   await live(()=>media.probe(path.join(dir,'final.mp4'),{background:true}));
-  assert.equal(write.mock.callCount(),6);assert.ok(flush.mock.callCount()>=4);
+  assert.equal(write.mock.callCount(),6);assert.ok(flush.mock.callCount()>=4);assert.equal(stage.mock.callCount(),6);
   await manager.release(dir,'job');assert.equal(await manager.finish(dir),true);
 });

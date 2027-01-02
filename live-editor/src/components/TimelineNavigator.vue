@@ -9,7 +9,7 @@ const emit=defineEmits(['pan','start','end']);
 const track=ref(null),dragging=ref(false),trackWidth=ref(0);let drag=null,keyboardActive=false,observer;
 const span=computed(()=>Math.max(0,props.to-props.from));
 const maxFrom=computed(()=>Math.max(0,props.duration-span.value));
-const thumbWidth=computed(()=>Math.min(trackWidth.value,Math.max(28,props.duration>0?span.value/props.duration*trackWidth.value:trackWidth.value)));
+const thumbWidth=computed(()=>Math.min(trackWidth.value,Math.max(38,props.duration>0?span.value/props.duration*trackWidth.value:trackWidth.value)));
 const travel=computed(()=>Math.max(0,trackWidth.value-thumbWidth.value));
 const movable=computed(()=>!props.disabled&&maxFrom.value>.001&&travel.value>0);
 const thumbStyle=computed(()=>({left:(maxFrom.value>0?Math.max(0,Math.min(1,props.from/maxFrom.value))*travel.value:0)+'px',width:thumbWidth.value+'px'}));
@@ -25,13 +25,23 @@ function pointerDown(event){
   drag={pointer:event.pointerId,x:event.clientX,from,scale};dragging.value=true;
   track.value.setPointerCapture(event.pointerId);emit('start');if(!grabbed)pan(from);
 }
-function pointerMove(event){if(drag?.pointer===event.pointerId)pan(drag.from+(event.clientX-drag.x)*drag.scale);}
+function pointerMove(event){
+  if(drag?.pointer!==event.pointerId||event.clientX===drag.x)return;
+  const delta=(event.clientX-drag.x)*drag.scale*(event.shiftKey ? .1 : 1);
+  drag.x=event.clientX;
+  drag.from=Math.max(0,Math.min(maxFrom.value,drag.from+delta));
+  pan(drag.from);
+}
 function endDrag(){if(!drag)return;const pointer=drag.pointer;drag=null;dragging.value=false;if(track.value?.hasPointerCapture(pointer))track.value.releasePointerCapture(pointer);emit('end');}
-function pointerEnd(event){if(event.pointerId===drag?.pointer)endDrag();}
+function pointerEnd(event){
+  if(event.pointerId!==drag?.pointer)return;
+  if(event.type==='pointerup')pointerMove(event);
+  endDrag();
+}
 function endKeyboard(){if(keyboardActive){keyboardActive=false;emit('end');}}
 function endInteraction(){endDrag();endKeyboard();}
 function keyPan(event){
-  const step=Math.max(.1,span.value*(event.shiftKey ? .5 : .1));
+  const step=event.shiftKey?span.value/2:Math.min(1,span.value/10);
   const from=event.key==='ArrowLeft'?props.from-step:event.key==='ArrowRight'?props.from+step:event.key==='PageUp'?props.from-span.value:event.key==='PageDown'?props.from+span.value:event.key==='Home'?0:event.key==='End'?maxFrom.value:null;
   if(from===null)return;event.preventDefault();if(movable.value){if(!keyboardActive){keyboardActive=true;emit('start');}pan(from);}
 }

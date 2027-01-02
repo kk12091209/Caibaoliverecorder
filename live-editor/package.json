@@ -1,7 +1,7 @@
 {
   "name": "bili-live-editor",
   "version": "0.5.2",
-  "buildRevision": 1,
+  "buildRevision": 2,
   "releaseChannel": "beta",
   "private": true,
   "recorderRuntime": {

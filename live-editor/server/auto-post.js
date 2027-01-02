@@ -196,6 +196,10 @@ export class AutoPost {
         AND CASE WHEN json_valid(j.data) THEN json_extract(j.data,'$.pairedCleanId') END=?))`,jobId,jobId);
   }
 
+  hasPublicationTarget(id) {
+    return !!this.store.get('SELECT 1 FROM auto_post_jobs WHERE session=?',id);
+  }
+
   hasPendingExport() {
     return !!this.store.get(`SELECT 1 FROM auto_post_jobs p JOIN sessions s ON s.id=p.session
       WHERE s.deleted_at='' AND p.status IN ('queued','exporting') LIMIT 1`);

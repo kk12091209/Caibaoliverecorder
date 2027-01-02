@@ -327,3 +327,44 @@ test('native Mac preparation reuses the full file and the interior of a frame-ac
     const start=Math.round((inner.from-from)*60),first=Math.round(inner.from*60);
     assert.deepEqual(pictures.slice(start,start+inner.reuse.frames),source.slice(first,first+inner.reuse.frames));
   });
+
+test('Mac export repairs a hardware block missing three packets without losing its prepared neighbor',
+  {skip:process.platform!=='darwin',timeout:120000},async t=>{
+    const f=await fixture(t,{duration:125,prepare:false});
+    f.media.exportAcceleration='auto';
+    const encoder=await f.media.selectExportEncoder();
+    if(encoder.id!=='h264_videotoolbox')return t.skip('VideoToolbox hardware unavailable');
+    const prepared=await f.media.prepareNext(f.session.id,{ranges:[{start:0,end:60}]});
+    assert.equal(prepared.preparedSeconds,60);
+    const cache=await f.cacheFile(),identity=await fs.stat(cache,{bigint:true});
+    const inspect=f.media.probe.bind(f.media);
+    let damaged;
+    f.media.probe=async(file,options)=>{
+      const good=await inspect(file,options);
+      if(damaged||good.frames!==3600||!/^part-\d+\.mp4$/.test(path.basename(file)))return good;
+      // Drop three actual packets inside the block, preserving duration
+      // and the codec header. Never edit a cache file or an original.
+      assert.ok(file.startsWith(f.root+path.sep)&&file!==cache);
+      damaged=file;
+      const shorter=path.join(f.root,'lost-three.mp4');
+      run(ffmpeg,['-nostdin','-v','error','-i',file,'-map','0:v:0','-c:v','copy','-bsf:v',
+        'noise=drop=between(n\\,150\\,152)','-video_track_timescale','60000','-movie_timescale','60000',shorter]);
+      await fs.rename(shorter,file);
+      const actual=await inspect(file,options);
+      assert.equal(actual.frames,3597);assert.equal(actual.duration,60);
+      return actual;
+    };
+    f.renders.length=0;
+    const {job,file}=await f.exported();
+    t.diagnostic(JSON.stringify({damaged:!!damaged,renders:f.renders,encoder:job.encoder,route:job.performance.route,
+      reused:job.reusedVideoSeconds,repaired:job.performance.frameRepairSeconds,fallback:job.preparationFallback?.slice(0,80)}));
+    assert.ok(damaged);assert.equal(job.preparationFallback,undefined);
+    assert.equal(job.encoder,'h264_videotoolbox');assert.equal(job.performance.route,'prepared-v9');
+    assert.equal(job.reusedVideoSeconds,60);assert.equal(job.performance.shortFrames,3);
+    assert.equal(job.performance.frameRepairSeconds,60);
+    assert.deepEqual(f.renders.filter(([from])=>from<120),[[60,120],[60,90],[90,120]]);
+    assert.equal((await fs.stat(cache,{bigint:true})).mtimeNs,identity.mtimeNs);
+    const video=info(file).streams.find(v=>v.codec_type==='video');
+    assert.equal(Number(video.nb_frames),Math.round(job.performance.durationSeconds*60));
+    run(ffmpeg,['-nostdin','-v','error','-xerror','-i',file,'-f','null','-']);
+  });

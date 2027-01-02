@@ -30,6 +30,7 @@ export class CaptureRoom {
     if (!this.task) return;
     const {id,progress} = this.task;
     const {peakWriteMs,...sample} = progress;
+    sample.writerSampledAt = Date.now();
     sample.writeLatencyMs = Math.max(sample.writeLatencyMs,peakWriteMs || 0);
     progress.peakWriteMs = 0;
     return {room:this.id,task:id,sample};
@@ -41,7 +42,7 @@ export class CaptureRoom {
     return {roomId,shortId,name,title,uid,streaming,autoRecord:this.auto,autoRecordForThisSession:this.wanted,
       recording:!!this.task, recordingTaskId:this.task?.id ?? null, recordingHasOutput:!!progress?.bytes,
       recordingStats:progress ? {totalOutputBytes:progress.bytes,sessionMaxTimestamp:progress.mediaMs} : null,
-      recordingProgress:progress && {...progress}, recordingPolicyOwnerId:uid,
+      recordingProgress:progress && {...progress,writerSampledAt:Date.now()}, recordingPolicyOwnerId:uid,
       recordingPolicyContinuation:!!this.continuation && this.continuation===identity(this.metadata),
       danmakuConnected:!!this.listening, chatError:this.chatError || '', error:this.error || '',
       recordingStopReason:this.stopped?'disk_full':'',diskFullSessionId:this.stopped};
@@ -201,7 +202,8 @@ export class CaptureRoom {
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal,this.control.signal]);
     const id = randomUUID();
-    const progress = {bytes:0,mediaMs:0,observedAt:Date.now(),writeLatencyMs:0,inFlightWriteSince:null};
+    const progress = {bytes:0,mediaMs:0,observedAt:Date.now(),writeLatencyMs:0,inFlightWriteSince:null,
+      slowWriteAt:0,slowWriteMs:0,longWriteAt:0};
     const report = message=>this.notice(meta.roomId,message);
     const task = this.task = {id,progress,controller,ending:new AbortController()};
     const files = task.files = new CaptureFiles({root:this.root,room:meta,sessionId:id,progress,signal,report,

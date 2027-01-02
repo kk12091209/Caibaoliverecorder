@@ -30,6 +30,14 @@ test('2027 welcome • Jan 11 does not change old preferences', () => {
   assert.deepEqual(claimNewYearGreeting(store,greetingDeadline),{play:false,theme:'blue'});
 });
 
+test('a new workbench can play the greeting once without losing the studio default',()=>{
+  const data=new Map();
+  const store={setting(key,...args){if(args.length)data.set(key,args[0]);return data.get(key);},transaction:fn=>fn()};
+  assert.deepEqual(claimNewYearGreeting(store,greetingStart),{play:true,theme:'studio'});
+  assert.equal(data.has(WORKBENCH_THEME_SETTING),false);
+  assert.deepEqual(claimNewYearGreeting(store,greetingStart+1),{play:false,theme:'studio'});
+});
+
 test('2027 welcome • migrate each existing palette once and only once', async t => {
   const data=await fs.mkdtemp(path.join(os.tmpdir(),'caibo-ny-'));
   const start=()=>createApp({data,port:0,noRecorder:true,updatesAutoCheck:false,preparation:false,compact:false,ffmpeg:'not-launched',ffprobe:'not-launched'});

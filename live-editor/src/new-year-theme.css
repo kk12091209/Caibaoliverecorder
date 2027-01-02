@@ -72,7 +72,7 @@
   .ny-banner span { font-size: 25px; }
 }
 @media (max-width: 850px) {
-  .ny-banner { visibility: hidden; margin: 0; }
+  .ny-banner { display: none; }
 }
 @media (max-height: 570px) { .ny-mascot { width: 58px; } }
 @media (max-width: 600px) {
@@ -85,9 +85,12 @@
   .ny-mascot { position: absolute; bottom: 0; right: 4px; width: 56px; }
   .inline-themes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-/* Keep the header centered even when a power badge or the comments toggle appears. */
+/* With a title, the banner shares free space. Keep the actions visible
+   for long titles and installations with a power badge. */
+.studio-title + .ny-banner { flex: 1 1 18vw; max-width: 360px; }
+@media (max-width: 1060px) { .studio-title + .ny-banner { display: none; } }
 @media (min-width: 1060px) {
-  :root[data-workbench-theme="newYear2027"] .topbar {
+  :root[data-workbench-theme="newYear2027"] [data-preview="normal"] .topbar:not(:has(.studio-title)) {
     display: grid;
     grid-template-columns: minmax(0, 1fr) min(42vw,620px) minmax(0,1fr);
   }

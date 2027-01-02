@@ -185,6 +185,7 @@ async function createManagedApp(options,runtime) {
   media.automaticMediaAllowed=()=>!publicationUnavailable()&&!storage.busy&&automaticRecordingSafe();
   autoPost=new AutoPost(store,credentials,media,recorder,publicationUnavailable,publisher);
   media.automaticLiveTargets=()=>autoPost.liveTargets();
+  media.hasPublicationTarget=id=>autoPost.hasPublicationTarget(id);
   function activity(){
     return appActivity({store,media,recorder,preparation,storage,ingestor,deletingSessions,
       publishing:publisher.hasWork(),pendingPublication:autoPost?.hasPendingExport()});

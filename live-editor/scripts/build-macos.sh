@@ -45,6 +45,7 @@ if [[ "$MAC_POWER_TEST" == 1 ]]; then
   cp live-editor/scripts/macos-closed-lid-pilot.sh "$pilot/"
 fi
 node live-editor/scripts/build-live-resource-helper.mjs "$RESOURCES/runtime/resources/live-system-resources"
+node live-editor/scripts/build-live-index-sync.mjs "$RESOURCES/runtime/resources/live-index-sync.node"
 node live-editor/scripts/build-cookie-helper.mjs "$RESOURCES/runtime/credentials/cookie-protection"
 cp -R live-editor/server live-editor/shared live-editor/dist "$RESOURCES/live-editor/"
 cp live-editor/package.json "$RESOURCES/live-editor/"

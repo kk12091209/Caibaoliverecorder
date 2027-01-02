@@ -175,8 +175,16 @@ test('the original Douyin writer and durable index flush are measured independen
   f.ingest.writeLatencyMs=204;
   const ctx=await f.health.context();
   assert.equal(ctx.writeLatencyMs,2);assert.equal(ctx.indexWriteLatencyMs,204);
+  assert.equal(ctx.ioSettledAt,f.now);
+  f.ingest.inFlightWriteSince=f.now-12;
+  assert.equal((await f.health.context()).ioSettledAt,undefined);
+  f.ingest.inFlightWriteSince=null;
+  f.ingest.unreadBytes=300*1024;
+  assert.equal((await f.health.context()).ioSettledAt,undefined);
+  f.ingest.unreadBytes=0;
   f.room.recordingProgress.inFlightWriteSince=f.now-230;
   assert.equal((await f.health.context()).writeLatencyMs,230);
+  assert.equal((await f.health.context()).ioSettledAt,undefined);
 });
 
 test('a failed capability check is bounded to one attempt per recording and can recover next time',async t=>{

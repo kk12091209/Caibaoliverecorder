@@ -123,15 +123,17 @@ export function exportMetrics(job,operation,now=performance.now()) {
     operation.patchCount?'弹幕局部修补 '+operation.patchCount+' 块，重画 '+seconds(operation.patchSeconds)+' 秒':'',
     operation.frontIndexBytes?'预留 MP4 索引 '+operation.frontIndexBytes+' 字节':'',
     operation.indexFallback?'MP4 索引回退':'',
+    operation.frameRepairSeconds?'硬编少 '+operation.shortFrames+' 帧，局部重画并核验 '+seconds(operation.frameRepairSeconds)+' 秒':'',
     operation.splits?'局部分段 '+operation.splits+' 次':'',job.resumedExportSteps?'断点复用 '+job.resumedExportSteps+' 步':'',
     job.encoderFallback?'硬编回退':'',job.streamCopyFallback?'原片复制回退':'',job.preparationFallback?'分块回退':'',
     '累计排队 '+waiting+' ms','各任务累计耗时（可并行） '+[
       ['probe','探测'],['cacheCheck','旧缓存核验'],['media','媒体'],['clean','纯净版编码'],['render','渲染'],['copy','复制'],['audio','音频'],['mux','封装'],['save','保存']
     ].filter(([key])=>stages[key]).map(([key,title])=>title+' '+millis(stages[key].workMs)+' ms').join('，')];
-  const comparable=operation.speedClass&&!operation.failed&&!job.preparationFallback&&!job.streamCopyFallback&&
+  const comparable=operation.speedClass&&!operation.frameRepairAttempt&&!operation.failed&&!job.preparationFallback&&!job.streamCopyFallback&&
     !job.encoderFallback&&!operation.cleanWindowMiss&&!job.resumedExportSteps;
   const metrics={...recovery.data,...(comparable?{speedClass:operation.speedClass}:{}),elapsedMs,stages,route:operation.route,durationSeconds:span,speed:rate,peakWorkers:operation.peak||0,
     splits:operation.splits||0,encoder,clean,audio,
+    ...(operation.frameRepairSeconds?{shortFrames:operation.shortFrames,frameRepairSeconds:seconds(operation.frameRepairSeconds)}:{}),
     ...(operation.reducedParallelism?{reducedParallelism:true}:{}),
     ...(assisted?{assistedBlocks:operation.assistedBlocks,assistedSeconds:seconds(operation.assistedSeconds)}:{}),
     ...(operation.assistFallback?{assistFallback:operation.assistFallback}:{}),

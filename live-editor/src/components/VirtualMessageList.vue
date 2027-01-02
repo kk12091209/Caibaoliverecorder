@@ -38,26 +38,53 @@ function scrollToTime(time,interpolate=false){
 function page(direction){if(!props.busy)emit('page',direction);}
 function scroll(){const controlled=programmatic||programmaticTop!==null&&Math.abs((box.value?.scrollTop||0)-programmaticTop)<1,mayPage=!props.automatic&&!controlled;if(raf)return;raf=requestAnimationFrame(()=>{raf=0;top.value=box.value?.scrollTop||0;const row=props.rows[indexAt(top.value-32)];if(row&&!controlled)emit('time',row.time);if(mayPage){if(top.value<180&&props.hasBefore)page('before');else if(top.value+height.value>offsets.value.at(-1)-180&&props.hasAfter)page('after');}});}
 function manual(){navigationVersion++;programmaticTop=null;programmatic=false;emit('manual');}
-function bind(el,k){const old=nodes.get(k);if(old&&old!==el)observer?.unobserve(old);if(!el){nodes.delete(k);return;}nodes.set(k,el);observer?.observe(el);}
+function bind(el,k){
+  const old=nodes.get(k);
+  if(old===el)return;
+  if(old){observer?.unobserve(old);measurements.delete(old);}
+  if(!el){nodes.delete(k);return;}
+  nodes.set(k,el);observer?.observe(el);
+}
 watch(()=>props.rows,rows=>{
   const live=new Set(rows.map(key));
   for(const k of sizes.value.keys())if(!live.has(k))sizes.value.delete(k);
 });
+// Applying offsets can change the set of visible rows. Let WebKit finish
+// delivering this resize pass before Vue mounts or removes any of them.
+const measurements=new Map();
+let measureFrame=0;
+function commitSizes(){
+  measureFrame=0;
+  const anchor=capture(),measured=sizes.value;
+  let changed=false;
+  for(const [target,h] of measurements){
+    if(target===box.value){if(h>0)height.value=h;continue;}
+    const k=target.dataset.rowKey;
+    if(nodes.get(k)===target&&h>0&&Math.abs((measured.get(k)||estimatedHeight)-h)>.5){
+      measured.set(k,h);
+      changed=true;
+    }
+  }
+  measurements.clear();
+  if(changed){triggerRef(sizes);void restore(anchor);}
+}
 onMounted(()=>{
   observer=new ResizeObserver(entries=>{
-    const anchor=capture(),measured=sizes.value;
-    let changed=false;
     for(const entry of entries){
-      if(entry.target===box.value){height.value=entry.contentRect.height;continue;}
-      const k=entry.target.dataset.rowKey;
-      const h=entry.borderBoxSize?.[0]?.blockSize||entry.target.getBoundingClientRect().height;
-      if(h>0&&Math.abs((measured.get(k)||estimatedHeight)-h)>.5){measured.set(k,h);changed=true;}
+      const h=entry.target===box.value?entry.contentRect.height:
+        entry.borderBoxSize?.[0]?.blockSize||entry.target.getBoundingClientRect().height;
+      measurements.set(entry.target,h);
     }
-    // One invalidation for the entire batch, even when many rows resize.
-    if(changed){triggerRef(sizes);void restore(anchor);}
-  });observer.observe(box.value);for(const el of nodes.values())observer.observe(el);
+    if(!measureFrame)measureFrame=requestAnimationFrame(commitSizes);
+  });
+  observer.observe(box.value);
+  for(const el of nodes.values())observer.observe(el);
 });
-onBeforeUnmount(()=>{observer?.disconnect();cancelAnimationFrame(raf);});
+onBeforeUnmount(()=>{
+  observer?.disconnect();
+  cancelAnimationFrame(raf);cancelAnimationFrame(measureFrame);
+  measurements.clear();
+});
 defineExpose({capture,restore,scrollToTime,reset:()=>setTop(0)});
 </script>
 <template>

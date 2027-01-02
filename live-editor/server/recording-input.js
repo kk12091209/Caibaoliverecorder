@@ -1,3 +1,4 @@
+import { RecordingReader } from './recording-read-ahead.js';
 import { FlvNormalizer, StreamChange } from './flv-normalizer.js';
 import { openHlsRecording } from './hls-recording.js';
 import { recordingFfmpegPipe } from './recording-ffmpeg-pipe.js';
@@ -160,7 +161,7 @@ export async function openRecordingInput(metadata, recorder, parentSignal, pass 
     const readers=[];
     let response, visualization;
     const watchBody=body=>{
-      const reader=body.getReader();
+      const reader=new RecordingReader(body.getReader());
       readers.push(reader);
       return reader;
     };
@@ -187,7 +188,9 @@ export async function openRecordingInput(metadata, recorder, parentSignal, pass 
       }
       // A source camera crop belongs to the broadcaster's video, never to the generated canvas.
       const chosen=visualization && candidate.cameraLayout?{...candidate,cameraLayout:null}:candidate;
-      return {candidate:chosen,key,normalizer:input.normalizer,frames:input.frames,close,...(visualization && {syntheticRadioVideo:true})};
+      return {candidate:chosen,key,normalizer:input.normalizer,frames:input.frames,close,
+        ...(!isHls&&!visualization&&{bufferSlowWrite:(progress,at)=>reader.bufferSlowWrite(progress,at)}),
+        ...(visualization && {syntheticRadioVideo:true})};
     } catch {
       await close();
       parentSignal.throwIfAborted();

@@ -177,9 +177,23 @@ export class Store {
   get(sql, ...args) { return this.db.prepare(sql).get(...args); }
   all(sql, ...args) { return this.db.prepare(sql).all(...args); }
   transaction(fn) {
+    const start=performance.now();
     this.db.exec('BEGIN IMMEDIATE');
+    const entered=performance.now();
     this.#batchWrites=new Map();
-    try { const result = fn(); this.db.exec('COMMIT'); return result; }
+    try {
+      const result=fn(),commit=performance.now();
+      this.db.exec('COMMIT');
+      const done=performance.now();
+      // Only a successful transaction can explain a delayed health
+      // sample. Keep one timing, never SQL, file names or message text.
+      if(done-start>=150){
+        const waits=[entered-start,commit-entered,done-commit];
+        const ms=Math.max(...waits);
+        this.lastTransactionWait={at:Date.now(),ms,step:['begin','work','commit'][waits.indexOf(ms)]};
+      }
+      return result;
+    }
     catch (error) {
       // SQLITE_FULL can roll back the transaction itself.
       if (this.db.isTransaction) this.db.exec('ROLLBACK');

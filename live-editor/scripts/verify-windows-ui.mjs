@@ -44,6 +44,11 @@ async function checkPackagedWriter(){
  assert.equal(Number(stdout.trim()),endpoint.pid);
  record('packaged-capture',{engine:writer.engine,owned:true});
 }
+async function showMonitors(page){
+ const monitors=page.getByRole('button',{name:'监控主播',exact:true});
+ if(await monitors.getAttribute('aria-pressed')!=='true')await monitors.click();
+ await page.getByLabel('主播直播间或抖音名片分享内容').waitFor({state:'visible',timeout:5000});
+}
 async function verifyAutoPostMenu(page){
  const base=await page.evaluate(async()=>await (await fetch('/api/state')).json());
  assert.equal(base.autoPost?.simulation,false,'The packaged backend must use real submission');
@@ -80,6 +85,7 @@ async function verifyAutoPostMenu(page){
  for(const configured of [false,true]){
   cookieConfigured=configured;
   await Promise.all([page.waitForResponse(r=>summaryStream(new URL(r.url()))&&r.ok(),{timeout:10000}),page.reload()]);
+  await showMonitors(page);
   for(const {name} of anchors){
    await openMenu(name);
    await remove.waitFor({state:'visible',timeout:5000});
@@ -140,8 +146,15 @@ try{
  page.on('framenavigated',f=>{if(f===page.mainFrame())record('navigation',{url:safeUrl(f.url())});});
  try{
   await page.getByRole('button',{name:'设置',exact:true}).waitFor({state:'visible',timeout:35000});
-  if(!await page.getByLabel('主播直播间或抖音名片分享内容').isVisible())await page.getByRole('button',{name:'切换素材栏',exact:true}).click();
-  await page.getByLabel('主播直播间或抖音名片分享内容').waitFor({state:'visible',timeout:5000});
+  await showMonitors(page);
+  const materials=page.getByRole('button',{name:'录像素材',exact:true});
+  await materials.click();
+  assert.equal(await page.locator('#room-panel').isVisible(),false);
+  assert.equal(await page.locator('#material-panel').isVisible(),true);
+  await materials.click();
+  assert.equal(await page.locator('#library-panel').isVisible(),false);
+  await page.getByRole('button',{name:'监控主播',exact:true}).click();
+  await page.locator('#room-panel').waitFor({state:'visible',timeout:5000});
   const status=await page.evaluate(async()=>({status:(await fetch('/api/state')).status,text:document.body.innerText.slice(0,800)}));
   assert.equal(status.status,200);assert.match(status.text,/监控主播/);assert.deepEqual(failures,[]);
   record('interface-ready',{url:safeUrl(page.url()),title:await page.title(),apiStatus:status.status});
@@ -164,8 +177,26 @@ try{
   assert.equal(await page.evaluate(async()=>(await fetch('/api/state')).status),200);
   record('authenticated-reload');
   if(testScrub){
+   await materials.hover();
+   await page.locator('#material-panel').waitFor({state:'visible',timeout:5000});
+   assert.equal(await materials.getAttribute('aria-pressed'),'false');
+   await materials.click();
+   assert.equal(await materials.getAttribute('aria-pressed'),'true');
    const pictures=await verifyScrubbing(page,out);
+   assert.equal(await page.locator('.studio-filmstrip,.timeline-nav-track').count(),0);
+   assert.deepEqual(await page.locator('.track-labels span').allTextContents(),['进度条','弹幕密度']);
+   assert.equal(await page.locator('.selection-actions .place-marker').innerText(),'标记点');
    record('scrub-before-release',{pictures});
+   const messages=page.getByRole('button',{name:'弹幕与礼物',exact:true});
+   if(await messages.getAttribute('aria-expanded')!=='true')await messages.click();
+   await page.locator('.dock-switch').getByRole('button',{name:'礼物',exact:true}).click();
+   await materials.click();
+   assert.deepEqual(await page.locator('.dock-switch button').allTextContents(),['弹幕','礼物']);
+   assert.equal(await page.locator('.dock-switch [aria-pressed=true]').innerText(),'礼物');
+   await page.keyboard.press('Escape');
+   assert.equal(await page.locator('#library-panel').isVisible(),false);
+   assert.equal(await page.locator('.selection-actions .add-selection + .export-selected').isVisible(),true);
+   record('independent-drawers');
   }
   if(process.argv.includes('--auto-post')){
    await verifyAutoPostMenu(page);

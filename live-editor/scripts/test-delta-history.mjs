@@ -20,7 +20,8 @@ const platform=mac?MAC:WIN;
 const migration=process.env.CAIBO_TEST_INDEPENDENT_UPGRADE==='1';
 const current=migration?{version:'0.5.1',revision:1,buildId:'0.5.1-r1'}:{version:'0.5.0',revision:1,buildId:'0.5.0-r1'};
 const target=path.join(work,mac?'Recorder.app':'Recorder');
-const next=migration?{version:'0.5.2',revision:1}:{version:'0.5.0',revision:2};
+const next=migration?{version:'0.5.2',revision:Number(process.env.CAIBO_TEST_TARGET_REVISION||1)}:{version:'0.5.0',revision:2};
+if(migration)assert.ok(Number.isSafeInteger(next.revision)&&next.revision>=1&&next.revision<=99999);
 const to=next.version+'-r'+next.revision,name=deltaName(platform,current.buildId,to);
 // For migration tests, run the old editor's actual update and apply logic
 // from a verified temporary installation, including its shipped helper.

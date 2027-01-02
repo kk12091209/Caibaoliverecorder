@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { RecordingReader } from './recording-read-ahead.js';
 import { CaptureFlv } from './bili-capture-flv.js';
 
 const unavailable = () => Error('未收到可独立解码、持续推进的音视频。');
@@ -17,7 +18,7 @@ class Input {
     this.controller = controller;
     this.source = source;
     this.signal = signal;
-    this.reader = source.body.getReader();
+    this.reader = new RecordingReader(source.body.getReader());
     this.abort = () => { void this.reader.cancel().catch(()=>{}); };
     signal.addEventListener('abort', this.abort, {once:true});
     this.frames = [];
@@ -27,10 +28,10 @@ class Input {
   async read() {
     this.signal.throwIfAborted();
     if (this.#failed) throw this.#failed;
-    const {done,value} = await this.reader.read();
+    const {done,value,at} = await this.reader.read();
     if (done) return null;
     this.bytes += value.length;
-    try { return this.#parser.feed(value,performance.now(),this.probeLimit); }
+    try { return this.#parser.feed(value,at??performance.now(),this.probeLimit); }
     catch(error) {
       if (!error.frames?.length) throw error;
       this.#failed = failed();

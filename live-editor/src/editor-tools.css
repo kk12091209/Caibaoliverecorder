@@ -65,10 +65,9 @@
 .app-shell[data-preview=large] .timeline-view-controls {margin-bottom:0}
 .app-shell[data-preview=large] .timeline {margin-top:-5px}
 .app-shell[data-preview=large] .signal-density {height:26px;margin:5px 0}
-.app-shell[data-preview=large] .signal-caption,.app-shell[data-preview=large] .timeline-navigator.disabled {display:none}
+.app-shell[data-preview=large] .signal-caption {display:none}
 .app-shell[data-preview=large] .selection-controls {padding:5px 0 7px}
 .app-shell[data-preview=large] .editor>.editor-preview {margin:8px 0}
-.app-shell[data-preview=normal] .timeline-navigator.disabled {display:none}
 .app-shell[data-preview=normal] .selection-controls {padding-top:5px}
 .app-shell[data-preview=large] .timeline-navigator {margin-bottom:0;padding-bottom:0}
 /* Keep recovery reachable outside the scroll pane and auto-hiding toolbar. */

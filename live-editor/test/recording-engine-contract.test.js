@@ -300,6 +300,7 @@ test('reading historical guest recordings does not require or migrate the curren
   store.run('INSERT INTO douyin_follow_materials VALUES(?,?)','a',session.id);
   const [item]=recordingOrigins(store)([session],new Map());
   assert.equal(item.platform,'douyin');
+  assert.equal(item.originRoom,'42');
   assert.deepEqual(item.captureKinds,['guest']);
   assert.equal(item.monitoring[0].uid,'9007199254740993999');
   assert.equal(item.hostName,'房主');

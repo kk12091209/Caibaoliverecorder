@@ -13,6 +13,8 @@ export function useClipMarkers({
   const startText=ref(''),endText=ref(''),startExact=ref(null),endExact=ref(null);
   const startMarked=ref(false),endMarked=ref(false);
   const marksComplete=computed(()=>startMarked.value&&endMarked.value);
+  const markerLabel=computed(()=>marksComplete.value?ui.clipMarkers.重新标记:
+    startMarked.value||endMarked.value?ui.clipMarkers.标记另一点:ui.clipMarkers.标记点);
   const draftStart=computed(()=>markerTime('start',startMarked.value));
   const draftEnd=computed(()=>markerTime('end',endMarked.value));
   const draftDuration=computed(()=>draftStart.value!==null&&draftEnd.value!==null&&draftEnd.value>draftStart.value?draftEnd.value-draftStart.value:null);
@@ -70,11 +72,26 @@ export function useClipMarkers({
     if(end===null)clearMark('end');else markText('end',end);
     positionMode.value=mode;
   }
-  function commitMark(which){
-    if(!(which==='start'?startMarked.value:endMarked.value)){clearMark(which);return;}
-    try{const t=readMark(which);markText(which,t);previewMark(t);}catch(e){tell(e.message);}
+  function commitMark(which,pickedTime){
+    if(pickedTime===undefined&&!(which==='start'?startMarked.value:endMarked.value)){
+      clearMark(which);return;
+    }
+    try{
+      const time=pickedTime??readMark(which);
+      const other=which==='start'?draftEnd.value:draftStart.value;
+      if(other!==null&&(which==='start'?time>other:time<other))setPair(time,other);
+      else markText(which,time);
+      previewMark(time);
+    }catch(error){tell(error.message);}
   }
-  function setMark(which){if(canPreview.value)markText(which,position.value);}
+  // I/O still target an endpoint when editing a pair. With only one mark
+  // either key pairs with it, even when the second time comes first.
+  function setMark(which){
+    if(!canPreview.value)return;
+    if(startMarked.value!==endMarked.value)return placeMarker();
+    if(!marksComplete.value)return markText(which,position.value);
+    pairWith(which==='start'?'end':'start',position.value);
+  }
   function sameFrame(first,second) {
     const sources=detail.value?.sources||[];
     const a=previewFrameAt(sources,first),b=previewFrameAt(sources,second);
@@ -88,12 +105,18 @@ export function useClipMarkers({
     const time=position.value;
     if(marksComplete.value){clearDraftMarks();markText('start',time);return;}
     if(!startMarked.value&&!endMarked.value){markText('start',time);return;}
+    pairWith(startMarked.value?'start':'end',time);
+  }
+  function pairWith(which,time){
     try{
-      const other=readMark(startMarked.value?'start':'end');
+      const other=readMark(which);
       if(sameFrame(other,time)){tell(ui.clipMarkers.相同位置);return;}
-      markText('start',Math.min(other,time));
-      markText('end',Math.max(other,time));
+      setPair(time,other);
     }catch(error){tell(error.message);}
+  }
+  function setPair(first,second){
+    markText('start',Math.min(first,second));
+    markText('end',Math.max(first,second));
   }
   function clearMark(which){
     if(which==='start'){startMarked.value=false;startExact.value=null;startText.value='';startDateText.value='';}
@@ -115,7 +138,7 @@ export function useClipMarkers({
   }
   return {
     positionMode, startText, endText, startDateText, endDateText, startMarked, endMarked, marksComplete,
-    draftStart, draftEnd, draftDuration, clockBounds, canUseRecordingTime, markerError,
+    markerLabel, draftStart, draftEnd, draftDuration, clockBounds, canUseRecordingTime, markerError,
     readMark, inputMark, setPositionMode, commitMark, setMark, placeMarker, clearMark,
     recordingMarkTime, recordingInitial, dragMark, previewMark, clearDraftMarks
   };

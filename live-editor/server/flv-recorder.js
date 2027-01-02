@@ -303,14 +303,18 @@ export class FlvRecorder {
     };
     let lastData=this.now(),lastMedia=lastData,lastVideo=lastData,mediaValue=-1,videoValue=null,recordError,recoverable;
     let openedAt, stable=false, endedByInput=false;
+    const signal=AbortSignal.any([this.shutdown.signal,abort.signal]);
     const watchdog=setInterval(()=>{
-      if(abort.signal.aborted||!input||room.progress?.inFlightWriteSince!=null)return;
+      if(signal.aborted||!input)return;
       const at=this.now();
+      if(room.progress?.inFlightWriteSince!=null){
+        input.bufferSlowWrite?.(room.progress,at);
+        return;
+      }
       const reason=at-lastData>=this.idleMs?'直播连接长时间未收到数据。'
         :at-lastMedia>=this.mediaIdleMs||normalizer?.videoTime!==null&&normalizer?.videoTime!==undefined&&at-lastVideo>=this.mediaIdleMs?'直播仍收到数据，但有效画面时间未推进。':'';
       if(reason){this.store.diagnostics?.record(this.label+'录制恢复',`房间 ${room.webRid}：${reason} 保留已录内容并重连。`,{level:'警告'});abort.abort(new StreamChange(reason));}
     },this.watchdogMs);
-    const signal=AbortSignal.any([this.shutdown.signal,abort.signal]);
     const directory=path.join(this.store.root,'originals',this.platform,room.webRid);
     const spaceGuard=new OriginalDiskSpaceGuard(directory,this.now);
     try{
@@ -399,6 +403,8 @@ export class FlvRecorder {
         room.progress.bytes+=written;room.progress.mediaMs=normalizer.duration*1000;
         radioCapture?.advance(source.start+normalizer.duration);
         lastData=this.now();room.progress.writeLatencyMs=Math.max(0,lastData-started);room.progress.inFlightWriteSince=null;room.progress.observedAt=lastData;
+        if(room.progress.writeLatencyMs>500)
+          room.progress.longestWriteMs=Math.max(room.progress.longestWriteMs||0,room.progress.writeLatencyMs);
         if(room.progress.mediaMs>mediaValue){mediaValue=room.progress.mediaMs;lastMedia=this.now();}
         if(normalizer.videoTime!==null&&(videoValue===null||normalizer.videoTime>videoValue)){
           const advanced=videoValue!==null;videoValue=normalizer.videoTime;lastVideo=this.now();

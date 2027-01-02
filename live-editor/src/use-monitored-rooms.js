@@ -22,7 +22,7 @@ export function useMonitoredRooms({
   async function showAnchorContext(event, anchor) {
     if (modal.value || modalBusy.value) return;
     const target = event.currentTarget;
-    const trigger = target.closest('.monitored-anchor')?.querySelector('.anchor-menu-trigger');
+    const trigger = target.closest('.monitored-anchor')?.querySelector('.anchor-menu-trigger') || target.closest('.room-shortcut');
     if (event.type === 'click' && target === trigger && anchorMenu.value?.key === anchor.key) {
       closeAnchorContextWithFocus();
       return;

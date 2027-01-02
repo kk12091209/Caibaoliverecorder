@@ -38,4 +38,5 @@ fi
 source "$ROOT/live-editor/scripts/dev-env.sh"
 cd "$ROOT/live-editor"
 npm ci --cache "$ROOT/.tools/npm-cache"
+node scripts/build-live-index-sync.mjs
 printf 'Mac 开发依赖已准备好。\n'

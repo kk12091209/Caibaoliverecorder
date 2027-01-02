@@ -10,7 +10,11 @@ async function follow(input, destination, {api,id,routes,signal,ending,confirm,r
   let videoAt = performance.now(), audioAt = videoAt, epoch, lastVideo, lastAudio;
   const warm = () => backup ??= probeBackup(api,id,routes,input.route,signal,audio,limits);
   const timer = setInterval(()=>{
-    if (signal.aborted || ending?.aborted || forced || writing) return;
+    if (signal.aborted || ending?.aborted || forced) return;
+    if (writing) {
+      if (!input.route.hls) input.reader.bufferSlowWrite(destination.progress,Date.now());
+      return;
+    }
     const idle = performance.now() - (audio ? Math.min(videoAt,audioAt) : videoAt);
     if (idle >= limits.warmMs) warm();
     if (idle >= limits.switchMs && (backup?.ready || idle >= limits.switchMs + limits.graceMs)) {
